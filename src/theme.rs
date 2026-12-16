@@ -716,8 +716,8 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     style.text_styles = [
         (TextStyle::Small, FontId::new(11.5, Proportional)),
         (TextStyle::Body, FontId::new(14.0, Proportional)),
-        (TextStyle::Button, FontId::new(14.0, Proportional)),
-        (TextStyle::Heading, FontId::new(22.0, Proportional)),
+        (TextStyle::Button, medium(13.0)),
+        (TextStyle::Heading, semibold(20.0)),
         (TextStyle::Monospace, FontId::new(13.0, Monospace)),
     ]
     .into();
@@ -786,6 +786,7 @@ fn install_fonts(ctx: &egui::Context) {
     let primary = primary_font();
     let mut fonts = fastframe_fonts::FontSetup::default()
         .primary(primary)
+        .monospace(fastframe_fonts::Monospace::System)
         .definitions();
     add_tabular(&mut fonts);
     text_rendering().apply_to(&mut fonts);

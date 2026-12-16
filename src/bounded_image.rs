@@ -331,9 +331,9 @@ type Job = Box<dyn FnOnce(&mut Vec<u8>) + Send>;
 /// pictures keep coming, and let go once none is waiting.
 const DECODERS: usize = 2;
 
-/// The most scratch a decoder keeps between pictures: a 12-megapixel photo's
-/// pixels. A larger one is decoded into a buffer let go afterwards.
-const SCRATCH_KEPT: usize = 4096 * 3072 * 4;
+/// Keep up to 8 MiB per worker during a burst. A full-resolution photo
+/// may use more while decoding, but releases its scratch before the next job.
+const SCRATCH_KEPT: usize = 8 * 1024 * 1024;
 
 /// How long the decoders stay idle before handing freed memory back, so the
 /// trim, which locks every heap, never lands among the frames of a scroll.

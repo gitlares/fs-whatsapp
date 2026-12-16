@@ -550,7 +550,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                                     &title,
                                                     // Lighter on glass, as Apple's.
                                                     if palette.vibrant() {
-                                                        theme::medium(15.0)
+                                                        theme::semibold(15.0)
                                                     } else {
                                                         theme::semibold(17.0)
                                                     },

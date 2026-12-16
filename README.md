@@ -1,21 +1,8 @@
 # FS Whats
 
-<p align="center">
-  <strong>WhatsApp, native and fast.</strong><br>
-  A lightweight WhatsApp client for Linux, macOS, and Windows.
-</p>
+**Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-<p align="center">
-  <a href="https://github.com/gitlares/fs-whatsapp/releases/latest"><strong>Downloads</strong></a> ·
-  <a href="#build-from-source">Build from source</a> ·
-  <a href="#link-your-phone">Link your phone</a>
-</p>
-
-<p align="center">
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-00a884" alt="Built with Rust"></a>
-  <a href="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-24292f" alt="Linux, macOS, and Windows"><img src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-24292f" alt="Linux, macOS, and Windows"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-00a884" alt="MIT license"></a>
-</p>
+[GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats is a native desktop WhatsApp client written in Rust with
 [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev). It links to
@@ -57,7 +44,7 @@ Requires Rust 1.98 or newer (see `rust-toolchain.toml`).
 ```sh
 git clone https://github.com/gitlares/fs-whatsapp.git
 cd fs-whatsapp
-cargo build --release
+cargo build --locked --release
 ```
 
 To look at the interface without a WhatsApp account:
@@ -65,6 +52,15 @@ To look at the interface without a WhatsApp account:
 ```sh
 cargo run --features demo -- --demo
 ```
+
+## Signed Apple Silicon releases
+
+Run `packaging/macos/release.sh 1 --publish` from a clean, pushed main branch.
+The version comes from Cargo.toml. Increase the build number for each release.
+The script uses the same Developer ID and Sparkle keychain entry as FS Terminal.
+Set `SPARKLE_ROOT` to an extracted Sparkle 2.10.1 SPM artifact if the sibling FS Terminal checkout is unavailable.
+The signed ZIP is published before the appcast is committed. Alpha and beta releases are marked as prereleases.
+Set `FSWHATS_NOTARY_PROFILE` for notarization.
 
 ## Link your phone
 

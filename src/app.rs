@@ -2991,7 +2991,12 @@ impl App {
         // the tray installs one when it makes its item on the first window.
         // Ours hands the tray its own events (#215).
         #[cfg(target_os = "macos")]
-        crate::macos::attach(ctx, self.locale);
+        {
+            if !self.backend.is_offline() {
+                crate::macos::sparkle::configure(&self.settings);
+            }
+            crate::macos::attach(ctx, self.locale);
+        }
         // The Dock first: on the first window the tray's item takes the
         // Dock's clicks over, and both are read.
         if let Some(dock) = &mut self.dock {
@@ -7813,7 +7818,8 @@ impl App {
         self.toasts.retain(|toast| {
             toast.kind == ToastKind::Error || toast.created.elapsed() < INFO_TOAST_LIFETIME
         });
-        if self.settings.check_for_updates
+        if !cfg!(target_os = "macos")
+            && self.settings.check_for_updates
             && !self.backend.is_offline()
             && self
                 .last_update_check
@@ -7959,6 +7965,10 @@ impl App {
     }
 
     fn save_settings(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.backend.is_offline() {
+            crate::macos::sparkle::configure(&self.settings);
+        }
         self.settings_dirty = false;
         self.last_settings_save = Instant::now();
         if let Err(error) = self

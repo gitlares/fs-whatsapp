@@ -9,13 +9,7 @@ use crate::qr::Qr;
 use crate::theme::{self, Icon};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    card(
-        app,
-        ui,
-        "login",
-        &crate::i18n::gettext(app.locale, "A native WhatsApp client."),
-        body,
-    );
+    card(app, ui, "login", "Fuking Simple WhatsApp", body);
 }
 
 /// The centred card of the linking and lock screens: the logo, the name,
@@ -29,11 +23,9 @@ pub(super) fn card(
 ) {
     let palette = app.palette;
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(palette.window))
+        .frame(Frame::new().fill(palette.sidebar()))
         .show(ui, |ui| {
             let rect = ui.max_rect();
-            let top = theme::blend(palette.window, palette.accent, 0.10);
-            super::widgets::paint_vertical_gradient(ui, rect, top, palette.window);
             let card_width = (460.0_f32.min(rect.width() - 24.0)).max(0.0);
             // Center the card using its previous height. Its content determines
             // the next frame's height.
@@ -67,8 +59,8 @@ pub(super) fn card(
                     let (logo, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
                     theme::mark(ui, logo.center(), 64.0);
                     ui.add_space(4.0);
-                    theme::text(ui, "FS Whats", theme::bold(28.0), palette.text);
-                    theme::text(ui, tagline, theme::regular(14.5), palette.secondary);
+                    theme::text(ui, "FS Whats", theme::semibold(26.0), palette.text);
+                    theme::text(ui, tagline, theme::regular(13.0), palette.secondary);
                     ui.add_space(16.0);
                     body(app, ui);
                 });

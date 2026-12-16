@@ -828,7 +828,10 @@ impl Settings {
                     Self::default()
                 }
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self {
+                theme: ThemeChoice::Messages,
+                ..Self::default()
+            },
             Err(error) => {
                 log::warn!("could not read settings: {error}");
                 Self::default()
@@ -1103,13 +1106,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_defaults_to_follow_system_for_new_and_missing_settings() {
+    fn new_profiles_use_messages_and_existing_files_keep_their_theme() {
         assert_eq!(ThemeChoice::default(), ThemeChoice::System);
         assert_eq!(Settings::default().theme, ThemeChoice::System);
 
         let dir = tempfile::tempdir().unwrap();
         let missing_path = dir.path().join("missing-settings.json");
-        assert_eq!(Settings::load(&missing_path).theme, ThemeChoice::System);
+        assert_eq!(Settings::load(&missing_path).theme, ThemeChoice::Messages);
 
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{}").unwrap();

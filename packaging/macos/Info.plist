@@ -4,19 +4,19 @@
 <dict>
     <key>CFBundleName</key><string>FS Whats</string>
     <key>CFBundleDisplayName</key><string>FS Whats</string>
-    <!-- Keep the installed app identity across the rename. -->
-    <key>CFBundleIdentifier</key><string>me.paolino.fastsapp</string>
+    <key>CFBundleIdentifier</key><string>com.gitlares.fswhats</string>
     <key>CFBundleExecutable</key><string>fs-whats</string>
     <key>CFBundleIconFile</key><string>fs-whats</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>__VERSION__</string>
-    <key>CFBundleVersion</key><string>__VERSION__</string>
-    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>CFBundleVersion</key><string>__BUILD__</string>
+    <key>SUFeedURL</key><string>https://raw.githubusercontent.com/gitlares/fs-whatsapp/main/appcast.xml</string>
+    <key>SUPublicEDKey</key><string>vpBiAIADYx+8qPd1IvWCIqzok3ne9PmB2WAaZgsXa8M=</string>
+    <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUScheduledCheckInterval</key><integer>86400</integer>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
     <key>NSHighResolutionCapable</key><true/>
-    <!-- Draw on whichever GPU drives the screen on dual-GPU Intel Macs; without it a
-         forced switch to the integrated GPU leaves windows blank until a relaunch. -->
-    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>FS Whats uses the microphone for calls and for the voice messages you choose to send.</string>
     <key>NSCameraUsageDescription</key><string>FS Whats uses the camera for the video calls you make and answer, and for the photos you take to send.</string>
     <key>NSHumanReadableCopyright</key><string>© 2026 Carmine Paolino. Not affiliated with WhatsApp or Meta.</string>

@@ -768,18 +768,20 @@ fn sections(app: &App) -> Vec<Section> {
     }
     system.toggle(
         translated(locale, "Check for updates"),
-        translated(
-            locale,
-            "Asks GitHub once a day, sending only the FS Whats version.",
-        ),
+        if matches!(locale, Locale::Spanish) {
+            "Sparkle busca versiones nuevas en GitHub cada día."
+        } else {
+            "Sparkle checks GitHub for new versions daily."
+        },
         |settings| &mut settings.check_for_updates,
     );
     system.toggle(
         translated(locale, "Download updates automatically"),
-        translated(
-            locale,
-            "You still choose when to restart. Package managers and Flatpak update FS Whats themselves.",
-        ),
+        if matches!(locale, Locale::Spanish) {
+            "Permitir que Sparkle descargue e instale actualizaciones automáticamente."
+        } else {
+            "Allow Sparkle to download and install updates automatically."
+        },
         |settings| &mut settings.download_updates_automatically,
     );
     let environment = app

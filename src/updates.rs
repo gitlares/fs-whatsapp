@@ -18,7 +18,7 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
     // release produces.
     legacy_names: &["fastsapp"],
     macos: MacConfig {
-        bundle_ids: &["me.paolino.fastsapp"],
+        bundle_ids: &["com.gitlares.fswhats"],
         executable_names: &[],
         legacy_bundle_names: &["FastsApp.app"],
     },

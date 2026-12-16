@@ -3,6 +3,8 @@
 //! traffic lights are placed by fastframe-titlebar. The Messages theme's
 //! translucent sidebar is AppKit's own sidebar material, behind the window.
 
+pub(crate) mod sparkle;
+
 use std::cell::RefCell;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -50,8 +52,20 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
     use crate::i18n::{gettext, pgettext};
     let menu = Menu::new();
     let app = Submenu::new("FS Whats", true);
+    app.append(&item(
+        "about",
+        gettext(locale, "About FS Whats").as_ref(),
+        None,
+    ))?;
+    if sparkle::available() {
+        let label = if matches!(locale, crate::i18n::Locale::Spanish) {
+            "Buscar actualizaciones…"
+        } else {
+            "Check for Updates…"
+        };
+        app.append(&item("sparkle-check", label, None))?;
+    }
     app.append_items(&[
-        &item("about", gettext(locale, "About FS Whats").as_ref(), None),
         &Native::separator(),
         &item(
             "settings",
@@ -180,6 +194,10 @@ pub fn attach(ctx: &egui::Context, locale: crate::i18n::Locale) {
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         // The tray's menu shares muda's one handler; its ids are its own.
         if fastframe_tray::claim_menu_event(&event.id.0) {
+            return;
+        }
+        if event.id.0 == "sparkle-check" {
+            sparkle::check();
             return;
         }
         if native_edit(&event.id.0) {
@@ -387,7 +405,7 @@ mod tests {
 thread_local! {
     /// The vibrancy behind the current window, while the theme asks for it,
     /// and whether it is drawn dark.
-    static VIBRANCY: RefCell<Option<(objc2::rc::Retained<objc2_app_kit::NSVisualEffectView>, bool)>> =
+    static VIBRANCY: RefCell<Option<(objc2::rc::Retained<objc2_app_kit::NSView>, bool)>> =
         const { RefCell::new(None) };
 }
 
@@ -431,10 +449,21 @@ pub fn vibrancy(frame: &eframe::Frame, palette: &crate::theme::Palette, on: bool
         }
         match (on, slot.is_some()) {
             (true, false) => {
-                let view = NSVisualEffectView::initWithFrame(mtm.alloc(), frame_view.bounds());
-                view.setMaterial(NSVisualEffectMaterial::Sidebar);
-                view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-                view.setState(NSVisualEffectState::FollowsWindowActiveState);
+                // Keep the material below winit so it never intercepts input.
+                let view: objc2::rc::Retained<NSView> = if objc2::available!(macos = 26.0) {
+                    let glass = objc2_app_kit::NSGlassEffectView::initWithFrame(
+                        mtm.alloc(),
+                        frame_view.bounds(),
+                    );
+                    glass.setCornerRadius(0.0);
+                    glass.into_super()
+                } else {
+                    let blur = NSVisualEffectView::initWithFrame(mtm.alloc(), frame_view.bounds());
+                    blur.setMaterial(NSVisualEffectMaterial::Sidebar);
+                    blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                    blur.setState(NSVisualEffectState::FollowsWindowActiveState);
+                    blur.into_super()
+                };
                 view.setAutoresizingMask(
                     NSAutoresizingMaskOptions::ViewWidthSizable
                         | NSAutoresizingMaskOptions::ViewHeightSizable,

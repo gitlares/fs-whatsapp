@@ -2121,7 +2121,7 @@ fn paint_row_head(
     let name_font = if unread {
         theme::semibold(row_layout::NAME_SIZE)
     } else {
-        theme::medium(row_layout::NAME_SIZE)
+        theme::regular(row_layout::NAME_SIZE)
     };
     let mut name_right = right - stamp_galley.size().x - 8.0;
     // A community's chat says which community, or Announcements, on a small
@@ -2221,9 +2221,9 @@ pub(crate) mod row_layout {
     pub const NAME_TOP: f32 = 14.0;
     pub const LINE_TOP: f32 = 38.0;
     /// The name's and the line's sizes, and the time's.
-    pub const NAME_SIZE: f32 = 14.5;
+    pub const NAME_SIZE: f32 = 14.0;
     pub const LINE_SIZE: f32 = 13.0;
-    pub const STAMP_SIZE: f32 = 11.5;
+    pub const STAMP_SIZE: f32 = 12.0;
 }
 
 /// The widest a chat row's full-message tooltip grows before it wraps.
