@@ -1,0 +1,15 @@
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>FS Whats</title>
+    <link>https://github.com/gitlares/fs-whatsapp</link>
+    <item>
+      <title>FS Whats 0.1.0-alpha.1</title>
+      <pubDate>Wed, 16 Dec 2026 23:02:16 GMT</pubDate>
+      <sparkle:version>1</sparkle:version>
+      <sparkle:shortVersionString>0.1.0-alpha.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure sparkle:edSignature="2BFHWpMeu/OKN5uqXXLboffKH03ktNSA2+VqimGfv/chTsiKNi1ozCTg6Bz9kUtsgJDOEmQIiBK73rrg9c4BCA==" url="https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.1/FS-Whats-0.1.0-alpha.1-arm64.zip" length="35955312" type="application/octet-stream" />
+    </item>
+  </channel>
+</rss>
