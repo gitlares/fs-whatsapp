@@ -29,5 +29,10 @@ jobs:
   # Builds with JEKYLL_ENV=production, which turns on analytics
   # (docs/_includes/jekyll_vitepress/head_end.html), so a local
   # `jekyll serve` does not report visits.
+  #
+  # Disabled while the site still carries the upstream ZapFast branding and
+  # its CNAME: publishing it from this repository would claim the upstream
+  # domain. Remove this `if` once docs/ is reworked for FS Whats.
   docs:
+    if: false
     uses: crmne/jekyll-vitepress-theme/.github/workflows/publish-docs.yml@v1
