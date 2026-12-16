@@ -63,7 +63,7 @@ jobs:
 
   # The Windows package, installed for real with stand-in program files: an
   # Inno Setup install as 0.20.1 and earlier made, the MSI taking it over, an
-  # update, and uninstalling with FSWhats running and without. Releases ship
+  # update, and uninstalling with FS Whats running and without. Releases ship
   # only the MSI; the Inno script stays to make the old install to take over.
   windows-installer:
     name: Windows installer

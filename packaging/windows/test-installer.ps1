@@ -1,14 +1,14 @@
-# Installs, updates and removes FSWhats's Windows packages on a CI runner,
+# Installs, updates and removes FS Whats's Windows packages on a CI runner,
 # with stand-in program files: the Inno Setup installer, the MSI
 # taking it over (as the updater runs it, and by hand), an MSI update,
-# uninstalling with FSWhats running and then without, and the whatsapp: links
+# uninstalling with FS Whats running and then without, and the whatsapp: links
 # the MSI registers, or leaves to another program.
 #
 #   pwsh packaging/windows/test-installer.ps1
 #
 # Needs Inno Setup 6, WiX 5 with WixToolset.Util.wixext, Ruby, and an
 # administrator for the machine-wide whatsapp: case. Run from the repository
-# root. Changes the current user's FSWhats install.
+# root. Changes the current user's FS Whats install.
 
 $ErrorActionPreference = "Stop"
 $root = Join-Path $env:RUNNER_TEMP "fs-whats-installer-test"
@@ -122,8 +122,8 @@ function Opens($folder) {
   "`"$(Join-Path $folder "fs-whats.exe")`" `"%1`""
 }
 
-# What Settings > Apps lists for FSWhats: the MSI installs Windows Installer
-# knows by FSWhats's UpgradeCode, and the Inno Setup entry.
+# What Settings > Apps lists for FS Whats: the MSI installs Windows Installer
+# knows by FS Whats's UpgradeCode, and the Inno Setup entry.
 function Entries {
   $installer = New-Object -ComObject WindowsInstaller.Installer
   $products = $installer.GetType().InvokeMember("RelatedProducts", "GetProperty", $null, $installer,
@@ -150,29 +150,29 @@ Check (-not (Test-Path (Join-Path $defaultFolder "unins000.exe"))) "Inno's unins
 Check (-not (Test-Path (Join-Path $defaultFolder "unins000.dat"))) "Inno's uninstall log is gone"
 Check (-not (Test-Path $innoKey)) "Inno's Settings > Apps entry is gone"
 Check (-not (Test-Path (Join-Path $defaultFolder "fastsapp.exe"))) "the copy kept for old updaters is gone"
-Check ((Entries) -eq 1) "Settings > Apps lists FSWhats once"
+Check ((Entries) -eq 1) "Settings > Apps lists FS Whats once"
 Check (Test-Path $startMenu) "the Start menu shortcut is there"
 Check (Test-Path $desktop) "the desktop shortcut is kept"
-Check ((WhatsAppLink) -eq (Opens $defaultFolder)) "whatsapp: links open FSWhats"
+Check ((WhatsAppLink) -eq (Opens $defaultFolder)) "whatsapp: links open FS Whats"
 
 # 3. An MSI update run by hand finds the install on its own.
 $v2 = Msi "0.18.2"
 $code = Msiexec "/i `"$v2`" /qn /norestart"
 Check ($code -in 0, 3010) "the next MSI updates in place ($code)"
 Check ((Program $defaultFolder) -eq "fs-whats.exe msi-0.18.2-x64") "the program is the new one"
-Check ((Entries) -eq 1) "Settings > Apps still lists FSWhats once"
+Check ((Entries) -eq 1) "Settings > Apps still lists FS Whats once"
 Check (Test-Path $desktop) "the desktop shortcut survives the update"
-Check ((WhatsAppLink) -eq (Opens $defaultFolder)) "whatsapp: links still open FSWhats after the update"
+Check ((WhatsAppLink) -eq (Opens $defaultFolder)) "whatsapp: links still open FS Whats after the update"
 
-# 4. Uninstalling while FSWhats runs is refused, untouched.
+# 4. Uninstalling while FS Whats runs is refused, untouched.
 $fake = Join-Path $root "running"
 New-Item -ItemType Directory $fake | Out-Null
 Copy-Item "$env:SystemRoot\System32\PING.EXE" (Join-Path $fake "fs-whats.exe")
 $running = Start-Process (Join-Path $fake "fs-whats.exe") -ArgumentList "-n 600 127.0.0.1" -PassThru -WindowStyle Hidden
 try {
   $code = Msiexec "/x `"$v2`" /qn /norestart"
-  Check ($code -ne 0 -and $code -ne 3010) "uninstalling while FSWhats runs is refused ($code)"
-  Check (Select-String -Quiet -Encoding unicode "FSWhats is running" $script:lastLog) "by the check for a running FSWhats"
+  Check ($code -ne 0 -and $code -ne 3010) "uninstalling while FS Whats runs is refused ($code)"
+  Check (Select-String -Quiet -Encoding unicode "FS Whats is running" $script:lastLog) "by the check for a running FS Whats"
   Check ((Program $defaultFolder) -eq "fs-whats.exe msi-0.18.2-x64") "nothing was removed"
 } finally {
   Stop-Process -Id $running.Id -Force
@@ -180,11 +180,11 @@ try {
 
 # 5. Uninstalling once it has quit removes everything.
 $code = Msiexec "/x `"$v2`" /qn /norestart"
-Check ($code -in 0, 3010) "uninstalling removes FSWhats ($code)"
+Check ($code -in 0, 3010) "uninstalling removes FS Whats ($code)"
 Check (-not (Test-Path $defaultFolder)) "the program folder is gone"
 Check (-not (Test-Path $startMenu)) "the Start menu shortcut is gone"
 Check (-not (Test-Path $desktop)) "the desktop shortcut is gone"
-Check ((Entries) -eq 0) "Settings > Apps no longer lists FSWhats"
+Check ((Entries) -eq 0) "Settings > Apps no longer lists FS Whats"
 Check ($null -eq (WhatsAppLink)) "whatsapp: links no longer run the removed program"
 Check (-not (Test-Path $links)) "their registration is gone"
 
@@ -211,7 +211,7 @@ $registered = @(
   @{ Where = "for the user"; Key = $links; Verb = "open"; Command = $other },
   @{ Where = "for the whole machine"; Key = $machineLinks; Verb = "open"; Command = $other },
   @{ Where = "under another default verb"; Key = $machineLinks; Verb = "launch"; Command = $other },
-  @{ Where = "by a program named like FSWhats"; Key = $links; Verb = "open"
+  @{ Where = "by a program named like FS Whats"; Key = $links; Verb = "open"
      Command = "`"C:\Other\fs-whats.exe-helper.exe`" `"%1`"" }
 )
 foreach ($handler in $registered) {
@@ -221,9 +221,9 @@ foreach ($handler in $registered) {
   if ($handler.Verb -ne "open") { Set-Item (Join-Path $handler.Key "shell") -Value $handler.Verb }
   try {
     $code = Msiexec "/i `"$v2`" /qn /norestart"
-    Check ($code -in 0, 3010) "FSWhats installs beside links registered $($handler.Where) ($code)"
+    Check ($code -in 0, 3010) "FS Whats installs beside links registered $($handler.Where) ($code)"
     Check ((Get-Item $command).GetValue("") -eq $handler.Command) "they still run the other program"
-    if ($handler.Key -ne $links) { Check (-not (Test-Path $links)) "and FSWhats registers nothing over them" }
+    if ($handler.Key -ne $links) { Check (-not (Test-Path $links)) "and FS Whats registers nothing over them" }
     $code = Msiexec "/x `"$v2`" /qn /norestart"
     Check ($code -in 0, 3010) "and uninstalls ($code)"
     Check ((Get-Item $command).GetValue("") -eq $handler.Command) "leaving them in place"

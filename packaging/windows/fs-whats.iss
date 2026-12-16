@@ -32,7 +32,7 @@
   #define InnoArch "x64compatible"
 #endif
 
-#define AppName "FSWhats"
+#define AppName "FS Whats"
 #define AppExeName "fs-whats.exe"
 
 [Setup]
@@ -44,8 +44,8 @@ AppVerName={#AppName} {#Version}
 AppPublisher=Carmine Paolino
 AppCopyright=© 2026 Carmine Paolino
 AppPublisherURL=https://github.com/gitlares/fs-whatsapp
-AppSupportURL=https://github.com/crmne/fs-whats/issues
-AppUpdatesURL=https://github.com/crmne/fs-whats/releases
+AppSupportURL=https://github.com/gitlares/fs-whatsapp/issues
+AppUpdatesURL=https://github.com/gitlares/fs-whatsapp/releases
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

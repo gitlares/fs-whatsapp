@@ -186,7 +186,7 @@ targets:
       local: dist/fs-whats-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
       release_asset: fs-whats-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
 release:
-  repository: crmne/fs-whats
+  repository: gitlares/fs-whatsapp
   checksums: checksums.txt
   prereleases: true
 assets:
@@ -201,7 +201,7 @@ assets:
     local: dist/fs-whats-v@VERSION@-macos-universal.dmg
   SOURCE:
     file: fs-whats-@VERSION@.tar.gz
-    url: https://github.com/crmne/fs-whats/archive/refs/tags/v@VERSION@.tar.gz
+    url: https://github.com/gitlares/fs-whatsapp/archive/refs/tags/v@VERSION@.tar.gz
     checksummed: false
     local: dist/fs-whats-@VERSION@.tar.gz
 templates:

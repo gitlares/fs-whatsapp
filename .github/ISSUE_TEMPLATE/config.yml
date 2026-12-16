@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Contribution and project scope
-    url: https://github.com/crmne/fs-whats/blob/main/CONTRIBUTING.md
+    url: https://github.com/gitlares/fs-whatsapp/blob/main/CONTRIBUTING.md
     about: Check product boundaries and contribution requirements before opening an issue or pull request.
   - name: Documentation
     url: https://github.com/gitlares/fs-whatsapp
-    about: Install steps, settings, and where FSWhats keeps its files and logs.
+    about: Install steps, settings, and where FS Whats keeps its files and logs.

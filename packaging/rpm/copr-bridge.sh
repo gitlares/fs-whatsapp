@@ -1,4 +1,4 @@
-# FSWhats's last Fedora COPR build (paolino/fs-whats) runs this as its %post
+# FS Whats's last Fedora COPR build (paolino/fs-whats) runs this as its %post
 # scriptlet, so COPR users move to the signed repository at pkgs.plenty.is
 # that https://github.com/gitlares/fs-whatsapp/install adds. It writes the same two files the
 # installer's dnf branch does, from the text below, never the network:

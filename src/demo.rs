@@ -3382,7 +3382,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 use crate::updates::{DownloadState, Installation, Kind, Prepared};
                 app.update = Some(crate::updates::Release {
                     version: "99.0.0".to_owned(),
-                    url: "https://github.com/crmne/fs-whats/releases/latest".to_owned(),
+                    url: "https://github.com/gitlares/fs-whatsapp/releases/latest".to_owned(),
                     published_at: None,
                 });
                 app.show_update = true;
@@ -26306,7 +26306,10 @@ mod tests {
                     }),
             );
         }
-        assert_eq!(opened, ["https://github.com/gitlares/fs-whatsapp/themes/"]);
+        assert_eq!(
+            opened,
+            ["https://github.com/gitlares/fs-whatsapp/blob/main/docs/_reference/themes.md"]
+        );
     }
 
     /// The chat list is one clickable surface: each row starts where the one

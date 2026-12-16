@@ -2,8 +2,8 @@ cask "fs-whats" do
   version "@VERSION@"
   sha256 "@MACOS_SHA256@"
 
-  url "https://github.com/crmne/fs-whats/releases/download/v#{version}/fs-whats-v#{version}-macos-universal.dmg"
-  name "FSWhats"
+  url "https://github.com/gitlares/fs-whatsapp/releases/download/v#{version}/fs-whats-v#{version}-macos-universal.dmg"
+  name "FS Whats"
   desc "Native WhatsApp client"
   homepage "https://github.com/gitlares/fs-whatsapp"
 

@@ -1,21 +1,21 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json
 
-PackageIdentifier: crmne.FSWhats
+PackageIdentifier: crmne.FS Whats
 PackageVersion: @VERSION@
 PackageLocale: en-US
 Publisher: Carmine Paolino
 PublisherUrl: https://paolino.me/
-PublisherSupportUrl: https://github.com/crmne/fs-whats/issues
+PublisherSupportUrl: https://github.com/gitlares/fs-whatsapp/issues
 Author: Carmine Paolino
-PackageName: FSWhats
+PackageName: FS Whats
 PackageUrl: https://github.com/gitlares/fs-whatsapp/
 License: MIT
-LicenseUrl: https://github.com/crmne/fs-whats/blob/v@VERSION@/LICENSE
+LicenseUrl: https://github.com/gitlares/fs-whatsapp/blob/v@VERSION@/LICENSE
 Copyright: Copyright (c) 2026 Carmine Paolino
 ShortDescription: A fast, lightweight, native WhatsApp client
 Description: |-
-  FSWhats is a small, fast WhatsApp client with no browser engine. It links to your phone as a companion device and keeps your chats in an encrypted archive on your computer. It sends and receives messages, photos, videos, voice messages, stickers and polls, holds several WhatsApp numbers in one window, and takes custom colour themes.
-  FSWhats was previously called FastsApp. It is not affiliated with WhatsApp or Meta.
+  FS Whats is a small, fast WhatsApp client with no browser engine. It links to your phone as a companion device and keeps your chats in an encrypted archive on your computer. It sends and receives messages, photos, videos, voice messages, stickers and polls, holds several WhatsApp numbers in one window, and takes custom colour themes.
+  FS Whats was previously called FastsApp. It is not affiliated with WhatsApp or Meta.
   It needs a graphics driver with OpenGL 2.1 or newer.
 Moniker: fs-whats
 Tags:
@@ -24,7 +24,7 @@ Tags:
 - messenger
 - whatsapp
 - whatsapp-client
-ReleaseNotesUrl: https://github.com/crmne/fs-whats/releases/tag/v@VERSION@
+ReleaseNotesUrl: https://github.com/gitlares/fs-whatsapp/releases/tag/v@VERSION@
 Documentations:
 - DocumentLabel: Getting Started
   DocumentUrl: https://github.com/gitlares/fs-whatsapp/getting-started/

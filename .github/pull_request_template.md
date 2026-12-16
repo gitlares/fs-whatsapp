@@ -1,6 +1,6 @@
 ## Why
 
-What user problem does this solve, and why does it belong in FSWhats?
+What user problem does this solve, and why does it belong in FS Whats?
 
 ## What changed
 

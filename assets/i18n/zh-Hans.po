@@ -4,7 +4,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: FS Whats\n"
-"Report-Msgid-Bugs-To: https://github.com/crmne/fs-whats/issues/new?"
+"Report-Msgid-Bugs-To: https://github.com/gitlares/fs-whatsapp/issues/new?"
 "template=translation.yml\n"
 "POT-Creation-Date: 2026-11-01 20:11+0100\n"
 "PO-Revision-Date: 2026-09-25 23:00-0300\n"

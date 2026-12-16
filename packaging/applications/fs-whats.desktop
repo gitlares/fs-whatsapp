@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=FSWhats
+Name=FS Whats
 GenericName=WhatsApp Client
 Comment=A native WhatsApp client
 Exec=fs-whats %U
@@ -14,5 +14,5 @@ SingleMainWindow=true
 Actions=quit;
 
 [Desktop Action quit]
-Name=Quit FSWhats
+Name=Quit FS Whats
 Exec=fs-whats quit

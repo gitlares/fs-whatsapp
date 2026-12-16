@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs a source build for the current user: the binary, the icon, and a
-# launcher entry that opens FSWhats with no terminal.
+# launcher entry that opens FS Whats with no terminal.
 #
 # Usage: packaging/install-user.sh [binary] [prefix]
 #   binary  the built executable (default: target/release/fs-whats)
@@ -95,4 +95,4 @@ fi
 
 echo "Installed $installed"
 echo "Installed $apps_dir/fs-whats.desktop (Exec=\"$installed\")"
-echo "FSWhats now opens from the application launcher."
+echo "FS Whats now opens from the application launcher."

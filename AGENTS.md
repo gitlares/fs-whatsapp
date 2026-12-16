@@ -833,7 +833,7 @@ A release is not finished when the tag is pushed. Do these in order:
    `packaging/release-notes/vX.Y.Z.md`: the release workflow publishes that
    file as the release description, and a stable tag without it fails. Link
    screenshots at the release's asset URLs
-   (`https://github.com/crmne/fs-whats/releases/download/vX.Y.Z/NAME.png`).
+   (`https://github.com/gitlares/fs-whatsapp/releases/download/vX.Y.Z/NAME.png`).
    In the same commit, set `FS_WHATS_version` in `docs/_config.yml` and the
    version menu in `docs/_data/versions.yml` to the new version. The site's
    `/` is built from the newest release tag and published when the release

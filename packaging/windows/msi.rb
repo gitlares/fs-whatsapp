@@ -1,4 +1,4 @@
-# Builds FSWhats's Windows Installer package: native-packages' recipe for
+# Builds FS Whats's Windows Installer package: native-packages' recipe for
 # the windows-amd64 and windows-arm64 targets.
 #
 #   ruby packaging/windows/msi.rb PAYLOAD PACKAGE VERSION [ARCH]

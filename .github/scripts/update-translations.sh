@@ -8,6 +8,6 @@ cd "$(dirname "$0")/../.."
 crate=$(cargo metadata --format-version 1 --locked |
     grep -o '"manifest_path":"[^"]*fastframe-i18n/Cargo.toml"' | head -n1 |
     sed 's/^"manifest_path":"//; s/Cargo.toml"$//')
-exec "$crate/scripts/update-translations.sh" --package FSWhats --domain fs-whats \
-    --bugs 'https://github.com/crmne/fs-whats/issues/new?template=translation.yml' \
+exec "$crate/scripts/update-translations.sh" --package FS Whats --domain fs-whats \
+    --bugs 'https://github.com/gitlares/fs-whatsapp/issues/new?template=translation.yml' \
     --keyword translated:2 --fuzzy-matching "$@"

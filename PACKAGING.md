@@ -7,7 +7,7 @@ Application assets and native recipes stay in `packaging/`.
 
 Version 0.13.0 introduces the FS Whats name and `fs-whats` binary. Its AUR recipes
 provide and replace the corresponding FastsApp packages. The GitHub repository is
-`crmne/fs-whats`, so source archives extract into `fs-whats-VERSION`. Use the
+`gitlares/fs-whatsapp`, so source archives extract into `fs-whats-VERSION`. Use the
 configuration from the matching tag to rebuild an older FastsApp release.
 Existing release files keep their original names.
 

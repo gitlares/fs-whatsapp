@@ -1,4 +1,4 @@
-# FSWhats built from its release source, for openSUSE OBS. Cargo fetches the
+# FS Whats built from its release source, for openSUSE OBS. Cargo fetches the
 # locked dependencies while building, so the OBS package needs network access
 # during builds. On Fedora it makes the last build of the retired COPR
 # (paolino/fs-whats), which moves its users to pkgs.plenty.is: see the bridge
@@ -16,7 +16,7 @@ Release:        1%{?dist}
 Summary:        Fast native WhatsApp client
 License:        MIT
 URL:            https://github.com/gitlares/fs-whatsapp
-Source0:        https://github.com/crmne/fs-whats/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
+Source0:        https://github.com/gitlares/fs-whatsapp/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 # ring compiles its own C, and LTO objects in its archive leave the link
 # without ring_core_* symbols, as on Arch.
@@ -35,7 +35,7 @@ BuildRequires:  gcc-c++
 BuildRequires:  perl
 BuildRequires:  pkgconfig(alsa)
 BuildRequires:  pkgconfig(libpipewire-0.3)
-# FSWhats opens these libraries while running (OpenGL, the window system and
+# FS Whats opens these libraries while running (OpenGL, the window system and
 # the keyboard), so rpmbuild cannot see them. They are required by library
 # name, which Fedora and openSUSE share, not by package name, which they do
 # not (libX11 and libX11-6). rpmbuild adds the linked ones (sound, the C++
@@ -63,7 +63,7 @@ Requires(post): sed
 %endif
 
 %description
-FSWhats is a native WhatsApp client for the desktop, written in Rust with
+FS Whats is a native WhatsApp client for the desktop, written in Rust with
 egui: no browser engine, about 200 MB of memory when idle. It links as a
 companion device of your phone and keeps your chats in an encrypted local
 archive.
@@ -99,4 +99,4 @@ install -Dm755 contrib/omarchy/fs-whats-theme %{buildroot}%{_datadir}/fs-whats/o
 
 %changelog
 * @DATE@ Carmine Paolino <carmine@paolino.me> - @VERSION@-1
-- FSWhats @VERSION@: https://github.com/crmne/fs-whats/releases/tag/v@VERSION@
+- FS Whats @VERSION@: https://github.com/gitlares/fs-whatsapp/releases/tag/v@VERSION@
