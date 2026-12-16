@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=FSWhats
+GenericName=WhatsApp Client
+Comment=A native WhatsApp client
+Exec=fs-whats %U
+Icon=fs-whats
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=whatsapp;chat;messaging;
+StartupWMClass=fs-whats
+MimeType=x-scheme-handler/whatsapp;x-scheme-handler/wa;
+SingleMainWindow=true
+Actions=quit;
+
+[Desktop Action quit]
+Name=Quit FSWhats
+Exec=fs-whats quit
