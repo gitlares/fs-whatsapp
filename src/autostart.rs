@@ -131,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_shows_only_where_FS_WHATS_can_start_at_login() {
+    fn the_switch_shows_only_where_fs_whats_can_start_at_login() {
         assert_eq!(switch(State::Unsupported), None);
         assert_eq!(switch(State::Off), Some(false));
         assert_eq!(switch(State::On(Start::Hidden)), Some(true));

@@ -13,7 +13,7 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-APP_ID = "rocks.fs-whats.FSWhats"
+APP_ID = "rocks.fswhats.FSWhats"
 
 
 class FlatpakPackaging(unittest.TestCase):

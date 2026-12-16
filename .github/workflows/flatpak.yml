@@ -30,6 +30,6 @@ jobs:
           cp /tmp/fs-whats-flathub/cargo-sources.json packaging/flatpak/
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
-          manifest-path: packaging/flatpak/rocks.fs-whats.FSWhats.yml
+          manifest-path: packaging/flatpak/rocks.fswhats.FSWhats.yml
           bundle: fs-whats-test-x86_64.flatpak
           cache: false

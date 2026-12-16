@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>rocks.fs-whats.FSWhats</id>
+  <id>rocks.fswhats.FSWhats</id>
   <name>FSWhats</name>
   <summary>A native WhatsApp client</summary>
   <developer id="me.paolino">
@@ -16,7 +16,7 @@
     running in the system tray. FSWhats is an independent project, not affiliated
     with WhatsApp or Meta.</p>
   </description>
-  <launchable type="desktop-id">rocks.fs-whats.FSWhats.desktop</launchable>
+  <launchable type="desktop-id">rocks.fswhats.FSWhats.desktop</launchable>
   <url type="homepage">https://github.com/gitlares/fs-whatsapp/</url>
   <url type="bugtracker">https://github.com/crmne/fs-whats/issues</url>
   <url type="help">https://github.com/gitlares/fs-whatsapp/getting-started/</url>

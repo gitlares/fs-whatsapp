@@ -206,7 +206,7 @@ with this identity.
 
 ## Flatpak
 
-`packaging/flatpak/rocks.fs-whats.FS Whats.yml` builds from source, with offline Cargo
+`packaging/flatpak/rocks.fswhats.FSWhats.yml` builds from source, with offline Cargo
 sources generated from the selected revision's lockfile. The adjacent bundle
 manifest reuses the Linux release binary, as in Spotifast. Both grant Wayland/X11,
 GPU, audio, network, keyring and tray access; attachments chosen by the user use
@@ -217,7 +217,7 @@ Generate a pinned Flathub checkout (Python needs `aiohttp`, `tomlkit` and `PyYAM
 
 ```sh
 packaging/flatpak/flathub.sh vX.Y.Z /path/to/flathub-checkout
-flatpak-builder --user --install --force-clean build-dir /path/to/flathub-checkout/rocks.fs-whats.FS Whats.yml
+flatpak-builder --user --install --force-clean build-dir /path/to/flathub-checkout/rocks.fswhats.FSWhats.yml
 ```
 
 Flathub submission/review is a separate publication step; the manifest alone does

@@ -10,8 +10,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 /// Runs the built executable with every per-user location inside `home`.
-fn fs-whats(home: &Path, arguments: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fs_whats"));
+fn fs_whats(home: &Path, arguments: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fs-whats"));
     command.args(arguments).env_remove("RUST_LOG");
     for variable in [
         "HOME",
@@ -40,7 +40,7 @@ fn entries(directory: &Path) -> Vec<String> {
 fn apply_update_runs_the_helper_before_anything_else() {
     let home = tempfile::tempdir().unwrap();
     let job = home.path().join("missing").join("handoff.json");
-    let output = fs-whats(home.path(), &["--apply-update", job.to_str().unwrap()]);
+    let output = fs_whats(home.path(), &["--apply-update", job.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // The helper reports a job it cannot read and exits with 1; clap would
     // have rejected the unknown flag with 2 and its usage text.
@@ -55,7 +55,7 @@ fn apply_update_runs_the_helper_before_anything_else() {
 fn update_receipt_and_error_are_taken_off_the_command_line() {
     let home = tempfile::tempdir().unwrap();
     let job = home.path().join("handoff.json");
-    let output = fs-whats(
+    let output = fs_whats(
         home.path(),
         &[
             "--update-receipt",

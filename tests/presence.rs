@@ -25,7 +25,7 @@ async fn store(directory: &tempfile::TempDir) -> SqliteStore {
 }
 
 #[tokio::test]
-async fn FS_WHATS_bots_leave_presence_to_the_window() {
+async fn fs_whats_bots_leave_presence_to_the_window() {
     let directory = tempfile::tempdir().unwrap();
     // Building a client is enough; never run or connect this bot.
     let bot =
