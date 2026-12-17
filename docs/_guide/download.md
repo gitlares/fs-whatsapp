@@ -9,7 +9,7 @@ nav_order: 1
 
 ## FS Whats {{ v }}
 
-[Download for Apple Silicon]({{ base }}/FS-Whats-{{ v }}-arm64.zip) · [SHA-256 checksum]({{ base }}/checksums.txt) · [Changelog](https://github.com/gitlares/fs-whatsapp/blob/main/CHANGELOG.md)
+[Download for Apple Silicon]({{ base }}/FS-Whats-{{ v }}-arm64.zip) · [SHA-256 checksum]({{ base }}/SHA256SUMS) · [Changelog](https://github.com/gitlares/fs-whatsapp/blob/main/CHANGELOG.md)
 
 Requires an Apple Silicon Mac running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 

@@ -14,7 +14,14 @@ engine: chats, media, calls, notifications and settings are drawn natively.
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. If you already have FS Whats, choose **FS Whats → Check for Updates…**.
 
-## In alpha 3
+## New in [alpha 4](packaging/release-notes/v0.1.0-alpha.4.md)
+
+- **See formatting as you type.** Write `*bold*`, `_italic_` or `~strikethrough~`. The markers stay visible so you can edit them. Press **Shift + Return** or **Option + Return** to add a line without sending.
+- **Follow replies more easily.** Quoted text sits inside the message bubble with a coloured edge. Chat text is more compact. Dragging the window by the chat header keeps your place in the conversation.
+- **Use less memory during playback.** Compatible H.264 videos pass directly from AVFoundation to Metal. FS Whats limits buffered frames and releases large photos as they scroll out of view.
+- **Reduce background work.** When the window is hidden or minimized, or the display sleeps, automatic requests for older history pause. New messages still arrive.
+
+## Chats, notes and media
 
 - **Private notes.** Right-click a message and choose **Add private note**. Open the folded-page icon to search by sender, message or note. The saved text survives edits and message deletion. Notes stay in the encrypted account archive on this Mac. Removing that archive deletes them. Attachments retain only a description.
 - **Shared media.** Click the photo icon to browse the latest 500 items per tab. Search by caption or URL, or combine filters such as `name:notes kind:pdf`.
@@ -66,7 +73,8 @@ cargo run --features demo -- --demo
 
 ## Signed Apple Silicon releases
 
-Run `packaging/macos/release.sh BUILD` with the next numeric Sparkle build on a clean, pushed main branch. Follow [the release checklist](AGENTS.md#releasing) before publishing.
+Run `packaging/macos/release.sh BUILD` to prepare the signed ZIP, `SHA256SUMS` and a candidate Sparkle feed under `dist/<version>/`. This leaves the live feed unchanged.
+Follow [the release checklist](AGENTS.md#releasing) before publishing from a clean, pushed `main`.
 The version comes from Cargo.toml. Increase the build number for each release.
 The script uses the same Developer ID and Sparkle keychain entry as FS Terminal.
 Set `SPARKLE_ROOT` to an extracted Sparkle 2.10.1 SPM artifact if the sibling FS Terminal checkout is unavailable.

@@ -1,5 +1,13 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.4](packaging/release-notes/v0.1.0-alpha.4.md) · Sparkle build 4
+
+- Preview text formatting while composing. Keep markup editable and emoji aligned. Both Shift + Return and Option + Return insert a line break with either **Enter sends** setting.
+- Tighten chat typography and place styled reply previews inside message bubbles. Dragging the chat header now moves the window without scrolling the conversation.
+- Decode compatible H.264 clips with AVFoundation. Import matching video surfaces directly into Metal and use Accelerate when resizing. Limit buffering in the expanded player.
+- Release large off-screen images on the next cache sweep. Reduce the decoded image budget from 8 to 4 MiB while keeping visible images available. Reclaim idle resources when closing the window.
+- Pause automatic history requests and skip redraws for remote typing indicators when hidden, minimized or the display is asleep. Resume on return without changing per-account settings.
+
 ## [0.1.0-alpha.3](packaging/release-notes/v0.1.0-alpha.3.md) · Sparkle build 3
 
 - Save private, searchable notes with an independent text snapshot of a message. Notes belong to one chat and account on this Mac. Removing the local account archive removes the notes.
