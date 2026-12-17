@@ -46,7 +46,7 @@ fn editable(item: &Pending) -> bool {
 }
 
 /// Reuses one bounded preview texture for a pasted picture, in its tile and on the stage.
-fn image(ui: &egui::Ui, staged: &mut Staged) -> Option<egui::Image<'static>> {
+fn image(ui: &egui::Ui, staged: &mut Staged, size: Vec2) -> Option<egui::Image<'static>> {
     match &mut staged.item {
         Pending::Picture {
             width,
@@ -80,7 +80,7 @@ fn image(ui: &egui::Ui, staged: &mut Staged) -> Option<egui::Image<'static>> {
             Some(egui::Image::from_texture(handle))
         }
         Pending::File(path) if Pending::is_picture_file(path) => {
-            Some(widgets::file_image(ui, path))
+            Some(widgets::fitted_image(ui, path, size))
         }
         _ => None,
     }
@@ -242,7 +242,7 @@ fn tile(
         return (false, false);
     }
     ui.painter().rect_filled(rect, 12.0, palette.surface_hover);
-    if let Some(image) = image(ui, item) {
+    if let Some(image) = image(ui, item, rect.size()) {
         image
             .fit_to_exact_size(rect.size() - Vec2::splat(8.0))
             .corner_radius(8.0)
@@ -345,7 +345,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     });
     let rect = ui.available_rect_before_wrap().shrink(20.0);
     if rect.is_positive() {
-        if let Some(image) = image(ui, item) {
+        if let Some(image) = image(ui, item, rect.size()) {
             if let Ok(egui::load::TexturePoll::Ready { texture }) =
                 image.load_for_size(ui.ctx(), rect.size())
             {

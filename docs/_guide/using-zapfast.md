@@ -301,7 +301,9 @@ Drag a file over the window to check the destination chat. Dropping it
 opens a review on the chat wallpaper without sending anything. On macOS,
 use the eye button to open the selected local file in Quick Look. Escape
 closes the sheet and returns to the draft. The selected photo
-is shown large and fitted whole; other files show their name and size. A
+is shown large and fitted whole. The viewer loads a screen-sized preview
+for large JPEG photos and uses the original when you zoom in. Other files
+show their name and size. A
 picture with a side past the largest texture the graphics card takes (4096
 pixels on some) is shown scaled down to that size, as it is in the chat and in
 the viewer; the file itself is sent unchanged. Click

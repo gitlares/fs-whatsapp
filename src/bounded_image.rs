@@ -234,6 +234,35 @@ impl Request {
 /// The scheme of a picture decoded at the size it is shown at
 /// ([`scaled_uri`]): `fs-whats-scaled://<width>x<height>/<file URI>`.
 const SCALED: &str = "fs-whats-scaled://";
+const FITTED: &str = "fs-whats-fitted://";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Resize {
+    Cover([u32; 2]),
+    Fit([u32; 2]),
+}
+
+impl Resize {
+    /// Cover takes the larger ratio. For a fit, constrain just the axis
+    /// which reaches a box edge first, taking EXIF orientation into account.
+    fn bounds(self, dimensions: (u32, u32), orientation: image::metadata::Orientation) -> [u32; 2] {
+        match self {
+            Self::Cover(size) => size,
+            Self::Fit([w, h]) => {
+                let (width, height) = if swaps_axes(orientation) {
+                    (dimensions.1, dimensions.0)
+                } else {
+                    dimensions
+                };
+                if u64::from(w) * u64::from(height) <= u64::from(h) * u64::from(width) {
+                    [w, 0]
+                } else {
+                    [0, h]
+                }
+            }
+        }
+    }
+}
 
 /// Scaled boxes round up to this many pixels a side, so a window resized by a
 /// few points reuses the texture it has.
@@ -248,6 +277,21 @@ const SCALE_STEP: u32 = 64;
 /// GIF, WebP and SVG files keep their plain URI: egui animates the first two
 /// by their extension, and only egui_extras' loader draws the third.
 pub fn scaled_uri(path: &std::path::Path, size: egui::Vec2, pixels_per_point: f32) -> String {
+    resized_uri(path, size, pixels_per_point, SCALED)
+}
+
+/// Contain the entire photo in the viewer, without decoding the cropped-out
+/// area a cover thumbnail would need. Zoom uses the original file URI.
+pub fn fitted_uri(path: &std::path::Path, size: egui::Vec2, pixels_per_point: f32) -> String {
+    resized_uri(path, size, pixels_per_point, FITTED)
+}
+
+fn resized_uri(
+    path: &std::path::Path,
+    size: egui::Vec2,
+    pixels_per_point: f32,
+    scheme: &str,
+) -> String {
     let file = crate::util::image_uri(path);
     let keep = path
         .extension()
@@ -264,7 +308,7 @@ pub fn scaled_uri(path: &std::path::Path, size: egui::Vec2, pixels_per_point: f3
         let pixels = (points * pixels_per_point).ceil().clamp(1.0, 65_536.0) as u32;
         pixels.div_ceil(SCALE_STEP) * SCALE_STEP
     };
-    format!("{SCALED}{}x{}/{file}", side(size.x), side(size.y))
+    format!("{scheme}{}x{}/{file}", side(size.x), side(size.y))
 }
 
 /// The file URI an image URI reads: itself, or the file of a [`scaled_uri`].
@@ -273,10 +317,21 @@ pub fn file_of(uri: &str) -> &str {
 }
 
 /// The box and the file URI of a [`scaled_uri`].
-fn parse_scaled(uri: &str) -> Option<([u32; 2], &str)> {
-    let (size, file) = uri.strip_prefix(SCALED)?.split_once('/')?;
+fn parse_scaled(uri: &str) -> Option<(Resize, &str)> {
+    let (size, file) = uri
+        .strip_prefix(SCALED)
+        .or_else(|| uri.strip_prefix(FITTED))?
+        .split_once('/')?;
     let (width, height) = size.split_once('x')?;
-    Some(([width.parse().ok()?, height.parse().ok()?], file))
+    let size = [width.parse().ok()?, height.parse().ok()?];
+    Some((
+        if uri.starts_with(FITTED) {
+            Resize::Fit(size)
+        } else {
+            Resize::Cover(size)
+        },
+        file,
+    ))
 }
 
 /// Installs egui_extras' loaders, the bounded loader on top of them, and a
@@ -313,7 +368,7 @@ impl BoundedImageLoader {
         ctx: &egui::Context,
         uri: &str,
         bound: Bound,
-        cover: Option<[u32; 2]>,
+        cover: Option<Resize>,
         bytes: &Bytes,
         side: u32,
     ) {
@@ -494,7 +549,13 @@ fn decode_bounded(
     cover: Option<[u32; 2]>,
     texture_side: u32,
 ) -> Result<ColorImage, String> {
-    decode_into(bytes, bound, cover, texture_side, &mut Vec::new())
+    decode_into(
+        bytes,
+        bound,
+        cover.map(Resize::Cover),
+        texture_side,
+        &mut Vec::new(),
+    )
 }
 
 /// Decodes a still raster image, rejecting one that would allocate past the
@@ -511,7 +572,7 @@ fn decode_bounded(
 fn decode_into(
     bytes: &[u8],
     bound: Bound,
-    cover: Option<[u32; 2]>,
+    resize: Option<Resize>,
     texture_side: u32,
     scratch: &mut Vec<u8>,
 ) -> Result<ColorImage, String> {
@@ -528,6 +589,17 @@ fn decode_into(
         .reserve(decoder.total_bytes())
         .map_err(|err| err.to_string())?;
     decoder.set_limits(limits).map_err(|err| err.to_string())?;
+    let cover = resize.and_then(|resize| {
+        let dimensions = decoder.dimensions();
+        let [w, h] = resize.bounds(dimensions, orientation);
+        // Skip the resampling scratch buffer when the original already fits.
+        let (width, height) = if swaps_axes(orientation) {
+            (dimensions.1, dimensions.0)
+        } else {
+            dimensions
+        };
+        (w < width && h < height).then_some([w, h])
+    });
     let channels = match decoder.color_type() {
         image::ColorType::L8 => Some(1),
         image::ColorType::La8 => Some(2),
@@ -672,19 +744,23 @@ fn jpeg_thumbnail(bytes: &[u8], size: [usize; 2]) -> Option<ColorImage> {
     ok.then_some(output)
 }
 
-fn scaled_size(
-    [width, height]: [u32; 2],
-    [cover_width, cover_height]: [u32; 2],
-    orientation: image::metadata::Orientation,
-) -> (egui::Vec2, [usize; 2], [usize; 2]) {
+fn swaps_axes(orientation: image::metadata::Orientation) -> bool {
     use image::metadata::Orientation;
-    let turned = matches!(
+    matches!(
         orientation,
         Orientation::Rotate90
             | Orientation::Rotate270
             | Orientation::Rotate90FlipH
             | Orientation::Rotate270FlipH
-    );
+    )
+}
+
+fn scaled_size(
+    [width, height]: [u32; 2],
+    [cover_width, cover_height]: [u32; 2],
+    orientation: image::metadata::Orientation,
+) -> (egui::Vec2, [usize; 2], [usize; 2]) {
+    let turned = swaps_axes(orientation);
     let (shown_width, shown_height) = if turned {
         (height, width)
     } else {
@@ -1478,12 +1554,30 @@ mod tests {
             .encode_image(&rgb)
             .unwrap();
         let mut scratch = Vec::new();
-        let image = decode_into(&bytes, PHOTO, Some([120, 120]), 4096, &mut scratch).unwrap();
+        let image = decode_into(
+            &bytes,
+            PHOTO,
+            Some(Resize::Cover([120, 120])),
+            4096,
+            &mut scratch,
+        )
+        .unwrap();
         assert_eq!(image.resolution(), [160, 120]);
         assert_eq!(image.source_size(), egui::vec2(1600.0, 1200.0));
         assert_eq!(scratch.capacity(), 0);
         assert!(image[(5, 5)].r() > 230 && image[(5, 110)].b() > 230);
         assert_eq!(image[(5, 5)].a(), 255);
+        let preview = decode_into(
+            &bytes,
+            PHOTO,
+            Some(Resize::Fit([640, 240])),
+            4096,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(preview.resolution(), [320, 240]);
+        assert_eq!(preview.source_size(), image.source_size());
+        assert_eq!(scratch.capacity(), 0);
         assert!(
             decode_into(
                 &bytes,
@@ -1491,7 +1585,7 @@ mod tests {
                     max_side: 1024,
                     ..PHOTO
                 },
-                Some([120, 120]),
+                Some(Resize::Cover([120, 120])),
                 4096,
                 &mut scratch
             )
@@ -1558,12 +1652,34 @@ mod tests {
     }
 
     #[test]
+    fn fitted_view_keeps_intrinsic_size_and_uses_the_limiting_retina_axis() {
+        use image::metadata::Orientation;
+        let path = std::path::Path::new("/media/photo.jpg");
+        let uri = fitted_uri(path, egui::vec2(512.0, 320.0), 2.0);
+        assert_ne!(uri, scaled_uri(path, egui::vec2(512.0, 320.0), 2.0));
+        assert_eq!(file_of(&uri), crate::util::image_uri(path));
+        let (resize, _) = parse_scaled(&uri).unwrap();
+        for (orientation, expected) in [
+            (Orientation::NoTransforms, [1024, 512]),
+            (Orientation::Rotate90, [320, 640]),
+        ] {
+            let bounds = resize.bounds((4000, 2000), orientation);
+            let (source, pixels, _) = scaled_size([4000, 2000], bounds, orientation);
+            assert_eq!(pixels, expected);
+            assert_eq!(source.x * source.y, 8_000_000.0);
+        }
+    }
+
+    #[test]
     fn a_scaled_uri_names_its_box_and_file() {
         let path = std::path::Path::new("/media/photo.jpg");
         let uri = scaled_uri(path, egui::vec2(330.0, 440.0), 2.0);
         assert_eq!(
             parse_scaled(&uri),
-            Some(([704, 896], crate::util::image_uri(path).as_str())),
+            Some((
+                Resize::Cover([704, 896]),
+                crate::util::image_uri(path).as_str()
+            )),
             "{uri}"
         );
         assert_eq!(

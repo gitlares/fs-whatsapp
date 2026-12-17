@@ -343,6 +343,13 @@ pub fn file_image(ui: &Ui, path: &Path) -> egui::Image<'static> {
     egui::Image::new(uri)
 }
 
+/// A whole photo fitted inside a bounded view. Keep its intrinsic size for zoom.
+pub fn fitted_image(ui: &Ui, path: &Path, size: Vec2) -> egui::Image<'static> {
+    let uri = crate::bounded_image::fitted_uri(path, size, ui.ctx().pixels_per_point());
+    crate::image_cache::touch(ui.ctx(), &uri);
+    egui::Image::new(uri)
+}
+
 /// An image for a local file shown at no more than `size` points, decoded
 /// only as large as that needs ([`crate::bounded_image::scaled_uri`]) and
 /// registered like [`file_image`].
