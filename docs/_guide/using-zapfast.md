@@ -1029,6 +1029,8 @@ panel directly. Click it again to close the panel. In a tight window, use
 
 **Media, links and docs** in the panel lists the photos and videos, the
 documents, and the links shared in the chat, newest first, up to 500 per tab.
+Search these items by name, caption, URL or type. Combine terms such as
+`nombre:notes tipo:pdf`, `kind:video` or `ext:jpg`. Counts follow the search.
 Click a photo or playable video in the open chat to browse the album.
 If the original is missing, download it from the viewer. Escape returns
 to the panel. A document takes you to its message. Links open in the browser.

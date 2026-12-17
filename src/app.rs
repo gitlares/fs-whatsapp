@@ -679,6 +679,7 @@ pub struct App {
     pub(crate) info_members: Option<(ChatId, Vec<(String, String)>)>,
     /// What the Members page's search holds. It starts empty each time the
     /// page opens.
+    pub(crate) info_media_search: crate::ui::info::MediaSearch,
     pub(crate) info_member_search: String,
     /// The overview's sections opened in full for the chat shown, until the
     /// panel shows another chat or closes.
@@ -1791,6 +1792,7 @@ impl App {
             info_media_request: 0,
             info_media_failed: false,
             info_members: None,
+            info_media_search: Default::default(),
             info_member_search: String::new(),
             info_expanded: InfoExpanded::default(),
             info_invite: None,
@@ -6322,6 +6324,7 @@ impl App {
     /// Drops the listing and invalidates the request still out for it: an
     /// answer on its way is for a chat the panel no longer shows.
     fn reset_info_media(&mut self) {
+        self.info_media_search = Default::default();
         self.info_media = None;
         self.info_released.append(&mut self.info_uris);
         self.info_media_request += 1;
@@ -6430,6 +6433,7 @@ impl App {
     /// it closes. The pictures the last listing had and this one has not
     /// are freed on the panel's next frame.
     pub(crate) fn set_info_media(&mut self, media: ChatMedia) {
+        self.info_media_search.invalidate();
         let uris: Vec<String> = media
             .media
             .iter()

@@ -1575,6 +1575,144 @@ fn failure_line(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+#[derive(Default)]
+pub(crate) struct MediaSearch {
+    pub(crate) query: String,
+    cached: Option<String>,
+    media: Vec<usize>,
+    docs: Vec<usize>,
+    links: Vec<usize>,
+}
+
+impl MediaSearch {
+    pub(crate) fn invalidate(&mut self) {
+        self.cached = None;
+    }
+
+    fn indices(&self, tab: MediaTab) -> &[usize] {
+        match tab {
+            MediaTab::Media => &self.media,
+            MediaTab::Docs => &self.docs,
+            MediaTab::Links => &self.links,
+        }
+    }
+
+    fn update(&mut self, listing: &ChatMedia) -> bool {
+        if self.cached.as_ref() == Some(&self.query) {
+            return false;
+        }
+        self.cached = Some(self.query.clone());
+        let key = crate::util::search_key(self.query.trim());
+        for (items, indices) in [
+            (&listing.media, &mut self.media),
+            (&listing.docs, &mut self.docs),
+        ] {
+            indices.clear();
+            for (i, row) in items.iter().enumerate() {
+                let (kind, media, caption, file) = match &row.content {
+                    Content::Image { media, caption, .. } => {
+                        ("imagen foto photo image", media, caption, None)
+                    }
+                    Content::Video { media, caption, .. } => ("video clip", media, caption, None),
+                    Content::Document {
+                        media,
+                        caption,
+                        file_name,
+                        ..
+                    } => (
+                        "documento document archivo file",
+                        media,
+                        caption,
+                        Some(file_name.as_str()),
+                    ),
+                    _ => continue,
+                };
+                let name = file
+                    .or_else(|| media.path.as_ref()?.file_name()?.to_str())
+                    .unwrap_or_default();
+                if key.is_empty()
+                    || shared_match(
+                        &key,
+                        kind,
+                        &media.mime,
+                        name,
+                        caption.as_deref().unwrap_or_default(),
+                    )
+                {
+                    indices.push(i);
+                }
+            }
+        }
+        self.links.clear();
+        for (i, link) in listing.links.iter().enumerate() {
+            if key.is_empty()
+                || shared_match(
+                    &key,
+                    "link enlace url",
+                    "",
+                    link.title.as_deref().unwrap_or_default(),
+                    &link.url,
+                )
+            {
+                self.links.push(i);
+            }
+        }
+        true
+    }
+}
+
+fn shared_match(key: &str, kind: &str, mime: &str, name: &str, text: &str) -> bool {
+    use crate::util::search_key;
+    let name = search_key(name);
+    let text = search_key(text);
+    let mime = mime.to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let is_ext = |v: &str| {
+        ext == v
+            || mime
+                .split_once('/')
+                .is_some_and(|(_, sub)| sub == v || (sub == "jpeg" && v == "jpg"))
+    };
+    key.split_whitespace().all(|word| {
+        let typed = |v: &str| kind.split_whitespace().any(|k| k == v) || mime == v || is_ext(v);
+        match word.split_once(':') {
+            Some(("nombre" | "name", v)) => name.contains(v),
+            Some(("tipo" | "kind" | "type", v)) => typed(v),
+            Some(("ext", v)) => is_ext(v.trim_start_matches('.')),
+            _ => {
+                name.contains(word)
+                    || text.contains(word)
+                    || kind.contains(word)
+                    || mime.contains(word)
+                    || is_ext(word)
+            }
+        }
+    })
+}
+
+#[test]
+fn shared_search_by_name_type_and_caption() {
+    let matches = |key| {
+        shared_match(
+            key,
+            "documento document",
+            "application/pdf",
+            "Líneas.pdf",
+            "Presupuesto",
+        )
+    };
+    assert!(matches("tipo:pdf nombre:lineas presu"));
+    assert!(!matches("tipo:video"));
+    assert!(shared_match("ext:jpg", "imagen foto", "image/jpeg", "", ""));
+    assert!(shared_match(
+        "kind:link example",
+        "link enlace",
+        "",
+        "",
+        "https://example.org"
+    ));
+}
+
 /// The media view: a back header, the three tabs, and the tab's list.
 fn media_view(app: &mut App, ui: &mut egui::Ui, chat: &str, tab: MediaTab, overlay: bool) {
     let palette = app.palette;
@@ -1597,20 +1735,38 @@ fn media_view(app: &mut App, ui: &mut egui::Ui, chat: &str, tab: MediaTab, overl
     let listing = app.info_media.take();
     let uris = std::mem::take(&mut app.info_uris);
     let shown = listing.as_ref().filter(|media| media.chat == chat);
+    let mut search = std::mem::take(&mut app.info_media_search);
+    let tabs = [MediaTab::Media, MediaTab::Docs, MediaTab::Links];
+    let mut tab = tab;
     Frame::new()
         .inner_margin(Margin::symmetric(MARGIN as i8, 10))
         .show(ui, |ui| {
+            let hint = crate::i18n::gettext(app.locale, "Search by name or type");
+            widgets::search_field(
+                ui,
+                app.locale,
+                &palette,
+                egui::Id::unique("info-media-search").with(chat),
+                &mut search.query,
+                &hint,
+                ui.available_width(),
+            )
+            .tab_stop(Stop::InfoControl(TAB_STOP - 1))
+            .on_hover_text("tipo:video   nombre:factura   ext:pdf");
+            if let Some(listing) = shown
+                && search.update(listing)
+                && !search.query.trim().is_empty()
+                && search.indices(tab).is_empty()
+                && let Some(found) = tabs.into_iter().find(|t| !search.indices(*t).is_empty())
+            {
+                tab = found;
+                app.actions.push(Action::ShowInfo(InfoView::Media(tab)));
+            }
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                for (index, choice) in [MediaTab::Media, MediaTab::Docs, MediaTab::Links]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let count = shown.map_or(0, |media| match choice {
-                        MediaTab::Media => media.media.len(),
-                        MediaTab::Docs => media.docs.len(),
-                        MediaTab::Links => media.links.len(),
-                    });
+                for (index, choice) in tabs.into_iter().enumerate() {
+                    let count = search.indices(choice).len();
                     let label = tab_label(app, choice);
                     if widgets::filter_chip(ui, &palette, &label, count, choice == tab)
                         .tab_stop(Stop::InfoControl(TAB_STOP + index as u8))
@@ -1637,10 +1793,17 @@ fn media_view(app: &mut App, ui: &mut egui::Ui, chat: &str, tab: MediaTab, overl
             if cut {
                 truncated_note(app, ui);
             }
-            match tab {
-                MediaTab::Media => media_grid(app, ui, media, &uris, overlay),
-                MediaTab::Docs => docs_list(app, ui, media, overlay),
-                MediaTab::Links => links_list(app, ui, media),
+            if !search.query.trim().is_empty() && search.indices(tab).is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(crate::i18n::gettext(app.locale, "No results"));
+                });
+            } else {
+                match tab {
+                    MediaTab::Media => media_grid(app, ui, media, &search.media, &uris, overlay),
+                    MediaTab::Docs => docs_list(app, ui, media, &search.docs, overlay),
+                    MediaTab::Links => links_list(app, ui, media, &search.links),
+                }
             }
         }
         None if app.info_media_failed => {
@@ -1657,6 +1820,7 @@ fn media_view(app: &mut App, ui: &mut egui::Ui, chat: &str, tab: MediaTab, overl
         None => {}
     }
     app.info_uris = uris;
+    app.info_media_search = search;
     app.info_media = listing;
 }
 
@@ -1667,6 +1831,7 @@ fn media_grid(
     app: &mut App,
     ui: &mut egui::Ui,
     listing: &ChatMedia,
+    indices: &[usize],
     uris: &[String],
     overlay: bool,
 ) {
@@ -1691,7 +1856,7 @@ fn media_grid(
         3
     };
     let cell = (width - (columns - 1) as f32 * GAP) / columns as f32;
-    let rows = listing.media.len().div_ceil(columns);
+    let rows = indices.len().div_ceil(columns);
     ui.add_space(6.0);
     // `show_rows` reads the spacing from outside its closure.
     ui.spacing_mut().item_spacing = vec2(GAP, GAP);
@@ -1703,10 +1868,10 @@ fn media_grid(
                 ui.horizontal(|ui| {
                     ui.add_space(MARGIN);
                     for column in 0..columns {
-                        let index = row * columns + column;
-                        let Some(message) = listing.media.get(index) else {
+                        let Some(&index) = indices.get(row * columns + column) else {
                             break;
                         };
+                        let message = &listing.media[index];
                         let (rect, response) =
                             ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
                         media_cell(
@@ -1860,7 +2025,13 @@ fn thumbnail(
 
 /// The chat's documents, newest first: a file icon, the name, and its
 /// pages, size and day. A row goes to its message.
-fn docs_list(app: &mut App, ui: &mut egui::Ui, listing: &ChatMedia, overlay: bool) {
+fn docs_list(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    listing: &ChatMedia,
+    indices: &[usize],
+    overlay: bool,
+) {
     let palette = app.palette;
     if listing.docs.is_empty() {
         widgets::empty_state(
@@ -1877,8 +2048,9 @@ fn docs_list(app: &mut App, ui: &mut egui::Ui, listing: &ChatMedia, overlay: boo
     egui::ScrollArea::vertical()
         .id_salt(("info-docs", listing.chat.as_str()))
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, listing.docs.len(), |ui, range| {
-            for message in &listing.docs[range] {
+        .show_rows(ui, ROW_HEIGHT, indices.len(), |ui, range| {
+            for &index in &indices[range] {
+                let message = &listing.docs[index];
                 let Content::Document {
                     media,
                     file_name,
@@ -1901,7 +2073,7 @@ fn docs_list(app: &mut App, ui: &mut egui::Ui, listing: &ChatMedia, overlay: boo
 
 /// The web links written in the chat, newest first: the preview's title or
 /// the address, and the site. A row opens the address in the browser.
-fn links_list(app: &mut App, ui: &mut egui::Ui, listing: &ChatMedia) {
+fn links_list(app: &mut App, ui: &mut egui::Ui, listing: &ChatMedia, indices: &[usize]) {
     let palette = app.palette;
     if listing.links.is_empty() {
         widgets::empty_state(
@@ -1918,8 +2090,9 @@ fn links_list(app: &mut App, ui: &mut egui::Ui, listing: &ChatMedia) {
     egui::ScrollArea::vertical()
         .id_salt(("info-links", listing.chat.as_str()))
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, listing.links.len(), |ui, range| {
-            for link in &listing.links[range] {
+        .show_rows(ui, ROW_HEIGHT, indices.len(), |ui, range| {
+            for &index in &indices[range] {
+                let link = &listing.links[index];
                 let title = link.title.as_deref().unwrap_or(&link.url);
                 let detail = format!(
                     "{} · {}",
