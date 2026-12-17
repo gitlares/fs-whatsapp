@@ -1621,14 +1621,14 @@ pub fn bubble_shape(
 pub use fastframe_ui::paint::{MESSAGES_TEXT_SIZE, messages_balloon};
 
 /// The size of a message's text in FS Whats, every theme alike.
-pub const MESSAGE_TEXT_SIZE: f32 = 14.5;
+pub const MESSAGE_TEXT_SIZE: f32 = 13.5;
 /// How much larger than Messages' own a FS Whats balloon is drawn: its
 /// geometry keeps Apple's proportions to the text it holds.
 pub const MESSAGES_SCALE: f32 = MESSAGE_TEXT_SIZE / MESSAGES_TEXT_SIZE;
 
 /// How round a picture without a bubble is in the Messages style: a single
 /// line's corner, [`balloon::PILL_RADIUS`] at [`MESSAGES_SCALE`], rounded.
-pub const MESSAGES_BUBBLE_RADIUS: u8 = 15;
+pub const MESSAGES_BUBBLE_RADIUS: u8 = (balloon::PILL_RADIUS * MESSAGES_SCALE + 0.5) as u8;
 
 /// Apple's measurements of its Messages balloon, at its 13 pt text, that
 /// the tests hold fastframe-ui's [`messages_balloon`] to.

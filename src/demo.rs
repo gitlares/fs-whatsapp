@@ -5754,6 +5754,33 @@ mod tests {
     }
 
     #[test]
+    fn interactive_reply_panel_keeps_a_small_even_inset_and_three_lines() {
+        let mut app = app();
+        apply_flags(&mut app, Some("messages-light,interactive"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let key = crate::ui::conversation::bubble_id(SAMPLES[0].id, "interactive-reply");
+        for _ in 0..3 {
+            render(&mut app, &ctx);
+        }
+        let rect = |part: &str| {
+            ctx.data(|data| data.get_temp::<egui::Rect>(key.with(part)))
+                .unwrap()
+        };
+        let panel = rect("quote");
+        let bubble = rect("rect");
+        for inset in [
+            panel.left() - bubble.left(),
+            bubble.right() - panel.right(),
+            panel.top() - bubble.top(),
+        ] {
+            assert!((inset - 4.0).abs() < 1.0, "{bubble:?} {panel:?}");
+        }
+        assert!(panel.bottom() <= rect("body").top());
+        assert!((70.0..100.0).contains(&panel.height()), "{panel:?}");
+    }
+
+    #[test]
     fn interactive_text_participates_in_selection_and_transcripts() {
         let mut app = app();
         apply_flags(&mut app, Some("interactive"));
@@ -25743,19 +25770,20 @@ mod tests {
             bar(&quoted("group-reply"), palette.bubble_in),
             bar(&quoted("quote-own"), palette.bubble_out),
         ];
-        fn bars(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
-            match shape {
-                egui::Shape::Rect(rect) if (rect.rect.width() - 4.0).abs() < 0.01 => {
-                    out.push(rect.fill)
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| bars(shape, out)),
-                _ => {}
-            }
-        }
-        let mut drawn = Vec::new();
-        for clipped in &shapes {
-            bars(&clipped.shape, &mut drawn);
-        }
+        // The accent is the same rounded panel clipped to its leftmost four points.
+        let drawn: Vec<_> = shapes
+            .iter()
+            .filter_map(|clipped| {
+                let egui::Shape::Rect(rect) = &clipped.shape else {
+                    return None;
+                };
+                let visible = clipped.clip_rect.intersect(rect.rect);
+                ((visible.width() - 4.0).abs() < 0.01
+                    && visible.left() == rect.rect.left()
+                    && visible.height() > 20.0)
+                    .then_some(rect.fill)
+            })
+            .collect();
         for colour in expected {
             assert!(drawn.contains(&colour), "{colour:?} not among {drawn:?}");
         }

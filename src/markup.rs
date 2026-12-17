@@ -78,9 +78,22 @@ pub fn layout(
     style: &Style,
     max_width: f32,
 ) -> Text {
+    layout_rows(ui, text, mentions, style, max_width, usize::MAX)
+}
+
+/// Limit a reply preview after wrapping, including explicit paragraph breaks.
+pub(crate) fn layout_rows(
+    ui: &egui::Ui,
+    text: &str,
+    mentions: &[Mention],
+    style: &Style,
+    max_width: f32,
+    max_rows: usize,
+) -> Text {
     let prepared = prepared(ui, text, mentions, style);
     let mut job = prepared.job.clone();
     job.wrap.max_width = max_width;
+    job.wrap.max_rows = max_rows;
     // egui keeps the galley for a job it laid out last frame, and lays it out
     // again when its fonts change, so only the parse above is cached here.
     let galley = bidi::layout_job(ui, job);

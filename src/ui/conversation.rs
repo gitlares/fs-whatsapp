@@ -26,6 +26,8 @@ use super::widgets;
 /// Group-message avatar size.
 const SENDER_AVATAR: f32 = 28.0;
 const BODY_SIZE: f32 = widgets::MESSAGE_TEXT_SIZE;
+// The editor needs extra height for fallback glyphs in multiline drafts.
+const COMPOSER_SIZE: f32 = 14.5;
 /// Extra space above the first message of a run from one side. With the
 /// list's 3 points between rows, runs stand 8 points apart and a run's
 /// bubbles 3, Messages' own spacing on the Mac
@@ -1931,7 +1933,7 @@ fn composer(
             let mut send_click = review_send.unwrap_or(false);
             let line_height = ui
                 .painter()
-                .layout_no_wrap("x".to_owned(), theme::regular(BODY_SIZE), palette.text)
+                .layout_no_wrap("x".to_owned(), theme::regular(COMPOSER_SIZE), palette.text)
                 .size()
                 .y;
             // Every control sits in a band as tall as a one-line field at the
@@ -1951,7 +1953,7 @@ fn composer(
             // fraction above the galley's rounded line. Measured in those rows,
             // the scroll area shows its bar only past six lines.
             let min_text_height =
-                ui.fonts_mut(|fonts| fonts.row_height(&theme::regular(BODY_SIZE))).max(line_height);
+                ui.fonts_mut(|fonts| fonts.row_height(&theme::regular(COMPOSER_SIZE))).max(line_height);
             // Measure this frame's draft at the text column's width, so the
             // field and the panel holding it grow on the keystroke that wraps
             // a line rather than a frame later, which made them jump.
@@ -1961,7 +1963,7 @@ fn composer(
                 .data(|data| data.get_temp::<f32>(wrap_id))
                 .map(|wrap| {
                     let format =
-                        egui::TextFormat::simple(theme::regular(BODY_SIZE), palette.text);
+                        egui::TextFormat::simple(theme::regular(COMPOSER_SIZE), palette.text);
                     crate::bidi::layout_editor(ui, &app.composer, &format, wrap, true)
                         .0
                         .size()
@@ -2082,7 +2084,7 @@ fn composer(
                                 // paint their color bitmaps over the transparent glyphs.
                                 let mut clusters: Vec<(usize, usize, String)> = Vec::new();
                                 let format = egui::TextFormat::simple(
-                                    theme::regular(BODY_SIZE),
+                                    theme::regular(COMPOSER_SIZE),
                                     palette.text,
                                 );
                                 let composer_rtl = crate::bidi::base_rtl(&app.composer);
@@ -2116,9 +2118,9 @@ fn composer(
                                                 .into_owned()
                                         })
                                         .color(palette.dim)
-                                        .font(theme::regular(BODY_SIZE)),
+                                        .font(theme::regular(COMPOSER_SIZE)),
                                     )
-                                    .font(theme::regular(BODY_SIZE))
+                                    .font(theme::regular(COMPOSER_SIZE))
                                     .text_color(palette.text)
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY)
@@ -2561,7 +2563,7 @@ fn whole_points(points: f32) -> i8 {
 /// How far below the top of a composer text row the middle of its ink sits,
 /// at this scale: halfway from a capital's top to a descender's bottom.
 fn ink_middle(ui: &egui::Ui, line_height: f32) -> f32 {
-    let format = egui::TextFormat::simple(theme::regular(BODY_SIZE), Color32::WHITE);
+    let format = egui::TextFormat::simple(theme::regular(COMPOSER_SIZE), Color32::WHITE);
     let (galley, _) = crate::bidi::layout_editor(ui, "Hy", &format, f32::INFINITY, true);
     widgets::ink_middle(&galley).unwrap_or(line_height / 2.0)
 }
@@ -3012,6 +3014,7 @@ struct View<'a> {
     palette: Palette,
     locale: crate::i18n::Locale,
     chat: &'a Chat,
+    loaded: &'a [Message],
     me: Option<&'a str>,
     auto_download: bool,
     connected: bool,
@@ -3489,6 +3492,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
         palette,
         locale: app.locale,
         chat,
+        loaded: &conversation.messages,
         me: app.me.as_deref(),
         auto_download: app.account().settings.auto_download,
         connected: app.link.is_connected(),
@@ -4518,7 +4522,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
                                         &crate::i18n::gettext(view.locale, "You"),
                                     ),
                                     markup::plain(
-                                        &quoted.summary_in(view.locale),
+                                        &quote_preview(&view, quoted),
                                         &quote_mentions(&view, quoted),
                                     ),
                                 )
@@ -5132,7 +5136,7 @@ fn typing_bubble(ui: &mut egui::Ui, view: &View<'_>, typers: &[(String, String, 
                     |ui| {
                         ui.set_min_height(line);
                         if recording {
-                            theme::icon(ui, Icon::Mic, MIC_ICON, palette.secondary);
+                            theme::icon(ui, Icon::Mic, MIC_ICON.min(line), palette.secondary);
                         }
                         if typing {
                             typing_dots(ui, &palette);
@@ -6279,7 +6283,7 @@ fn bubble_frame(
     // from the bubble's top as from its side, so the two read as one even
     // frame; the bubble's text margin above a line of words would crowd it.
     if !(show_sender && view.chat.is_group()) && !message.forwarded && opens_with_box(message) {
-        margin.top = margin.left;
+        margin.top = if reply_panel(message) { 4 } else { margin.left };
     }
     let inner = Frame::new().inner_margin(margin).show(ui, |ui| {
         ui.set_max_width(max_width);
@@ -6833,7 +6837,13 @@ fn settled_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f32) ->
             _ => false,
         };
     card.then(|| {
-        let floor = CARD_WIDTH.min(cap).max(0.0);
+        let floor = if reply_panel(message) {
+            296.0
+        } else {
+            CARD_WIDTH
+        }
+        .min(cap)
+        .max(0.0);
         natural_text_width(ui, view, message, cap).map_or(floor, |width| width.clamp(floor, cap))
     })
 }
@@ -6929,7 +6939,7 @@ fn reply_card_width(
             .x
     };
     let text = line(&who, theme::semibold(12.5)).max(line(&summary, theme::regular(12.5)));
-    let natural = text + QUOTE_BAR + 17.0 + 2.0 * REPLY_CARD_PAD;
+    let natural = text + QUOTE_BAR + 21.0 + 2.0 * REPLY_CARD_PAD;
     natural
         .max(media.min(cap))
         .min(CARD_WIDTH.min(cap))
@@ -6983,9 +6993,8 @@ fn reply_card(
 /// Width of a quote's accent bar.
 const QUOTE_BAR: f32 = 4.0;
 /// Corner radius of a quote.
-const QUOTE_RADIUS: u8 = 6;
+const QUOTE_RADIUS: u8 = 9;
 
-/// Draws a stored quote and routes navigation to its source conversation.
 /// How a quoted reply is coloured inside its bubble.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct QuoteColours {
@@ -6999,10 +7008,10 @@ struct QuoteColours {
 fn quote_colours(palette: &Palette, tint: impl FnOnce() -> Color32) -> QuoteColours {
     let tint = tint();
     QuoteColours {
-        fill: palette.window.gamma_multiply(0.35),
+        fill: palette.tint(0.045),
         bar: tint,
         name: tint,
-        text: palette.secondary,
+        text: palette.text.gamma_multiply(0.85),
     }
 }
 
@@ -7016,10 +7025,77 @@ fn quotes_me(view: &View<'_>, quoted: &crate::model::Quoted) -> bool {
 /// which prefers a saved contact name to the one the quote carries.
 fn quoted_sender_name(view: &View<'_>, quoted: &crate::model::Quoted, you: &str) -> String {
     if quotes_me(view, quoted) {
-        you.to_owned()
-    } else {
-        (view.names_or)(&quoted.sender, quoted.sender_name.as_deref())
+        return you.to_owned();
     }
+    let resolved = (view.names_or)(&quoted.sender, quoted.sender_name.as_deref());
+    if !direct_peer(view, quoted) {
+        return resolved;
+    }
+    let name = resolved.strip_prefix('~').unwrap_or(&resolved);
+    if crate::model::is_number_only(name) {
+        for candidate in [
+            view.chat.name.as_str(),
+            quoted.sender_name.as_deref().unwrap_or_default(),
+        ] {
+            let candidate = candidate.trim().trim_start_matches('~');
+            if !candidate.is_empty() && !crate::model::is_number_only(candidate) {
+                return candidate.to_owned();
+            }
+        }
+    }
+    resolved
+}
+
+fn direct_peer(view: &View<'_>, quoted: &crate::model::Quoted) -> bool {
+    !view.chat.is_group()
+        && quoted.sender == view.chat.id
+        && quoted.chat.as_ref().is_none_or(|id| id == &view.chat.id)
+}
+
+/// Quotes store one line. Borrow a few more from an unchanged, already
+/// loaded source in this chat. Never look up a private reply across chats.
+fn quote_preview<'a>(
+    view: &View<'a>,
+    quoted: &'a crate::model::Quoted,
+) -> std::borrow::Cow<'a, str> {
+    if !quoted.summary.is_empty()
+        && !quoted.summary.contains('\n')
+        && quoted.chat.as_ref().is_none_or(|id| id == &view.chat.id)
+        && let Some(source) = view
+            .loaded
+            .iter()
+            .rev()
+            .take(128)
+            .find(|row| row.id == quoted.id && row.sender == quoted.sender)
+        && !source.edited
+    {
+        let text = match &source.content {
+            Content::Interactive {
+                card: Some(card), ..
+            } => &card.body,
+            Content::Text { text, .. } => text,
+            _ => return quoted.summary_in(view.locale),
+        };
+        if text.lines().next() == Some(&quoted.summary) {
+            // Bound the work before parsing markup, even on a very long line.
+            let end = text
+                .char_indices()
+                .nth(384)
+                .map_or(text.len(), |(at, _)| at);
+            let preview = &text[..end];
+            let end = preview.match_indices('\n').nth(2).map_or(end, |(at, _)| at);
+            return preview[..end].trim_end().into();
+        }
+    }
+    quoted.summary_in(view.locale)
+}
+
+fn reply_panel(message: &Message) -> bool {
+    message.quoted.is_some()
+        && matches!(
+            message.content,
+            Content::Text { preview: None, .. } | Content::Interactive { card: None, .. }
+        )
 }
 
 fn quote_block(
@@ -7033,12 +7109,7 @@ fn quote_block(
     let palette = view.palette;
     let mine = quotes_me(view, quoted);
     let who = quoted_sender_name(view, quoted, &crate::i18n::gettext(view.locale, "You"));
-    let summary = markup::plain(
-        &quoted.summary_in(view.locale),
-        &quote_mentions(view, quoted),
-    );
-    // As in WhatsApp, the bar and name take the quoted sender's colour, the
-    // one their name has in groups, kept readable on this bubble.
+    let summary = quote_preview(view, quoted);
     let bubble = if message.from_me {
         palette.bubble_out
     } else {
@@ -7049,6 +7120,12 @@ fn quote_block(
             bubble,
             if mine {
                 palette.accent
+            } else if direct_peer(view, quoted) {
+                if palette.dark {
+                    Color32::from_rgb(255, 117, 144)
+                } else {
+                    Color32::from_rgb(218, 0, 55)
+                }
             } else {
                 palette.sender(crate::util::hue(&quoted.sender))
             },
@@ -7056,52 +7133,71 @@ fn quote_block(
             3.0,
         )
     });
+    // Extend just the background into the bubble padding. The reply text
+    // and its timestamp keep the same baseline and inset as other messages.
+    let bleed = if reply_panel(message) {
+        (text_margin(&palette).left - 4) as f32
+    } else {
+        0.0
+    };
+    let backdrop = ui.painter().add(egui::Shape::Noop);
     let response = Frame::new()
-        .fill(colours.fill)
-        .corner_radius(CornerRadius::same(QUOTE_RADIUS))
         .inner_margin(Margin {
-            left: QUOTE_BAR as i8 + 7,
-            right: 10,
-            top: 5,
-            bottom: 6,
+            left: QUOTE_BAR as i8 + 11 - bleed as i8,
+            right: 10 - bleed as i8,
+            top: 8,
+            bottom: 11,
         })
         .show(ui, |ui| {
             // Include frame margins in the settled width. Use a bounded,
             // left-aligned layout because own bubbles inherit right-to-left flow.
-            let inner_width = (width - QUOTE_BAR - 17.0).max(0.0);
+            let inner_width = (width + 2.0 * bleed - QUOTE_BAR - 21.0).max(0.0);
             ui.allocate_ui_with_layout(
                 vec2(inner_width, 0.0),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(inner_width);
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    widgets::rich_text(ui, &who, theme::semibold(12.5), colours.name);
-                    widgets::rich_text(ui, &summary, theme::regular(12.5), colours.text);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    widgets::rich_text(ui, &who, theme::bold(13.0), colours.name);
+                    let style = markup::Style {
+                        size: 12.5,
+                        color: colours.text,
+                        secondary: colours.text,
+                        link: colours.text,
+                        mention: colours.text,
+                    };
+                    let body = markup::layout_rows(
+                        ui,
+                        &summary,
+                        &quote_mentions(view, quoted),
+                        &style,
+                        inner_width.max(1.0),
+                        3,
+                    );
+                    let (rect, _) = ui.allocate_exact_size(body.galley.size(), Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        markup::paint(ui, &body, rect.min, colours.text);
+                    }
                 },
             );
         })
         .response;
-    // The bar runs the quote's full height along its rounded left edge.
-    let bar = Rect::from_min_size(response.rect.min, vec2(QUOTE_BAR, response.rect.height()));
-    ui.painter().rect_filled(
-        bar,
-        CornerRadius {
-            nw: QUOTE_RADIUS,
-            sw: QUOTE_RADIUS,
-            ne: 0,
-            se: 0,
-        },
-        colours.bar,
+    let panel = response.rect.expand2(vec2(bleed, 0.0));
+    ui.painter().set(
+        backdrop,
+        egui::Shape::rect_filled(panel, QUOTE_RADIUS, colours.fill),
     );
+    // The bar runs the quote's full height along its rounded left edge.
+    let bar = Rect::from_min_size(panel.min, vec2(QUOTE_BAR, panel.height()));
+    ui.painter()
+        .with_clip_rect(bar)
+        .rect_filled(panel, QUOTE_RADIUS, colours.bar);
     ui.ctx().data_mut(|data| {
-        data.insert_temp(
-            bubble_id(&view.chat.id, &message.id).with("quote"),
-            response.rect,
-        );
+        data.insert_temp(bubble_id(&view.chat.id, &message.id).with("quote"), panel);
     });
     let response = ui
         .interact(
-            response.rect,
+            panel,
             ui.scope_id().with(("quote", &message.id, &quoted.id)),
             Sense::click(),
         )
@@ -8104,6 +8200,7 @@ pub(crate) fn list_menu(
         palette: app.palette,
         locale: app.locale,
         chat,
+        loaded: &[],
         me: app.me.as_deref(),
         auto_download: app.settings.auto_download,
         connected: app.link.is_connected(),
@@ -10601,7 +10698,7 @@ fn interactive_buttons(
         let color = if message.from_me {
             palette.text
         } else if enabled {
-            palette.link
+            theme::readable_on(palette.bubble_in, palette.accent, palette.text, 4.5)
         } else {
             palette.secondary
         };
@@ -10609,7 +10706,7 @@ fn interactive_buttons(
             Some(Icon::ExternalLink)
         } else {
             match button.action {
-                InteractiveAction::Reply => None,
+                InteractiveAction::Reply => Some(Icon::Reply),
                 InteractiveAction::Select(_) => Some(Icon::ListChecks),
                 InteractiveAction::Copy(_) => Some(Icon::Copy),
                 InteractiveAction::Unavailable => Some(Icon::Smartphone),
@@ -10618,7 +10715,7 @@ fn interactive_buttons(
         let line = widgets::line(
             ui,
             &button.label,
-            theme::medium(14.0),
+            theme::regular(12.0),
             color,
             (width - 48.0).max(1.0),
             2,
@@ -12955,7 +13052,7 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
     // height while recording.
     let line_height = ui
         .painter()
-        .layout_no_wrap("x".to_owned(), theme::regular(BODY_SIZE), palette.text)
+        .layout_no_wrap("x".to_owned(), theme::regular(COMPOSER_SIZE), palette.text)
         .size()
         .y;
     let row_height = (line_height + COMPOSER_PADDING)
@@ -14883,6 +14980,7 @@ END:VCARD"
             palette: Palette::dark(),
             locale: app.locale,
             chat: &chat,
+            loaded: &[],
             me: None,
             auto_download: app.settings.auto_download,
             connected: false,
@@ -15414,8 +15512,8 @@ mod reaction_tests {
                 let bubble = palette.on_bubble(own);
                 let quote = quote_colours(&bubble, || tint);
                 assert_eq!((quote.name, quote.bar), (tint, tint));
-                assert_eq!(quote.fill, palette.window.gamma_multiply(0.35));
-                assert_eq!(quote.text, bubble.secondary);
+                assert_eq!(quote.fill, bubble.tint(0.045));
+                assert_eq!(quote.text, bubble.text.gamma_multiply(0.85));
             }
         }
     }

@@ -1440,7 +1440,7 @@ fn locked_entry(app: &mut App, ui: &mut egui::Ui) {
             pos2(rect.left() + 76.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             crate::i18n::gettext(app.locale, "Locked chats"),
-            theme::medium(14.5),
+            theme::medium(13.5),
             palette.text,
         );
         ui.painter().text(
@@ -1683,7 +1683,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
             palette.dim,
         );
         let name_width = (right - stamp_galley.size().x - 8.0 - left).max(0.0);
-        let name = widgets::line(ui, &title, theme::medium(14.5), palette.text, name_width, 1);
+        let name = widgets::line(ui, &title, theme::medium(13.5), palette.text, name_width, 1);
         name.paint(ui, pos2(left, name_top), palette.text);
         // Show the sender for group messages.
         let line_y = rect.top() + 38.0;
@@ -1786,7 +1786,7 @@ pub(super) fn action_row(app: &App, ui: &mut egui::Ui, icon: Icon, label: &str) 
         let line = widgets::line(
             ui,
             label,
-            theme::medium(14.5),
+            theme::medium(13.5),
             palette.text,
             rect.right() - 14.0 - left,
             1,
@@ -1851,7 +1851,7 @@ fn person_row(
         let name_line = widgets::line(
             ui,
             name,
-            theme::medium(14.5),
+            theme::medium(13.5),
             palette.text,
             rect.right() - 14.0 - left,
             1,
@@ -2241,9 +2241,9 @@ pub(crate) mod row_layout {
     pub const NAME_TOP: f32 = 14.0;
     pub const LINE_TOP: f32 = 38.0;
     /// The name's and the line's sizes, and the time's.
-    pub const NAME_SIZE: f32 = 14.0;
-    pub const LINE_SIZE: f32 = 13.0;
-    pub const STAMP_SIZE: f32 = 12.0;
+    pub const NAME_SIZE: f32 = 13.5;
+    pub const LINE_SIZE: f32 = 12.5;
+    pub const STAMP_SIZE: f32 = 11.5;
 }
 
 /// The widest a chat row's full-message tooltip grows before it wraps.
