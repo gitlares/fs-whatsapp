@@ -353,13 +353,6 @@ fn run() -> eframe::Result<()> {
     #[cfg(not(feature = "demo"))]
     let custom_titlebar = settings.custom_titlebar;
     fastframe_titlebar::set_enabled(custom_titlebar);
-    // A Cargo build has no application bundle to supply its Dock icon.
-    #[cfg(target_os = "macos")]
-    if let Err(error) =
-        fastframe_dock::set_icon(include_bytes!("../packaging/macos/FS-Wink-Plano.png"))
-    {
-        log::warn!("could not set the Dock icon: {error}");
-    }
     let demo_persistence = demo.then(|| dirs.state.join("window.ron"));
 
     #[allow(unused_mut)]
@@ -491,6 +484,8 @@ fn run() -> eframe::Result<()> {
                 "FS Whats",
                 native_options(demo_persistence.clone(), geometry, transparent),
                 Box::new(move |cc| {
+                    #[cfg(target_os = "macos")]
+                    install_dock_icon();
                     let mut app = lease.take(&cc.egui_ctx);
                     app.attach(&cc.egui_ctx);
                     if let Some(state) = &cc.wgpu_render_state {
@@ -949,11 +944,33 @@ impl Shell {
     }
 }
 
+/// Set the live Dock and application-switcher image after AppKit has
+/// launched. This also covers unbundled demos and stale icons after updates.
+#[cfg(target_os = "macos")]
+fn install_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(main) = MainThreadMarker::new() else {
+        log::warn!("Dock icon installation requires the main thread");
+        return;
+    };
+    let data = NSData::with_bytes(include_bytes!("../packaging/macos/FS-Wink-Plano.png"));
+    let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        log::warn!("Could not load FS Wink");
+        return;
+    };
+    let app = NSApplication::sharedApplication(main);
+    // SAFETY: the image is non-null and the application retains it on the main thread.
+    unsafe { app.setApplicationIconImage(Some(&icon)) };
+    app.dockTile().display();
+}
+
 fn app_icon() -> egui::IconData {
     #[cfg(target_os = "macos")]
     {
-        // Fastframe sets an unbundled process's Dock icon once. A viewport
-        // icon would overwrite the packaged bundle's image on every reopen.
+        // AppKit owns the image installed in the window creation callback.
         egui::IconData::default()
     }
     #[cfg(not(target_os = "macos"))]
