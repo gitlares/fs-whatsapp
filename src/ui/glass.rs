@@ -1,330 +1,252 @@
-//! Frosted glass under a vibrant header: what egui has already drawn beneath
-//! a rectangle is blurred in place, as macOS blurs content scrolling under a
-//! toolbar. egui has no blur of its own, so this is an OpenGL paint callback
-//! that runs just before the header is drawn over it.
-//!
-//! The region is copied twice: sharp at full size, and at half of it,
-//! where separable Gaussian passes blur it lightly, as macOS does: the
-//! letters under a toolbar stay faintly legible. The last pass
-//! writes it back, blurred at the top and easing to sharp over the bottom
-//! `fade`, so the messages do not stop at a line. Callers keep it within
-//! the header, as macOS does.
+//! Frost only the transcript behind the header. Metal's drawable is never
+//! read back. A small render target and the existing egui textures suffice.
+use eframe::egui_wgpu::{self, RenderState, ScreenDescriptor};
+use egui::{Rect, Shape};
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
 
-use std::sync::{Arc, Mutex};
+struct Header(f32);
 
-use eframe::egui_glow;
-use eframe::glow::{self, HasContext};
-
-/// How much smaller the blurred copy is than the region.
-const DOWNSCALE: i32 = 2;
-/// Horizontal and vertical passes over the small copy. Each widens the blur.
-const PASSES: usize = 1;
-/// How much more saturated the blur is than what it covers, as glass that
-/// gathers the colours behind it.
-const SATURATION: f32 = 1.3;
-
-/// A paint callback that frosts `rect`, the bottom `fade` points easing from
-/// blurred to sharp.
-pub fn shape(rect: egui::Rect, fade: f32) -> egui::Shape {
-    egui::Shape::Callback(egui::PaintCallback {
+pub(super) fn shape(rect: Rect, fade: f32) -> Shape {
+    Shape::Callback(egui::PaintCallback {
         rect,
-        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
-            let fade = (fade * info.pixels_per_point).round() as i32;
-            let gl = painter.gl();
-            let mut glass = GLASS.lock().unwrap_or_else(|p| p.into_inner());
-            // A window made anew has a new context; the old one took its
-            // objects with it. A context that cannot frost is asked once.
-            if is_stale(glass.as_ref().map(|(made_for, _)| made_for), gl) {
-                // SAFETY: called on the painting thread with its context current.
-                *glass = Some((Arc::clone(gl), unsafe { Glass::new(gl) }));
-            }
-            if let Some((_, Some(glass))) = glass.as_mut() {
-                // SAFETY: as above.
-                unsafe { glass.frost(gl, &info, fade) };
-            }
-        })),
+        callback: Arc::new(Header(fade)),
     })
 }
 
-/// Whether objects made for `made_for` cannot be used with `context`. The
-/// `Arc` is compared, not its address: holding it keeps a closed window's
-/// context from being replaced at the same address, which reused its dead
-/// framebuffers on a window reopened from the tray (#638).
-fn is_stale<T>(made_for: Option<&Arc<T>>, context: &Arc<T>) -> bool {
-    made_for.is_none_or(|made_for| !Arc::ptr_eq(made_for, context))
+pub fn install(ctx: &egui::Context, state: &RenderState) {
+    ctx.add_plugin(Glass {
+        state: state.clone(),
+        pipeline: None,
+        strip: None,
+    });
 }
 
-/// The objects for the current context, kept with it, or nothing where it
-/// cannot run them.
-static GLASS: Mutex<Option<(Arc<glow::Context>, Option<Glass>)>> = Mutex::new(None);
-
-/// One full-size and two small render targets, and the two programs.
 struct Glass {
-    blur: glow::Program,
-    compose: glow::Program,
-    vao: glow::VertexArray,
-    sharp: Target,
-    small: [Target; 2],
+    state: RenderState,
+    pipeline: Option<wgpu::RenderPipeline>,
+    strip: Option<Strip>,
 }
 
-struct Target {
-    texture: glow::Texture,
-    framebuffer: glow::Framebuffer,
-    size: (i32, i32),
+struct Strip {
+    size: [u32; 2],
+    fade: f32,
+    view: wgpu::TextureView,
+    bindings: wgpu::BindGroup,
 }
 
-const VERTEX: &str = r"
-out vec2 v_uv;
-void main() {
-    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-    v_uv = p;
-    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}
-";
-
-/// Nine taps folded into five linear samples.
-const BLUR: &str = r"
-uniform sampler2D u_texture;
-uniform vec2 u_step;
-in vec2 v_uv;
-out vec4 o_color;
-void main() {
-    vec2 near = u_step * 1.3846153846;
-    vec2 far = u_step * 3.2307692308;
-    o_color = texture(u_texture, v_uv) * 0.2270270270
-        + (texture(u_texture, v_uv + near) + texture(u_texture, v_uv - near)) * 0.3162162162
-        + (texture(u_texture, v_uv + far) + texture(u_texture, v_uv - far)) * 0.0702702703;
-}
-";
-
-const COMPOSE: &str = r"
-uniform sampler2D u_sharp;
-uniform sampler2D u_blur;
-uniform float u_fade;
-uniform float u_saturation;
-in vec2 v_uv;
-out vec4 o_color;
-void main() {
-    vec4 blur = texture(u_blur, v_uv);
-    float luma = dot(blur.rgb, vec3(0.2126, 0.7152, 0.0722));
-    // Colours are premultiplied, so they stay within their alpha.
-    blur.rgb = clamp(mix(vec3(luma), blur.rgb, u_saturation), 0.0, blur.a);
-    float frost = u_fade > 0.0 ? smoothstep(0.0, u_fade, v_uv.y) : 1.0;
-    o_color = mix(texture(u_sharp, v_uv), blur, frost);
-}
-";
-
-impl Glass {
-    /// The programs and an empty vertex array, or nothing where the context
-    /// cannot run them; the header then goes without the blur.
-    unsafe fn new(gl: &glow::Context) -> Option<Self> {
-        let version = egui_glow::ShaderVersion::get(gl);
-        if !version.is_new_shader_interface() {
-            log::info!("frosted header unavailable: {version:?} shaders");
-            return None;
-        }
-        let header = version.version_declaration();
-        unsafe {
-            let blur = program(gl, header, BLUR)?;
-            let compose = program(gl, header, COMPOSE)?;
-            let vao = gl.create_vertex_array().ok()?;
-            Some(Self {
-                blur,
-                compose,
-                vao,
-                sharp: Target::new(gl)?,
-                small: [Target::new(gl)?, Target::new(gl)?],
+impl Strip {
+    fn new(
+        state: &RenderState,
+        pipeline: &wgpu::RenderPipeline,
+        size: [u32; 2],
+        fade: f32,
+    ) -> Self {
+        let device = &state.device;
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Chat header"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: state.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
             })
-        }
-    }
-
-    /// Blurs the region of the bound framebuffer under `info`'s rectangle.
-    unsafe fn frost(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo, fade: i32) {
-        let region = info.viewport_in_pixels();
-        let clip = info.clip_rect_in_pixels();
-        let (x, y, w, h) = (
-            region.left_px,
-            region.from_bottom_px,
-            region.width_px,
-            region.height_px,
-        );
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let small = ((w / DOWNSCALE).max(1), (h / DOWNSCALE).max(1));
-        unsafe {
-            let screen = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-            self.sharp.resize(gl, (w, h));
-            for target in &mut self.small {
-                target.resize(gl, small);
-            }
-            gl.disable(glow::SCISSOR_TEST);
-            gl.disable(glow::BLEND);
-            // The sharp copy, and the small one to blur.
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, screen);
-            for (target, filter) in [(&self.sharp, glow::NEAREST), (&self.small[0], glow::LINEAR)] {
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target.framebuffer));
-                gl.blit_framebuffer(
-                    x,
-                    y,
-                    x + w,
-                    y + h,
-                    0,
-                    0,
-                    target.size.0,
-                    target.size.1,
-                    glow::COLOR_BUFFER_BIT,
-                    filter,
-                );
-            }
-            gl.bind_vertex_array(Some(self.vao));
-            gl.use_program(Some(self.blur));
-            gl.active_texture(glow::TEXTURE0);
-            gl.uniform_1_i32(gl.get_uniform_location(self.blur, "u_texture").as_ref(), 0);
-            let step = gl.get_uniform_location(self.blur, "u_step");
-            gl.viewport(0, 0, small.0, small.1);
-            for _ in 0..PASSES {
-                for (from, to, direction) in [(0, 1, (1.0, 0.0)), (1, 0, (0.0, 1.0))] {
-                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.small[to].framebuffer));
-                    gl.bind_texture(glow::TEXTURE_2D, Some(self.small[from].texture));
-                    gl.uniform_2_f32(
-                        step.as_ref(),
-                        direction.0 / small.0 as f32,
-                        direction.1 / small.1 as f32,
-                    );
-                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                }
-            }
-            // Back onto the screen, within the clip.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
-            gl.viewport(x, y, w, h);
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(
-                clip.left_px,
-                clip.from_bottom_px,
-                clip.width_px,
-                clip.height_px,
-            );
-            gl.use_program(Some(self.compose));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.sharp.texture));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.small[0].texture));
-            let uniform = |name| gl.get_uniform_location(self.compose, name);
-            gl.uniform_1_i32(uniform("u_sharp").as_ref(), 0);
-            gl.uniform_1_i32(uniform("u_blur").as_ref(), 1);
-            gl.uniform_1_f32(uniform("u_fade").as_ref(), fade as f32 / h as f32);
-            gl.uniform_1_f32(uniform("u_saturation").as_ref(), SATURATION);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            // egui restores the rest of its state after a callback.
+            .create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Header fade"),
+            contents: &fade.to_ne_bytes(),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Header glass"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        Self {
+            size,
+            fade,
+            view,
+            bindings,
         }
     }
 }
 
-impl Target {
-    unsafe fn new(gl: &glow::Context) -> Option<Self> {
-        unsafe {
-            let texture = gl.create_texture().ok()?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            for (parameter, value) in [
-                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
-                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
-                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
-            ] {
-                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
-            }
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            let framebuffer = gl.create_framebuffer().ok()?;
-            Some(Self {
-                texture,
-                framebuffer,
-                size: (0, 0),
-            })
-        }
-    }
+fn pipeline(state: &RenderState) -> wgpu::RenderPipeline {
+    let shader = state
+        .device
+        .create_shader_module(wgpu::include_wgsl!("glass.wgsl"));
+    state
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Frosted header"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("frost"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: state.target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+}
 
-    /// Gives the texture `size` pixels, when it has another size.
-    unsafe fn resize(&mut self, gl: &glow::Context, size: (i32, i32)) {
-        if self.size == size {
-            return;
-        }
-        self.size = size;
-        unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                size.0,
-                size.1,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(None),
-            );
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.framebuffer));
-            gl.framebuffer_texture_2d(
-                glow::DRAW_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(self.texture),
-                0,
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
-        }
+struct Paint(wgpu::RenderPipeline, wgpu::BindGroup);
+
+impl egui_wgpu::CallbackTrait for Paint {
+    fn paint(
+        &self,
+        _: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        _: &egui_wgpu::CallbackResources,
+    ) {
+        pass.set_pipeline(&self.0);
+        pass.set_bind_group(0, &self.1, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 
-/// Compiles and links the shared vertex shader with `fragment`.
-unsafe fn program(gl: &glow::Context, header: &str, fragment: &str) -> Option<glow::Program> {
-    unsafe {
-        let program = gl.create_program().ok()?;
-        let mut shaders = Vec::new();
-        for (kind, source) in [
-            (glow::VERTEX_SHADER, VERTEX),
-            (glow::FRAGMENT_SHADER, fragment),
-        ] {
-            let shader = gl.create_shader(kind).ok()?;
-            gl.shader_source(shader, &format!("{header}{source}"));
-            gl.compile_shader(shader);
-            if !gl.get_shader_compile_status(shader) {
-                log::warn!("frosted header shader: {}", gl.get_shader_info_log(shader));
+impl egui::Plugin for Glass {
+    fn debug_name(&self) -> &'static str {
+        "Metal header"
+    }
+
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        let Some((index, rect, fade)) = output.shapes.iter().enumerate().find_map(|(i, s)| {
+            let Shape::Callback(cb) = &s.shape else {
                 return None;
+            };
+            let header = cb.callback.downcast_ref::<Header>()?;
+            Some((i, cb.rect, header.0))
+        }) else {
+            self.strip = None;
+            return;
+        };
+        output.shapes[index].shape = Shape::Noop;
+        if !rect.is_positive() || !rect.is_finite() {
+            return;
+        }
+        let size = [rect.width().ceil() as u32, rect.height().ceil() as u32];
+        let fade = (fade / rect.height()).clamp(0.001, 1.0);
+        let state = &self.state;
+        if size
+            .iter()
+            .any(|&s| s > state.device.limits().max_texture_dimension_2d)
+        {
+            return;
+        }
+
+        // Only replay visible geometry below the header, never other callbacks.
+        let offset = -rect.min.to_vec2();
+        let shapes = output.shapes[..index]
+            .iter()
+            .filter_map(|s| {
+                let clip = s.clip_rect.intersect(rect);
+                if !clip.is_positive()
+                    || matches!(s.shape, Shape::Callback(_))
+                    || !clip.intersects(s.shape.visual_bounding_rect())
+                {
+                    return None;
+                }
+                let mut shape = s.shape.clone();
+                shape.translate(offset);
+                Some(egui::epaint::ClippedShape {
+                    transform_after_tessellation: s.transform_after_tessellation,
+                    clip_rect: clip.translate(offset),
+                    shape,
+                })
+            })
+            .collect();
+        let mut jobs = ctx.tessellate(shapes, output.pixels_per_point);
+        jobs.retain(|j| matches!(j.primitive, egui::epaint::Primitive::Mesh(_)));
+        if jobs.is_empty() {
+            return;
+        }
+
+        let pipeline = self.pipeline.get_or_insert_with(|| pipeline(state));
+        if self
+            .strip
+            .as_ref()
+            .is_none_or(|s| s.size != size || s.fade != fade)
+        {
+            self.strip = Some(Strip::new(state, pipeline, size, fade));
+        }
+        let strip = self.strip.as_ref().unwrap();
+        let screen = ScreenDescriptor {
+            size_in_pixels: size,
+            pixels_per_point: 1.0,
+        };
+        let mut renderer = state.renderer.write();
+        // Upload once, before either pass. eframe still frees textures after presentation.
+        for (id, updates) in output.textures_delta.set.drain() {
+            for update in updates {
+                renderer.update_texture(&state.device, &state.queue, id, &update);
             }
-            gl.attach_shader(program, shader);
-            shaders.push(shader);
         }
-        gl.link_program(program);
-        for shader in shaders {
-            gl.detach_shader(program, shader);
-            gl.delete_shader(shader);
+        let mut encoder = state.device.create_command_encoder(&Default::default());
+        let commands =
+            renderer.update_buffers(&state.device, &state.queue, &mut encoder, &jobs, &screen);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Chat under glass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &strip.view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
         }
-        if !gl.get_program_link_status(program) {
-            log::warn!(
-                "frosted header program: {}",
-                gl.get_program_info_log(program)
-            );
-            return None;
-        }
-        Some(program)
-    }
-}
-
-#[cfg(test)]
-mod context_tests {
-    use super::*;
-
-    #[test]
-    fn objects_stay_with_the_context_they_were_made_for() {
-        let first = Arc::new(1);
-        assert!(is_stale(None, &first));
-        assert!(!is_stale(Some(&first), &first));
-        assert!(!is_stale(Some(&first), &Arc::clone(&first)));
-        // A new context, equal or not, is another one.
-        assert!(is_stale(Some(&first), &Arc::new(1)));
+        state
+            .queue
+            .submit(commands.into_iter().chain([encoder.finish()]));
+        output.shapes[index].shape = Shape::Callback(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            Paint(pipeline.clone(), strip.bindings.clone()),
+        ));
     }
 }

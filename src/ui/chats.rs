@@ -11,8 +11,10 @@ use super::focus::{Stop, TabStop};
 use super::labels;
 use super::widgets;
 
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    search_keyboard(app, ui);
+pub fn show(app: &mut App, ui: &mut egui::Ui, expanded: bool) {
+    if expanded {
+        search_keyboard(app, ui);
+    }
     let palette = app.palette;
     let panel = egui::Panel::left("chats")
         .resizable(true)
@@ -24,16 +26,34 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .fill(palette.sidebar())
                 .inner_margin(Margin::ZERO),
         );
-    let response = panel.show(ui, |ui| {
+    let contents = |ui: &mut egui::Ui| {
+        if !expanded {
+            ui.disable();
+        }
         // With no search under it, the Updates header meets its rows.
         if app.page == Page::Updates {
             ui.spacing_mut().item_spacing.y = 0.0;
         }
         header(app, ui);
         body(app, ui);
-    });
+    };
+    let response = if super::reduce_motion() {
+        if !expanded {
+            return;
+        }
+        panel.show(ui, contents)
+    } else {
+        let mut open = expanded;
+        let Some(response) = panel
+            .drag_to_open(false)
+            .show_collapsible(ui, &mut open, contents)
+        else {
+            return;
+        };
+        response
+    };
     let width = response.response.rect.width();
-    if (width - app.settings.sidebar_width).abs() > 1.0 {
+    if expanded && (width - app.settings.sidebar_width).abs() > 1.0 {
         app.settings.sidebar_width = width;
         app.actions.push(Action::SettingsChanged);
     }
@@ -3723,9 +3743,8 @@ mod tests {
                 |ui| {
                     if collapsed {
                         super::super::rail::show(app, ui, true);
-                    } else {
-                        show(app, ui);
                     }
+                    show(app, ui, !collapsed);
                 },
             );
             output.textures_delta.clear();

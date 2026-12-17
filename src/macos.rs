@@ -21,6 +21,46 @@ static EDIT_EVENTS: LazyLock<Arc<Mutex<Vec<egui::Event>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(Vec::new())));
 static REPAINT: Mutex<Option<egui::Context>> = Mutex::new(None);
 
+// A single source for the process, without a polling timer or a strong
+// reference to the previous window's renderer.
+static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn take_memory_warning() -> bool {
+    PRESSURE.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+extern "C" fn memory_warning(_: *mut std::ffi::c_void) {
+    PRESSURE.store(true, std::sync::atomic::Ordering::Release);
+    let ctx = REPAINT.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
+}
+
+fn monitor_memory() -> dispatch2::DispatchRetained<dispatch2::DispatchSource> {
+    use dispatch2::{
+        DispatchObject, DispatchSource, dispatch_source_memorypressure_flags_t as Flags,
+    };
+    let mask = Flags::DISPATCH_MEMORYPRESSURE_WARN.0 | Flags::DISPATCH_MEMORYPRESSURE_CRITICAL.0;
+    // SAFETY: a libdispatch memory pressure source requires a zero handle
+    // and a mask of pressure events. The callback ignores the context.
+    let source = unsafe {
+        DispatchSource::new(
+            (&raw const dispatch2::_dispatch_source_type_memorypressure).cast_mut(),
+            0,
+            mask as usize,
+            None,
+        )
+    };
+    source.set_event_handler_f(memory_warning);
+    source.activate();
+    source
+}
+
+pub(crate) fn detach() {
+    REPAINT.lock().unwrap_or_else(|p| p.into_inner()).take();
+}
+
 /// Menu edits must reach the input before egui processes focus and selection.
 struct MenuInput(Arc<Mutex<Vec<egui::Event>>>);
 
@@ -190,6 +230,10 @@ pub fn attach(ctx: &egui::Context, locale: crate::i18n::Locale) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
+    thread_local! {
+        static MONITOR: dispatch2::DispatchRetained<dispatch2::DispatchSource> = monitor_memory();
+    }
+    MONITOR.with(|_| {});
     *REPAINT.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctx.clone());
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         // The tray's menu shares muda's one handler; its ids are its own.

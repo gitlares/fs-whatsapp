@@ -38,7 +38,6 @@
 //! does the same for what the others decode, GIF and WebP among them.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
@@ -105,6 +104,8 @@ type Answer = Poll<Result<Arc<ColorImage>, String>>;
 struct Slot {
     request: u64,
     answer: Answer,
+    // Forgetting a queued photo immediately releases its compressed bytes.
+    input: Option<Bytes>,
 }
 
 type Cache = Arc<Mutex<HashMap<String, Slot>>>;
@@ -127,7 +128,7 @@ impl Work {
         name: String,
         work: impl FnOnce() -> Result<ColorImage, String> + Send + 'static,
     ) -> std::thread::JoinHandle<()> {
-        let request = self.begin(ctx, uri);
+        let request = self.begin(ctx, uri, None);
         std::thread::Builder::new()
             .name(name)
             .spawn(move || request.finish(work()))
@@ -136,13 +137,14 @@ impl Work {
 
     /// Takes a place for a new request for the URI, which answers `Pending`
     /// until the request is finished.
-    fn begin(&self, ctx: &egui::Context, uri: &str) -> Request {
+    fn begin(&self, ctx: &egui::Context, uri: &str, input: Option<Bytes>) -> Request {
         let request = self.next_request.fetch_add(1, Ordering::Relaxed);
         self.locked().insert(
             uri.to_owned(),
             Slot {
                 request,
                 answer: Poll::Pending,
+                input,
             },
         );
         Request {
@@ -177,7 +179,7 @@ impl Work {
             .map(|slot| match &slot.answer {
                 Poll::Ready(Ok(image)) => std::mem::size_of_val(image.pixels()),
                 Poll::Ready(Err(err)) => err.len(),
-                Poll::Pending => 0,
+                Poll::Pending => slot.input.as_ref().map_or(0, |bytes| bytes.len()),
             })
             .sum()
     }
@@ -197,27 +199,35 @@ struct Request {
 }
 
 impl Request {
-    fn finish(self, result: Result<ColorImage, String>) {
-        let result = result.map(Arc::new);
-        // The draw site may have forgotten the image while it worked, or
-        // asked for it again and started a newer worker: only the place this
-        // request still holds is waiting for the result.
-        let repaint = {
-            let mut cache = self
-                .cache
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            match cache.entry(self.uri) {
-                Entry::Occupied(mut entry) if entry.get().request == self.request => {
-                    entry.get_mut().answer = Poll::Ready(result);
-                    true
-                }
-                _ => false,
-            }
-        };
-        if repaint {
-            self.ctx.request_repaint();
+    fn take_input(&self) -> Option<Bytes> {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = cache.get_mut(&self.uri)?;
+        if slot.request != self.request {
+            return None;
         }
+        slot.input.take()
+    }
+
+    fn finish(self, result: Result<ColorImage, String>) {
+        let cost = result
+            .as_ref()
+            .ok()
+            .map(|image| std::mem::size_of_val(image.pixels()));
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(slot) = cache.get_mut(&self.uri) else {
+                return;
+            };
+            if slot.request != self.request {
+                return;
+            }
+            slot.answer = Poll::Ready(result.map(Arc::new));
+        }
+        // Never take the egui context lock inside the loader lock.
+        if let Some(bytes) = cost {
+            crate::image_cache::sized(&self.ctx, &self.uri, bytes);
+        }
+        self.ctx.request_repaint();
     }
 }
 
@@ -307,15 +317,12 @@ impl BoundedImageLoader {
         bytes: &Bytes,
         side: u32,
     ) {
-        let bytes = bytes.clone();
-        let request = self.work.begin(ctx, uri);
-        let ctx = ctx.clone();
-        let uri = uri.to_owned();
+        let request = self.work.begin(ctx, uri, Some(bytes.clone()));
         decode_later(Box::new(move |scratch| {
+            let Some(bytes) = request.take_input() else {
+                return;
+            };
             let result = decode_into(&bytes, bound, cover, side, scratch);
-            if let Ok(image) = &result {
-                crate::image_cache::sized(&ctx, &uri, std::mem::size_of_val(image.pixels()));
-            }
             request.finish(result);
         }));
     }
@@ -411,7 +418,7 @@ impl Decoders {
     }
 
     /// The last busy decoder has finished: if the decoders stay idle for the
-    /// quiet period, hand the pages their freed buffers left in glibc's
+    /// quiet period, hand the pages their freed buffers left in the allocator's
     /// heaps back to the system. A picture arriving meanwhile cancels it.
     fn trim_when_quiet(&self) {
         let (lock, arrived) = &self.arrived;
@@ -420,17 +427,35 @@ impl Decoders {
         if self.queued.load(Ordering::Acquire) != 0 {
             return;
         }
-        let (_guard, waited) = arrived
+        let (guard, waited) = arrived
             .wait_timeout_while(guard, self.quiet, |_| {
                 self.arrivals.load(Ordering::Acquire) == since
             })
             .unwrap_or_else(|poison| poison.into_inner());
         // A decoder still at work goes through here itself when it is done.
-        if !waited.timed_out()
-            || self.busy.load(Ordering::Acquire) != 0
-            || self.trimmed_at.swap(since, Ordering::AcqRel) == since
-        {
+        if !waited.timed_out() || self.busy.load(Ordering::Acquire) != 0 {
             return;
+        }
+        let previous = self.trimmed_at.swap(since, Ordering::AcqRel);
+        if previous == since {
+            return;
+        }
+        drop(guard);
+        #[cfg(target_os = "macos")]
+        {
+            // Avoid sweeping the allocator for an isolated avatar.
+            let start = if previous == usize::MAX { 0 } else { previous };
+            if previous == usize::MAX || since.wrapping_sub(start) >= 8 {
+                unsafe extern "C" {
+                    fn malloc_zone_pressure_relief(
+                        zone: *mut std::ffi::c_void,
+                        goal: usize,
+                    ) -> usize;
+                }
+                // SAFETY: malloc/malloc.h defines null as all zones and zero
+                // as returning as many unused pages as possible.
+                unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+            }
         }
         self.trims.fetch_add(1, Ordering::AcqRel);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1148,6 +1173,21 @@ mod tests {
             0,
             "forgetting the image frees its frames"
         );
+    }
+
+    #[test]
+    fn forgotten_queued_photos_release_bytes_and_skip_decode() {
+        let ctx = egui::Context::default();
+        let loader = BoundedImageLoader::default();
+        let uri = "bytes://avatar.jpg";
+        let old = loader.work.begin(&ctx, uri, Some(Bytes::Static(b"old")));
+        assert_eq!(loader.work.byte_size(), 3);
+        ImageLoader::forget(&loader, uri);
+        assert_eq!(loader.work.byte_size(), 0);
+        let new = loader.work.begin(&ctx, uri, Some(Bytes::Static(b"new")));
+        assert!(old.take_input().is_none());
+        assert_eq!(new.take_input().unwrap().as_ref(), b"new");
+        assert!(new.take_input().is_none());
     }
 
     /// A worker whose request was forgotten while it worked keeps nothing.

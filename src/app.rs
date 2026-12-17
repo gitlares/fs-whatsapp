@@ -286,6 +286,36 @@ impl Conversation {
     fn merge(&mut self, incoming: Vec<Message>, older: bool) {
         // Prepend new older rows, but refresh duplicates too: on-demand
         // history can supply edits and phone ordering absent from our archive.
+        // Live delivery is usually a single message. Don't clone every
+        // historical id or re-sort an already ordered transcript for it.
+        if incoming.len() == 1 {
+            let message = incoming.into_iter().next().unwrap();
+            if let Some(existing) = self.message_mut(&message.id) {
+                let changed = (existing.timestamp, existing.history_order)
+                    != (message.timestamp, message.history_order);
+                Self::refresh(existing, message);
+                if changed {
+                    self.sort();
+                }
+            } else if !older
+                && self.messages.last().is_none_or(|last| {
+                    (last.timestamp, last.history_order.unwrap_or(i64::MAX))
+                        <= (message.timestamp, message.history_order.unwrap_or(i64::MAX))
+                })
+            {
+                self.messages.push(message);
+            } else {
+                self.messages.push(message);
+                if older {
+                    self.messages.rotate_right(1);
+                }
+                self.sort();
+            }
+            return;
+        }
+        if incoming.is_empty() {
+            return;
+        }
         let old_len = self.messages.len();
         let mut positions: HashMap<String, usize> = self
             .messages
@@ -295,23 +325,7 @@ impl Conversation {
             .collect();
         for message in incoming {
             match positions.get(&message.id) {
-                Some(&index) => {
-                    let existing = &mut self.messages[index];
-                    let media = existing
-                        .content
-                        .media()
-                        .map(|media| (media.state.clone(), media.path.clone()));
-                    *existing = message;
-                    // Keep downloads in flight and files absent from a freshly
-                    // classified copy. An incoming path takes precedence.
-                    if let (Some((state, path)), Some(media)) =
-                        (media, existing.content.media_mut())
-                        && media.path.is_none()
-                    {
-                        media.state = state;
-                        media.path = path;
-                    }
-                }
+                Some(&index) => Self::refresh(&mut self.messages[index], message),
                 None => {
                     positions.insert(message.id.clone(), self.messages.len());
                     self.messages.push(message);
@@ -323,6 +337,49 @@ impl Conversation {
             self.messages.rotate_right(added);
         }
         self.sort();
+    }
+
+    /// Keep a full recent page so reopening is instant. Earlier rows can
+    /// be paged back from the local archive using the first retained id.
+    fn trim_history(&mut self) {
+        if !self.requested
+            || self.loading_older
+            || self.fetching_phone
+            || self.messages.len() <= 2 * PAGE
+        {
+            return;
+        }
+        let mut cut = self.messages.len() - PAGE;
+        // Do not split a timestamp across an archive page boundary.
+        while cut > 0 && self.messages[cut - 1].timestamp == self.messages[cut].timestamp {
+            cut -= 1;
+        }
+        if cut == 0
+            || self.messages[..cut].iter().any(|m| {
+                matches!(m.status, Delivery::Pending | Delivery::Failed)
+                    || m.content
+                        .media()
+                        .is_some_and(|media| media.state != MediaState::Idle)
+            })
+        {
+            return;
+        }
+        self.messages.drain(..cut);
+        self.complete = false;
+        self.keep_place = None;
+        self.key_scroll = None;
+    }
+
+    fn refresh(existing: &mut Message, message: Message) {
+        let mut old = std::mem::replace(existing, message);
+        // Preserve downloads in progress and files absent from a refreshed row.
+        if let (Some(previous), Some(media)) =
+            (old.content.media_mut(), existing.content.media_mut())
+            && media.path.is_none()
+        {
+            media.state = std::mem::take(&mut previous.state);
+            media.path = previous.path.take();
+        }
     }
 
     fn sort(&mut self) {
@@ -2351,6 +2408,10 @@ impl App {
 
     /// Updates the linked app while no window exists.
     pub fn window_gone(&mut self) {
+        #[cfg(target_os = "macos")]
+        if objc2::MainThreadMarker::new().is_some() {
+            crate::macos::detach();
+        }
         self.flush_open_draft();
         self.clear_chat_lock_entry();
         if self.dialog == Some(Dialog::UnlockLockedChats) {
@@ -2382,12 +2443,8 @@ impl App {
     /// What the conversation shows behind its bubbles, for the chat and the
     /// wallpaper preview alike.
     pub fn wallpaper(&self) -> crate::wallpaper::Look {
-        let mut color = self.settings.wallpaper_background(&self.palette);
-        if self.palette.vibrant() {
-            color = self.palette.vibrant_chat(color);
-        }
         crate::wallpaper::Look {
-            color,
+            color: self.settings.wallpaper_background(&self.palette),
             // Messages draws its conversations on a plain background.
             doodles: self.settings.show_wallpaper
                 && self.palette.bubbles != crate::theme::BubbleStyle::Messages,
@@ -8008,11 +8065,77 @@ impl App {
         }
     }
 
+    /// Reclaim reconstructible history only. The active transcript, playback,
+    /// cross-chat replies, transfers and each account's drafts must survive.
+    #[cfg(target_os = "macos")]
+    fn trim_inactive_history(&mut self) {
+        let protected = [
+            self.voice_clip_chat.as_ref(),
+            self.video_chat.as_ref(),
+            self.viewer_media_chat.as_ref(),
+            self.motion_playing.as_ref().map(|item| &item.0),
+            self.video_wanted.as_ref().map(|item| &item.0),
+            self.voice_wanted.as_ref().map(|item| &item.0),
+            self.reply_to.as_ref().and_then(|reply| reply.chat.as_ref()),
+        ];
+        for (index, account) in self.accounts.iter_mut().enumerate() {
+            account.search_keys.get_mut().clear();
+            for (id, chat) in &mut account.conversations {
+                if account.open_chat.as_ref() == Some(id)
+                    || (index == self.active && protected.contains(&Some(id)))
+                {
+                    continue;
+                }
+                chat.rows = HashMap::new();
+                if !account.backend.is_offline()
+                    && !account.download_progress.contains_key(id)
+                    && !account.uploads.iter().any(|upload| &upload.chat == id)
+                    && !account.attachment_drafts.iter().any(|(dest, draft)| {
+                        draft
+                            .quoting
+                            .as_ref()
+                            .is_some_and(|reply| reply.source_chat(dest) == id)
+                    })
+                    && !account
+                        .reply_when_loaded
+                        .as_ref()
+                        .is_some_and(|item| &item.0 == id)
+                    && !account
+                        .poll_voting
+                        .iter()
+                        .chain(&account.interactive_sending)
+                        .any(|(chat, _)| chat == id)
+                {
+                    chat.trim_history();
+                }
+                chat.messages.shrink_to_fit();
+            }
+        }
+    }
+
     /// What must happen in every pass of an open window, including the
     /// passes eframe runs without `ui` for a minimized or covered one. Call it
     /// from `eframe::App::logic`, after [`Self::background_frame`].
     pub fn window_logic(&mut self, ctx: &egui::Context) {
         self.sync_window_state(ctx);
+        #[cfg(target_os = "macos")]
+        {
+            let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+            let just_minimized = ctx.data_mut(|data| {
+                let previous =
+                    data.get_temp_mut_or_default::<bool>(egui::Id::unique("memory-minimized"));
+                let was_minimized = std::mem::replace(previous, minimized);
+                minimized && !was_minimized
+            });
+            if crate::macos::take_memory_warning() || just_minimized {
+                crate::image_cache::trim(ctx, 0);
+                crate::markup::clear_cache(ctx);
+                if minimized {
+                    crate::animation::release(ctx, egui::Id::unique("default"));
+                }
+                self.trim_inactive_history();
+            }
+        }
         // Close the window and continue headless when background mode is
         // enabled. Decided here rather than in `frame_ui`, which eframe skips
         // for a minimized window: closing one from the taskbar quit instead.
@@ -20427,6 +20550,35 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn minimizing_releases_cached_layouts_but_preserves_the_active_chat_and_draft() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.open_chat = Some("open".into());
+        app.composer = "draft".into();
+        for id in ["open", "old"] {
+            app.conversations.entry(id.into()).or_default().rows.insert(
+                "row".into(),
+                RowHeight {
+                    height: 12.0,
+                    pass: None,
+                },
+            );
+        }
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .minimized = Some(true);
+        let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.composer, "draft");
+        assert_eq!(app.conversations["open"].rows.len(), 1);
+        assert!(app.conversations["old"].rows.is_empty());
+    }
+
     /// eframe runs only the logic pass for a minimized window, so closing one
     /// (from the taskbar, say) must still hide it to the tray rather than
     /// quit, and quit when nothing could bring it back.
@@ -25989,6 +26141,30 @@ mod tests {
             conversation.messages[0].content,
             Content::text("updated first")
         );
+    }
+
+    #[test]
+    fn trimmed_history_pages_back_without_duplicates_and_protects_unsent_rows() {
+        let mut chat = Conversation {
+            requested: true,
+            complete: true,
+            ..Default::default()
+        };
+        chat.messages = (0..3 * PAGE)
+            .map(|n| message("c", &n.to_string(), n as i64))
+            .collect();
+        chat.messages[0].status = Delivery::Failed;
+        chat.trim_history();
+        assert_eq!(chat.messages.len(), 3 * PAGE);
+        chat.messages[0].status = Delivery::Sent;
+        chat.messages[2 * PAGE - 1].timestamp = (2 * PAGE) as i64;
+        let original = chat.messages.clone();
+        chat.trim_history();
+        assert_eq!(chat.messages.len(), PAGE + 1);
+        assert!(!chat.complete);
+        assert!(chat.requested);
+        chat.merge(original[..2 * PAGE].to_vec(), true);
+        assert_eq!(chat.messages, original);
     }
 
     #[test]

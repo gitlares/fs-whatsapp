@@ -421,7 +421,10 @@ fn run() -> eframe::Result<()> {
         Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
     });
     #[cfg(feature = "demo")]
-    let demo_popup = cli.demo_page.as_deref().and_then(fs_whats::demo::page_popup);
+    let demo_popup = cli
+        .demo_page
+        .as_deref()
+        .and_then(fs_whats::demo::page_popup);
     let mut update_receipt = launch.receipt;
     // The link, archive, and tray outlive windows. The shell recreates a
     // window when the tray, a notification, or another launch requests one;
@@ -489,6 +492,10 @@ fn run() -> eframe::Result<()> {
                 Box::new(move |cc| {
                     let mut app = lease.take(&cc.egui_ctx);
                     app.attach(&cc.egui_ctx);
+                    if let Some(state) = &cc.wgpu_render_state {
+                        log::info!("FS Whats renderer: {:?}", state.adapter.get_info().backend);
+                        fs_whats::ui::glass::install(&cc.egui_ctx, state);
+                    }
                     #[cfg(target_os = "linux")]
                     app.attach_clipboard(
                         raw_window_handle::HasDisplayHandle::display_handle(cc)
@@ -690,8 +697,22 @@ fn native_options(
         // Windows and Linux: no frame when FS Whats draws its own title bar.
         // Fixed for the window's life; a new choice replaces the window.
         .with_decorations(!fastframe_titlebar::enabled());
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = wgpu::Backends::METAL;
+    setup.power_preference = wgpu::PowerPreference::LowPower;
+    let descriptor = setup.device_descriptor;
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..descriptor(adapter)
+    });
     eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+            surface: eframe::SurfaceConfig::LOW_LATENCY,
+            ..Default::default()
+        },
         persistence_path: demo_persistence,
         // The settings remember the window (fastframe_shell::window::Geometry),
         // in logical pixels. eframe's own copy is in points at the zoom of the
@@ -869,7 +890,10 @@ impl Shell {
             28.0 / ctx.zoom_factor()
         };
         fastframe_titlebar::align_traffic_lights(frame, ctx, title_bar);
-        fs_whats::backdrop::apply(frame, &app.palette, self.transparent);
+        // In a full-screen Space the material samples black instead of the desktop.
+        let fullscreen = cfg!(target_os = "macos")
+            && ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+        fs_whats::backdrop::apply(frame, &app.palette, self.transparent && !fullscreen);
         #[cfg(feature = "demo")]
         {
             // Keep requesting the configured screenshot size until it is applied.
@@ -1120,7 +1144,8 @@ mod tests {
         );
         assert_eq!(cli.demo_fps, Some(60));
         assert!(
-            Cli::try_parse_from(["fs-whats", "--demo-tour", "--demo-tour-script", "other"]).is_err()
+            Cli::try_parse_from(["fs-whats", "--demo-tour", "--demo-tour-script", "other"])
+                .is_err()
         );
         assert!(Cli::try_parse_from(["fs-whats", "--demo-tour-script", "whats-new"]).is_err());
         assert!(Cli::try_parse_from(["fs-whats", "--demo-tour", "--demo-fps", "30"]).is_err());

@@ -89,7 +89,12 @@ pub fn append(
     format: &TextFormat,
 ) -> usize {
     setup();
-    fastframe_emoji::append(ui, job, placements, text, format)
+    #[cfg(target_os = "macos")]
+    let start = job.sections.len();
+    let count = fastframe_emoji::append(ui, job, placements, text, format);
+    #[cfg(target_os = "macos")]
+    crate::theme::track_text(job, start);
+    count
 }
 
 /// Paints one emoji over `rect`, or its text when no font draws it.
@@ -105,7 +110,10 @@ pub fn editor_job(
     format: &egui::TextFormat,
 ) -> (egui::text::LayoutJob, Vec<(usize, usize, String)>) {
     setup();
-    fastframe_emoji::editor_job(text, format)
+    let (mut job, clusters) = fastframe_emoji::editor_job(text, format);
+    #[cfg(target_os = "macos")]
+    crate::theme::track_text(&mut job, 0);
+    (job, clusters)
 }
 
 /// Paints the emoji over a galley's placeholders.

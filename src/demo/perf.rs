@@ -42,7 +42,19 @@ pub(super) fn thread_cpu() -> Duration {
     }
 }
 
-/// The process's resident memory, in KiB (Linux only).
+/// Sample the test process only, outside the measured frame loop.
+#[cfg(target_os = "macos")]
+pub(super) fn rss_kib() -> u64 {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|rss| rss.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(super) fn rss_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -175,7 +187,7 @@ impl Harness {
         let mut causes = None;
         let cpu0 = thread_cpu();
         let wall0 = Instant::now();
-        let output = self.ctx.run_ui(input, |ui| {
+        let mut output = self.ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             if causes.is_none() {
                 causes = Some(ctx.repaint_causes());
@@ -204,6 +216,7 @@ impl Harness {
         for id in &output.textures_delta.free {
             self.textures.remove(id);
         }
+        output.textures_delta.clear();
         self.peak_texture_bytes = self.peak_texture_bytes.max(self.texture_bytes());
         self.last_causes = causes.unwrap_or_default();
         Frame {

@@ -1548,33 +1548,17 @@ pub fn bubble_corners(tail: Option<Side>) -> CornerRadius {
 /// message of a run a small tail at the top corner toward the sender, as the
 /// phone draws it. A handful of vertices; bubbles off screen are culled
 /// before tessellation. `pixels_per_point` sets the soft edge the Messages
-/// style draws for itself, and `screen` is the span of the view the bubble
-/// scrolls in, down which Messages shades your own balloons; WhatsApp's
-/// style ignores both.
+/// style draws for itself.
 pub fn bubble_shape(
     palette: &Palette,
     rect: Rect,
     fill: Color32,
     tail: Option<Side>,
     pixels_per_point: f32,
-    screen: egui::Rangef,
 ) -> egui::Shape {
     if palette.bubbles == theme::BubbleStyle::Messages {
-        // Your own balloons run from the palette's colour at the top of the
-        // view to a deeper one at its bottom, as ChatKit's dynamic gradient
-        // does; incoming ones are flat.
-        let gradient = palette
-            .bubble_out_gradient()
-            .filter(|_| fill == palette.bubble_out);
-        let color = |point: egui::Pos2| match gradient {
-            Some((top, bottom)) if screen.span() > 0.0 => top.lerp_to_gamma(
-                bottom,
-                ((point.y - screen.min) / screen.span()).clamp(0.0, 1.0),
-            ),
-            _ => fill,
-        };
         let outline = messages_balloon(rect, tail, MESSAGES_SCALE);
-        return egui::Shape::mesh(fill_outline(&outline, color, 1.0 / pixels_per_point));
+        return egui::Shape::mesh(fill_outline(&outline, |_| fill, 1.0 / pixels_per_point));
     }
     let corners = bubble_corners(tail);
     let shadow = palette.bubble_shadow();
@@ -2463,7 +2447,7 @@ mod tests {
         let palette = Palette::light();
         for (side, outside) in [(Side::Left, 92.0), (Side::Right, 308.0)] {
             let egui::Shape::Vec(shapes) =
-                bubble_shape(&palette, rect, palette.bubble_out, Some(side), 2.0, SCREEN)
+                bubble_shape(&palette, rect, palette.bubble_out, Some(side), 2.0)
             else {
                 panic!("a bubble is a list of shapes");
             };
@@ -2482,8 +2466,7 @@ mod tests {
             assert_eq!(tip.copied(), Some(pos2(outside, rect.top())));
         }
         // Later messages of a run draw no tail.
-        let egui::Shape::Vec(shapes) =
-            bubble_shape(&palette, rect, palette.bubble_in, None, 2.0, SCREEN)
+        let egui::Shape::Vec(shapes) = bubble_shape(&palette, rect, palette.bubble_in, None, 2.0)
         else {
             panic!("a bubble is a list of shapes");
         };
@@ -2505,7 +2488,7 @@ mod tests {
         for palette in [Palette::dark(), Palette::light()] {
             for tail in [None, Some(Side::Left), Some(Side::Right)] {
                 for (fill, ppp) in [(palette.bubble_out, 1.0), (palette.bubble_in, 1.5)] {
-                    let shape = bubble_shape(&palette, rect, fill, tail, ppp, SCREEN);
+                    let shape = bubble_shape(&palette, rect, fill, tail, ppp);
                     for byte in format!("{shape:?}").bytes() {
                         fingerprint = (fingerprint ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
                     }
@@ -2518,12 +2501,6 @@ mod tests {
 
     /// The fingerprint [`whatsapp_bubbles_are_unchanged`] recorded.
     const WHATSAPP_BUBBLES: u64 = 0x179b_3424_7615_2b9a;
-
-    /// Every shape-checking test below draws into this view.
-    const SCREEN: egui::Rangef = egui::Rangef {
-        min: 0.0,
-        max: 800.0,
-    };
 
     /// Twice the signed area of `outline`: positive when it runs clockwise
     /// on screen, where y grows down.
@@ -2770,7 +2747,7 @@ mod tests {
             );
             for ppp in [1.0, 1.25, 1.5, 2.0] {
                 let egui::Shape::Mesh(mesh) =
-                    bubble_shape(&palette, rect, palette.bubble_in, tail, ppp, SCREEN)
+                    bubble_shape(&palette, rect, palette.bubble_in, tail, ppp)
                 else {
                     panic!("a Messages balloon is one mesh");
                 };
@@ -2793,34 +2770,24 @@ mod tests {
         }
     }
 
-    /// Your own balloons shade from the palette's colour at the top of the
-    /// view to Messages' deeper one at its bottom; others' stay flat, and
-    /// WhatsApp's palettes have no gradient.
     #[test]
-    fn messages_own_balloons_shade_down_the_view() {
+    fn outgoing_balloons_keep_their_green_at_every_scroll_position() {
         for palette in [Palette::messages(), Palette::messages_light()] {
-            let (top, bottom) = palette.bubble_out_gradient().expect("a gradient");
-            assert_eq!(top, palette.bubble_out);
-            let at = |y: f32| Rect::from_min_size(pos2(100.0, y), vec2(200.0, 34.0));
-            let colour = |rect: Rect, fill: Color32| {
+            for y in [0.0, 400.0, 800.0] {
+                let rect = Rect::from_min_size(pos2(100.0, y), vec2(200.0, 34.0));
                 let egui::Shape::Mesh(mesh) =
-                    bubble_shape(&palette, rect, fill, Some(Side::Right), 2.0, SCREEN)
+                    bubble_shape(&palette, rect, palette.bubble_out, Some(Side::Right), 2.0)
                 else {
-                    panic!("a Messages balloon is one mesh");
+                    panic!()
                 };
-                mesh.vertices[0].color
-            };
-            let high = colour(at(0.0), palette.bubble_out);
-            let low = colour(at(SCREEN.max - 34.0), palette.bubble_out);
-            assert_eq!(colour(at(-200.0), palette.bubble_out), top);
-            assert!(high != low && low != top);
-            let lum = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
-            assert!(lum(low) < lum(high), "deeper toward the bottom");
-            assert_eq!(colour(at(SCREEN.max + 200.0), palette.bubble_out), bottom);
-            assert_eq!(colour(at(400.0), palette.bubble_in), palette.bubble_in);
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .step_by(2)
+                        .all(|v| v.color == palette.bubble_out)
+                );
+            }
         }
-        assert_eq!(Palette::dark().bubble_out_gradient(), None);
-        assert_eq!(Palette::light().bubble_out_gradient(), None);
     }
 
     /// The knob radius and the track outline a switch paints in one state.

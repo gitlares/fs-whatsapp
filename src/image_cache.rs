@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex};
 /// Decoded pixels kept resident, in bytes. Anything the current frame drew is
 /// always kept, so this only bounds what has scrolled away. A count would
 /// hold a hundred small thumbnails and a hundred full photos alike.
-const BUDGET: usize = 48 * 1024 * 1024;
+const BUDGET: usize = 16 * 1024 * 1024;
 
 /// What an image counts against [`BUDGET`] until its decoder reports its size
 /// ([`sized`]): one still loading, or one decoded by egui_extras' own loaders
-/// (GIF, WebP, SVG). 96 such images fill the budget.
-const UNSIZED: usize = BUDGET / 96;
+/// (GIF, WebP, SVG). 32 such images fill the budget.
+const UNSIZED: usize = 512 * 1024;
 
 struct Entry {
     /// Frame the image was last drawn on.
@@ -129,17 +129,22 @@ pub fn forget(ctx: &egui::Context, uri: &str) {
 }
 
 /// Forgets the images that have not been drawn for the longest, until the
-/// rest fit in the budget (48 MiB of decoded pixels).
+/// rest fit in the budget (16 MiB of decoded pixels).
 ///
 /// Images the current frame drew are never forgotten, so a frame that shows
 /// more than the budget holds does not reload them on the next one.
 pub fn sweep(ctx: &egui::Context) {
+    trim(ctx, BUDGET);
+}
+
+/// Under memory pressure keep only the images being displayed.
+pub(crate) fn trim(ctx: &egui::Context, budget: usize) {
     let frame = ctx.cumulative_frame_nr();
     let stale: Vec<String> = {
         let registry = registry(ctx);
         let mut entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
         let mut held: usize = entries.values().map(Entry::cost).sum();
-        if held <= BUDGET {
+        if held <= budget {
             return;
         }
         let mut idle: Vec<(u64, String, usize)> = entries
@@ -150,7 +155,7 @@ pub fn sweep(ctx: &egui::Context) {
         idle.sort_unstable();
         let mut stale = Vec::new();
         for (_, uri, cost) in idle {
-            if held <= BUDGET {
+            if held <= budget {
                 break;
             }
             held -= cost;
@@ -268,6 +273,19 @@ mod tests {
             "the scaled copy goes with its file"
         );
         assert!(registered(&ctx, &other), "another file's copy stays");
+    }
+
+    #[test]
+    fn pressure_keeps_visible_images_and_releases_old_ones() {
+        let ctx = context();
+        include(&ctx, &uri(0), b"old");
+        frame(&ctx);
+        include(&ctx, &uri(1), b"visible");
+        trim(&ctx, 0);
+        assert!(!registered(&ctx, &uri(0)));
+        assert!(registered(&ctx, &uri(1)));
+        include(&ctx, &uri(0), b"restored");
+        assert!(registered(&ctx, &uri(0)));
     }
 
     #[test]

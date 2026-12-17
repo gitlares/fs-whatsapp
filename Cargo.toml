@@ -1,6 +1,6 @@
 [package]
 name = "fs-whats"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -40,9 +40,9 @@ serde_json = "1"
 phonenumber = "0.3.10"
 log = "0.4"
 directories = "6"
-# UI framework. glow avoids the larger wgpu dependency. The clipboard is a
+# Metal through wgpu, without the cross-platform graphics backends. The clipboard is a
 # feature of its own since 0.37.
-eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11", "persistence"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "wgpu_no_default_features", "default_fonts", "links", "persistence"] }
 # egui 0.37 and later bundle their monochrome emoji faces only behind
 # `monochrome_emoji_fonts`. fastframe-emoji paints the colour picture over
 # their glyphs, which give each emoji its width and stand in while a picture
@@ -332,13 +332,15 @@ wl-clipboard-rs = "0.9"
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+wgpu = { version = "30.0.1", default-features = false, features = ["metal", "wgsl", "std"] }
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 # The application menu bar, built with tray-icon's muda at the version
 # fastframe-tray uses.
 tray-icon = { version = "0.27", default-features = false }
 # AppKit calls for the application menus and editing commands on the main thread.
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSGraphics", "NSGlassEffectView", "NSResponder", "NSText", "NSView", "NSVisualEffectView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace", "NSAppearance", "NSApplication", "NSGraphics", "NSGlassEffectView", "NSResponder", "NSText", "NSView", "NSVisualEffectView", "NSWindow"] }
 # Reaches the window behind eframe's view, for the Messages theme's vibrancy.
 raw-window-handle = "0.6"
 # Reads the locale's clock format.

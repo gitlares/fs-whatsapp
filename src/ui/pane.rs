@@ -33,6 +33,22 @@ const ROW_HEIGHT: f32 = 60.0;
 /// Characters of context kept before a match deep in a long line.
 const LEAD: usize = 18;
 
+/// Search and info occupy the same slot. Only a new opening slides in:
+/// switching views stays put, and closing drops private content immediately.
+fn opening(ctx: &egui::Context, visible: bool) -> f32 {
+    let seconds = if visible && !super::reduce_motion() {
+        0.14
+    } else {
+        0.0
+    };
+    ctx.animate_bool_with_time_and_easing(
+        egui::Id::unique("right-pane-entrance"),
+        visible,
+        seconds,
+        egui::emath::easing::cubic_out,
+    )
+}
+
 fn field_id() -> egui::Id {
     egui::Id::unique("chat-message-search")
 }
@@ -42,6 +58,9 @@ fn field_id() -> egui::Id {
 /// after the conversation so it lies on top.
 pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
     if !app.chat_search_visible() {
+        if !app.info_visible() {
+            opening(ui.ctx(), false);
+        }
         return None;
     }
     let wanted = app.settings.search_pane_width;
@@ -108,17 +127,36 @@ pub(super) fn docked(
     let max = (region.width() - conversation_min).clamp(min, MAX_WIDTH);
     let wanted = wanted.clamp(min, max);
     let id = egui::Id::unique(id);
-    // egui would remember a width a narrow window squeezed; the saved width
-    // is the reader's, so it comes back when the window widens again.
+    // Panel stores its width under the parent scope. Discard temporary
+    // widths from a slide or a narrow window before restoring the saved one.
+    let panel_id = ui.scope_id().with(id);
     ui.ctx()
-        .data_mut(|data| data.remove::<egui::PanelState>(id));
-    let response = egui::Panel::right(id)
+        .data_mut(|data| data.remove::<egui::PanelState>(panel_id));
+    let progress = opening(ui.ctx(), true);
+    let panel = egui::Panel::right(id)
         .resizable(true)
         .default_size(wanted)
         .size_range(min..=max)
         .show_separator_line(false)
-        .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO))
-        .show(ui, |ui| contents(app, ui));
+        .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO));
+    // Reserve only the visible strip, but keep the text and controls at
+    // their final width so they do not wrap differently on every frame.
+    let sliding = progress < 1.0;
+    let response = if sliding {
+        panel.resizable(false).exact_size(wanted * progress)
+    } else {
+        panel
+    }
+    .show(ui, |ui| {
+        let mut rect = ui.max_rect();
+        ui.set_min_width(rect.width());
+        if sliding {
+            rect.set_width(wanted);
+        }
+        // A child inherits the clip without expanding the strip's measured width.
+        let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        contents(app, &mut content);
+    });
     let rect = response.response.rect;
     ui.painter().vline(
         rect.left(),
@@ -126,7 +164,7 @@ pub(super) fn docked(
         Stroke::new(1.0, palette.outline),
     );
     Docking::Docked {
-        width: rect.width(),
+        width: if sliding { wanted } else { rect.width() },
         wanted,
     }
 }
@@ -142,7 +180,9 @@ pub(super) fn overlay(
 ) {
     let palette = app.palette;
     let width = width.max(MIN_WIDTH).min(region.width());
-    let rect = Rect::from_min_max(pos2(region.right() - width, region.top()), region.max);
+    let progress = opening(ctx, true);
+    let rect = Rect::from_min_max(pos2(region.right() - width, region.top()), region.max)
+        .translate(vec2(width * (1.0 - progress), 0.0));
     // Above the conversation's header too, which a vibrant window draws on
     // a layer of its own over the messages, so the header keeps its glass.
     egui::Area::new(egui::Id::unique(id))
@@ -859,6 +899,56 @@ fn paint_snippet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_pane_slides_without_saving_intermediate_widths() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        );
+        let ctx = egui::Context::default();
+        let mut frame = |time: f64, visible: bool| {
+            let mut occupied = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    if !visible {
+                        opening(ui.ctx(), false);
+                        return;
+                    }
+                    let before = ui.available_width();
+                    let result = dock(&mut app, ui, "test-search", 360.0, |_, ui| {
+                        assert!((ui.available_width() - 360.0).abs() < 1.0);
+                    });
+                    let Docking::Docked { width, .. } = result else {
+                        panic!()
+                    };
+                    assert!((width - 360.0).abs() < 1.0, "at {time}: {width}");
+                    occupied = before - ui.available_width();
+                },
+            );
+            output.textures_delta.clear();
+            occupied
+        };
+        frame(0.0, false);
+        let start = frame(0.016, true);
+        let middle = frame(0.032, true);
+        assert!(
+            start > 0.0 && start < middle && middle < 360.0,
+            "{start} -> {middle}"
+        );
+        for i in 3..14 {
+            frame(i as f64 * 0.016, true);
+        }
+        assert_eq!(frame(0.24, true), 360.0);
+        frame(0.26, false);
+        assert!(frame(0.28, true) < 360.0);
+    }
 
     #[test]
     fn months_step_across_the_year_boundary() {

@@ -2014,7 +2014,7 @@ fn photos_sample(app: &mut App) {
 /// Runs of bubbles from both sides, for the Messages style's balloons and
 /// their tails (`bubbles,messages` and `bubbles,messages-light`): single
 /// lines, a wrapped paragraph, a message of emoji alone, a quoted reply on
-/// our own blue balloon, and a lone photo, which leaves the tail to the text
+/// our own green balloon, and a lone photo, which leaves the tail to the text
 /// after it. Only each run's last balloon curls a tail. Every row fits
 /// a 1280 by 800 window, so all four runs show at once.
 fn bubbles_sample(app: &mut App) {
@@ -3870,12 +3870,17 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "messages" => {
                 app.settings.theme = ThemeChoice::Messages;
             }
-            // Messages follows the system; this shows its light side anywhere.
-            "messages-light" => {
-                app.settings.custom_theme = Some("Messages light.json".into());
+            // Pin the appearance for offline visual checks on either desktop.
+            "messages-light" | "messages-dark" => {
+                let (filename, palette) = if part == "messages-dark" {
+                    ("Messages dark.json", crate::theme::Palette::messages())
+                } else {
+                    ("Messages light.json", crate::theme::Palette::messages_light())
+                };
+                app.settings.custom_theme = Some(filename.into());
                 app.settings.custom_theme_cache = Some(crate::theme::CustomTheme {
-                    filename: "Messages light.json".into(),
-                    palette: crate::theme::Palette::messages_light(),
+                    filename: filename.into(),
+                    palette,
                 });
             }
             "login" => {

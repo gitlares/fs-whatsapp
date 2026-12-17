@@ -11,7 +11,7 @@ pub mod communities;
 pub mod conversation;
 pub mod dialogs;
 pub(crate) mod focus;
-mod glass;
+pub mod glass;
 pub mod image_editor;
 pub mod image_preview;
 pub mod info;
@@ -112,7 +112,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     } else {
         NarrowView::Detail
     });
-    let slide = narrow_slide(ctx, view);
+    let slide = narrow_slide(ctx, view.filter(|_| !reduce_motion()));
     // A call the reader stepped away from keeps a strip along the bottom.
     call::strip(app, ui);
     match slide {
@@ -182,9 +182,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
     }
     if !narrow(ui.ctx()) && !crowded {
         rail::show(app, ui, !full_list);
-        if full_list {
-            chats::show(app, ui);
-        }
+        chats::show(app, ui, full_list);
     }
     let search_overlay = pane::show(app, ui);
     let info_overlay = info::show(app, ui);
@@ -225,6 +223,16 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
     if let Some(region) = info_overlay {
         info::show_overlay(app, ui.ctx(), region);
     }
+}
+
+/// Query the desktop preference on the UI thread. Headless layouts have no NSApp.
+fn reduce_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    if objc2::MainThreadMarker::new().is_some() {
+        return objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .accessibilityDisplayShouldReduceMotion();
+    }
+    false
 }
 
 /// What a narrow window shows: the chat list, or what was opened from it.

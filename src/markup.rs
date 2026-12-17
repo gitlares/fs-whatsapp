@@ -111,7 +111,7 @@ struct Cache {
 }
 
 /// Parsed texts kept before the ones not drawn in the last two frames go.
-const CACHE_ENTRIES: usize = 2048;
+const CACHE_ENTRIES: usize = 512;
 
 fn cache(ctx: &egui::Context) -> Arc<std::sync::Mutex<Cache>> {
     ctx.data_mut(|data| {
@@ -125,6 +125,10 @@ fn cache(ctx: &egui::Context) -> Arc<std::sync::Mutex<Cache>> {
 /// Drops every parsed text: the emoji placeholders were measured with the
 /// fonts in place when they were parsed.
 pub fn fonts_changed(ctx: &egui::Context) {
+    clear_cache(ctx);
+}
+
+pub(crate) fn clear_cache(ctx: &egui::Context) {
     cache(ctx)
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
