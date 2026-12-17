@@ -2,13 +2,24 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 3 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.3/FS-Whats-0.1.0-alpha.3-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats is a native desktop WhatsApp client written in Rust with
 [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev). It links to
 your phone as a companion device through
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and ships no browser
 engine: chats, media, calls, notifications and settings are drawn natively.
+
+## Install or update
+
+Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. If you already have FS Whats, choose **FS Whats → Check for Updates…**.
+
+## In alpha 3
+
+- **Private notes.** Right-click a message and choose **Add private note**. Open the folded-page icon to search by sender, message or note. The saved text survives edits and message deletion. Notes stay in the encrypted account archive on this Mac. Removing that archive deletes them. Attachments retain only a description.
+- **Shared media.** Click the photo icon to browse the latest 500 items per tab. Search by caption or URL, or combine filters such as `name:notes kind:pdf`.
+- **Photos.** Use the pencil to draw or add text to a copy. Preview files with Quick Look. Photos open at display resolution before loading the original for zoom.
+- **Keyboard.** Press ⌘F to search the open chat, or ⇧⌘F or ⌘K to search across chats.
 
 ## Origin and attribution
 
@@ -55,7 +66,7 @@ cargo run --features demo -- --demo
 
 ## Signed Apple Silicon releases
 
-Run `packaging/macos/release.sh 1 --publish` from a clean, pushed main branch.
+Run `packaging/macos/release.sh BUILD` with the next numeric Sparkle build on a clean, pushed main branch. Follow [the release checklist](AGENTS.md#releasing) before publishing.
 The version comes from Cargo.toml. Increase the build number for each release.
 The script uses the same Developer ID and Sparkle keychain entry as FS Terminal.
 Set `SPARKLE_ROOT` to an extracted Sparkle 2.10.1 SPM artifact if the sibling FS Terminal checkout is unavailable.
@@ -80,7 +91,7 @@ read what FS Whats has already stored.
 |---|---|
 | `src/` | The client: `src/ui/` draws, `src/app.rs` applies actions, `src/backend/` talks to the protocol. |
 | `assets/i18n/` | Gettext catalogs compiled at build time. |
-| `packaging/` | Installers and package recipes for each platform. |
+| `packaging/` | macOS bundle, release scripts and version notes. |
 | `docs/` | The documentation site sources (still branded as ZapFast, to be reworked). |
 | `tests/` | Integration tests. |
 
