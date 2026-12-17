@@ -3601,6 +3601,10 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
         .ctx()
         .plugin_opt::<egui::text_selection::LabelSelectionState>()
         .is_some_and(|plugin| plugin.lock().has_selection());
+    // Only paint behind the glass. A press there belongs to the window or
+    // header controls, even if the pointer later crosses into the messages.
+    let list = ui.available_rect_before_wrap();
+    let message_area = list.with_min_y(list.top() + under);
     let (pressed, extending, drag_frame, origin) = ui.input(|input| {
         (
             input.pointer.primary_pressed(),
@@ -3616,8 +3620,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
         text_selection = None;
     }
     if pressed
-        && let Some(origin) =
-            origin.filter(|origin| ui.available_rect_before_wrap().contains(*origin))
+        && let Some(origin) = origin.filter(|origin| message_area.contains(*origin))
         && let Some(row) = conversation.messages.iter().find(|row| {
             ui.ctx().data(|data| {
                 data.get_temp::<Rect>(text_selection_id.with(&row.id))
@@ -3807,7 +3810,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
                     (viewport.top() - ui.max_rect().top()).max(0.0),
                 );
             });
-            *app.selection_view.lock().unwrap_or_else(|p| p.into_inner()) = Some(viewport);
+            let visible = viewport.intersect(message_area);
+            *app.selection_view.lock().unwrap_or_else(|p| p.into_inner()) = Some(visible);
             if carried != 0.0 {
                 ui.scroll_with_delta_animation(
                     vec2(0.0, carried),
@@ -3829,14 +3833,14 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
                 input.pointer.primary_down()
                     && input.pointer.is_decidedly_dragging()
                     && input.pointer.press_origin().is_some_and(|origin| {
-                        viewport.contains(origin) && origin.x < viewport.right() - 16.0
+                        visible.contains(origin) && origin.x < visible.right() - 16.0
                     })
             });
             if view.reaction.is_none()
                 && held_inside
                 && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
             {
-                let delta = edge_scroll(pointer.y, viewport.top(), viewport.bottom());
+                let delta = edge_scroll(pointer.y, visible.top(), visible.bottom());
                 if delta != 0.0 {
                     if delta < 0.0 {
                         edge_scrolled_up = true;

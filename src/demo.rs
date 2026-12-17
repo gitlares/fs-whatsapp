@@ -24374,6 +24374,48 @@ mod tests {
         assert!(!app.scroll_to_bottom, "heading up releases the pin");
     }
 
+    #[test]
+    fn dragging_the_glass_header_does_not_scroll_the_chat() {
+        let mut app = app();
+        app.settings.theme = ThemeChoice::Messages;
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        for _ in 0..4 {
+            render(&mut app, &ctx);
+        }
+        assert!(app.palette.vibrant());
+        let chat = sample_ids()[0].to_owned();
+        let view = app.selection_view.lock().unwrap().unwrap();
+        let top = |id: &str| {
+            let key = crate::ui::conversation::bubble_id(&chat, id).with("rect");
+            ctx.data(|data| data.get_temp::<egui::Rect>(key))
+                .map(|r| r.top())
+        };
+        let (id, before) = app.conversations[&chat]
+            .messages
+            .iter()
+            .rev()
+            .find_map(|row| top(&row.id).map(|y| (row.id.clone(), y)))
+            .unwrap();
+        let start = egui::pos2(view.center().x, 24.0);
+        let press = egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(start), press],
+        );
+        for n in 1..=10 {
+            let pos = start + egui::vec2(6.0 * n as f32, -10.0);
+            frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+            assert!((top(&id).unwrap() - before).abs() < 1.0);
+        }
+    }
+
     /// A click held still near the top edge does not scroll.
     #[test]
     fn a_click_held_at_the_top_edge_does_not_scroll() {
