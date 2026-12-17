@@ -83,7 +83,8 @@ fn copy_archive_key_in(
             return Ok(());
         }
         Err(error) => {
-            return Err(keyring_error(error)).context("Unlock your OS keyring and restart FS Whats");
+            return Err(keyring_error(error))
+                .context("Unlock your OS keyring and restart FS Whats");
         }
     };
     let new_entry = store

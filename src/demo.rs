@@ -3894,7 +3894,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 let (filename, palette) = if part == "messages-dark" {
                     ("Messages dark.json", crate::theme::Palette::messages())
                 } else {
-                    ("Messages light.json", crate::theme::Palette::messages_light())
+                    (
+                        "Messages light.json",
+                        crate::theme::Palette::messages_light(),
+                    )
                 };
                 app.settings.custom_theme = Some(filename.into());
                 app.settings.custom_theme_cache = Some(crate::theme::CustomTheme {

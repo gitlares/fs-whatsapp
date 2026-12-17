@@ -2135,7 +2135,8 @@ mod motion_tests {
 
     #[test]
     fn a_failed_probe_is_retried_instead_of_memoized() {
-        let dir = std::env::temp_dir().join(format!("fs-whats-motion-retry-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("fs-whats-motion-retry-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("creates temporary directory");
         let path = dir.join("animated.webp");
         std::fs::write(&path, b"RIFF0000WEBPANIM").expect("writes animated header");

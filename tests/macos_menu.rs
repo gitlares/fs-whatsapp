@@ -11,8 +11,8 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use objc2_app_kit::NSApplication;
     use fs_whats::model::Page;
+    use objc2_app_kit::NSApplication;
 
     let mtm = objc2::MainThreadMarker::new().expect("a harness-less test runs on the main thread");
     let root = tempfile::tempdir().expect("a temporary directory");

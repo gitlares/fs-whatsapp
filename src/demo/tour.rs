@@ -117,7 +117,8 @@ pub fn prepare(app: &mut App) {
         .get_mut(super::SAMPLES[0].id)
         .and_then(|chat| chat.message_mut("ada-link"))
     {
-        row.content = Content::text("The desktop app is ready! https://github.com/gitlares/fs-whatsapp");
+        row.content =
+            Content::text("The desktop app is ready! https://github.com/gitlares/fs-whatsapp");
         row.thumbnail = None;
         let summary = row.summary();
         if let Some(last) = app.chats.first_mut().and_then(|chat| chat.last.as_mut()) {
