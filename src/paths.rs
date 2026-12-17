@@ -388,11 +388,6 @@ fn restrict_directory(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
-fn restrict_directory(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
 /// Private directory for the instance lock and control channel. Uses
 /// `$XDG_RUNTIME_DIR` where there is one. Elsewhere the directory sits
 /// beside the state directory rather than inside it, because the state

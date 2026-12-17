@@ -11,15 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use fastframe_dock::Badge;
-#[cfg(target_os = "windows")]
-pub use fastframe_dock::Taskbar;
-
-/// The localized accessible text for the Windows unread overlay.
-#[cfg(any(target_os = "windows", test))]
-pub fn badge_description(count: u32, locale: crate::i18n::Locale) -> String {
-    crate::i18n::ngettext(locale, "{} unread message", "{} unread messages", count)
-        .replace("{}", &count.to_string())
-}
 
 /// Chat and message a clicked notification opens. The message id travels with
 /// the click, so the reader lands on what was announced instead of on the end
@@ -505,14 +496,9 @@ const MACOS_BUNDLE_ID: &str = "com.gitlares.fswhats";
 /// The identity notifications are sent under. macOS refuses a client whose
 /// identity is not the running bundle's before it asks for permission, so a
 /// mismatch leaves the app out of Notification Center: no banners, no sound,
-/// and no Dock badge. Elsewhere it is the app id the desktop entry and the
-/// Windows shortcuts use.
+/// and no Dock badge.
 fn notification_app_id() -> &'static str {
-    if cfg!(target_os = "macos") {
-        MACOS_BUNDLE_ID
-    } else {
-        "me.paolino.fs-whats"
-    }
+    MACOS_BUNDLE_ID
 }
 
 /// Fastframe owns the platform adapters and one bounded native worker. This
@@ -627,19 +613,6 @@ mod tests {
         assert_eq!(super::notification_app_id(), super::MACOS_BUNDLE_ID);
     }
 
-    #[test]
-    fn badge_description_agrees_with_the_count() {
-        use crate::i18n::Locale;
-        assert_eq!(
-            super::badge_description(1, Locale::English),
-            "1 unread message"
-        );
-        assert_eq!(
-            super::badge_description(3, Locale::English),
-            "3 unread messages"
-        );
-    }
-
     use super::*;
     use crate::model::AccountId;
 
@@ -668,22 +641,6 @@ mod tests {
             sound_file(&NotificationSound::Custom("/a.wav".into())),
             None
         );
-    }
-
-    #[test]
-    fn the_windows_shortcut_uses_the_notification_identity() {
-        let installer = include_str!("../packaging/windows/fs-whats.iss");
-        let shortcuts: Vec<_> = installer
-            .lines()
-            .filter(|line| {
-                line.starts_with("Name: \"{autoprograms}")
-                    || line.starts_with("Name: \"{autodesktop}")
-            })
-            .collect();
-        assert_eq!(shortcuts.len(), 2);
-        for shortcut in shortcuts {
-            assert!(shortcut.contains("AppUserModelID: \"me.paolino.fs-whats\""));
-        }
     }
 
     /// Answering a call takes back its own notification and leaves a

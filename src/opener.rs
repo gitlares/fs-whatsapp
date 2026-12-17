@@ -28,11 +28,6 @@ pub fn show_in_folder(path: &Path) -> Result<(), RevealError> {
         }
         Ok(_) => {}
     }
-    #[cfg(target_os = "windows")]
-    let result = explorer_command(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string());
     #[cfg(target_os = "macos")]
     let result = std::process::Command::new("open")
         .arg("-R")
@@ -48,25 +43,15 @@ pub fn show_in_folder(path: &Path) -> Result<(), RevealError> {
         });
     #[cfg(all(unix, not(target_os = "macos")))]
     let result = linux::show_items(path);
-    #[cfg(not(any(unix, target_os = "windows")))]
-    let result: Result<(), String> = Err("Unsupported platform".into());
     result
         .or_else(|error| {
             let folder = path.parent().ok_or(error)?;
             #[cfg(all(unix, not(target_os = "macos")))]
             let result = open::that_detached_with_timeout(folder, linux::LAUNCH_GRACE);
-            #[cfg(not(all(unix, not(target_os = "macos"))))]
             let result = open::that_detached(folder);
             result.map_err(|error| error.to_string())
         })
         .map_err(RevealError::Other)
-}
-
-#[cfg(target_os = "windows")]
-fn explorer_command(path: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("explorer.exe");
-    command.arg("/select,").arg(path);
-    command
 }
 
 /// Opens `path` in its default application or, failing that, shows it in its
@@ -126,8 +111,7 @@ fn attempts(path: &Path) -> Vec<Attempt<'_>> {
     attempts
 }
 
-/// macOS's `open` and Windows' `start` report a file nothing can open.
-#[cfg(not(all(unix, not(target_os = "macos"))))]
+/// macOS's `open` reports a file nothing can open.
 fn attempts(path: &Path) -> Vec<Attempt<'_>> {
     let mut attempts: Vec<Attempt<'_>> = vec![Box::new(move || {
         open::that(path).map_err(|error| error.to_string())
@@ -392,16 +376,6 @@ mod linux {
 mod tests {
     use super::*;
     use std::cell::Cell;
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn explorer_selects_the_full_file_path() {
-        let path = Path::new(r"C:\Users\Example User\Documents\lesson, 1.pptx");
-        let command = explorer_command(path);
-        assert_eq!(command.get_program(), "explorer.exe");
-        let args: Vec<_> = command.get_args().collect();
-        assert_eq!(args, [std::ffi::OsStr::new("/select,"), path.as_os_str()]);
-    }
 
     #[test]
     fn a_missing_attachment_is_reported() {

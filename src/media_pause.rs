@@ -15,16 +15,16 @@
 //! Linux talks MPRIS over D-Bus directly, as VoxType does, instead of through
 //! `playerctl`: `playerctl -l` hides some players that implement MPRIS, and
 //! `playerctl --player <name> play` fails silently when the name has gone,
-//! which left music paused. Windows uses the system media transport controls.
-//! macOS has no public API for other apps' playback, so holds do nothing
-//! there; FS Whats does not use the private MediaRemote framework.
+//! which left music paused. macOS has no public API for other apps' playback,
+//! so holds do nothing there; FS Whats does not use the private MediaRemote
+//! framework.
 
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Whether this platform can pause other apps' media.
-pub const SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
+pub const SUPPORTED: bool = cfg!(target_os = "linux");
 
 /// Keeps other apps' media paused until dropped.
 #[must_use = "media resumes as soon as the hold is dropped"]
@@ -256,92 +256,6 @@ mod platform {
     }
 }
 
-#[cfg(windows)]
-mod platform {
-    use windows::Media::Control::{
-        GlobalSystemMediaTransportControlsSession as Session,
-        GlobalSystemMediaTransportControlsSessionManager as Manager,
-        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
-    };
-
-    /// Media sessions in the system media transport controls.
-    pub struct Players;
-
-    impl Players {
-        pub fn new() -> Self {
-            Self
-        }
-
-        /// Pauses sessions that are playing and returns their app ids.
-        pub fn pause_playing(&mut self) -> Vec<String> {
-            let sessions = match sessions() {
-                Ok(sessions) => sessions,
-                Err(error) => {
-                    log::warn!("could not list media sessions: {error}");
-                    return Vec::new();
-                }
-            };
-            let mut paused = Vec::new();
-            for session in sessions {
-                let playing = session
-                    .GetPlaybackInfo()
-                    .and_then(|info| info.PlaybackStatus())
-                    .is_ok_and(|status| status == Status::Playing);
-                if !playing {
-                    continue;
-                }
-                let Ok(app) = session.SourceAppUserModelId().map(|id| id.to_string()) else {
-                    continue;
-                };
-                match session.TryPauseAsync().and_then(|pause| pause.join()) {
-                    Ok(true) => paused.push(app),
-                    Ok(false) => log::warn!("{app} refused to pause"),
-                    Err(error) => log::warn!("could not pause {app}: {error}"),
-                }
-            }
-            if !paused.is_empty() {
-                log::info!("paused {}", paused.join(", "));
-            }
-            paused
-        }
-
-        /// Plays the sessions `pause_playing` paused.
-        pub fn resume(&mut self, apps: Vec<String>) {
-            if apps.is_empty() {
-                return;
-            }
-            let sessions = match sessions() {
-                Ok(sessions) => sessions,
-                Err(error) => {
-                    log::warn!("could not list media sessions to resume: {error}");
-                    return;
-                }
-            };
-            for session in sessions {
-                let Ok(app) = session.SourceAppUserModelId().map(|id| id.to_string()) else {
-                    continue;
-                };
-                if !apps.contains(&app) {
-                    continue;
-                }
-                match session.TryPlayAsync().and_then(|play| play.join()) {
-                    Ok(true) => log::info!("resumed {app}"),
-                    Ok(false) => log::warn!("{app} refused to resume"),
-                    Err(error) => log::warn!("could not resume {app}: {error}"),
-                }
-            }
-        }
-    }
-
-    fn sessions() -> windows::core::Result<Vec<Session>> {
-        let sessions = Manager::RequestAsync()?.join()?.GetSessions()?;
-        (0..sessions.Size()?)
-            .map(|index| sessions.GetAt(index))
-            .collect()
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
 mod platform {
     /// macOS offers no public API to pause or resume other apps' media.
     pub struct Players;

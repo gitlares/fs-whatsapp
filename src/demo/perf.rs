@@ -37,9 +37,7 @@ pub(super) fn thread_cpu() -> Duration {
         Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        Duration::ZERO
-    }
+    Duration::ZERO
 }
 
 /// Sample the test process only, outside the measured frame loop.
@@ -51,19 +49,6 @@ pub(super) fn rss_kib() -> u64 {
         .ok()
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .and_then(|rss| rss.trim().parse().ok())
-        .unwrap_or(0)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(super) fn rss_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("VmRSS:"))
-                .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
-        })
         .unwrap_or(0)
 }
 

@@ -1036,13 +1036,8 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
     }
     let palette = app.palette;
     let style = fastframe_titlebar::Style {
-        // GNOME's round buttons carry the text colour on the hover surface;
         // Windows' glyphs are quieter, in the secondary colour.
-        icon: if cfg!(target_os = "linux") {
-            palette.text
-        } else {
-            palette.secondary
-        },
+        icon: palette.secondary,
         button: palette.surface_hover,
         header_height: theme::TOP_BAR_HEIGHT,
     };

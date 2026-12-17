@@ -450,17 +450,6 @@ fn sections(app: &App) -> Vec<Section> {
         },
     );
     appearance.row(translated(locale, "Language"), "", language_picker);
-    // macOS keeps its own traffic lights over FS Whats's headers.
-    if cfg!(any(windows, target_os = "linux")) {
-        appearance.row(
-            translated(locale, "Custom title bar"),
-            translated(
-                locale,
-                "Draw FS Whats's own title bar and window buttons instead of the desktop's.",
-            ),
-            custom_titlebar_switch,
-        );
-    }
 
     let mut chats = Section::new(translated(locale, "Chats"));
     chats.toggle(
@@ -2001,21 +1990,6 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
     if widgets::credit(ui, &palette, app.locale) {
         app.actions
             .push(Action::OpenUrl(widgets::AUTHOR_URL.to_owned()));
-    }
-}
-
-/// The Custom title bar switch. Turning it over replaces the window, so it
-/// goes through its action rather than straight into the settings.
-fn custom_titlebar_switch(ui: &mut egui::Ui, app: &mut App) {
-    let label = crate::i18n::gettext(app.locale, "Custom title bar");
-    let mut value = app.settings.custom_titlebar;
-    let response = widgets::switch(ui, &mut value);
-    theme::reveal_focus(&response);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), value, &label)
-    });
-    if response.changed() {
-        app.actions.push(Action::SetCustomTitlebar(value));
     }
 }
 

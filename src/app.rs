@@ -2525,8 +2525,8 @@ impl App {
     }
 
     /// How long until the soonest work a hidden tick notices only by reading
-    /// the clock: the end of a hidden start's wait for a panel, a debounced
-    /// settings save, and on Windows the next look at the taskbar's colour.
+    /// the clock: the end of a hidden start's wait for a panel, or a debounced
+    /// settings save.
     /// The check for vanished profile pictures is not among them: nothing
     /// draws one while the window is hidden, and the check runs with the
     /// next tick anything else brings.
@@ -2535,11 +2535,6 @@ impl App {
         let settings = self
             .settings_dirty
             .then(|| self.last_settings_save + SETTINGS_SAVE_DELAY);
-        #[cfg(windows)]
-        let tray_colour = self
-            .tray_colour_checked
-            .map(|checked| checked + TRAY_COLOUR_EVERY);
-        #[cfg(not(windows))]
         let tray_colour = None;
         [tray_wait, settings, tray_colour]
             .into_iter()
@@ -2698,8 +2693,7 @@ impl App {
     }
 
     /// Keeps the tray icon monochrome against the panel, as the macOS menu
-    /// bar does by itself (#518). Windows has no signal without a window, so
-    /// this asks every few seconds.
+    /// bar does by itself (#518).
     fn sync_tray_colour(&mut self, now: Instant) {
         if self
             .tray_colour_checked
@@ -2725,15 +2719,7 @@ impl App {
         self.system_appearance.as_ref()?.dark()
     }
 
-    /// Whether the taskbar is dark, which Windows sets apart from the apps'
-    /// light or dark mode.
-    #[cfg(windows)]
-    fn panel_is_dark(&self) -> Option<bool> {
-        crate::util::windows_taskbar_dark()
-    }
-
     /// The macOS menu bar recolours its template icon by itself.
-    #[cfg(not(any(target_os = "linux", windows)))]
     fn panel_is_dark(&self) -> Option<bool> {
         None
     }
@@ -12353,13 +12339,6 @@ impl App {
         }
     }
 
-    /// The unread chat count for the Windows taskbar overlay, which the window
-    /// applies itself; `None` in demo and test runs.
-    #[cfg(target_os = "windows")]
-    pub fn taskbar_badge_count(&self) -> Option<u32> {
-        self.badge.as_ref()?.count()
-    }
-
     /// Pauses other apps' music while recording or playing audio, as the
     /// settings allow, and resumes it once neither needs quiet.
     fn hold_media(&mut self) {
@@ -18237,8 +18216,6 @@ mod tests {
     fn demo_and_test_runs_do_not_publish_a_taskbar_badge() {
         let app = app();
         assert!(app.badge.is_none());
-        #[cfg(target_os = "windows")]
-        assert!(app.taskbar_badge_count().is_none());
     }
 
     /// Every account reconnects when the system reports a wake, and a sleep

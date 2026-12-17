@@ -650,25 +650,9 @@ fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec
 
 /// Takes this frame's first press of the Delete key with exactly
 /// `modifiers`. A Mac's Delete key is Backspace, and Fn with it is Delete.
-/// On Windows egui reports Shift+Delete as Cut, with no key, so a Cut while
-/// Shift alone is held is that press; Ctrl+X, also Cut, is left alone.
 fn take_delete(input: &mut egui::InputState, modifiers: Modifiers) -> bool {
-    if take_exact(input, modifiers, Key::Delete)
+    take_exact(input, modifiers, Key::Delete)
         || (cfg!(target_os = "macos") && take_exact(input, modifiers, Key::Backspace))
-    {
-        return true;
-    }
-    if !cfg!(target_os = "windows") || modifiers != Modifiers::SHIFT || input.modifiers != modifiers
-    {
-        return false;
-    }
-    let mut taken = false;
-    input.events.retain(|event| {
-        let cut = !taken && matches!(event, egui::Event::Cut);
-        taken |= cut;
-        !cut
-    });
-    taken
 }
 
 /// Takes an exact Command/Ctrl+1..9 press, leaving modified number keys alone.
@@ -1640,11 +1624,7 @@ mod tests {
             Modifiers::SHIFT,
             vec![egui::Event::Cut],
         );
-        if cfg!(target_os = "windows") {
-            assert_eq!(actions, [everyone]);
-        } else {
-            assert_eq!(actions, []);
-        }
+        assert_eq!(actions, []);
         let (actions, _) = in_list_with(
             &mut app,
             &ctx,

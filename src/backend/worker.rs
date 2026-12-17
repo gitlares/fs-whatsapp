@@ -703,14 +703,6 @@ async fn publish_download(
 
 /// Publishes a complete attachment only after its download has been verified.
 async fn publish_attachment(temporary: &Path, path: &Path) -> Result<(), String> {
-    // Windows does not replace an existing destination during rename. A stale
-    // cache file has no archive reference, and active downloads are deduplicated.
-    #[cfg(windows)]
-    if path.exists() {
-        tokio::fs::remove_file(path)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
     tokio::fs::rename(temporary, path)
         .await
         .map_err(|error| error.to_string())
@@ -740,10 +732,6 @@ async fn publish_beside(temporary: &Path, path: &Path) -> io::Result<PathBuf> {
             {
                 Ok(reserved) => {
                     drop(reserved);
-                    // Windows renames only onto a free name; the reserved
-                    // file is ours to remove.
-                    #[cfg(windows)]
-                    std::fs::remove_file(&candidate)?;
                     return match std::fs::rename(&temporary, &candidate) {
                         Ok(()) => Ok(candidate),
                         Err(error) => {

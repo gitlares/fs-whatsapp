@@ -1,5 +1,4 @@
-//! Compiles translations and embeds the icon and version information in
-//! Windows executables.
+//! Compiles translations and embeds the macOS frameworks the app draws with.
 
 fn main() {
     fastframe_i18n::build::compile_catalogs("assets/i18n");
@@ -29,19 +28,6 @@ fn main() {
             "Metal",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
-        }
-    }
-
-    #[cfg(windows)]
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rerun-if-changed=packaging/windows/fs-whats.ico");
-        let mut resource = winresource::WindowsResource::new();
-        resource
-            .set_icon("packaging/windows/fs-whats.ico")
-            .set("ProductName", "FS Whats")
-            .set("FileDescription", "FS Whats");
-        if let Err(error) = resource.compile() {
-            println!("cargo:warning=Windows resources not embedded: {error}");
         }
     }
 }

@@ -70,90 +70,6 @@ mod platform {
     }
 }
 
-#[cfg(windows)]
-mod platform {
-    use std::sync::Mutex;
-
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{
-        DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
-    };
-    use windows::Win32::UI::Controls::MARGINS;
-    use windows::core::BOOL;
-
-    /// Windows 11 22H2 and later; earlier versions refuse Mica in `apply`,
-    /// and the window stays opaque.
-    pub fn may_show_through() -> bool {
-        true
-    }
-
-    /// The window last given a backdrop, whether it was dark, and whether
-    /// Windows accepted it, so DWM is asked only when something changes.
-    static APPLIED: Mutex<Option<(isize, bool, bool, bool)>> = Mutex::new(None);
-
-    pub fn apply(frame: &eframe::Frame, palette: &crate::theme::Palette, wanted: bool) -> bool {
-        let Ok(handle) = frame.window_handle() else {
-            return false;
-        };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return false;
-        };
-        let hwnd = HWND(handle.hwnd.get() as *mut _);
-        let key = (handle.hwnd.get(), wanted, palette.dark);
-        let mut applied = APPLIED.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((window, was_wanted, dark, accepted)) = *applied
-            && (window, was_wanted, dark) == key
-        {
-            return accepted;
-        }
-        // SAFETY: a live window of this process, on its own thread; the
-        // attributes are plain values of the sizes DWM expects.
-        let accepted = unsafe {
-            let dark = BOOL::from(palette.dark);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark).cast(),
-                size_of::<BOOL>() as u32,
-            );
-            let backdrop = if wanted {
-                DWMSBT_MAINWINDOW
-            } else {
-                DWMSBT_NONE
-            };
-            // Mica needs Windows 11 22H2; earlier versions refuse, and the
-            // window stays opaque.
-            let set = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&raw const backdrop).cast(),
-                size_of_val(&backdrop) as u32,
-            );
-            // The backdrop shows only where the frame extends over the
-            // client area; all of it, while wanted. The custom title bar
-            // leaves the frame alone: without decorations the window has no
-            // caption for DWM to draw, and the buttons FS Whats draws sit in
-            // the client area over the same Mica.
-            let inset = if wanted { -1 } else { 0 };
-            let margins = MARGINS {
-                cxLeftWidth: inset,
-                cxRightWidth: inset,
-                cyTopHeight: inset,
-                cyBottomHeight: inset,
-            };
-            let extended = DwmExtendFrameIntoClientArea(hwnd, &margins);
-            wanted && set.is_ok() && extended.is_ok()
-        };
-        if wanted && !accepted {
-            log::info!("Mica is unavailable here; the Messages theme stays opaque");
-        }
-        *applied = Some((key.0, key.1, key.2, accepted));
-        accepted
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod platform {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -205,17 +121,6 @@ mod platform {
             assert!(!blurs(false, Some("Hyprland")));
             assert!(!blurs(false, Some("KDE")));
         }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-mod platform {
-    pub fn may_show_through() -> bool {
-        false
-    }
-
-    pub fn apply(_frame: &eframe::Frame, _palette: &crate::theme::Palette, _wanted: bool) -> bool {
-        false
     }
 }
 

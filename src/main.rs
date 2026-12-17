@@ -1,14 +1,8 @@
 //! Desktop entry point.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
 use fs_whats::{app, backend, paths, settings, single_instance};
 
 use clap::Parser;
-
-// Its Windows-only part needs Win32; the event rewrite is tested everywhere.
-#[cfg(any(windows, test))]
-mod windows_input;
 
 /// A fast, native WhatsApp client.
 #[derive(Debug, Parser)]
@@ -193,15 +187,7 @@ impl Drop for RemoveOnDrop {
 }
 
 fn main() -> eframe::Result<()> {
-    let result = run();
-    // A Windows release has no console, so an error that ends the start
-    // would otherwise leave the reader nothing to see (#349). `run` has
-    // already released the single-instance lock.
-    #[cfg(windows)]
-    if let Err(error) = &result {
-        startup_failure_dialog(error);
-    }
-    result
+    run()
 }
 
 fn run() -> eframe::Result<()> {
@@ -517,8 +503,6 @@ fn run() -> eframe::Result<()> {
                         stalls: Default::default(),
                         transparent,
                         update_receipt: receipt,
-                        #[cfg(target_os = "windows")]
-                        taskbar: Default::default(),
                         #[cfg(feature = "demo")]
                         shot,
                         #[cfg(feature = "demo")]
@@ -533,91 +517,6 @@ fn run() -> eframe::Result<()> {
         })?;
     drop(instance);
     Ok(())
-}
-
-/// Whether eframe stopped because the graphics driver gave it no usable
-/// OpenGL: no pixel format, no context of any version it asks for, or a
-/// context the renderer cannot use.
-#[cfg(windows)]
-fn is_graphics_failure(error: &eframe::Error) -> bool {
-    matches!(
-        error,
-        eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) | eframe::Error::OpenGL(_)
-    )
-}
-
-// Only the two functions below read the interface's catalogs, and only
-// where they are compiled: elsewhere the import would be unused.
-#[cfg(any(windows, test))]
-use fs_whats::i18n;
-
-/// The language the startup dialog speaks: the interface language saved in
-/// the settings, else the system's.
-#[cfg(any(windows, test))]
-fn startup_failure_locale(settings_file: &std::path::Path) -> i18n::Locale {
-    i18n::resolve(settings::Settings::load(settings_file).interface_language)
-}
-
-/// The text of the dialog shown when FS Whats cannot start, kept apart from
-/// the dialog so it is tested on every platform. It is said in `locale`.
-#[cfg(any(windows, test))]
-fn startup_failure_text(
-    locale: i18n::Locale,
-    graphics: bool,
-    details: &str,
-    log: &std::path::Path,
-) -> String {
-    let summary = if graphics {
-        i18n::gettext(
-            locale,
-            "FS Whats could not start because the graphics driver does not offer OpenGL 2.1 or newer, which FS Whats needs to draw its window.\n\nInstall the current driver from the maker of the graphics chip (Intel, AMD or NVIDIA). The Microsoft Basic Display Adapter, some virtual machines and some remote desktop sessions offer no usable OpenGL.",
-        )
-        .into_owned()
-    } else {
-        i18n::gettext(locale, "FS Whats could not start.").into_owned()
-    };
-    // Filled in one pass: the error's own words and the log's path go in as
-    // they are, even when they read like a placeholder of the text.
-    fs_whats::a11y::fill(
-        &i18n::gettext(
-            locale,
-            "{summary}\n\nDetails: {details}\n\nThe log may say more: {log}",
-        ),
-        &[
-            ("summary", &summary),
-            ("log", &log.display().to_string()),
-            ("details", details),
-        ],
-    )
-}
-
-/// Explains a failed start in a message box, the only thing a release
-/// without a console can show before its window exists.
-#[cfg(windows)]
-fn startup_failure_dialog(error: &eframe::Error) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
-    };
-    use windows::core::PCWSTR;
-
-    let dirs = paths::AppDirs::discover();
-    let text = startup_failure_text(
-        startup_failure_locale(&dirs.settings_file()),
-        is_graphics_failure(error),
-        &error.to_string(),
-        &dirs.log_file(),
-    );
-    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (text, caption) = (wide(&text), wide("FS Whats"));
-    // SAFETY: both strings are NUL-terminated and outlive the call.
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(caption.as_ptr()),
-            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
-        );
-    }
 }
 
 /// Summarises the WhatsApp library's lines, which can quote protocol
@@ -734,9 +633,6 @@ struct Shell {
     transparent: bool,
     update_receipt: Option<fastframe_update::Receipt>,
     app: fastframe_shell::Held<app::App>,
-    /// This window's unread overlay on its taskbar button.
-    #[cfg(target_os = "windows")]
-    taskbar: fs_whats::notify::Taskbar,
     #[cfg(feature = "demo")]
     shot: Option<Shot>,
     #[cfg(feature = "demo")]
@@ -820,9 +716,6 @@ impl eframe::App for Shell {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _input: &mut egui::RawInput) {
-        #[cfg(windows)]
-        windows_input::restore_at(_input);
-
         #[cfg(feature = "demo")]
         self.demo_input(_ctx, _input);
     }
@@ -866,16 +759,6 @@ impl Shell {
         app.window_logic(ctx);
         #[cfg(all(unix, not(target_os = "macos")))]
         self.links.drive(ctx, frame);
-        #[cfg(target_os = "windows")]
-        if let (Some(window), Some(count)) = (frame.winit_window(), app.taskbar_badge_count())
-            && let Some(at) = self.taskbar.show(
-                window,
-                count,
-                &fs_whats::notify::badge_description(count, app.locale),
-            )
-        {
-            ctx.request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
-        }
         // The chat header is 60 points and zooms; the linking screen keeps
         // AppKit's own 28-point strip.
         // Over the rail alone the lights have a 32-point strip of their own.
@@ -1179,86 +1062,6 @@ mod tests {
             ])
             .is_err()
         );
-    }
-}
-
-#[cfg(test)]
-mod startup_failure_tests {
-    use super::*;
-
-    // English whatever the machine's language: no catalog stands between
-    // the words and these assertions.
-    const ENGLISH: i18n::Locale = i18n::Locale::English;
-
-    #[test]
-    fn a_graphics_failure_names_the_driver_requirement_and_the_details() {
-        let log = std::path::Path::new("C:/fs-whats/fs-whats.log");
-        let text = startup_failure_text(
-            ENGLISH,
-            true,
-            "glutin error: extension to create ES context with wgl is not present",
-            log,
-        );
-        assert!(text.contains("OpenGL 2.1 or newer"));
-        assert!(text.contains("graphics driver"));
-        assert!(text.contains("ES context with wgl is not present"));
-        assert!(text.contains(&log.display().to_string()));
-    }
-
-    #[test]
-    fn any_other_failure_shows_its_details_without_blaming_the_driver() {
-        let text = startup_failure_text(
-            ENGLISH,
-            false,
-            "The directory is not writable",
-            std::path::Path::new("fs-whats.log"),
-        );
-        assert!(text.starts_with("FS Whats could not start."));
-        assert!(!text.contains("OpenGL"));
-        assert!(text.contains("The directory is not writable"));
-    }
-
-    /// The error's own words are shown as they came, even when they read
-    /// like a placeholder of the text around them.
-    #[test]
-    fn the_details_are_not_read_as_placeholders() {
-        let text = startup_failure_text(
-            ENGLISH,
-            false,
-            "could not read {log}",
-            std::path::Path::new("fs-whats.log"),
-        );
-        assert!(text.contains("Details: could not read {log}"));
-        assert_eq!(text.matches("fs-whats.log").count(), 1);
-    }
-
-    /// The log's path is shown as it came too, even when a folder of it
-    /// reads like a placeholder of the text around it.
-    #[test]
-    fn the_log_path_is_not_read_as_placeholders() {
-        let text = startup_failure_text(
-            ENGLISH,
-            false,
-            "The directory is not writable",
-            std::path::Path::new("C:/Users/{details}/fs-whats.log"),
-        );
-        assert!(
-            text.contains("The log may say more: C:/Users/{details}/fs-whats.log"),
-            "{text}"
-        );
-        assert_eq!(text.matches("The directory is not writable").count(), 1);
-    }
-
-    /// The dialog speaks the interface language chosen in the settings, and
-    /// the system's when none was chosen or the settings cannot be read.
-    #[test]
-    fn the_dialog_speaks_the_saved_interface_language() {
-        let directory = tempfile::tempdir().unwrap();
-        let chosen = directory.path().join("chosen.json");
-        std::fs::write(&chosen, r#"{"interface_language": "de"}"#).unwrap();
-        assert_eq!(startup_failure_locale(&chosen), i18n::Locale::German);
-        let missing = directory.path().join("missing.json");
-        assert_eq!(startup_failure_locale(&missing), i18n::resolve(None));
     }
 }
 
