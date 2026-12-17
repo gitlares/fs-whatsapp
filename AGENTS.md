@@ -791,6 +791,14 @@ release branches speculatively.
 
 ## Releasing
 
+For FS Whats, a maintainer request for a new version or release (including
+“prepara nueva versión”) authorizes the full release unless explicitly
+limited to local preparation or a draft. Update the README, changelog and
+release notes, test, sign, push main, publish the GitHub release with its
+assets, verify the public downloads, then activate and verify Sparkle.
+Do not ask again for publication approval for those steps. Use the
+`fs-whats-v<version>` tag and the next numeric Sparkle build.
+
 Never use em dashes in user-facing writing, including release titles, release
 notes, and agent responses. Use commas, colons, parentheses, or full stops.
 
