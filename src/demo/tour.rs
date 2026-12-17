@@ -965,7 +965,7 @@ mod tests {
             .get(&other)
             .map(|conversation| conversation.messages.clone())
             .unwrap_or_default();
-        for _ in 0..3 {
+        for _ in 0..12 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
         }
         // The pane's copy is translated, and the interface language follows
@@ -1048,7 +1048,9 @@ mod tests {
         );
         assert!(app.chat_search_open);
         frame(&mut app, &mut tour, &ctx, vec![key(egui::Key::Escape)]);
-        frame(&mut app, &mut tour, &ctx, Vec::new());
+        for _ in 0..12 {
+            frame(&mut app, &mut tour, &ctx, Vec::new());
+        }
         assert!(!app.chat_search_open, "Escape closes the pane");
         assert_eq!(
             app.open_chat.as_deref(),
@@ -1298,7 +1300,7 @@ mod tests {
             .push(crate::model::Action::OpenChat(ada.clone()));
         frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
         super::super::apply_flags(&mut app, Some("info"));
-        for _ in 0..3 {
+        for _ in 0..12 {
             frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
         }
         let view = |app: &App| app.info.as_ref().map(|info| info.view);
@@ -1371,6 +1373,9 @@ mod tests {
         frame_sized(&mut app, &mut tour, &ctx, size, vec![escape.clone()]);
         assert_eq!(view(&app), Some(InfoView::Overview));
         frame_sized(&mut app, &mut tour, &ctx, size, vec![escape]);
+        for _ in 0..12 {
+            frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
+        }
         assert!(app.info.is_none());
     }
 
@@ -2048,7 +2053,7 @@ mod tests {
         frame(&mut app, &mut tour, &ctx, Vec::new());
         app.actions
             .push(crate::model::Action::OpenInfo(ada.clone()));
-        for _ in 0..3 {
+        for _ in 0..12 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
         }
         let row = crate::i18n::gettext(app.locale, "Disappearing messages").to_string();

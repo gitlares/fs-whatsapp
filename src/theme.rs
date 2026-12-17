@@ -801,6 +801,7 @@ fastframe_icons::icons! {
         Bell => "bell",
         BellOff => "bell-off",
         Calendar => "calendar",
+        Crop => "crop",
         Camera => "camera",
         Check => lucide "check",
         CheckCheck => "check-check",

@@ -431,6 +431,24 @@ fn header(
                     actions.push(Action::ZoomImageOut);
                 }
             }
+            #[cfg(target_os = "macos")]
+            if !clip
+                && !preview.stands_alone()
+                && preview.path().is_some()
+                && app.open_chat.as_deref() == Some(chat)
+                && !app.pending_view_once
+                && theme::icon_button(
+                    ui,
+                    Icon::Pencil,
+                    18.0,
+                    palette.secondary,
+                    palette.text,
+                    "Markup",
+                )
+                .clicked()
+            {
+                actions.push(Action::MarkupPicture(None));
+            }
             // What the message itself can do, when the viewer knows which one
             // it is. A picture opened on its own has nothing to act on.
             if has_message {

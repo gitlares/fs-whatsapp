@@ -101,7 +101,6 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
         .exact_size(TILE + 12.0)
         .frame(
             Frame::new()
-                .fill(palette.surface)
                 // In line with the caption field above it.
                 .inner_margin(Margin {
                     left: 8,
@@ -190,15 +189,16 @@ fn add_tile(ui: &mut egui::Ui, palette: &theme::Palette) -> egui::Response {
     theme::reveal_focus(&response);
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered() || response.has_focus();
+        let disc = Rect::from_center_size(rect.center(), Vec2::splat(40.0));
         ui.painter().rect(
-            rect,
-            6.0,
+            disc,
+            20.0,
             if hovered {
                 palette.surface_hover
             } else {
-                egui::Color32::TRANSPARENT
+                palette.overlay.gamma_multiply(0.78)
             },
-            Stroke::new(1.0, palette.secondary.gamma_multiply(0.5)),
+            Stroke::new(1.0, palette.text.gamma_multiply(0.10)),
             egui::StrokeKind::Inside,
         );
         theme::paint_icon(
@@ -241,11 +241,11 @@ fn tile(
     if !ui.is_rect_visible(rect) {
         return (false, false);
     }
-    ui.painter().rect_filled(rect, 6.0, palette.surface_hover);
+    ui.painter().rect_filled(rect, 12.0, palette.surface_hover);
     if let Some(image) = image(ui, item) {
         image
             .fit_to_exact_size(rect.size() - Vec2::splat(8.0))
-            .corner_radius(4.0)
+            .corner_radius(8.0)
             .paint_at(ui, rect.shrink(4.0));
     } else {
         theme::paint_icon(ui, Icon::FileText, rect, 24.0, palette.secondary);
@@ -253,7 +253,7 @@ fn tile(
     if selected {
         ui.painter().rect_stroke(
             rect,
-            6.0,
+            12.0,
             Stroke::new(2.0, palette.accent),
             egui::StrokeKind::Inside,
         );
@@ -299,35 +299,47 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let target = item.id;
     let can_edit = editable(&item.item);
     let name = file_name(&item.item);
+    #[cfg(target_os = "macos")]
+    let mut preview = false;
+    #[cfg(target_os = "macos")]
+    let mut markup = false;
     let mut edit = false;
     let mut close = false;
-    ui.painter()
-        .rect_filled(ui.available_rect_before_wrap(), 0.0, palette.surface);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(8.0);
-            close = theme::icon_button(
-                ui,
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut button = |icon, label: &str, stop| {
+                let plate = ui.painter().add(egui::Shape::Noop);
+                let response =
+                    theme::icon_button(ui, icon, 20.0, palette.secondary, palette.text, label)
+                        .tab_stop(stop);
+                ui.painter().set(
+                    plate,
+                    super::conversation::glass_button(&palette, response.rect),
+                );
+                response.clicked()
+            };
+            close = button(
                 Icon::X,
-                20.0,
-                palette.secondary,
-                palette.text,
                 &crate::i18n::gettext(app.locale, "Discard attachments"),
-            )
-            .tab_stop(Stop::ReviewClose)
-            .clicked();
+                Stop::ReviewClose,
+            );
+            #[cfg(target_os = "macos")]
+            if !matches!(item.item, Pending::Picture { .. }) {
+                preview = button(Icon::Eye, "Quick Look", Stop::ReviewPreview);
+            }
+            #[cfg(target_os = "macos")]
             if can_edit {
-                edit = theme::icon_button(
-                    ui,
-                    Icon::Pencil,
-                    20.0,
-                    palette.secondary,
-                    palette.text,
+                markup = button(Icon::Pencil, "Markup", Stop::ReviewMarkup);
+            }
+            if can_edit {
+                edit = button(
+                    Icon::Crop,
                     &crate::i18n::gettext(app.locale, "Edit picture"),
-                )
-                .tab_stop(Stop::ReviewEdit)
-                .clicked();
+                    Stop::ReviewEdit,
+                );
             }
         });
     });
@@ -338,9 +350,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 image.load_for_size(ui.ctx(), rect.size())
             {
                 let scale = (rect.width() / texture.size.x).min(rect.height() / texture.size.y);
-                image.paint_at(
-                    ui,
-                    Rect::from_center_size(rect.center(), texture.size * scale),
+                let photo = Rect::from_center_size(rect.center(), texture.size * scale);
+                let radius = egui::CornerRadius::same(12);
+                ui.painter()
+                    .add(palette.float_shadow().as_shape(photo, radius));
+                image.corner_radius(radius).paint_at(ui, photo);
+                ui.painter().rect_stroke(
+                    photo,
+                    radius,
+                    Stroke::new(1.0, palette.text.gamma_multiply(0.08)),
+                    egui::StrokeKind::Inside,
                 );
             } else {
                 image.max_size(rect.size()).paint_at(ui, rect);
@@ -365,6 +384,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 body.label(egui::RichText::new(crate::util::bytes(size)).color(palette.secondary));
             }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if markup {
+        app.actions.push(Action::MarkupPicture(Some(target)));
+    }
+    #[cfg(target_os = "macos")]
+    if preview {
+        app.actions.push(Action::PreviewAttachment(target));
     }
     if edit {
         app.actions.push(Action::EditPicture(target));

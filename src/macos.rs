@@ -3,7 +3,29 @@
 //! traffic lights are placed by fastframe-titlebar. The Messages theme's
 //! translucent sidebar is AppKit's own sidebar material, behind the window.
 
+pub(crate) mod markup;
 pub(crate) mod sparkle;
+
+/// Present a single local file. AppKit owns the URL after this call.
+pub(crate) fn preview(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn fs_whats_preview(path: *const std::ffi::c_char) -> bool;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: The NUL-terminated path lives through the synchronous URL copy.
+    unsafe { fs_whats_preview(path.as_ptr()) }
+}
+
+pub(crate) fn preview_active(dismiss: bool) -> bool {
+    unsafe extern "C" {
+        fn fs_preview_active(dismiss: bool) -> bool;
+    }
+    // SAFETY: AppKit checks the main thread and owns the weak sheet reference.
+    unsafe { fs_preview_active(dismiss) }
+}
 
 use std::cell::RefCell;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -170,6 +192,11 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
             gettext(locale, "Find…").as_ref(),
             Some("Super+KeyF"),
         ),
+        &item(
+            "search-chats",
+            gettext(locale, "Search chats").as_ref(),
+            Some("Super+Shift+KeyF"),
+        ),
     ])?;
     let view = Submenu::new(gettext(locale, "View").as_ref(), true);
     view.append_items(&[
@@ -327,6 +354,10 @@ fn edit_event(id: &str) -> Option<egui::Event> {
         "undo" => (egui::Key::Z, false),
         "redo" => (egui::Key::Z, true),
         "select-all" => (egui::Key::A, false),
+        // Let the same context-sensitive shortcut handler as physical keys
+        // decide between the open conversation, Settings and the chat list.
+        "search" => (egui::Key::F, false),
+        "search-chats" => (egui::Key::F, true),
         _ => return None,
     };
     Some(egui::Event::Key {
@@ -350,7 +381,6 @@ fn action(id: &str) -> Option<Action> {
         "new" => Action::ShowDialog(Dialog::NewChat),
         "close" => Action::CloseWindow,
         "quit" => Action::Quit,
-        "search" => Action::FocusSearch,
         "sidebar" => Action::ToggleSidebar,
         "zoom-in" => Action::ZoomBy(0.1),
         "zoom-out" => Action::ZoomBy(-0.1),
@@ -432,7 +462,14 @@ mod tests {
         assert!(
             matches!(edit_event("redo"), Some(egui::Event::Key { key: egui::Key::Z, modifiers, .. }) if modifiers.command && modifiers.shift)
         );
+        for (id, shift) in [("search", false), ("search-chats", true)] {
+            assert!(
+                matches!(edit_event(id), Some(egui::Event::Key {key: egui::Key::F, modifiers, ..})
+                if modifiers.command && modifiers.mac_cmd && modifiers.shift == shift)
+            );
+        }
         for shortcut in [
+            "Super+Shift+KeyF",
             "Super+KeyN",
             "Super+Comma",
             "Super+Equal",

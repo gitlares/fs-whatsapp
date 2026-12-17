@@ -3801,6 +3801,12 @@ pub enum Action {
     RemovePending(usize),
     /// Sends the one eligible staged photo as a WhatsApp view-once message.
     SetPendingViewOnce(bool),
+    /// Annotate the viewed photo or the named staged picture.
+    #[cfg(target_os = "macos")]
+    MarkupPicture(Option<crate::app::AttachmentId>),
+    /// Opens a file-backed attachment in the system preview.
+    #[cfg(target_os = "macos")]
+    PreviewAttachment(crate::app::AttachmentId),
     /// Opens the cropper on a staged picture.
     EditPicture(crate::app::AttachmentId),
     /// Keeps the crop and the turn, replacing the staged picture.

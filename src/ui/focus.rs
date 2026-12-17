@@ -15,6 +15,10 @@ pub enum Stop {
     ReviewFile(usize),
     ReviewRemove(usize),
     ReviewAdd,
+    #[cfg(target_os = "macos")]
+    ReviewPreview,
+    #[cfg(target_os = "macos")]
+    ReviewMarkup,
     ReviewEdit,
     ReviewClose,
     PhoneLink(u32),

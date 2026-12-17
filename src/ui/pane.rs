@@ -33,20 +33,76 @@ const ROW_HEIGHT: f32 = 60.0;
 /// Characters of context kept before a match deep in a long line.
 const LEAD: usize = 18;
 
-/// Search and info occupy the same slot. Only a new opening slides in:
-/// switching views stays put, and closing drops private content immediately.
+/// Only explicit dismissals animate. Never keep a snapshot or delay a change
+/// of account, lock, navigation, or the model clearing a pane for privacy.
+fn closing_id() -> egui::Id {
+    egui::Id::unique("right-pane-dismissal")
+}
+
+fn identity(app: &App) -> egui::Id {
+    egui::Id::unique((
+        &app.account().id,
+        &app.open_chat,
+        app.info.as_ref().map(|info| &info.chat),
+    ))
+}
+
 fn opening(ctx: &egui::Context, visible: bool) -> f32 {
+    let closing = ctx.data(|data| data.get_temp::<egui::Id>(closing_id()).is_some());
     let seconds = if visible && !super::reduce_motion() {
-        0.14
+        0.16
     } else {
         0.0
     };
     ctx.animate_bool_with_time_and_easing(
         egui::Id::unique("right-pane-entrance"),
-        visible,
+        visible && !closing,
         seconds,
-        egui::emath::easing::cubic_out,
+        egui::emath::easing::quadratic_in_out,
     )
+}
+
+/// A closing pane is still drawn at full layout width behind a shrinking clip.
+/// Return the normal close action once the strip has gone. Reopening reverses
+/// the same animation, without resetting the panel's current position.
+pub(super) fn finish(app: &mut App, ctx: &egui::Context) {
+    let key = closing_id();
+    let pending = ctx.data(|data| data.get_temp::<egui::Id>(key));
+    let info = app.info_visible();
+    let search = app.chat_search_visible();
+    let dismiss = |a: &Action| {
+        matches!(a, Action::CloseInfo) && info || matches!(a, Action::CloseChatSearch) && search
+    };
+    if let Some(owner) = pending {
+        if (!info && !search)
+            || owner != identity(app)
+            || app.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    Action::OpenInfo(_) | Action::OpenChatSearch | Action::ShowInfo(_)
+                )
+            })
+        {
+            ctx.data_mut(|data| data.remove::<egui::Id>(key));
+            ctx.request_repaint();
+        } else if opening(ctx, true) <= 0.0 {
+            ctx.data_mut(|data| data.remove::<egui::Id>(key));
+            app.actions.push(if info {
+                Action::CloseInfo
+            } else {
+                Action::CloseChatSearch
+            });
+            ctx.request_repaint();
+        }
+    } else if app.actions.len() == 1 && dismiss(&app.actions[0]) && !super::reduce_motion() {
+        app.actions.pop();
+        ctx.data_mut(|data| data.insert_temp(key, identity(app)));
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn search_active(app: &App, ctx: &egui::Context) -> bool {
+    app.chat_search_open && ctx.data(|data| data.get_temp::<egui::Id>(closing_id()).is_none())
 }
 
 fn field_id() -> egui::Id {
@@ -946,8 +1002,20 @@ mod tests {
             frame(i as f64 * 0.016, true);
         }
         assert_eq!(frame(0.24, true), 360.0);
-        frame(0.26, false);
-        assert!(frame(0.28, true) < 360.0);
+        ctx.data_mut(|data| data.insert_temp(closing_id(), egui::Id::unique("test")));
+        let first = frame(0.256, true);
+        let second = frame(0.272, true);
+        let third = frame(0.288, true);
+        assert!(first < 360.0 && first > second && second > third && third > 0.0);
+        assert!(first - second < second - third);
+        ctx.data_mut(|data| data.remove::<egui::Id>(closing_id()));
+        let reversed = frame(0.304, true);
+        assert!(reversed > third && reversed < 360.0);
+        ctx.data_mut(|data| data.insert_temp(closing_id(), egui::Id::unique("test")));
+        for i in 20..32 {
+            frame(i as f64 * 0.016, true);
+        }
+        assert_eq!(frame(0.52, true), 0.0);
     }
 
     #[test]

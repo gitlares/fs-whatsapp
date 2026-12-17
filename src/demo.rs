@@ -15251,6 +15251,8 @@ mod tests {
         let stops = [
             Stop::ReviewFile(1),
             Stop::ReviewAdd,
+            #[cfg(target_os = "macos")]
+            Stop::ReviewMarkup,
             Stop::ReviewEdit,
             Stop::ReviewClose,
         ];
@@ -18557,6 +18559,24 @@ mod tests {
         assert_eq!(app.composer, ":gri");
         assert!(app.emoji_start.is_none());
         assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique("composer-text"))));
+    }
+
+    #[test]
+    fn typed_faces_replace_only_the_face_and_leave_named_shortcodes_available() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        for key in ["Hola ", ":", "D", ":", "D"] {
+            frame_with(&mut app, &ctx, vec![egui::Event::Text(key.into())]);
+        }
+        assert_eq!(app.composer, "Hola 😀😀");
+        assert!(app.emoji_start.is_none());
+        for key in [" code:D ", ":", "dog"] {
+            frame_with(&mut app, &ctx, vec![egui::Event::Text(key.into())]);
+        }
+        assert_eq!(app.composer, "Hola 😀😀 code:D :dog");
+        assert!(app.emoji_start.is_some());
     }
 
     #[test]

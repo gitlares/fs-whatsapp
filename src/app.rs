@@ -853,6 +853,10 @@ pub struct App {
     pub camera_texture: Option<CallTexture>,
     /// The staged picture being cropped, while the cropper is open.
     pub picture_edit: Option<crate::model::PictureEdit>,
+    #[cfg(target_os = "macos")]
+    markup: Option<Box<crate::macos::markup::Session>>,
+    #[cfg(target_os = "macos")]
+    quick_look: Option<AttachmentId>,
     /// The staged picture whose size was asked for, and whose cropper that
     /// answer may still open. A size that arrives for anything else has been
     /// overtaken by a cancellation or by another picture, and opening the
@@ -1880,6 +1884,10 @@ impl App {
             camera_chat: None,
             camera_texture: None,
             picture_edit: None,
+            #[cfg(target_os = "macos")]
+            markup: None,
+            #[cfg(target_os = "macos")]
+            quick_look: None,
             picture_inspecting: None,
             picture_edit_followed: None,
             picture_applying: Default::default(),
@@ -9680,6 +9688,34 @@ impl App {
             Action::SetPendingViewOnce(view_once) => {
                 self.set_pending_view_once(view_once);
             }
+            #[cfg(target_os = "macos")]
+            Action::MarkupPicture(target) => {
+                if self.markup.is_none() {
+                    self.markup =
+                        crate::macos::markup::Session::start(self, ctx, target).map(Box::new);
+                    if self.markup.is_none() {
+                        self.toast_error(crate::i18n::gettext(
+                            self.locale,
+                            "This picture could not be read",
+                        ));
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Action::PreviewAttachment(target) => {
+                if let Some(at) = self.staged_at(target)
+                    && let Pending::File(path) | Pending::Document(path) = &self.pending[at].item
+                {
+                    if crate::macos::preview(path) {
+                        self.quick_look = Some(target);
+                    } else {
+                        self.toast(
+                            crate::i18n::gettext(self.locale, "Could not open the file: {error}")
+                                .replace("{error}", "Quick Look"),
+                        );
+                    }
+                }
+            }
             Action::EditPicture(target) => {
                 // Whatever was being waited for is not what is wanted now.
                 self.picture_inspecting = None;
@@ -11804,6 +11840,39 @@ impl App {
             self.window_focused = false;
         }
         self.tick_app_lock(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(id) = self.quick_look
+            && !crate::macos::preview_active(
+                self.window_hidden
+                    || self.app_lock.is_locked()
+                    || !self.chat_view()
+                    || self.staged_at(id).is_none(),
+            )
+        {
+            self.quick_look = None;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(session) = self.markup.as_ref() {
+            if !session.current(self) {
+                session.cancel();
+                self.markup = None;
+            } else if let Some(result) = session.poll() {
+                let target = session.target;
+                self.markup = None;
+                if let Some(picture) = result {
+                    if let Some(id) = target {
+                        if let Some(index) = self.staged_at(id) {
+                            let staged = self.prepare_staged(picture);
+                            self.pending[index] = staged;
+                            self.forget_unstaged_pictures();
+                        }
+                    } else {
+                        self.apply(Action::CloseImagePreview, ctx);
+                        self.stage_all([picture]);
+                    }
+                }
+            }
+        }
         // Nobody sees a viewfinder without a window, and its photo is for
         // the chat it was opened in: leaving either, however, ends the camera.
         if self.window_hidden || self.camera_target() != self.camera_chat {

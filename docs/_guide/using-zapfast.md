@@ -25,6 +25,9 @@ Enter sends and Shift+Enter adds a line. Turn off **Enter sends** in Settings
 to make Enter add a line and send with Ctrl+Enter (Command+Enter on macOS).
 After five seconds without input, the text cursor stays visible without
 blinking; it starts blinking again when you use the window.
+Typing `:D` or `:-D` replaces the face with 😀. Lowercase names such as
+`:dog` still open the emoji suggestions. Pasted text stays literal.
+
 The emoji picker stays open while you choose emoji and closes when you send
 the text. Its search field finds emoji by name, by shortcode, and by
 English keyword.
@@ -293,7 +296,11 @@ when pressed straight after pasting, and a quick Ctrl+V tap pastes a picture
 just as a held one does. Other text fields, such as search, paste only text,
 and nothing is staged while a menu, the picker, a recording, or a full-size
 video is open.
-Staged files open a review area below the chat header. The selected photo
+
+Drag a file over the window to check the destination chat. Dropping it
+opens a review on the chat wallpaper without sending anything. On macOS,
+use the eye button to open the selected local file in Quick Look. Escape
+closes the sheet and returns to the draft. The selected photo
 is shown large and fitted whole; other files show their name and size. A
 picture with a side past the largest texture the graphics card takes (4096
 pixels on some) is shown scaled down to that size, as it is in the chat and in
@@ -307,6 +314,15 @@ one. Hover a tile to remove that file. Click the review area's close button or
 press Escape to remove all staged files. If emoji or mention suggestions are
 open, Escape closes those first. Press Escape again to remove the files. Any
 text, mentions and reply quote stay in the composer.
+
+On macOS the pencil opens **Markup** from an open chat photo or a staged
+image. Choose a color and drag to sketch or draw a straight line. For text,
+select **Aa**, type and click the photo to place it. Undo removes the last
+mark. The checkmark puts an edited copy in the current chat for review.
+The original stays unchanged. The crop button still trims and rotates.
+Edited copies have a maximum long edge of 1600 pixels. Larger clipboard
+images use the available 1024-pixel preview. Cancel discards the marks.
+Sending always requires the usual send action.
 
 With exactly one supported photo (JPEG, PNG, or WebP) staged, select
 the **View once** icon (a 1 inside a dashed circle) beside the caption. It lights
@@ -952,6 +968,7 @@ chat back to the list, as on the phone. Until a phone has sent its setting,
 Messages older than the archiving, duplicate deliveries, and history replay
 leave archived chats in place.
 
+On macOS, use **⌘F** inside the open conversation and **⇧⌘F** or **⌘K** for all chats.
 The search icon in a chat's header (`Ctrl+F`) opens a pane listing that
 chat's matches, newest first, ignoring case and accents as the search bar
 does. Its calendar narrows them to one day.

@@ -119,6 +119,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Some(progress) => slide_in(app, ui, list_only, progress),
         None => main_view(app, ui, list_only),
     }
+    pane::finish(app, ctx);
     slide_shield(ctx, narrow, slide.is_some());
     focus::finish(ctx, main_navigation);
     update::show(app, ctx);
@@ -130,7 +131,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     image_editor::show(app, ctx);
     viewfinder::show(app, ctx);
     overlay::finish(ctx);
-    drop_target(app, ctx);
     toasts(app, ctx);
     focus_ring(app, ctx);
     announce(app, ctx);
@@ -215,6 +215,9 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                     communities::show(app, ui);
                 }
                 Page::Wallpaper => settings::wallpaper_show(app, ui),
+            }
+            if app.dropping {
+                drop_target(app, ui, top);
             }
         });
     if let Some(region) = search_overlay {
@@ -379,10 +382,9 @@ fn central_frame(app: &App) -> Frame {
     // An open conversation paints its wallpaper over the whole central
     // panel. Its opaque background already covers this fill, so drawing it
     // twice wastes GPU work on every scroll. Keep the fill beneath alpha
-    // themes and attachment review, where it can show through.
+    // themes, where it can show through.
     let conversation_covers_panel = matches!(app.page, Page::Chats)
         && app.current_chat().is_some()
-        && app.pending.is_empty()
         && !app.palette.vibrant()
         && background.a() == 255;
     Frame::new()
@@ -554,35 +556,58 @@ fn focus_ring(app: &App, ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(focus_ring_id().with("layer"), response.layer_id));
 }
 
-/// Shows where dragged files will be sent.
-fn drop_target(app: &mut App, ctx: &egui::Context) {
-    if !app.dropping {
+/// Keep the destination inside the conversation, independent of sidebar width.
+fn drop_target(app: &App, ui: &mut egui::Ui, pane: egui::Rect) {
+    let Some(chat) = app.current_chat() else {
+        return;
+    };
+    let palette = app.palette;
+    let bounds = pane.shrink(4.0);
+    if bounds.width() < 80.0 || bounds.height() < 80.0 {
         return;
     }
-    let palette = app.palette;
-    let name = app
-        .current_chat()
-        .map(|chat| app.chat_title(chat))
-        .unwrap_or_default();
-    egui::Area::new(egui::Id::unique("drop-target"))
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .order(egui::Order::Foreground)
-        .interactable(false)
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(2.0, palette.accent))
-                .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-                .inner_margin(Margin::symmetric(28, 20))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        theme::icon(ui, Icon::Paperclip, 28.0, palette.accent);
-                        let drop_text = crate::i18n::gettext(app.locale, "Drop to send to {name}")
-                            .replace("{name}", &name);
-                        theme::text(ui, drop_text, theme::semibold(15.0), palette.text);
-                    });
-                });
-        });
+    let layer = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("drop-target"));
+    let mut overlay = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(pane));
+    overlay.set_clip_rect(pane.intersect(ui.clip_rect()));
+    let painter = overlay.painter();
+    painter.rect(
+        bounds,
+        20.0,
+        palette.accent.gamma_multiply(0.055),
+        Stroke::new(1.5, palette.accent.gamma_multiply(0.65)),
+        egui::StrokeKind::Inside,
+    );
+    let center = bounds.center();
+    let tall = bounds.height() >= 152.0;
+    let width = (bounds.width() - 16.0).min(256.0);
+    let card = egui::Rect::from_center_size(center, vec2(width, if tall { 132.0 } else { 68.0 }));
+    let radius = CornerRadius::same(22);
+    painter.add(palette.float_shadow().as_shape(card, radius));
+    painter.rect(
+        card,
+        radius,
+        palette.overlay.gamma_multiply(0.97),
+        Stroke::new(1.0, palette.text.gamma_multiply(0.09)),
+        egui::StrokeKind::Inside,
+    );
+    if tall {
+        let icon = egui::Rect::from_center_size(center - vec2(0.0, 26.0), vec2(24.0, 24.0));
+        painter.circle_filled(icon.center(), 22.0, palette.accent.gamma_multiply(0.11));
+        theme::paint_icon(&overlay, Icon::Download, icon, 24.0, palette.accent);
+    }
+    let title = crate::i18n::gettext(app.locale, "Add attachments");
+    let name = app.chat_title(chat);
+    for (text, font, color, dy) in [
+        (title.as_ref(), theme::semibold(15.0), palette.text, -11.0),
+        (name.as_str(), theme::regular(13.0), palette.secondary, 11.0),
+    ] {
+        let line = widgets::line(&overlay, text, font, color, width - 24.0, 1);
+        line.paint(
+            &overlay,
+            center + vec2(0.0, dy + if tall { 26.0 } else { 0.0 }) - line.size() * 0.5,
+            color,
+        );
+    }
 }
 
 /// Connection and history-sync banner.
@@ -1112,6 +1137,37 @@ mod idle_tests {
     }
 
     #[test]
+    fn drop_prompt_centers_both_lines_in_the_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        let chat = crate::model::Chat::new("demo".into(), "Ada Lovelace".into());
+        app.open_chat = Some(chat.id.clone());
+        app.chats.push(chat);
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_max(egui::pos2(350.0, 0.0), egui::pos2(1050.0, 565.0));
+        let mut output = ctx.run_ui(Default::default(), |ui| drop_target(&app, ui, rect));
+        output.textures_delta.clear();
+        let title = crate::i18n::gettext(app.locale, "Add attachments");
+        let name = app.chat_title(&app.chats[0]);
+        let mut found = std::collections::HashSet::new();
+        for clipped in output.shapes {
+            if let egui::Shape::Text(label) = clipped.shape
+                && [name.as_str(), title.as_ref()].contains(&label.galley.text())
+            {
+                let bounds = label.visual_bounding_rect();
+                assert!((bounds.center().x - rect.center().x).abs() < 4.0);
+                assert!(!label.galley.elided);
+                found.insert(label.galley.text().to_owned());
+            }
+        }
+        assert_eq!(found.len(), 2);
+        assert!(app.actions.is_empty());
+    }
+
+    #[test]
     fn conversation_skips_only_a_redundant_opaque_background() {
         let root = tempfile::tempdir().unwrap();
         let mut app = App::headless(
@@ -1130,10 +1186,10 @@ mod idle_tests {
         app.palette.chat = egui::Color32::from_rgba_premultiplied(12, 12, 12, 32);
         assert_eq!(central_frame(&app).fill, central_background(&app));
 
-        // Staged attachments can replace the wallpaper with a review panel.
+        // Attachment review keeps the conversation wallpaper.
         app.palette = crate::theme::Palette::dark();
         app.stage(crate::app::Pending::File("test.txt".into()));
-        assert_eq!(central_frame(&app).fill, central_background(&app));
+        assert_eq!(central_frame(&app).fill, egui::Color32::TRANSPARENT);
 
         app.page = Page::Settings;
         assert_eq!(central_frame(&app).fill, app.palette.panel);

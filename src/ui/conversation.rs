@@ -61,12 +61,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         empty(app, ui);
         return;
     };
-    if reviewing_attachments(app, &chat) {
-        ui.painter()
-            .rect_filled(ui.available_rect_before_wrap(), 0.0, app.palette.surface);
-    } else {
-        wallpaper::paint(ui, &app.wallpaper());
-    }
+    wallpaper::paint(ui, &app.wallpaper());
     // On a vibrant window the messages scroll on under the header, as in
     // Messages: the header and any banner go on a layer above them.
     if app.palette.vibrant() {
@@ -396,21 +391,28 @@ const BUTTON_GAP: f32 = 10.0;
 /// most buttons (Back, two calls, Search and More), the avatar, and a name.
 const HEADER_MIN_CONTENT: f32 = 320.0;
 
+/// The right inset and breathing room before Search belong to the name,
+/// even if a group's member list could fill the entire window.
+fn name_width(available: f32) -> f32 {
+    (available - NAME_GLASS_PADDING.x - BUTTON_GAP).clamp(1.0, 320.0)
+}
+
 /// The round glass under one of a vibrant header's buttons.
-fn glass_button(palette: &Palette, button: Rect) -> egui::Shape {
+pub(super) fn glass_button(palette: &Palette, button: Rect) -> egui::Shape {
     glass(
         palette,
         Rect::from_center_size(button.center(), Vec2::splat(BUTTON_GLASS)),
         BUTTON_GLASS / 2.0,
+        palette.vibrant_pill(palette.chat),
     )
 }
 
 /// Glass under a vibrant header's name or one of its buttons: the veil
 /// thickened where they sit, with a faint edge, as Messages floats them.
-fn glass(palette: &Palette, rect: Rect, radius: f32) -> egui::Shape {
+fn glass(palette: &Palette, rect: Rect, radius: f32, fill: Color32) -> egui::Shape {
     let radius = CornerRadius::from(radius);
     egui::Shape::Vec(vec![
-        egui::Shape::rect_filled(rect, radius, palette.vibrant_pill(palette.chat)),
+        egui::Shape::rect_filled(rect, radius, fill),
         egui::Shape::rect_stroke(
             rect,
             radius,
@@ -463,7 +465,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 }
                 ui.add_space(room.left);
                 let picture = app.avatar(&chat.id);
-                let (subtitle, color) = subtitle(app, chat);
+                let (mut subtitle, color) = subtitle(app, chat);
+                if subtitle == title {
+                    subtitle.clear();
+                }
                 let call_here = app.call_live_here(&chat.id);
                 // More and Search, and Back in a narrow window, and the call
                 // buttons in a person's or a group's chat, each on its own
@@ -525,7 +530,11 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 // Room for the name's glass pill to clear the avatar.
                                 ui.add_space(if palette.vibrant() { 14.0 } else { 4.0 });
                                 ui.vertical(|ui| {
-                                    let width = ui.available_width().max(80.0);
+                                    let width = if palette.vibrant() {
+                                        name_width(ui.available_width())
+                                    } else {
+                                        ui.available_width().max(80.0)
+                                    };
                                     ui.set_max_width(width);
                                     // On glass the lines centre on the avatar: the
                                     // column starts at the row's top otherwise.
@@ -627,8 +636,19 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         pos2(text.center().x, avatar.center().y),
                         text.size() + 2.0 * padding,
                     );
-                    ui.painter()
-                        .set(name_pill, glass(&palette, glass_rect, NAME_GLASS_RADIUS));
+                    ui.painter().set(
+                        name_pill,
+                        glass(
+                            &palette,
+                            glass_rect,
+                            NAME_GLASS_RADIUS,
+                            if palette.dark {
+                                palette.overlay.gamma_multiply(0.82)
+                            } else {
+                                Color32::from_white_alpha(205)
+                            },
+                        ),
+                    );
                 }
                 let block = ui
                     .interact(
@@ -698,11 +718,13 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             if folded {
                                 if super::menu::item(ui, Some(Icon::Search), search_label.as_ref())
                                 {
-                                    app.actions.push(if app.chat_search_open {
-                                        Action::CloseChatSearch
-                                    } else {
-                                        Action::OpenChatSearch
-                                    });
+                                    app.actions.push(
+                                        if super::pane::search_active(app, &more.ctx) {
+                                            Action::CloseChatSearch
+                                        } else {
+                                            Action::OpenChatSearch
+                                        },
+                                    );
                                 }
                                 if callable(chat, app.me.as_deref()) {
                                     if super::menu::item(
@@ -864,7 +886,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             }
                         }
                     }
-                    let searching = app.chat_search_open;
+                    let searching = super::pane::search_active(app, ui.ctx());
                     if !folded {
                         let tip = format!(
                             "{} ({})",
@@ -1113,6 +1135,46 @@ fn active_mention(text: &str, start: Option<usize>, cursor: usize) -> Option<(us
         .map_or(text.len(), |(at, _)| at);
     let query = text.get(start.checked_add(1)?..end)?;
     (!query.contains(['@', '\n'])).then_some((end, query))
+}
+
+/// Exact typed faces take precedence over shortcode search. Keep lowercase
+/// prefixes available to finish names such as :dog or :pizza.
+fn typed_face(text: &str, cursor: usize) -> Option<Action> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let end = text
+        .char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(at, _)| at);
+    if text[end..].starts_with(char::is_alphanumeric) {
+        return None;
+    }
+    let before = &text[..end];
+    let start = before
+        .len()
+        .checked_sub(3)
+        .filter(|&i| before.is_char_boundary(i) && before[i..].starts_with(":-"))
+        .or_else(|| before.len().checked_sub(2))?;
+    let face = before.get(start..)?;
+    let emoji = match face {
+        ":D" | ":-D" => "😀",
+        ":)" | ":-)" => "🙂",
+        ":(" | ":-(" => "🙁",
+        ":P" | ":-P" => "😛",
+        ":O" | ":-O" => "😮",
+        ":*" | ":-*" => "😘",
+        _ => return None,
+    };
+    if let Some(prev) = before[..start].graphemes(true).next_back()
+        && !prev.starts_with(char::is_whitespace)
+        && crate::emoji::lookup(prev).is_none()
+    {
+        return None;
+    }
+    Some(Action::InsertEmojiCompletion {
+        emoji: emoji.to_owned(),
+        start,
+        end,
+    })
 }
 
 /// Active emoji query from its `:` through the current text cursor. Spaces
@@ -1717,14 +1779,16 @@ fn composer(
             let id = composer_id();
             let has_focus = ui.memory(|memory| memory.has_focus(id));
             let enter_sends = app.settings.enter_sends;
-            let (typed_colon, typed_at) = ui.input(|input| {
+            let (typed_colon, typed_at, face_key) = ui.input(|input| {
                 let typed = |needle: &str| {
                     input
                         .events
                         .iter()
                         .any(|event| matches!(event, egui::Event::Text(text) if text == needle))
                 };
-                (has_focus && typed(":"), has_focus && typed("@"))
+                (has_focus && typed(":"), has_focus && typed("@"),
+                    has_focus && input.events.iter().any(|e| matches!(e, egui::Event::Text(t)
+                        if t.ends_with(['D', ')', '(', 'P', 'O', '*']))))
             });
             if app.recording.is_some() {
                 composer_field(ui, &palette, |ui| {
@@ -2131,7 +2195,9 @@ fn composer(
                                         .cursor_range
                                         .map(|range| range.primary.index.0)
                                         .unwrap_or_else(|| app.composer.chars().count());
-                                    if typed_colon
+                                    if face_key && let Some(face) = typed_face(&app.composer, cursor) {
+                                        app.actions.push(face);
+                                    } else if typed_colon
                                         && let Some(at) = standalone_trigger(
                                             &app.composer,
                                             cursor,
@@ -13008,6 +13074,8 @@ mod tests {
     /// Glass buttons leave the name no room in a narrow header (#626).
     #[test]
     fn a_vibrant_header_folds_its_buttons_rather_than_cover_the_name() {
+        assert_eq!(super::name_width(1000.0), 320.0);
+        assert!(super::name_width(180.0) + super::NAME_GLASS_PADDING.x <= 170.0);
         assert!(super::controls_width(4.0, true) > super::controls_width(4.0, false));
         assert!(super::header_fits(500.0, 4.0, 0.0, true));
         assert!(!super::header_fits(360.0, 4.0, 0.0, true));
