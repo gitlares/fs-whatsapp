@@ -8,6 +8,14 @@ use wgpu::util::DeviceExt;
 enum Surface {
     Header(f32),
     Composer,
+    Gallery,
+}
+
+pub(super) fn gallery(rect: Rect) -> Shape {
+    Shape::Callback(egui::PaintCallback {
+        rect,
+        callback: Arc::new(Surface::Gallery),
+    })
 }
 
 pub(super) fn composer(rect: Rect) -> Shape {
@@ -167,6 +175,7 @@ impl egui::Plugin for Glass {
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
         let mut header = None;
         let mut composer = None;
+        let mut gallery = None;
         for (i, s) in output.shapes.iter_mut().enumerate() {
             let Shape::Callback(cb) = &s.shape else {
                 continue;
@@ -179,9 +188,16 @@ impl egui::Plugin for Glass {
                 match surface {
                     Surface::Header(fade) => header = Some((i, rect, *fade)),
                     Surface::Composer => composer = Some((i, rect)),
+                    Surface::Gallery => gallery = Some((i, rect)),
                 }
             }
             s.shape = Shape::Noop;
+        }
+        // The opaque viewer covers the chat. Reuse its field slot and
+        // include the viewer photo in the scene replayed for the glass.
+        if gallery.is_some() {
+            header = None;
+            composer = gallery;
         }
         if header.is_none() && composer.is_none() {
             self.strip = None;

@@ -16234,6 +16234,82 @@ mod tests {
     }
 
     #[test]
+    fn album_selection_grows_in_place_on_click_and_arrow_navigation() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("preview"));
+        render(&mut app, &ctx);
+        let mut tiles = |events| {
+            frame_sized(&mut app, &ctx, 780.0, events)
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.top() > 680.0
+                            && (r.rect.width() - r.rect.height()).abs() < 0.01
+                            && r.rect.width() >= 50.0
+                            && r.stroke.is_empty()
+                            && r.brush.is_none() =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = tiles(vec![]);
+        assert_eq!(initial.len(), 3);
+        let small = initial[0].width();
+        let large = initial[1].width();
+        assert!(large > small);
+        let pos = initial[0].center();
+        tiles(vec![egui::Event::PointerMoved(pos)]);
+        let mut moving = false;
+        for _ in 0..16 {
+            let tile = tiles(vec![])[0];
+            moving |= tile.width() > small && tile.width() < large && tile.center().y < pos.y;
+        }
+        assert!(moving);
+        let raised = tiles(vec![])[0];
+        assert!(raised.width() > large && raised.center().y < pos.y);
+        tiles(vec![egui::Event::PointerGone]);
+        for _ in 0..16 {
+            tiles(vec![]);
+        }
+        assert_eq!(tiles(vec![]), initial);
+        tiles(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            tiles(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        tiles(vec![egui::Event::PointerGone]);
+        for (from, to) in [(1, 0), (0, 1)] {
+            if to == 1 {
+                tiles(vec![key(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
+            }
+            let mut intermediate = false;
+            for _ in 0..16 {
+                let row = tiles(vec![]);
+                for index in [from, to] {
+                    assert!((row[index].center().x - initial[index].center().x).abs() < 0.01);
+                }
+                intermediate |= row[to].width() > small
+                    && row[to].width() < large
+                    && row[from].width() > small
+                    && row[from].width() < large;
+            }
+            assert!(intermediate, "selection jumped from {from} to {to}");
+            let settled = tiles(vec![]);
+            assert_eq!(settled[to].width(), large);
+            assert_eq!(settled[from].width(), small);
+        }
+    }
+
+    #[test]
     fn preview_arrows_browse_photos_without_touching_the_draft() {
         let mut app = app();
         let ctx = egui::Context::default();

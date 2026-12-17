@@ -19,9 +19,12 @@ use super::conversation::thumbnail_uri;
 /// Height of the header across the top.
 const HEADER: f32 = 56.0;
 /// Height of the album strip along the bottom.
-const STRIP: f32 = 78.0;
-const THUMB: f32 = 56.0;
-const STRIP_GAP: f32 = 6.0;
+const STRIP: f32 = 98.0;
+const TRAY_HEIGHT: f32 = 78.0;
+// Reserve the largest size for every hit target. Only the paint rect changes.
+const THUMB: f32 = 62.0;
+const THUMB_INSET: f32 = 6.0;
+const STRIP_GAP: f32 = 8.0;
 const STRIP_PAD: f32 = 4.0;
 
 /// The viewer's `Modal`, the layer it is drawn on.
@@ -139,7 +142,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &message,
                     &mut actions,
                 )
-                .map(|drawn| (drawn, stage))
+                .map(|drawn| (drawn, stage, None))
             } else {
                 still(
                     app,
@@ -154,12 +157,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &mut actions,
                 )
             };
-            if let Some((drawn, field)) = drawn {
+            if let Some((drawn, field, _)) = drawn {
                 field_click(ui, field, drawn, &mut actions);
             }
             if strip {
                 navigation_overlay(ui, stage, &palette, app.locale, clip, &mut actions);
-                let mut bar = ui.new_child(UiBuilder::new().max_rect(strip_rect));
+                let tray = album_tray(strip_rect, album.len());
+                tray_glass(ui, &palette, tray, drawn.and_then(|(_, _, photo)| photo));
+                let mut bar = ui.new_child(UiBuilder::new().max_rect(tray));
                 bar.set_clip_rect(strip_rect);
                 strip_bar(
                     app,
@@ -167,7 +172,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &album,
                     &chat,
                     (&message, preview.card()),
-                    strip_rect,
+                    tray,
                     &mut actions,
                 );
             }
@@ -654,7 +659,7 @@ fn still(
     message: &str,
     stage: Rect,
     actions: &mut Vec<Action>,
-) -> Option<(Rect, Rect)> {
+) -> Option<(Rect, Rect, Option<egui::TextureId>)> {
     let palette = app.palette;
     let canvas = stage.size();
     // An item whose attachment is not here yet is shown for what it is, with
@@ -801,7 +806,11 @@ fn still(
                 output.content_size.y > output.inner_rect.height(),
             ];
             let field = without_scroll_bars(stage, overflows, &ui.spacing().scroll);
-            Some((picture.intersect(output.inner_rect), field))
+            Some((
+                picture.intersect(output.inner_rect),
+                field,
+                Some(texture.id),
+            ))
         }
         Ok(egui::load::TexturePoll::Pending { .. }) => {
             theme::paint_spinner(ui, stage, 28.0, palette.accent);
@@ -1059,16 +1068,59 @@ fn video(
     Some(media)
 }
 
+fn album_width(count: usize) -> f32 {
+    count as f32 * THUMB + count.saturating_sub(1) as f32 * STRIP_GAP
+}
+
+fn album_tray(strip: Rect, count: usize) -> Rect {
+    let width = (album_width(count) + 24.0).min((strip.width() - 24.0).max(1.0));
+    Rect::from_center_size(strip.center(), vec2(width, TRAY_HEIGHT))
+}
+
+fn tray_glass(ui: &egui::Ui, palette: &theme::Palette, rect: Rect, photo: Option<egui::TextureId>) {
+    let painter = ui.painter();
+    let radius = CornerRadius::same(24);
+    let mut shadow = palette.float_shadow();
+    shadow.offset = [0, 3];
+    shadow.blur = 12;
+    painter.add(shadow.as_shape(rect, radius));
+    // Borrow the current photo's colors under the frost without covering
+    // any of the fitted image or decoding a second copy.
+    if super::glass::enabled(ui.ctx()) {
+        if let Some(id) = photo {
+            egui::Image::from_texture((id, rect.size()))
+                .corner_radius(radius)
+                .tint(egui::Color32::from_white_alpha(100))
+                .paint_at(ui, rect);
+        }
+        painter.add(super::glass::gallery(rect));
+    }
+    let tint = if palette.dark {
+        palette.chat.gamma_multiply(0.55)
+    } else {
+        egui::Color32::from_white_alpha(118)
+    };
+    painter.rect_filled(rect, radius, tint);
+    let rim = egui::Color32::from_white_alpha(if palette.dark { 60 } else { 195 });
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, rim),
+        egui::StrokeKind::Inside,
+    );
+}
+
 /// Center short albums. A scrolling album also needs room for the
 /// scrollbar below the tiles, outside their hit areas.
 fn album_row(rect: Rect, count: usize) -> (Rect, f32) {
-    let row = count as f32 * THUMB + count.saturating_sub(1) as f32 * STRIP_GAP;
+    let row = album_width(count);
     let available = rect.width() - 2.0 * STRIP_PAD;
     let pad = ((available - row) * 0.5).max(0.0);
     let vertical = if row <= available {
         (rect.height() - THUMB) * 0.5
     } else {
-        STRIP_PAD
+        // Leave 11 points below the row for the non-floating scroll bar.
+        (rect.height() - THUMB - 11.0) * 0.5
     };
     (rect.shrink2(vec2(STRIP_PAD, vertical)), pad)
 }
@@ -1086,8 +1138,8 @@ fn strip_bar(
 ) {
     let palette = app.palette;
     let is_current = |item: &MediaItem| (item.id.as_str(), item.card) == current;
-    ui.painter().rect_filled(rect, 0.0, palette.shadow);
     let (inner, pad) = album_row(rect, album.len());
+    let animate = !super::reduce_motion();
     // The strip is centred on the current item once, when the viewer moves to
     // another one. Asking for it every frame fights the wheel and the bar: egui
     // pulls the strip back to the current thumbnail as soon as the user scrolls
@@ -1138,7 +1190,37 @@ fn strip_bar(
                         );
                     }
                     if ui.is_rect_visible(thumb_rect) {
-                        thumb(ui, &palette, chat, item, thumb_rect, is_current(item));
+                        let selected = is_current(item);
+                        let id = ui.scope_id().with((chat, &item.id, item.card));
+                        let ease = |key, active| {
+                            if animate {
+                                ui.ctx().animate_bool_with_time_and_easing(
+                                    key,
+                                    active,
+                                    0.20,
+                                    egui::emath::easing::quadratic_in_out,
+                                )
+                            } else {
+                                f32::from(active)
+                            }
+                        };
+                        let selection = ease(id, selected);
+                        let hover = ease(id.with("hover"), response.hovered());
+                        // Keep the click target still. Only expand the paint clip vertically,
+                        // never across the ends of a horizontally scrolling album.
+                        let overflow = album_width(album.len()) > inner.width();
+                        let inset = THUMB_INSET * (1.0 - selection) * (1.0 - hover);
+                        let lift = if overflow { 3.0 } else { 8.0 };
+                        let painted = thumb_rect
+                            .shrink(inset - 4.0 * hover)
+                            .translate(vec2(0.0, -lift * hover));
+                        let clip = ui.clip_rect();
+                        let mut expanded = clip;
+                        expanded.min.y = rect.top() - 8.0;
+                        expanded.max.y = rect.bottom();
+                        ui.set_clip_rect(expanded);
+                        thumb(ui, &palette, chat, item, painted, selected);
+                        ui.set_clip_rect(clip);
                     }
                     // Custom-painted and clickable, so it needs the same focus
                     // reveal and label every other custom control registers.
@@ -1178,8 +1260,7 @@ fn strip_bar(
 /// Where a strip tile's picture comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tile {
-    /// The thumbnail the archive stored with the message: already the 56 px the
-    /// strip wants.
+    /// The thumbnail the archive stored with the message.
     Stored,
     /// A small poster generated from the downloaded file off the UI thread.
     Downloaded,
@@ -1358,7 +1439,7 @@ mod tile_tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let mut texture = None;
-                let rect = Rect::from_min_size(pos2(20.0, 20.0), Vec2::splat(THUMB));
+                let rect = Rect::from_min_size(pos2(20.0, 20.0), Vec2::splat(56.0));
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     if let crate::animation::Frame::Ready(ready) =
                         crate::animation::frame(ui, &path, rect, false)
@@ -1461,7 +1542,7 @@ fn thumb(
             };
             let image = egui::Image::new(thumbnail_uri(ui.ctx(), chat, &key, bytes));
             if let Ok(egui::load::TexturePoll::Ready { texture }) =
-                image.load_for_size(ui.ctx(), rect.size())
+                image.load_for_size(ui.ctx(), Vec2::splat(THUMB))
             {
                 // Match the info panel's square thumbnails: crop the longer
                 // side instead of stretching the whole picture into the tile.
@@ -1919,13 +2000,15 @@ mod tests {
     #[test]
     fn album_centers_three_tiles_and_reserves_space_for_a_scrollbar_on_overflow() {
         let strip = Rect::from_min_size(pos2(0.0, 487.0), vec2(1050.0, STRIP));
-        let (inner, pad) = album_row(strip, 3);
+        let tray = album_tray(strip, 3);
+        assert!(tray.width() < strip.width());
+        let (inner, pad) = album_row(tray, 3);
         assert_eq!(inner.top() + THUMB / 2.0, strip.center().y);
         assert_eq!(
             inner.left() + pad + THUMB * 1.5 + STRIP_GAP,
             strip.center().x
         );
-        let (long, pad) = album_row(strip, 30);
+        let (long, pad) = album_row(album_tray(strip, 30), 30);
         assert_eq!(pad, 0.0);
         assert!(long.height() >= THUMB + 11.0);
     }
