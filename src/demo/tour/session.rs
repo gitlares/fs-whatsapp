@@ -9,6 +9,22 @@ use crate::{
 pub fn respond(app: &mut App) {
     for command in app.backend.take_demo_commands() {
         match command {
+            Command::ListChatShared { chat, .. }
+                if app.info_media_allowed()
+                    && app.info.as_ref().is_some_and(|info| info.chat == chat) =>
+            {
+                let rows = app
+                    .conversations
+                    .get(&chat)
+                    .map(|conversation| conversation.messages.clone())
+                    .unwrap_or_default();
+                app.set_info_media(crate::model::ChatMedia::collect(
+                    chat,
+                    rows,
+                    crate::model::MEDIA_LIST_LIMIT,
+                ));
+                app.info_media_pending = false;
+            }
             Command::LoadChatMedia { chat, .. }
                 if app.viewer_media_chat.as_ref() == Some(&chat) =>
             {

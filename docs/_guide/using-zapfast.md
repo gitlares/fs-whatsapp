@@ -1024,8 +1024,10 @@ when the group lets every member add people or share its link. ZapFast keeps
 the link only while the details are open, never on disk.
 
 **Media, links and docs** in the panel lists the photos and videos, the
-documents, and the links shared in the chat, newest first: click a photo or a
-document to go to its message, or a link to open it in the browser.
+documents, and the links shared in the chat, newest first, up to 500 per tab.
+Click a downloaded photo or playable video in the open chat to browse the
+album. Escape returns to the panel. A document or an unavailable file takes
+you to its message. Links open in the browser.
 The square thumbnails here and along the media viewer's bottom edge show a
 centered crop without stretching the picture; opening it shows the full image.
 Press Escape to go back to the overview, and again to close the panel. Drag its

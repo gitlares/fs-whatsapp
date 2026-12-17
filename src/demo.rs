@@ -16310,6 +16310,32 @@ mod tests {
     }
 
     #[test]
+    fn info_thumbnail_opens_the_album_and_escape_returns_to_the_grid() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("preview,info-media"));
+        app.actions.push(crate::model::Action::CloseImagePreview);
+        let size = (1280.0, 800.0);
+        for _ in 0..16 {
+            info_frame(&mut app, &ctx, size, vec![]);
+        }
+        let id = egui::Id::unique(("info-media-cell", "preview-1"));
+        let tile = ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap();
+        info_click(&mut app, &ctx, size, tile.center());
+        crate::demo::tour::respond(&mut app);
+        assert_eq!(app.image_preview.as_ref().unwrap().message(), "preview-1");
+        assert_eq!(app.viewer_media.len(), 3);
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(app.image_preview.is_none());
+        assert_eq!(app.info.unwrap().view, InfoView::Media(MediaTab::Media));
+    }
+
+    #[test]
     fn reopening_a_demo_chat_photo_restores_the_album() {
         let mut app = app();
         let ctx = egui::Context::default();
