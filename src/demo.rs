@@ -16310,6 +16310,28 @@ mod tests {
     }
 
     #[test]
+    fn reopening_a_demo_chat_photo_restores_the_album() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("preview"));
+        let photo = app.viewer_media[1].clone();
+        app.actions.push(crate::model::Action::CloseImagePreview);
+        render(&mut app, &ctx);
+        assert!(app.viewer_media.is_empty());
+        let chat = app.open_chat.clone().unwrap();
+        app.actions.push(crate::model::Action::PreviewImage {
+            chat,
+            message: photo.id,
+            path: photo.path.unwrap(),
+            card: photo.card,
+        });
+        render(&mut app, &ctx);
+        crate::demo::tour::respond(&mut app);
+        assert_eq!(app.viewer_media.len(), 3);
+    }
+
+    #[test]
     fn preview_arrows_browse_photos_without_touching_the_draft() {
         let mut app = app();
         let ctx = egui::Context::default();

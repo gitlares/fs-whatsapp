@@ -9,6 +9,17 @@ use crate::{
 pub fn respond(app: &mut App) {
     for command in app.backend.take_demo_commands() {
         match command {
+            Command::LoadChatMedia { chat, .. }
+                if app.viewer_media_chat.as_ref() == Some(&chat) =>
+            {
+                app.viewer_media = app
+                    .conversations
+                    .get(&chat)
+                    .into_iter()
+                    .flat_map(|conversation| &conversation.messages)
+                    .flat_map(crate::model::MediaItem::of_message)
+                    .collect();
+            }
             Command::SetArchived(chat, archived) => {
                 if let Some(shown) = app.chats.iter_mut().find(|shown| shown.id == chat) {
                     shown.archived = archived;
