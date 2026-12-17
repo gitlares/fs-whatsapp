@@ -16310,6 +16310,38 @@ mod tests {
     }
 
     #[test]
+    fn chat_media_button_opens_the_grid_directly_and_closes_it() {
+        use crate::ui::focus::{Stop, stops};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let size = (1340.0, 760.0);
+        for opening in [true, false] {
+            for _ in 0..16 {
+                info_frame(&mut app, &ctx, size, vec![]);
+            }
+            let (_, id) = stops(&ctx)
+                .into_iter()
+                .find(|(stop, _)| *stop == Stop::ChatMedia)
+                .expect("media shortcut");
+            let rect = ctx.read_response(id).unwrap().rect;
+            info_click(&mut app, &ctx, size, rect.center());
+            crate::demo::tour::respond(&mut app);
+            if opening {
+                let info = app.info.as_ref().unwrap();
+                assert_eq!(info.view, InfoView::Media(MediaTab::Media));
+                assert_eq!(Some(&info.chat), app.open_chat.as_ref());
+                assert!(!app.info_media.as_ref().unwrap().media.is_empty());
+            }
+        }
+        for _ in 0..16 {
+            info_frame(&mut app, &ctx, size, vec![]);
+        }
+        assert!(app.info.is_none());
+        assert!(app.info_media.is_none());
+    }
+
+    #[test]
     fn info_thumbnail_opens_the_album_and_escape_returns_to_the_grid() {
         let mut app = app();
         let ctx = egui::Context::default();
@@ -27092,6 +27124,7 @@ mod tests {
                 Stop::Send,
                 Stop::Attach,
                 Stop::Emoji,
+                Stop::ChatMedia,
                 Stop::ChatSearch,
                 Stop::Messages,
                 Stop::Chats,
@@ -27211,6 +27244,7 @@ mod tests {
                         Stop::Send,
                         Stop::Attach,
                         Stop::Emoji,
+                        Stop::ChatMedia,
                         Stop::ChatSearch,
                         Stop::Messages,
                         Stop::Chats,

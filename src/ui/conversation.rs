@@ -431,6 +431,20 @@ fn glass(palette: &Palette, rect: Rect, radius: f32) -> egui::Shape {
     ])
 }
 
+fn toggle_chat_media(app: &mut App, chat: &Chat, active: bool) {
+    if active {
+        app.actions.push(Action::CloseInfo);
+    } else {
+        // Both actions run after this frame. Reuse the panel and its listing
+        // without ever drawing the overview or loading a second album.
+        app.actions.push(Action::OpenInfo(chat.id.clone()));
+        app.actions
+            .push(Action::ShowInfo(crate::model::InfoView::Media(
+                crate::model::MediaTab::Media,
+            )));
+    }
+}
+
 fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
     let palette = app.palette;
     let title = app.chat_title(chat);
@@ -503,6 +517,16 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 } else {
                     (buttons, call_buttons)
                 };
+                let show_media = header_fits(
+                    ui.available_width(),
+                    buttons + 1.0,
+                    extra,
+                    palette.vibrant(),
+                );
+                let buttons = buttons + f32::from(show_media);
+                let media_active = app.info.as_ref().is_some_and(|info| {
+                    info.chat == chat.id && matches!(info.view, crate::model::InfoView::Media(_))
+                });
                 let right_controls = controls_width(buttons, palette.vibrant()) + extra;
                 // On a vibrant window the name and the buttons sit on glass
                 // pills, drawn beneath them once they are measured.
@@ -687,6 +711,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         ui.painter()
                             .set(more_glass, glass_button(&palette, more.rect));
                     }
+                    let media_label = crate::i18n::gettext(app.locale, "Media, links and docs");
                     let info_label = crate::i18n::gettext(app.locale, "Info");
                     let pin_label = if chat.pinned {
                         crate::i18n::gettext(app.locale, "Unpin")
@@ -713,6 +738,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     fastframe_ui::Menu::new()
                         .id(more.id.with("popup"))
                         .show(&more, |ui| {
+                            if !show_media && super::menu::item(ui, Some(Icon::Image), &media_label)
+                            {
+                                toggle_chat_media(app, chat, media_active);
+                            }
                             if folded {
                                 if super::menu::item(ui, Some(Icon::Search), search_label.as_ref())
                                 {
@@ -944,6 +973,32 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 .show(|ui| {
                                     super::communities::switcher_popup(app, ui, comm, &chat.id);
                                 });
+                        }
+                    }
+                    if show_media {
+                        if palette.vibrant() {
+                            ui.add_space(BUTTON_GAP);
+                        }
+                        let backdrop = ui.painter().add(egui::Shape::Noop);
+                        let media = theme::icon_button(
+                            ui,
+                            Icon::Image,
+                            18.0,
+                            if media_active {
+                                palette.accent
+                            } else {
+                                palette.secondary
+                            },
+                            palette.text,
+                            &media_label,
+                        )
+                        .tab_stop(Stop::ChatMedia);
+                        if palette.vibrant() {
+                            ui.painter()
+                                .set(backdrop, glass_button(&palette, media.rect));
+                        }
+                        if media.clicked() {
+                            toggle_chat_media(app, chat, media_active);
                         }
                     }
                     // A narrow window shows the list or the chat, not both;

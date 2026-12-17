@@ -1023,6 +1023,10 @@ Members who are not admins see **Add members** and **Invite via link** only
 when the group lets every member add people or share its link. ZapFast keeps
 the link only while the details are open, never on disk.
 
+Click the photo button beside Search in the chat header to open the media
+panel directly. Click it again to close the panel. In a tight window, use
+**More → Media, links and docs**.
+
 **Media, links and docs** in the panel lists the photos and videos, the
 documents, and the links shared in the chat, newest first, up to 500 per tab.
 Click a downloaded photo or playable video in the open chat to browse the
