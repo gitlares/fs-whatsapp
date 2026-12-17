@@ -67,28 +67,6 @@ impl From<NotificationTarget> for Click {
     }
 }
 
-/// Hands `token` to the next window eframe creates, which activates itself
-/// with it on Linux (Wayland and X11), ending the desktop's busy cursor.
-///
-/// eframe offers no option for it: the apps' egui fork reads
-/// `XDG_ACTIVATION_TOKEN` (and `DESKTOP_STARTUP_ID`) as it creates each window,
-/// passes it to winit's `with_activation_token`, and clears both. So the token
-/// goes through that variable, set just before the window is made.
-#[cfg(target_os = "linux")]
-pub fn hand_to_next_window(token: ActivationToken) {
-    // SAFETY: not provably sound. Writing the environment races with any
-    // other thread reading it at the same moment, and FS Whats's runtimes,
-    // audio and notification threads keep running while a window is made
-    // (none of FS Whats's own code reads or writes the environment there).
-    // This is called on the UI thread right before `eframe::run_native`, and
-    // eframe itself removes this variable a moment later on the same thread
-    // with the same threads running (egui-winit's call to winit's
-    // `reset_activation_token_env`), so it adds a write of the kind eframe
-    // already makes for every window, not a new hazard. Making it sound needs
-    // a window option for the token in the egui fork.
-    unsafe { std::env::set_var("XDG_ACTIVATION_TOKEN", token.0) };
-}
-
 /// The key a call's notification waits under, apart from the chat's message
 /// notifications: answering a call takes back its own notification and leaves
 /// a message that arrived meanwhile on the desktop.

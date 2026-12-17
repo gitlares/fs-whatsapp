@@ -26,17 +26,6 @@ const VSYNC: f64 = 1.0 / 60.0;
 const CAP: f64 = 30.0;
 
 pub(super) fn thread_cpu() -> Duration {
-    #[cfg(target_os = "linux")]
-    {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: clock_gettime writes one timespec we own.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-    }
-    #[cfg(not(target_os = "linux"))]
     Duration::ZERO
 }
 
@@ -55,16 +44,7 @@ pub(super) fn rss_kib() -> u64 {
 /// glibc's heap: bytes in use, and bytes held from the system but free
 /// (what an arena keeps after its thread frees). Zero elsewhere.
 pub(super) fn heap_kib() -> (u64, u64) {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        // SAFETY: mallinfo2 only reads the allocator's counters.
-        let info = unsafe { libc::mallinfo2() };
-        ((info.uordblks / 1024) as u64, (info.fordblks / 1024) as u64)
-    }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    {
-        (0, 0)
-    }
+    (0, 0)
 }
 
 /// Prints RSS and the heap's use, and with `FS_WHATS_PERF_TRIM` set, the same
@@ -83,16 +63,6 @@ fn memory_line(label: &str, h: &Harness) {
         h.textures.len(),
         std::env::var("MALLOC_ARENA_MAX").unwrap_or_default(),
     );
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if std::env::var_os("FS_WHATS_PERF_TRIM").is_some() {
-        // SAFETY: malloc_trim only returns free heap memory to the system.
-        unsafe { libc::malloc_trim(0) };
-        let (used, free) = heap_kib();
-        println!(
-            "MEM\t{label}_trimmed\trss_kib={}\theap_used_kib={used}\theap_free_kib={free}",
-            rss_kib()
-        );
-    }
 }
 
 fn ms(duration: Duration) -> f64 {

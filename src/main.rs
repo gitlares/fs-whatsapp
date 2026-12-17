@@ -456,15 +456,9 @@ fn run() -> eframe::Result<()> {
                 )
             });
             // A window made for a clicked notification activates itself with
-            // the token the click brought, which ends GNOME's busy cursor
-            // (#1072). Taken everywhere, so a token never waits for a later
-            // window; only Linux has any.
+            // the token the click brought (#1072). Taken everywhere, so a token
+            // never waits for a later window.
             let activation = lease.peek(app::App::take_window_activation);
-            #[cfg(target_os = "linux")]
-            if let Some(token) = activation {
-                fs_whats::notify::hand_to_next_window(token);
-            }
-            #[cfg(not(target_os = "linux"))]
             drop(activation);
             eframe::run_native(
                 "FS Whats",
@@ -479,18 +473,6 @@ fn run() -> eframe::Result<()> {
                         fs_whats::video::install(&cc.egui_ctx, state);
                     }
                     app.attach(&cc.egui_ctx);
-                    #[cfg(target_os = "linux")]
-                    app.attach_clipboard(
-                        raw_window_handle::HasDisplayHandle::display_handle(cc)
-                            .ok()
-                            .map(|display| display.as_raw()),
-                    );
-                    // Registered here rather than in `attach`, which headless
-                    // tests call too: they must never start a browser.
-                    #[cfg(all(unix, not(target_os = "macos")))]
-                    let links = fs_whats::opener::Links::default();
-                    #[cfg(all(unix, not(target_os = "macos")))]
-                    cc.egui_ctx.add_plugin(links.plugin());
                     #[cfg(feature = "demo")]
                     if cli.demo_macos {
                         fs_whats::theme::preview_macos(&cc.egui_ctx);
@@ -498,8 +480,6 @@ fn run() -> eframe::Result<()> {
                     Ok(Box::new(Shell {
                         app,
                         window_recovery_checked: false,
-                        #[cfg(all(unix, not(target_os = "macos")))]
-                        links,
                         stalls: Default::default(),
                         transparent,
                         update_receipt: receipt,
@@ -624,9 +604,6 @@ fn native_options(
 struct Shell {
     /// Whether this window's first frame checked that a monitor shows it.
     window_recovery_checked: bool,
-    /// Opens this window's links with an activation token.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    links: fs_whats::opener::Links,
     /// Logs an update that froze the window for a moment.
     stalls: fastframe_shell::StallWatch,
     /// Whether this window was made transparent, for the Messages theme.
@@ -757,8 +734,6 @@ impl Shell {
         }
         app.background_frame(ctx);
         app.window_logic(ctx);
-        #[cfg(all(unix, not(target_os = "macos")))]
-        self.links.drive(ctx, frame);
         // The chat header is 60 points and zooms; the linking screen keeps
         // AppKit's own 28-point strip.
         // Over the rail alone the lights have a 32-point strip of their own.
@@ -1078,29 +1053,6 @@ mod log_filter_tests {
                 .args(format_args!("fixture"))
                 .build(),
         )
-    }
-
-    /// A compositor without data-control makes arboard fall back to X11 and
-    /// warn. That is expected, so the default log must not record it, while a
-    /// genuine arboard failure still must.
-    #[test]
-    fn the_default_log_drops_arboards_wayland_fallback_warning() {
-        let filter = default_log_filter(false);
-        assert!(!matches(
-            filter,
-            log::Level::Warn,
-            "arboard::platform::linux"
-        ));
-        assert!(matches(
-            filter,
-            log::Level::Error,
-            "arboard::platform::linux"
-        ));
-        assert!(matches(
-            filter,
-            log::Level::Warn,
-            "fs_whats::backend::worker"
-        ));
     }
 
     /// Every log names the face chosen for each fallback script, without

@@ -306,31 +306,6 @@ epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "b6bb69b89
 # letter stays out of the accent picker's choice.
 winit = { git = "https://github.com/crmne/winit", rev = "87de1de06e4561e7a77a1f05ab337fbaac4adbb9" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus-secret-service-keyring-store = { version = "1.0.1", features = ["rt-tokio-crypto-rust"] }
-# Pauses MPRIS media players while recording or playing voice messages.
-# Already in the tree through fastframe-notifications and fastframe-tray.
-zbus = { version = "5.19", default-features = false, features = ["blocking-api", "tokio"] }
-# Reads the time locale's clock format.
-libc = "0.2"
-# The camera for video calls, through Video4Linux, in Rust: no build-time
-# bindings, so building on Linux needs nothing new.
-linuxvideo = "0.3.5"
-# Tells a Wayland window, which the compositor can blur behind the Messages
-# theme, from an X11 one. Already in the tree through eframe.
-raw-window-handle = "0.6"
-# Keeps the clipboard pasteable once the window closes to the tray: the
-# selection belongs to winit's event loop, which eframe keeps for the next
-# window without dispatching it (see src/clipboard.rs). Pure Rust, no native
-# library.
-wl-clipboard-rs = "0.9"
-# winit draws the window's frame itself where the compositor will not, as
-# GNOME on Wayland does not: Adwaita-style rounded corners, title and
-# buttons. eframe without its default features leaves winit with only a
-# plain, square grey frame there (#397). The feature applies to eframe's
-# winit, the fork in [patch.crates-io].
-winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
 wgpu = { version = "30.0.1", default-features = false, features = ["metal", "wgsl", "std"] }

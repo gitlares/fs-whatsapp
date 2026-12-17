@@ -473,14 +473,6 @@ fn sections(app: &App) -> Vec<Section> {
         ),
         |settings| &mut settings.history_prefetch,
     );
-    // macOS has no public API to pause other apps' media.
-    if crate::media_pause::SUPPORTED {
-        chats.toggle(
-            translated(locale, "Pause other media while recording or playing"),
-            translated(locale, "Music and videos in other apps resume afterwards."),
-            |settings| &mut settings.pause_other_media,
-        );
-    }
     chats.row(
         translated(locale, "Keep chats archived"),
         translated(

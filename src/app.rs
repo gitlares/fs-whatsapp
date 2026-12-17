@@ -568,8 +568,6 @@ pub struct App {
     /// Writes settings and the account roster on a thread of its own, so
     /// a save never stalls the window; flushed at exit and before a suspend.
     pub files: fastframe_file::Writer,
-    /// Reads through the current window's native clipboard when available.
-    clipboard_reader: ClipboardReader,
     /// Resolved interface language, from the setting or the system locale.
     pub locale: Locale,
     settings_dirty: bool,
@@ -804,10 +802,6 @@ pub struct App {
     /// A voice message the worker refused, kept with its chat so it can be
     /// sent again from that chat or discarded.
     pub(crate) unsent_voice: Option<(ChatId, Vec<f32>)>,
-    /// Keeps other apps' music paused while recording or playing audio.
-    media_hold: Option<crate::media_pause::Hold>,
-    /// Only the real app pauses other apps' media, never tests or demos.
-    pauses_media: bool,
     /// Image currently shown in the native preview.
     pub image_preview: Option<PreviewState>,
     /// The motion photo whose clip plays over it: its chat and message.
@@ -1086,18 +1080,10 @@ pub struct App {
     /// Sleep and wake as the system reports them. Tests and demo runs get a
     /// fixed one that reads nothing from the machine.
     power: fastframe_power::Power,
-    /// The desktop portal's light or dark preference, which winit does not
-    /// report on Linux. Tests and demo runs read none.
-    #[cfg(target_os = "linux")]
-    system_appearance: Option<crate::appearance::SystemAppearance>,
     /// Stands in for whether a panel shows the tray item, which tests cannot
     /// spawn.
     #[cfg(test)]
     test_tray_shown: Option<bool>,
-    /// Stands in for the compositor raising the window, so tests never run
-    /// its command line tool.
-    #[cfg(test)]
-    test_raised: bool,
     /// Whether the tray menu offers "Lock FS Whats": whether an app lock
     /// password was set when it last changed.
     tray_lockable: bool,
@@ -1122,10 +1108,6 @@ pub struct App {
     has_focus: bool,
     /// When the window last lost the focus.
     focus_left: Option<Instant>,
-    /// Whether this session draws through Wayland, where a compositor ignores
-    /// a programmatic focus or unminimize request and the window is closed and
-    /// reopened instead.
-    wayland: bool,
     /// Whether the current window close should reopen a fresh one at once
     /// (`Closed::Reopen`) rather than stop drawing.
     reopen: bool,
@@ -1366,23 +1348,6 @@ impl Pending {
     }
 }
 
-/// Whether this session draws through Wayland, where a compositor ignores an
-/// app's request to focus or unminimize one of its own windows: winit's
-/// Wayland `focus_window` is a no-op and `set_minimized(false)` only warns.
-/// Mirrors winit's own choice: Wayland when either variable is non-empty.
-#[cfg(target_os = "linux")]
-fn wayland_session() -> bool {
-    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-        .into_iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
-
-/// Wayland is Linux-only; elsewhere a window focuses and restores normally.
-#[cfg(not(target_os = "linux"))]
-fn wayland_session() -> bool {
-    false
-}
-
 /// The app outlives its window: closing it with "keep running" on hides
 /// FS Whats, and the tray, a notification or another launch brings it back.
 impl fastframe_shell::Resident for App {
@@ -1468,9 +1433,9 @@ const TRAY_LOCK: &str = "lock";
 const TRAY_QUIT: &str = "quit";
 
 /// Whether the tray's `Event::Show` is a click on the tray icon, which should
-/// toggle the window as Linux's left click does. Windows only: on macOS it is
-/// a Dock click, which only ever shows it.
-const TRAY_CLICK_TOGGLES: bool = cfg!(windows);
+/// toggle the window. macOS only ever shows it: the Dock's click brings the
+/// window up.
+const TRAY_CLICK_TOGGLES: bool = false;
 /// Pressing the Windows tray icon takes the focus from the window before the
 /// release reports the click, so a window that lost it this recently counts
 /// as in front.
@@ -1610,7 +1575,6 @@ impl App {
             .unwrap_or(0)
             .min(accounts.len() - 1);
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
-        app.pauses_media = true;
         app.call_tones = crate::call_tones::Tones::new(true);
         app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
             "fs-whats",
@@ -1627,13 +1591,6 @@ impl App {
             .ok();
         let power_waker = waker.clone();
         app.power = fastframe_power::Power::spawn(move || power_waker.wake());
-        #[cfg(target_os = "linux")]
-        {
-            let appearance_waker = waker.clone();
-            app.system_appearance = Some(crate::appearance::SystemAppearance::spawn(move || {
-                appearance_waker.wake()
-            }));
-        }
         app.tray_allowed = options.tray;
         app.spawn_tray_if_wanted();
         if cfg!(target_os = "macos") && options.tray {
@@ -1751,7 +1708,6 @@ impl App {
             settings_dirty: false,
             last_settings_save: Instant::now(),
             files: fastframe_file::Writer::new(),
-            clipboard_reader: ClipboardReader::default(),
             roster,
             accounts,
             active,
@@ -1864,8 +1820,6 @@ impl App {
             voice_clip_chat: None,
             voice_wanted: None,
             recording: None,
-            media_hold: None,
-            pauses_media: false,
             image_preview: None,
             motion_playing: None,
             sticker_view: None,
@@ -1990,12 +1944,8 @@ impl App {
             account_wheeled: None,
             tray_colour_checked: None,
             power: fastframe_power::Power::fixed(Default::default()),
-            #[cfg(target_os = "linux")]
-            system_appearance: None,
             #[cfg(test)]
             test_tray_shown: None,
-            #[cfg(test)]
-            test_raised: false,
             tray_lockable,
             tray_locale: locale,
             window_hidden: false,
@@ -2007,7 +1957,6 @@ impl App {
             tray_clicked: None,
             has_focus: false,
             focus_left: None,
-            wayland: wayland_session(),
             reopen: false,
             control_commands: None,
             notification_opens: Default::default(),
@@ -2454,15 +2403,6 @@ impl App {
         // The window is gone with the full screen it was in; a new one starts
         // at its normal size.
         self.call_fullscreen = false;
-        // Wayland's clipboard belongs to the client that made the selection,
-        // and this one stops answering for it with its window: eframe keeps
-        // the event loop for the next window without dispatching it, so other
-        // apps would wait for their own timeout on a paste. Hand the text to
-        // a source that keeps serving it (see `crate::clipboard`).
-        #[cfg(target_os = "linux")]
-        if let Some(clipboard) = self.clipboard_reader.wayland.take() {
-            crate::clipboard::keep_after_window(clipboard);
-        }
     }
 
     /// What the conversation shows behind its bubbles, for the chat and the
@@ -2490,15 +2430,6 @@ impl App {
             self.tray_shown(),
             self.settings.keep_running_in_background,
         )
-    }
-
-    /// Asks the compositor to bring the existing window forward, which niri
-    /// can do on Wayland; see [`fastframe_shell::window::raise_on_compositor`].
-    fn raise_on_compositor(&self) -> bool {
-        #[cfg(test)]
-        return self.test_raised;
-        #[cfg(not(test))]
-        fastframe_shell::window::raise_on_compositor()
     }
 
     /// Whether a panel shows the tray item now, so a hidden window can be
@@ -2706,17 +2637,6 @@ impl App {
         if let Some(tray) = &mut self.tray {
             tray.set_icon_colour(colour);
         }
-    }
-
-    /// Whether the desktop's panel is dark, where that can be known. GNOME's
-    /// top bar is dark in light mode too; other Linux panels follow the
-    /// desktop's colour scheme.
-    #[cfg(target_os = "linux")]
-    fn panel_is_dark(&self) -> Option<bool> {
-        if fastframe_desktop::is_gnome() {
-            return Some(true);
-        }
-        self.system_appearance.as_ref()?.dark()
     }
 
     /// The macOS menu bar recolours its template icon by itself.
@@ -2962,17 +2882,6 @@ impl App {
                 .quoted
                 .as_ref()
                 .is_some_and(|quoted| is_us(&quoted.sender))
-    }
-
-    /// Binds attachment paste to the new window's existing Wayland data device.
-    #[cfg(target_os = "linux")]
-    pub fn attach_clipboard(&mut self, display: Option<raw_window_handle::RawDisplayHandle>) {
-        self.clipboard_reader.wayland = match display {
-            Some(raw_window_handle::RawDisplayHandle::Wayland(display)) => {
-                winit::platform::wayland::Clipboard::for_display(display.display)
-            }
-            _ => None,
-        };
     }
 
     /// Initializes a newly created window.
@@ -8361,24 +8270,6 @@ impl App {
             ctx.set_zoom_factor(self.settings.zoom);
             self.zoom_applied = true;
         }
-        // winit reports no system theme on Linux, so "Follow system" falls
-        // back to what the desktop portal says, for our palette and egui's
-        // own controls alike.
-        #[cfg(target_os = "linux")]
-        if let Some(dark) = self
-            .system_appearance
-            .as_ref()
-            .and_then(crate::appearance::SystemAppearance::dark)
-        {
-            let theme = if dark {
-                egui::Theme::Dark
-            } else {
-                egui::Theme::Light
-            };
-            if ctx.options(|options| options.fallback_theme) != theme {
-                ctx.options_mut(|options| options.fallback_theme = theme);
-            }
-        }
         // Resolved here rather than after `set_theme`, so a change can keep the
         // old colours, egui's own controls included, while it is revealed.
         let dark = match preference {
@@ -11113,13 +11004,6 @@ impl App {
                     // of every other test running beside this one.
                     #[cfg(not(test))]
                     fastframe_titlebar::set_enabled(custom);
-                    // Decorations are fixed when a window is made. Replace
-                    // the window, keeping the chat, the link and any call:
-                    // the shell opens the next one at once.
-                    if cfg!(any(windows, target_os = "linux")) && !self.window_hidden {
-                        self.reopen = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
                 }
             }
             Action::SetInterfaceLanguage(choice) => {
@@ -11549,18 +11433,6 @@ impl App {
                 if self.window_hidden {
                     // The headless loop in `main` will create the window.
                     self.wants_show = true;
-                } else if self.wayland && self.raise_on_compositor() {
-                    // The compositor (niri) focused the existing window and
-                    // switched to its workspace, so nothing is reopened.
-                    self.window_activation.take();
-                } else if self.wayland {
-                    // Wayland drops a programmatic focus or unminimize
-                    // request, so a minimized or covered window cannot come
-                    // forward that way. Close it and let the shell open a
-                    // fresh one at once: the compositor raises a new toplevel,
-                    // and a notification click lands on a visible window.
-                    self.reopen = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     self.window_activation.take();
                     // Focus alone leaves a minimized window where it is on
@@ -12084,7 +11956,6 @@ impl App {
         // Only speculative history reads pause. Incoming events, manual
         // requests and the response to an in-flight page still run.
         self.sync_prefetch(self.visuals_suspended(ctx));
-        self.hold_media();
         self.follow_receipts();
         self.sync_badge();
     }
@@ -12337,32 +12208,6 @@ impl App {
         if let Some(badge) = &mut self.badge {
             badge.set(count);
         }
-    }
-
-    /// Pauses other apps' music while recording or playing audio, as the
-    /// settings allow, and resumes it once neither needs quiet.
-    fn hold_media(&mut self) {
-        let wanted = self.pauses_media && self.wants_quiet();
-        if wanted != self.media_hold.is_some() {
-            self.media_hold = wanted.then(crate::media_pause::hold);
-        }
-    }
-
-    /// Whether recording or playback needs other apps' media paused now. A
-    /// run of voice messages keeps it paused while the next clip downloads, so
-    /// music does not resume and pause again between clips, but only for a
-    /// while.
-    fn wants_quiet(&self) -> bool {
-        let fetching_next = self
-            .voice_wanted
-            .as_ref()
-            .is_some_and(|(_, _, since)| since.elapsed() < VOICE_FETCH_HOLD);
-        self.settings.pause_other_media
-            && (self.recording.is_some()
-                || self.call_live()
-                || self.player.is_playing()
-                || fetching_next
-                || self.video.is_active() && !self.video.muted())
     }
 
     /// Keeps the backend following receipts for exactly the group message
@@ -13487,7 +13332,6 @@ impl App {
                 .any(|event| matches!(event, egui::Event::Paste(_)))
         });
         // Tests inject fixtures and must never read the system clipboard.
-        let clipboard = self.clipboard_reader.clone();
         self.take_clipboard_paste(ctx, || {
             let contents = if cfg!(test) {
                 clipboard_contents(
@@ -13509,7 +13353,7 @@ impl App {
                     },
                 )
             } else {
-                clipboard_contents(|| clipboard.files(), || clipboard.image())
+                clipboard_contents(clipboard_files, clipboard_image)
             };
             contents
                 .inspect_err(|why| {
@@ -13653,10 +13497,6 @@ impl App {
         self.flush_open_draft();
         self.recording = None;
         self.camera = None;
-        // A background resume would die with the process.
-        if self.media_hold.take().is_some() {
-            crate::media_pause::settle(Duration::from_secs(2));
-        }
         // Every account stops at once, and none holds quitting up for good.
         for account in &mut self.accounts {
             account.backend.request_shutdown();
@@ -13949,106 +13789,9 @@ enum ClipboardPaste {
     },
 }
 
-#[derive(Clone, Default)]
-struct ClipboardReader {
-    #[cfg(target_os = "linux")]
-    wayland: Option<winit::platform::wayland::Clipboard>,
-}
-
-impl ClipboardReader {
-    fn files(&self) -> Result<Vec<PathBuf>, String> {
-        #[cfg(target_os = "linux")]
-        if let Some(clipboard) = &self.wayland {
-            let bytes = clipboard
-                .load_bytes("text/uri-list")
-                .map_err(|error| error.to_string())?;
-            return native_clipboard_files(&bytes);
-        }
-        clipboard_files()
-    }
-
-    fn image(&self) -> Result<(usize, usize, Vec<u8>), String> {
-        #[cfg(target_os = "linux")]
-        if let Some(clipboard) = &self.wayland {
-            let bytes = clipboard
-                .load_bytes("image/png")
-                .map_err(|error| error.to_string())?;
-            return native_clipboard_image(&bytes);
-        }
-        clipboard_image()
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn native_clipboard_files(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| "the clipboard's file list is not UTF-8".to_owned())?;
-    Ok(text
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| {
-            let url = reqwest::Url::parse(line).ok()?;
-            if url.host_str().is_some_and(|host| host != "localhost") {
-                return None;
-            }
-            url.to_file_path().ok()
-        })
-        .collect())
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn native_clipboard_image(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .map_err(|error| error.to_string())?
-        .to_rgba8();
-    Ok((
-        image.width() as usize,
-        image.height() as usize,
-        image.into_raw(),
-    ))
-}
-
-#[cfg(test)]
-mod native_clipboard_tests {
-    use super::*;
-
-    #[test]
-    fn a_native_png_keeps_dimensions_alpha_and_pixels() {
-        let pixels = vec![17, 34, 51, 255, 90, 80, 70, 64];
-        let image = image::RgbaImage::from_raw(2, 1, pixels.clone()).unwrap();
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        image
-            .write_to(&mut encoded, image::ImageFormat::Png)
-            .unwrap();
-        assert_eq!(
-            native_clipboard_image(encoded.get_ref()).unwrap(),
-            (2, 1, pixels)
-        );
-        assert!(native_clipboard_image(b"not a PNG").is_err());
-    }
-
-    #[test]
-    fn native_file_uris_decode_escaped_names_and_keep_file_precedence() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("clipboard photo ✓.png");
-        std::fs::write(&path, b"fixture").unwrap();
-        let uri = reqwest::Url::from_file_path(&path).unwrap();
-        let bytes = format!(
-            "# copied files\r\n{uri}\r\n\r\nhttps://example.com/image.png\r\nfile://remote/share/image.png\r\n"
-        );
-        let contents = clipboard_contents(
-            || native_clipboard_files(bytes.as_bytes()),
-            || panic!("a copied file must win over its offered icon"),
-        )
-        .unwrap();
-        assert!(matches!(contents, ClipboardPaste::Files(paths) if paths == [path]));
-        assert!(native_clipboard_files(b"\xff").is_err());
-    }
-}
-
-/// Prefers the clipboard's file list over its picture: Finder, Explorer and
-/// Linux file managers offer the file's icon as an image alongside the path,
-/// so a copied PDF or ZIP would otherwise arrive as its icon (#285).
+/// Prefers the clipboard's file list over its picture: Finder and Explorer
+/// offer the file's icon as an image alongside the path, so a copied PDF or
+/// ZIP would otherwise arrive as its icon (#285).
 ///
 /// Says why when there is neither, without naming any file, so a paste that
 /// stages nothing leaves its reason in the log (#404).
@@ -17716,79 +17459,6 @@ mod tests {
         assert_eq!(app.deferred_account_actions[0].0.as_str(), "2");
     }
 
-    /// A trackpad gesture keeps its pane while fastframe-scroll says it goes
-    /// on: a frame that is slow to draw is no pause, and the gesture's glide
-    /// stays with the pane too. A pause in the input itself ends the gesture.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_trackpad_gesture_keeps_its_pane_through_a_slow_frame_and_its_glide() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let run = |app: &mut App, time: f64, delta: egui::Vec2| {
-            let events = if delta == egui::Vec2::ZERO {
-                Vec::new()
-            } else {
-                vec![egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta,
-                    modifiers: egui::Modifiers::NONE,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                }]
-            };
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    let ctx = ui.ctx().clone();
-                    app.scrolling.apply(&ctx);
-                    app.route_scroll(&ctx);
-                },
-            );
-            output.textures_delta.clear();
-        };
-        for frame in 0..6 {
-            run(&mut app, f64::from(frame) / 60.0, egui::vec2(0.0, 30.0));
-        }
-        assert!(app.scrolling.from_trackpad());
-        app.scroll_route.owner = Some(ScrollPane::Messages);
-        // A frame that takes a quarter of a second to draw, 16 ms of input
-        // time after the last: nothing about the gesture has changed.
-        std::thread::sleep(Duration::from_millis(250));
-        run(&mut app, 6.0 / 60.0, egui::Vec2::ZERO);
-        assert!(
-            !app.scrolling.gliding(),
-            "a slow frame lets the gesture glide"
-        );
-        assert_eq!(
-            app.scroll_route.owner,
-            Some(ScrollPane::Messages),
-            "a slow frame lets go of the gesture's pane"
-        );
-        // A pause in the input itself ends the gesture, which glides, still
-        // with its pane.
-        run(&mut app, 6.0 / 60.0 + 0.2, egui::Vec2::ZERO);
-        assert!(app.scrolling.gliding(), "the lifted gesture glides");
-        run(&mut app, 6.0 / 60.0 + 0.25, egui::Vec2::ZERO);
-        assert_eq!(
-            app.scroll_route.owner,
-            Some(ScrollPane::Messages),
-            "the glide lets go of the gesture's pane"
-        );
-        // Once the glide is over, the pane is free for the next gesture.
-        let mut time = 6.0 / 60.0 + 0.25;
-        while app.scrolling.gliding() && time < 10.0 {
-            time += 1.0 / 60.0;
-            run(&mut app, time, egui::Vec2::ZERO);
-        }
-        assert!(!app.scrolling.gliding(), "the glide stops");
-        run(&mut app, time + 1.0, egui::Vec2::ZERO);
-        assert_eq!(app.scroll_route.owner, None, "the next gesture picks");
-    }
-
     /// The chat a link asked for can refuse to open: a locked chat outside
     /// its folder stays shut, leaving the reader where they were. Its
     /// template must not follow them there.
@@ -20786,15 +20456,9 @@ mod tests {
             assert_eq!(asked.indicator, None, "no busy indicator is drawn");
             asked.delay
         };
-        // Idle asks for nothing, except on Windows, which reads the panel's
-        // colour for the tray icon every few seconds since it sends no signal
-        // for it (#518).
-        let idle = |delay: Option<Duration>| match delay {
-            None => true,
-            Some(delay) => {
-                cfg!(windows) && delay > SETTINGS_SAVE_DELAY && delay <= TRAY_COLOUR_EVERY
-            }
-        };
+        // Idle asks for nothing: macOS sends no signal for the panel's
+        // colour, so there is nothing to read (#518).
+        let idle = |delay: Option<Duration>| delay.is_none();
         // A new context asks for a couple of passes of its own at first.
         let settled = (0..4).any(|_| idle(tick(&mut app)));
         assert!(settled, "nothing due, so the context settles");
@@ -20875,40 +20539,9 @@ mod tests {
         assert_eq!(app.closed(), Closed::Quit);
     }
 
-    /// A Wayland compositor ignores an app's focus and unminimize requests, so
-    /// a notification click or a second launch closes the window and asks the
-    /// shell for a fresh one, which the compositor raises, unless the
-    /// compositor (niri) can raise the existing one. Elsewhere the window is
-    /// only told to restore and focus.
-    #[test]
-    fn a_wayland_show_reopens_the_window_instead_of_focusing_it() {
-        use fastframe_shell::{Closed, Resident};
-        let ctx = egui::Context::default();
-
-        let mut app = app();
-        app.wayland = true;
-        app.apply(Action::ShowWindow, &ctx);
-        assert!(app.reopen, "Wayland closes the window to make a fresh one");
-        assert_eq!(app.closed(), Closed::Reopen);
-
-        // niri brings the existing window forward, on its own workspace.
-        let mut app = self::app();
-        app.wayland = true;
-        app.test_raised = true;
-        app.apply(Action::ShowWindow, &ctx);
-        assert!(!app.reopen, "a raised window is not reopened");
-        assert_ne!(app.closed(), Closed::Reopen);
-
-        let mut app = self::app();
-        app.wayland = false;
-        app.apply(Action::ShowWindow, &ctx);
-        assert!(!app.reopen, "elsewhere the window is only focused");
-        assert_ne!(app.closed(), Closed::Reopen);
-    }
-
     /// A clicked notification's activation token goes to the window made to
-    /// answer the click, once: a hidden window shown again and a Wayland
-    /// reopen each take it, and a window only focused drops it (#1072).
+    /// answer the click, once: a hidden window shown again takes it, and a
+    /// window only focused drops it (#1072).
     #[test]
     fn a_clicked_notifications_token_activates_the_window_made_for_it_once() {
         let ctx = egui::Context::default();
@@ -20942,25 +20575,13 @@ mod tests {
         click(&mut app, "second");
         assert_eq!(app.take_window_activation(), token("second"));
 
-        // Wayland reopens the window, and the new one takes it.
+        // A window only focused makes no new window, so a later one, made
+        // for something else, does not replay the token.
         let mut app = self::app();
         app.window_hidden = false;
-        app.wayland = true;
-        click(&mut app, "reopen");
-        assert!(app.reopen);
-        assert_eq!(app.take_window_activation(), token("reopen"));
-
-        // A window only focused (or raised by niri) makes no new window, so
-        // a later one, made for something else, does not replay the token.
-        for wayland in [false, true] {
-            let mut app = self::app();
-            app.window_hidden = false;
-            app.wayland = wayland;
-            app.test_raised = wayland;
-            click(&mut app, "focus");
-            assert!(!app.reopen);
-            assert_eq!(app.take_window_activation(), None);
-        }
+        click(&mut app, "focus");
+        assert!(!app.reopen);
+        assert_eq!(app.take_window_activation(), None);
     }
 
     /// The title bar choice is saved and, because decorations are fixed when
@@ -20974,7 +20595,7 @@ mod tests {
         assert!(!app.settings.custom_titlebar, "off by default");
         app.apply(Action::SetCustomTitlebar(true), &ctx);
         assert!(app.settings.custom_titlebar);
-        let replaced = cfg!(any(windows, target_os = "linux"));
+        let replaced = false;
         assert_eq!(app.reopen, replaced);
         assert_eq!(app.closed() == Closed::Reopen, replaced);
 
@@ -21821,31 +21442,6 @@ mod tests {
         app.apply_theme(&ctx);
         assert_eq!(app.palette.accent, egui::Color32::GREEN);
         app.apply(Action::SetTheme(ThemeChoice::Light), &ctx);
-        assert_eq!(app.palette, Palette::light());
-    }
-
-    /// winit reports no system theme on Linux, so "Follow system" takes the
-    /// desktop portal's preference, and a fixed choice ignores it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn follow_system_uses_the_desktops_preference_on_linux() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        app.settings.theme = ThemeChoice::System;
-        assert!(app.settings.cached_palette().is_none());
-        app.system_appearance = Some(crate::appearance::SystemAppearance::fixed(false));
-        app.apply_theme(&ctx);
-        assert_eq!(ctx.theme(), egui::Theme::Light);
-        assert_eq!(app.palette, Palette::light());
-
-        app.system_appearance = Some(crate::appearance::SystemAppearance::fixed(true));
-        app.apply_theme(&ctx);
-        assert_eq!(ctx.theme(), egui::Theme::Dark);
-        assert_eq!(app.palette, Palette::dark());
-
-        app.settings.theme = ThemeChoice::Light;
-        app.apply_theme(&ctx);
-        assert_eq!(ctx.theme(), egui::Theme::Light, "a chosen theme wins");
         assert_eq!(app.palette, Palette::light());
     }
 
@@ -23342,7 +22938,6 @@ mod tests {
         let chat = "1@s.whatsapp.net";
         app.chats = vec![Chat::new(chat.into(), "Ada".into())];
         app.open_chat = Some(chat.into());
-        app.settings.pause_other_media = true;
         app.conversations.entry(chat.into()).or_default().merge(
             vec![
                 voice(chat, "first", 1, Some("first.ogg")),
@@ -23360,10 +22955,6 @@ mod tests {
                 .map(|(chat, id, _)| (chat.as_str(), id.as_str())),
             Some((chat, "second")),
             "a clip that is not downloaded yet is fetched first"
-        );
-        assert!(
-            app.wants_quiet(),
-            "music stays paused while the next clip downloads"
         );
         app.apply_actions(&ctx);
         assert!(matches!(
@@ -23479,7 +23070,6 @@ mod tests {
         let mut app = app();
         let chat = "1@s.whatsapp.net";
         app.open_chat = Some(chat.into());
-        app.settings.pause_other_media = true;
         app.conversations
             .entry(chat.into())
             .or_default()
@@ -23487,17 +23077,11 @@ mod tests {
         app.voice_wanted = Some((chat.into(), "next".into(), Instant::now()));
         app.handle_media(chat, "next", None, Err("404".into()));
         assert!(app.voice_wanted.is_none());
-        assert!(!app.wants_quiet(), "music resumes");
-
         app.voice_wanted = Some((
             chat.into(),
             "next".into(),
             Instant::now() - VOICE_FETCH_HOLD,
         ));
-        assert!(
-            !app.wants_quiet(),
-            "a download that takes too long does not keep music paused"
-        );
     }
 
     fn message(chat: &str, id: &str, timestamp: i64) -> Message {

@@ -70,8 +70,9 @@ impl Default for LinkWatch {
     }
 }
 
-/// Whether fastframe-power reports the wake on this platform.
-const RESUME_REPORTED: bool = cfg!(target_os = "linux");
+/// Whether fastframe-power reports the wake on this platform. macOS does
+/// not report it yet.
+const RESUME_REPORTED: bool = false;
 
 impl LinkWatch {
     /// Checks the link at a tick. `frames_received` is the library's

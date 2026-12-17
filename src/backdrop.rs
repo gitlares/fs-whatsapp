@@ -20,15 +20,14 @@ pub fn active() -> bool {
 
 /// Whether to make the window transparent when it is created. The Messages
 /// theme needs it where the platform can show the desktop through it. On
-/// macOS and Linux a theme whose window colour has alpha (`see_through`)
-/// also needs it: it shows the desktop, which a compositor may blur. On an
-/// opaque surface its translucent pixels are never composited and leave
-/// trails (#593). Other themes keep the opaque window they had. Transparency
-/// cannot be added to a window later, so macOS replaces the window when a
-/// theme changes this choice.
+/// macOS a theme whose window colour has alpha (`see_through`) also needs
+/// it: it shows the desktop, which the compositor may blur. On an opaque
+/// surface its translucent pixels are never composited and leave trails
+/// (#593). Other themes keep the opaque window they had. Transparency cannot
+/// be added to a window later, so macOS replaces the window when a theme
+/// changes this choice.
 pub fn transparent_window(messages: bool, see_through: bool) -> bool {
-    (messages && platform::may_show_through())
-        || (see_through && cfg!(any(target_os = "macos", target_os = "linux")))
+    (messages && platform::may_show_through()) || see_through
 }
 
 /// Whether the window on screen was made transparent, so a frame may clear
@@ -58,7 +57,6 @@ pub fn apply(frame: &eframe::Frame, palette: &crate::theme::Palette, transparent
     ACTIVE.store(platform::apply(frame, palette, wanted), Ordering::Relaxed);
 }
 
-#[cfg(target_os = "macos")]
 mod platform {
     pub fn may_show_through() -> bool {
         true
@@ -67,60 +65,6 @@ mod platform {
     pub fn apply(frame: &eframe::Frame, palette: &crate::theme::Palette, wanted: bool) -> bool {
         crate::macos::vibrancy(frame, palette, wanted);
         wanted
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod platform {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    /// Translucent only where the compositor is known to blur what shows
-    /// through: Hyprland blurs translucent windows unless told not to. Other
-    /// Wayland compositors blur only windows that ask (KDE's blur protocol,
-    /// which FS Whats does not speak yet) or not at all (GNOME), and an
-    /// unblurred desktop behind the sidebar would cost its text contrast; X11
-    /// may lack a compositor entirely. All of them keep the opaque window.
-    pub fn apply(frame: &eframe::Frame, _palette: &crate::theme::Palette, wanted: bool) -> bool {
-        wanted
-            && may_show_through()
-            && frame
-                .window_handle()
-                .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
-    }
-
-    pub fn may_show_through() -> bool {
-        blurs(
-            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
-            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
-        )
-    }
-
-    /// Whether the session's compositor blurs translucent windows by itself:
-    /// Hyprland, when both its instance signature and the desktop name say
-    /// so, since either alone can be left over from another session.
-    pub fn blurs(signature: bool, desktop: Option<&str>) -> bool {
-        signature
-            && desktop.is_some_and(|desktop| {
-                desktop
-                    .split(':')
-                    .any(|name| name.eq_ignore_ascii_case("Hyprland"))
-            })
-    }
-
-    #[cfg(test)]
-    mod tests {
-        /// Only a compositor known to blur gets the translucent window.
-        #[test]
-        fn only_a_blurring_compositor_gets_translucency() {
-            use super::blurs;
-            assert!(blurs(true, Some("Hyprland")));
-            assert!(blurs(true, Some("Hyprland:wlroots")));
-            // A signature left over, or a desktop name alone, is not enough.
-            assert!(!blurs(true, Some("GNOME")));
-            assert!(!blurs(true, None));
-            assert!(!blurs(false, Some("Hyprland")));
-            assert!(!blurs(false, Some("KDE")));
-        }
     }
 }
 
@@ -139,14 +83,11 @@ mod tests {
         );
     }
 
-    /// A Linux theme whose window colour has alpha gets a transparent window
+    /// A theme whose window colour has alpha gets a transparent window
     /// (#593), and an opaque window never clears to alpha.
     #[test]
-    fn a_see_through_theme_gets_a_transparent_window_on_linux() {
-        assert_eq!(
-            transparent_window(false, true),
-            cfg!(any(target_os = "macos", target_os = "linux"))
-        );
+    fn a_see_through_theme_gets_a_transparent_window() {
+        assert!(transparent_window(false, true));
         let glass = egui::Color32::from_rgba_premultiplied(0, 0, 0, 0);
         set_window_transparent(false);
         assert_eq!(clear_color(glass).a(), 255);

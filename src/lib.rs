@@ -6,8 +6,6 @@ pub mod animation;
 pub mod announcer;
 pub mod app;
 pub mod app_lock;
-#[cfg(target_os = "linux")]
-pub mod appearance;
 pub mod archive;
 pub mod audio;
 pub mod autostart;
@@ -21,8 +19,6 @@ pub mod call_diag;
 pub mod call_tones;
 pub mod calls;
 pub mod camera;
-#[cfg(target_os = "linux")]
-pub mod clipboard;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 pub mod diagnostics;
@@ -37,7 +33,6 @@ pub mod lottie;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod markup;
-pub mod media_pause;
 pub mod mentions;
 pub mod model;
 pub mod motion;

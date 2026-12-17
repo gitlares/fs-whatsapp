@@ -520,15 +520,6 @@ pub struct Settings {
     pub download_updates_automatically: bool,
     /// Voice and audio playback speed multiplier.
     pub voice_speed: f32,
-    /// Pause other apps' media while recording, or while a voice message,
-    /// audio, or video plays with sound.
-    pub pause_other_media: bool,
-    /// The two switches `pause_other_media` replaced, read once and folded
-    /// into it by [`Settings::load`].
-    #[serde(skip_serializing)]
-    pub pause_media_while_recording: Option<bool>,
-    #[serde(skip_serializing)]
-    pub pause_media_while_playing: Option<bool>,
     /// The last choice of the new-contact dialog's "Save to phone" box, which
     /// starts the next one and applies when a contact is renamed.
     pub save_contacts_to_phone: bool,
@@ -720,9 +711,6 @@ impl Default for Settings {
             download_updates_automatically: false,
             save_contacts_to_phone: true,
             voice_speed: 1.0,
-            pause_other_media: true,
-            pause_media_while_recording: None,
-            pause_media_while_playing: None,
             chat_lock_code: None,
             chat_lock_code_hash: None,
             chat_lock_hint_dismissed: false,
@@ -814,7 +802,6 @@ impl Settings {
             Ok(contents) => match serde_json::from_str::<Self>(&contents) {
                 Ok(mut settings) => {
                     settings.migrate();
-                    settings.fold_legacy_media_pause();
                     if let Some(code) = settings.chat_lock_code.take() {
                         settings.set_chat_lock_code(Some(&code));
                         if let Err(error) = settings.save(path) {
@@ -887,19 +874,6 @@ impl Settings {
             }
         }
         self.version = self.version.max(SETTINGS_VERSION);
-    }
-
-    /// Folds the former recording and playback switches into
-    /// `pause_other_media`. A file that still has them was last written by a
-    /// version without the merged switch, so they win: media keeps pausing
-    /// only if neither was turned off, which never pauses music for someone
-    /// who asked it not to be. The next save drops them.
-    fn fold_legacy_media_pause(&mut self) {
-        let recording = self.pause_media_while_recording.take();
-        let playing = self.pause_media_while_playing.take();
-        if recording.is_some() || playing.is_some() {
-            self.pause_other_media = recording.unwrap_or(true) && playing.unwrap_or(true);
-        }
     }
 
     pub fn set_chat_lock_code(&mut self, code: Option<&str>) {
@@ -1238,7 +1212,6 @@ mod tests {
         assert!(!parsed.download_updates_automatically);
         assert!(parsed.show_wallpaper);
         assert_eq!(parsed.wallpaper_color, WallpaperColor::Theme);
-        assert!(parsed.pause_other_media);
         assert_eq!(parsed.window_width, None);
         assert_eq!(parsed.window_height, None);
         assert_eq!(parsed.window_x, None);
@@ -1338,36 +1311,10 @@ mod tests {
             "show_sender_pictures",
             "names_from_contacts",
             "collapse_chat_list",
-            "pause_media_while_recording",
-            "pause_media_while_playing",
             "keep_chat_list_position",
         ] {
             assert!(stored.get(key).is_none(), "{key} is dropped on save");
         }
-        assert_eq!(stored["pause_other_media"], true);
-    }
-
-    #[test]
-    fn the_two_media_pause_switches_merge_into_one() {
-        let merged = |contents: &str| {
-            let (settings, stored) = load_from(contents);
-            assert!(stored.get("pause_media_while_recording").is_none());
-            assert!(stored.get("pause_media_while_playing").is_none());
-            settings.pause_other_media
-        };
-        assert!(merged(
-            r#"{"pause_media_while_recording":true,"pause_media_while_playing":true}"#
-        ));
-        assert!(!merged(
-            r#"{"pause_media_while_recording":false,"pause_media_while_playing":true}"#
-        ));
-        assert!(!merged(
-            r#"{"pause_media_while_recording":true,"pause_media_while_playing":false}"#
-        ));
-        assert!(!merged(r#"{"pause_media_while_playing":false}"#));
-        assert!(merged(r#"{"pause_media_while_recording":true}"#));
-        assert!(merged("{}"), "on by default");
-        assert!(!merged(r#"{"pause_other_media":false}"#));
     }
 
     #[test]
@@ -1524,7 +1471,6 @@ mod tests {
             zoom: 1.25,
             enter_sends: false,
             voice_speed: 1.5,
-            pause_other_media: false,
             interface_language: Some(crate::i18n::Locale::German),
             message_sound: NotificationSound::None,
             mention_sound: NotificationSound::Custom("/sounds/ding.wav".into()),

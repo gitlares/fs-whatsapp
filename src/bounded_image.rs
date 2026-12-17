@@ -513,12 +513,6 @@ impl Decoders {
             }
         }
         self.trims.fetch_add(1, Ordering::AcqRel);
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        // SAFETY: malloc_trim only releases free memory and may be called
-        // from any thread at any time.
-        unsafe {
-            libc::malloc_trim(0);
-        }
     }
 
     fn push(&self, job: Job) {
