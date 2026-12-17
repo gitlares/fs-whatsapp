@@ -1911,7 +1911,17 @@ fn composer(
             let send_key = has_focus
                 && ui.input_mut(|input| {
                     let mut sent = false;
-                    input.events.retain(|event| {
+                    input.events.retain_mut(|event| {
+                        // TextEdit accepts one return shortcut. Route both Mac
+                        // line breaks through it to preserve selection and undo.
+                        if let egui::Event::Key {
+                            key: Key::Enter, pressed: true, modifiers, ..
+                        } = event
+                            && (*modifiers == Modifiers::ALT || *modifiers == Modifiers::SHIFT)
+                        {
+                            *modifiers = if enter_sends { Modifiers::SHIFT } else { Modifiers::NONE };
+                            return true;
+                        }
                         if sent {
                             return true;
                         }

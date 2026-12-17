@@ -14733,6 +14733,18 @@ mod tests {
             vec![key(egui::Key::Enter, egui::Modifiers::SHIFT)],
         );
         assert_eq!(app.composer, "hello\n", "Shift+Enter adds a line");
+        for enter_sends in [true, false] {
+            app.settings.enter_sends = enter_sends;
+            for modifier in [egui::Modifiers::ALT, egui::Modifiers::SHIFT] {
+                let expected = format!("{}\n", app.composer);
+                frame_with(&mut app, &ctx, vec![key(egui::Key::Enter, modifier)]);
+                assert_eq!(
+                    app.composer, expected,
+                    "{modifier:?}, enter_sends={enter_sends}"
+                );
+            }
+        }
+        app.settings.enter_sends = true;
         frame_with(&mut app, &ctx, vec![egui::Event::Text("there".into())]);
         frame_with(
             &mut app,

@@ -1353,7 +1353,8 @@ pub fn does(locale: crate::i18n::Locale, what: &'static str) -> std::borrow::Cow
 /// Uses Command and Option labels on macOS.
 pub fn label(keys: &str) -> String {
     if cfg!(target_os = "macos") {
-        keys.replace("Control", "⌃")
+        keys.replace("Shift+Enter", "⇧↩ / ⌥↩")
+            .replace("Control", "⌃")
             .replace("Ctrl", "⌘")
             .replace("Strg", "⌘")
             .replace("Alt", "⌥")

@@ -23,7 +23,7 @@ ZapFast reconnects by itself after a lost connection, within about five
 seconds once it notices. Text refused while offline goes back to its chat's
 composer, unless that chat already has other text there.
 
-Enter sends and Shift+Enter adds a line. Turn off **Enter sends** in Settings
+Enter sends. Shift+Enter and Option+Enter both add a line on macOS. Turn off **Enter sends** in Settings
 to make Enter add a line and send with Ctrl+Enter (Command+Enter on macOS).
 After five seconds without input, the text cursor stays visible without
 blinking; it starts blinking again when you use the window.
