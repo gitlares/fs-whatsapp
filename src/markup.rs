@@ -191,9 +191,33 @@ fn prepared(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> A
     prepared
 }
 
+/// How much larger an emoji among words is drawn than the words, in a
+/// message and in the composer. The placeholder carries the emoji's width and
+/// the row's height, so scaling it scales the picture painted over it.
+pub(crate) const EMOJI_SCALE: f32 = 1.5;
+
+/// How many times the text size a message of up to three emoji and nothing
+/// else is set in.
+const BIG_EMOJI_SIZE: f32 = 3.0;
+
+/// Enlarges the emoji placeholders appended since section `from`.
+fn enlarge_emoji(job: &mut LayoutJob, from: usize) {
+    let placeholder = fastframe_emoji::PLACEHOLDER.to_string();
+    for section in &mut job.sections[from..] {
+        if job.text[section.byte_range.start.0..section.byte_range.end.0] == placeholder {
+            section.format.font_id.size *= EMOJI_SCALE;
+            section.format.line_height = section.format.line_height.map(|h| h * EMOJI_SCALE);
+        }
+    }
+}
+
 fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Prepared {
     let big = emoji::only_emoji(text).is_some_and(|count| count <= 3);
-    let size = if big { style.size * 2.4 } else { style.size };
+    let size = if big {
+        style.size * BIG_EMOJI_SIZE
+    } else {
+        style.size
+    };
     let mut job = LayoutJob::default();
     let mut placements = Vec::new();
     let mut links = Vec::new();
@@ -232,7 +256,11 @@ fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Pr
             ..Default::default()
         };
         let before = characters;
+        let first_section = job.sections.len();
         let after = before + emoji::append(ui, &mut job, &mut placements, &span.text, &format);
+        if !big {
+            enlarge_emoji(&mut job, first_section);
+        }
         if let Some(url) = span.link {
             links.push((before..after, url));
         }
@@ -2243,6 +2271,52 @@ mod monospace_tests {
         assert_eq!(cached(&ctx), 4);
         fonts_changed(&ctx);
         assert_eq!(cached(&ctx), 0, "new fonts parse again");
+    }
+
+    /// Emoji among words are drawn larger than the words, in width and in the
+    /// row's height, and the words are left alone. A message of only emoji is
+    /// set in the bigger size instead, without scaling twice.
+    #[test]
+    fn emoji_in_a_message_are_larger_than_the_words() {
+        let ctx = egui::Context::default();
+        let mut sizes = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let plain = {
+                let mut job = LayoutJob::default();
+                let mut placements = Vec::new();
+                let format = TextFormat {
+                    font_id: theme::regular(style().size),
+                    ..Default::default()
+                };
+                emoji::append(ui, &mut job, &mut placements, "hi 😀", &format);
+                job
+            };
+            let prepared = prepare(ui, "hi 😀", &[], &style());
+            sizes = Some((plain, prepared.job));
+        });
+        output.textures_delta.clear();
+        let (plain, scaled) = sizes.unwrap();
+        let placeholder = fastframe_emoji::PLACEHOLDER.to_string();
+        let find = |job: &LayoutJob, emoji: bool| {
+            job.sections
+                .iter()
+                .find(|section| {
+                    (job.text[section.byte_range.start.0..section.byte_range.end.0] == placeholder)
+                        == emoji
+                })
+                .map(|section| section.format.clone())
+                .expect("the message has the section")
+        };
+        let (before, after) = (find(&plain, true), find(&scaled, true));
+        assert!((after.font_id.size / before.font_id.size - EMOJI_SCALE).abs() < 1e-4);
+        if let (Some(before), Some(after)) = (before.line_height, after.line_height) {
+            assert!((after / before - EMOJI_SCALE).abs() < 1e-4);
+        }
+        assert_eq!(
+            find(&plain, false).font_id.size,
+            find(&scaled, false).font_id.size,
+            "the words around the emoji keep their size"
+        );
     }
 
     /// The cache stays bounded: past its size, texts not drawn in the last

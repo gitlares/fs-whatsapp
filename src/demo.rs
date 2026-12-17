@@ -4106,6 +4106,11 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.emoji_selected = 0;
                 app.focus_composer = true;
             }
+            // Emoji typed among words, to see how large the composer draws them.
+            "composer-emoji" => {
+                app.composer = "hola 😀 qué tal 🎉 todo bien".to_owned();
+                app.focus_composer = true;
+            }
             // The strips above the composer: a reply, an edit, and a voice
             // message WhatsApp refused.
             "reply" => {
@@ -10866,6 +10871,7 @@ mod tests {
             "mention",
             "mention-everyone",
             "emoji-complete",
+            "composer-emoji",
             "reply",
             "private-reply",
             "private-reply,light",

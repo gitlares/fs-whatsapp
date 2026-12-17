@@ -2191,8 +2191,10 @@ fn composer(
                                     ) else {
                                         continue;
                                     };
-                                    // Skip emoji clusters split across rows.
-                                    if bounds.height() > line_height * 1.5 {
+                                    // Skip emoji clusters split across rows. An
+                                    // emoji is drawn larger than the text, so
+                                    // its own box is taller than a line.
+                                    if bounds.height() > line_height * 2.5 {
                                         continue;
                                     }
                                     let rect = bounds.translate(output.galley_pos.to_vec2());

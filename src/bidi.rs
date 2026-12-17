@@ -48,6 +48,17 @@ pub fn layout_editor(
             section.format.line_height = Some(line_height);
         }
     }
+    // The emoji's glyphs are the transparent sections. Their picture is
+    // painted into the glyph's box, so the box grows with the picture.
+    for section in &mut job.sections {
+        if section.format.color == egui::Color32::TRANSPARENT {
+            section.format.font_id.size *= crate::markup::EMOJI_SCALE;
+            section.format.line_height = section
+                .format
+                .line_height
+                .map(|height| height * crate::markup::EMOJI_SCALE);
+        }
+    }
     let galley = fastframe_ui::bidi::reorder(ui.fonts_mut(|fonts| fonts.layout_job(job)));
     (galley, clusters)
 }
@@ -225,6 +236,39 @@ pub(crate) fn assert_right_aligned(galley: &Galley) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An emoji typed in the composer is laid out larger than the letters
+    /// around it, so its picture is, and the letters keep their size.
+    #[test]
+    fn an_emoji_in_the_composer_is_larger_than_the_text() {
+        let ctx = egui::Context::default();
+        let mut widths = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let format = TextFormat {
+                font_id: crate::theme::regular(15.0),
+                ..Default::default()
+            };
+            let (galley, clusters) = layout_editor(ui, "a😀", &format, f32::INFINITY, false);
+            assert_eq!(clusters.len(), 1);
+            let plain = {
+                let (job, _) = crate::emoji::editor_job("a😀", &format);
+                ui.fonts_mut(|fonts| fonts.layout_job(job))
+            };
+            let width =
+                |galley: &Galley, start, end| char_bounds(galley, start, end).unwrap().width();
+            widths = Some((
+                width(&galley, 1, 2) / width(&plain, 1, 2),
+                width(&galley, 0, 1) / width(&plain, 0, 1),
+            ));
+        });
+        output.textures_delta.clear();
+        let (emoji, letter) = widths.unwrap();
+        assert!(
+            (emoji - crate::markup::EMOJI_SCALE).abs() < 0.08,
+            "the emoji is {emoji} times its plain width"
+        );
+        assert!((letter - 1.0).abs() < 1e-3, "the letter keeps its width");
+    }
 
     /// fastframe-ui reorders only when `.cargo/config.toml` sets
     /// `FASTFRAME_EGUI_BIDI`; without it every right-to-left line would
