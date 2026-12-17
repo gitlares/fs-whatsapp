@@ -18009,7 +18009,6 @@ mod tests {
         app.attach(ctx);
         render(app, ctx);
         let (photo, _) = sample_files(app);
-        let uri = crate::util::image_uri(&photo);
         app.actions.push(crate::model::Action::PreviewImage {
             card: None,
             path: photo,
@@ -18018,20 +18017,15 @@ mod tests {
         });
         for _ in 0..200 {
             render(app, ctx);
-            if matches!(
-                ctx.try_load_texture(
-                    &uri,
-                    egui::TextureOptions::default(),
-                    egui::SizeHint::default(),
-                ),
-                Ok(egui::load::TexturePoll::Ready { .. })
-            ) {
-                break;
+            // This portrait is taller than the viewport. The fitted scale
+            // changes from 1 only once the viewer has its actual texture.
+            let scale = app.image_preview.as_ref().unwrap().scale();
+            if scale < 1.0 {
+                return scale;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        render(app, ctx);
-        app.image_preview.as_ref().unwrap().scale()
+        panic!("the fitted sample photo did not load");
     }
 
     /// Runs one frame and returns where the preview drew its picture.

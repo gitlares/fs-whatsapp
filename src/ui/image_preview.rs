@@ -667,12 +667,19 @@ fn still(
     };
     // Registered with the image cache like every other draw site, so a sweep
     // never releases the picture while it is on screen.
-    let image = if preview.is_fit() {
+    let mut image = if preview.is_fit() {
         super::widgets::fitted_image(ui, path, canvas)
     } else {
         super::widgets::file_image(ui, path)
     };
-    match image.load_for_size(ui.ctx(), canvas) {
+    let mut loaded = image.load_for_size(ui.ctx(), canvas);
+    // Keep the fitted pixels interactive until the original is ready. Both
+    // textures report the same intrinsic size, so the zoom anchor stays put.
+    if !preview.is_fit() && matches!(loaded, Ok(egui::load::TexturePoll::Pending { .. })) {
+        image = super::widgets::fitted_image(ui, path, canvas);
+        loaded = image.load_for_size(ui.ctx(), canvas);
+    }
+    match loaded {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
             let size = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
             if preview.is_fit() && texture.size.x > 0.0 {
