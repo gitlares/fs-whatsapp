@@ -6,10 +6,15 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use egui::{Color32, ColorImage, Rect, TextureHandle, TextureOptions, Vec2, pos2};
 
-/// The default doodle tile, drawn from Lucide icons (ISC, see
-/// `assets/icons/LICENSE.txt`). It is embedded so the wallpaper works offline
-/// and does not depend on a third-party request at runtime.
-const DEFAULT_SVG: &[u8] = include_bytes!("../assets/wallpaper.svg");
+/// The default doodle tile: line drawings of the Yucatan, stored as an 8-bit
+/// grey mask (940 px square, 32 levels, under 90 KB) whose brightness is how
+/// much ink a pixel takes. It repeats without a seam. It is embedded so the
+/// wallpaper works offline and does not depend on a request at runtime.
+const DEFAULT_TILE: &[u8] = include_bytes!("../assets/wallpaper.png");
+
+/// The tile is drawn at twice the density of the points it covers, so a
+/// Retina screen shows it pixel for pixel and a 940 px file covers 470 points.
+const TILE_SCALE: f32 = 2.0;
 
 /// The longest side a wallpaper image keeps, which bounds its texture to about
 /// 26 MB even for a square picture while staying sharp on a 1440p display.
@@ -45,8 +50,8 @@ pub fn paint(ui: &egui::Ui, look: &Look) {
 }
 
 /// Paint the wallpaper into a bounded rectangle: the image cover-fitted if
-/// there is one, otherwise the colour with the SVG's intrinsic 374 x 666
-/// logical-pixel doodle tile repeated in both axes.
+/// there is one, otherwise the colour with the doodle tile repeated in both
+/// axes.
 pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, look.color);
@@ -69,7 +74,7 @@ pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
         return;
     };
 
-    let tile = texture.resolution_vec2();
+    let tile = texture.resolution_vec2() / TILE_SCALE;
     if tile.x <= 0.0 || tile.y <= 0.0 {
         return;
     }
@@ -94,19 +99,19 @@ pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
     }
 }
 
-/// How far a doodle line's luma stands below a light background, as in
-/// WhatsApp Web's default light wallpaper: its beige doodle tile (ink
-/// rgb(156, 105, 72)) at opacity 0.1 over #F5F1EB.
-const DARK_INK_STEP: f32 = 12.8;
-/// How far a doodle line's luma stands above a dark background, as in
-/// WhatsApp Web's default dark wallpaper: its white doodle tile at opacity
-/// 0.06 over #161717.
-const LIGHT_INK_STEP: f32 = 14.0;
+/// How far a doodle line's luma stands below a light background. WhatsApp
+/// Web's default wallpaper moves it by 12.8, which on a cream background
+/// reads as a flat colour; this is plainly visible without competing with the
+/// bubbles.
+const DARK_INK_STEP: f32 = 30.0;
+/// How far a doodle line's luma stands above a dark background, less than on
+/// a light one because light lines glow on dark colours.
+const LIGHT_INK_STEP: f32 = 20.0;
 
 /// The doodles' tint over `background`: whichever of near-black or white
 /// stands further from it, as opaque as it takes to differ from the
-/// background by WhatsApp's own step. Any theme colour then shows the doodles
-/// as faintly as WhatsApp's default wallpapers do, mid-tones included.
+/// background by a fixed step. Any theme colour then shows the doodles
+/// equally strongly, mid-tones included.
 pub fn doodle_ink(background: Color32) -> Color32 {
     const DARK_INK: u8 = 30;
     const LIGHT_INK: u8 = 255;
@@ -119,7 +124,7 @@ pub fn doodle_ink(background: Color32) -> Color32 {
         (LIGHT_INK, LIGHT_INK_STEP)
     };
     // The ink chosen is always the further one, at least half of 225 away,
-    // so the alpha stays under a tenth.
+    // so the alpha stays under a quarter.
     let ideal = step / (f32::from(ink) - luma) * 255.0;
     // egui stores and blends the tint premultiplied, rounded to a byte, so a
     // step this small is kept by whichever neighbouring alpha draws closer.
@@ -217,27 +222,16 @@ fn texture(ctx: &egui::Context) -> Option<TextureHandle> {
 }
 
 fn rasterize() -> Option<ColorImage> {
-    // The source uses currentColor. Render a white mask once, then use the
-    // painter tint to adapt the line colour and opacity to the active theme.
-    let source = String::from_utf8_lossy(DEFAULT_SVG).replace("currentColor", "#ffffff");
-    let tree =
-        resvg::usvg::Tree::from_data(source.as_bytes(), &resvg::usvg::Options::default()).ok()?;
-    let size = tree.size();
-    let width = size.width().round() as u32;
-    let height = size.height().round() as u32;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::identity(),
-        &mut pixmap.as_mut(),
-    );
-    let rgba = pixmap
+    // The file is a grey mask. Make it a white image whose alpha is the ink,
+    // then use the painter tint to adapt the line colour and opacity to the
+    // active theme.
+    let mask = image::load_from_memory_with_format(DEFAULT_TILE, image::ImageFormat::Png)
+        .ok()?
+        .to_luma8();
+    let (width, height) = mask.dimensions();
+    let rgba = mask
         .pixels()
-        .iter()
-        .flat_map(|pixel| {
-            let color = pixel.demultiply();
-            [color.red(), color.green(), color.blue(), color.alpha()]
-        })
+        .flat_map(|ink| [255, 255, 255, ink.0[0]])
         .collect::<Vec<u8>>();
     Some(ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
@@ -416,9 +410,25 @@ mod tests {
 
     #[test]
     fn default_tile_keeps_its_intrinsic_dimensions() {
-        let image = rasterize().expect("default wallpaper SVG renders");
-        assert_eq!(image.resolution(), [374, 666]);
+        let image = rasterize().expect("default wallpaper tile decodes");
+        assert_eq!(image.resolution(), [940, 940]);
         assert!(image.pixels().iter().any(|pixel| pixel.a() != 0));
+        // Mostly paper: the doodles take a small share of the tile.
+        let inked = image
+            .pixels()
+            .iter()
+            .filter(|pixel| pixel.a() > 128)
+            .count();
+        assert!(inked > 0 && inked < image.pixels().len() / 4);
+    }
+
+    #[test]
+    fn default_tile_stays_small() {
+        assert!(
+            DEFAULT_TILE.len() < 100 * 1024,
+            "the embedded tile is {} bytes",
+            DEFAULT_TILE.len()
+        );
     }
 
     #[test]
@@ -473,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn doodles_show_equally_faintly_on_every_background() {
+    fn doodles_show_equally_on_every_background() {
         for level in 0..=255u8 {
             for background in [
                 Color32::from_rgb(level, level, level),
@@ -502,28 +512,30 @@ mod tests {
     }
 
     #[test]
-    fn doodles_match_whatsapp_webs_default_wallpapers() {
-        // WhatsApp Web's own defaults, from its doodle tiles and the opacity
-        // its WAWebWallpaper module gives them: its white tile at 0.06 moves
-        // luma by +13.9 over #161717 (+14.2 over the earlier #0B141A, our
-        // dark theme's), its beige tile (ink rgb(156, 105, 72)) at 0.1 by
-        // -12.8 over #F5F1EB.
-        let close = |background: Color32, whatsapp: f32| {
+    fn doodles_keep_their_step_on_the_themes_backgrounds() {
+        // The light theme's cream and the dark theme's navy (and WhatsApp's
+        // earlier greys), at the steps this wallpaper chose in place of
+        // WhatsApp Web's fainter 12.8 and 14.
+        let close = |background: Color32, wanted: f32| {
             let step = doodle_step(background);
             assert!(
-                (step - whatsapp).abs() <= 0.5,
-                "doodles on {background:?} move luma by {step}, WhatsApp's by {whatsapp}"
+                (step - wanted).abs() <= 0.5,
+                "doodles on {background:?} move luma by {step}, not {wanted}"
             );
         };
-        close(Color32::from_rgb(0x16, 0x17, 0x17), 13.9);
-        close(Color32::from_rgb(0x0b, 0x14, 0x1a), 14.2);
-        close(Color32::from_rgb(0xf5, 0xf1, 0xeb), -12.8);
-        // Our light theme keeps WhatsApp's earlier #EFEAE2, at the same step.
-        close(Color32::from_rgb(0xef, 0xea, 0xe2), -12.8);
-        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(22, 23, 23))), 15);
-        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(11, 20, 26))), 15);
-        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(245, 241, 235))), 16);
-        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(239, 234, 226))), 16);
+        close(Color32::from_rgb(0x16, 0x17, 0x17), LIGHT_INK_STEP);
+        close(Color32::from_rgb(0x0b, 0x14, 0x1a), LIGHT_INK_STEP);
+        close(Color32::from_rgb(0xf5, 0xf1, 0xeb), -DARK_INK_STEP);
+        close(Color32::from_rgb(0xef, 0xea, 0xe2), -DARK_INK_STEP);
+        // Still a tint, never a heavy overlay: a quarter of opacity at most.
+        for background in [
+            Color32::from_rgb(22, 23, 23),
+            Color32::from_rgb(11, 20, 26),
+            Color32::from_rgb(245, 241, 235),
+            Color32::from_rgb(239, 234, 226),
+        ] {
+            assert!(ink_alpha(doodle_ink(background)) <= 64);
+        }
     }
 
     fn ink_alpha(ink: Color32) -> u8 {

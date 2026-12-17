@@ -2410,9 +2410,7 @@ impl App {
     pub fn wallpaper(&self) -> crate::wallpaper::Look {
         crate::wallpaper::Look {
             color: self.settings.wallpaper_background(&self.palette),
-            // Messages draws its conversations on a plain background.
-            doodles: self.settings.show_wallpaper
-                && self.palette.bubbles != crate::theme::BubbleStyle::Messages,
+            doodles: self.settings.show_wallpaper,
             image: self
                 .account()
                 .settings

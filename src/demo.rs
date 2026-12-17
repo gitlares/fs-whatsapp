@@ -28310,6 +28310,26 @@ mod wallpaper_tests {
         );
     }
 
+    /// The Messages theme draws the doodles over its conversations like any
+    /// other theme, in light and dark.
+    #[test]
+    fn the_messages_theme_draws_the_doodles_too() {
+        for page in ["chat,messages-light", "chat,messages-dark"] {
+            let mut app = app();
+            apply_flags(&mut app, Some(page));
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            render(&mut app, &ctx);
+            assert!(app.settings.show_wallpaper);
+            let chat = shapes(&mut app, &ctx);
+            let (_, doodles) = crate::wallpaper::texture_ids(&ctx);
+            assert!(
+                !textured(&chat, doodles).is_empty(),
+                "{page}: doodles draw over the conversation"
+            );
+        }
+    }
+
     /// An image covers the chat and the preview in place of colour and
     /// doodles, in light and dark mode, until it is removed.
     #[test]
