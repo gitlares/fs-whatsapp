@@ -487,11 +487,12 @@ fn run() -> eframe::Result<()> {
                     #[cfg(target_os = "macos")]
                     install_dock_icon();
                     let mut app = lease.take(&cc.egui_ctx);
-                    app.attach(&cc.egui_ctx);
                     if let Some(state) = &cc.wgpu_render_state {
                         log::info!("FS Whats renderer: {:?}", state.adapter.get_info().backend);
                         fs_whats::ui::glass::install(&cc.egui_ctx, state);
+                        fs_whats::video::install(&cc.egui_ctx, state);
                     }
+                    app.attach(&cc.egui_ctx);
                     #[cfg(target_os = "linux")]
                     app.attach_clipboard(
                         raw_window_handle::HasDisplayHandle::display_handle(cc)

@@ -2,9 +2,9 @@
 //!
 //! One video plays at a time. A thread demuxes the MP4 with `mp4`, decodes
 //! its H.264 track with AVFoundation or OpenH264, and hands
-//! over scaled RGBA frames tagged with their presentation time. The interface
-//! thread shows the newest frame that is due and uploads it into a single
-//! texture. `mp4` also reads the AAC track, symphonia's AAC decoder decodes
+//! over frames tagged with their presentation time. The interface imports
+//! display-sized IOSurfaces directly into Metal. Resized or software frames
+//! reuse one uploaded RGBA texture. `mp4` also reads the AAC track, symphonia's AAC decoder decodes
 //! it, and rodio plays it; its position steers the clock while it lasts. Other codecs
 //! are reported so the video can open in the system player instead.
 
@@ -22,6 +22,43 @@ use crate::backend::Waker;
 
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(target_os = "macos")]
+pub use native::install;
+
+enum Picture {
+    Cpu(ColorImage),
+    #[cfg(target_os = "macos")]
+    Native(Arc<native::Surface>),
+}
+
+impl Picture {
+    fn image(self) -> Option<ColorImage> {
+        match self {
+            Self::Cpu(image) => Some(image),
+            #[cfg(target_os = "macos")]
+            Self::Native(surface) => surface.image(surface.size()),
+        }
+    }
+}
+
+/// The player owns the texture. Views need only its binding and size.
+#[derive(Clone)]
+pub struct Frame {
+    id: egui::TextureId,
+    size: [usize; 2],
+}
+
+impl Frame {
+    pub fn id(&self) -> egui::TextureId {
+        self.id
+    }
+    pub fn resolution(&self) -> [usize; 2] {
+        self.size
+    }
+    pub fn resolution_vec2(&self) -> egui::Vec2 {
+        egui::vec2(self.size[0] as f32, self.size[1] as f32)
+    }
+}
 
 /// Longest side of a decoded frame in pixels: about twice the widest bubble.
 const MAX_SIDE: u32 = 720;
@@ -63,7 +100,7 @@ pub struct Status {
     /// Length of the video, or zero until the file has been read.
     pub total: Duration,
     /// The frame to draw, once one has been decoded.
-    pub frame: Option<TextureHandle>,
+    pub frame: Option<Frame>,
 }
 
 impl Status {
@@ -88,7 +125,7 @@ pub enum Notice {
 enum Delivery {
     /// The movie's length, sent before any frame.
     Length(Duration),
-    Frame(Duration, ColorImage),
+    Frame(Duration, Picture),
     /// Every frame has been sent.
     End,
     /// The file is not an H.264 MP4 this player can read.
@@ -569,10 +606,12 @@ struct Session {
     resume: bool,
     /// Absent when parked. Dropping the receiver stops the decoder.
     frames: Option<Receiver<Delivery>>,
-    queue: VecDeque<(Duration, ColorImage)>,
+    queue: VecDeque<(Duration, Picture)>,
     /// Every frame of the current decode has arrived.
     decoded: bool,
     texture: Option<TextureHandle>,
+    #[cfg(target_os = "macos")]
+    imported: Option<native::Imported>,
     /// The last frame can be uploaded again if the window is replaced.
     last_frame: Option<Arc<ColorImage>>,
     clock: Clock,
@@ -592,7 +631,7 @@ struct Session {
 struct Resize {
     side: u32,
     frames: Receiver<Delivery>,
-    queue: VecDeque<(Duration, ColorImage)>,
+    queue: VecDeque<(Duration, Picture)>,
 }
 
 impl Session {
@@ -658,7 +697,37 @@ impl Session {
         self.sound_retry = Some((now + wait, wait));
     }
 
-    fn show(&mut self, ctx: &egui::Context, image: ColorImage) {
+    fn frame(&self) -> Option<Frame> {
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = &self.imported {
+            return Some(Frame {
+                id: frame.id,
+                size: frame.pixels.size(),
+            });
+        }
+        self.texture.as_ref().map(|t| Frame {
+            id: t.id(),
+            size: t.resolution(),
+        })
+    }
+
+    fn show(&mut self, ctx: &egui::Context, frame: Picture) {
+        #[cfg(target_os = "macos")]
+        if let Picture::Native(pixels) = &frame
+            && let Some(imported) = pixels.import(ctx)
+        {
+            self.imported = Some(imported);
+            self.texture = None;
+            self.last_frame = None;
+            return;
+        }
+        let Some(image) = frame.image() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            self.imported = None;
+        }
         let image = Arc::new(image);
         match &mut self.texture {
             Some(texture) => texture.set(Arc::clone(&image), TextureOptions::LINEAR),
@@ -695,6 +764,11 @@ impl Player {
     /// Re-upload the current frame when the player moves to a new window.
     pub fn attach(&mut self, ctx: &egui::Context) {
         if let Some(session) = &mut self.session {
+            #[cfg(target_os = "macos")]
+            if let Some(frame) = session.imported.take() {
+                session.show(ctx, Picture::Native(frame.pixels.clone()));
+                return;
+            }
             session.texture = session.last_frame.as_ref().map(|image| {
                 ctx.load_texture("video-frame", Arc::clone(image), TextureOptions::LINEAR)
             });
@@ -957,7 +1031,7 @@ impl Player {
                 position.min(session.total)
             },
             total: session.total,
-            frame: session.texture.clone(),
+            frame: session.frame(),
         })
     }
 
@@ -984,6 +1058,8 @@ impl Player {
             queue: VecDeque::new(),
             decoded: false,
             texture: None,
+            #[cfg(target_os = "macos")]
+            imported: None,
             last_frame: None,
             clock,
             sound: self
@@ -1162,7 +1238,7 @@ impl Iterator for Frames {
         loop {
             match self.receiver.recv().ok()? {
                 Delivery::Length(length) => self.length = Some(length),
-                Delivery::Frame(at, image) => return Some((at, image)),
+                Delivery::Frame(at, image) => return Some((at, image.image()?)),
                 Delivery::End => return None,
                 Delivery::Unsupported(reason) => {
                     log::warn!("a demo call feed cannot play: {reason}");
@@ -1396,7 +1472,7 @@ struct Output<'a> {
     side: u32,
     /// The newest frame before `from`, which shows at `from` until the next
     /// frame is due.
-    held: Option<ColorImage>,
+    held: Option<Picture>,
     last: Option<Duration>,
     frames: &'a SyncSender<Delivery>,
     waker: &'a Waker,
@@ -1407,10 +1483,10 @@ impl Output<'_> {
     /// decoder after a seek. Returns false once nobody is listening.
     fn frame(&mut self, at: Duration, yuv: &openh264::decoder::DecodedYUV<'_>) -> bool {
         let (turns, side) = (self.turns, self.side);
-        self.deliver(at, || picture(yuv, turns, side))
+        self.deliver(at, || picture(yuv, turns, side).map(Picture::Cpu))
     }
 
-    fn deliver(&mut self, at: Duration, picture: impl FnOnce() -> Option<ColorImage>) -> bool {
+    fn deliver(&mut self, at: Duration, picture: impl FnOnce() -> Option<Picture>) -> bool {
         if self.last.is_some_and(|last| at <= last) {
             return true;
         }
@@ -1686,7 +1762,7 @@ mod tests {
             .session
             .as_mut()
             .unwrap()
-            .show(&old_ctx, image.clone());
+            .show(&old_ctx, Picture::Cpu(image.clone()));
         let new_ctx = egui::Context::default();
         player.attach(&new_ctx);
         let session = player.session.as_ref().unwrap();
@@ -2124,10 +2200,10 @@ mod tests {
         assert_eq!(times.len(), 45);
         assert_eq!(times[0], Duration::ZERO);
         assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
-        let Some(Delivery::Frame(_, image)) = deliveries.get(1) else {
+        let Some(Delivery::Frame(_, image)) = deliveries.into_iter().nth(1) else {
             panic!("expected a frame");
         };
-        assert_eq!(image.resolution(), [320, 180]);
+        assert_eq!(image.image().unwrap().resolution(), [320, 180]);
     }
 
     #[test]
@@ -2352,10 +2428,24 @@ fn native_reader_scales_and_seeks_without_software_fallback() {
     native::play(path, track, &mut output).expect("native reader");
     let frames: Vec<_> = rx.try_iter().collect();
     assert_eq!(frames.len(), 23);
-    let Delivery::Frame(time, image) = &frames[0] else {
+    let Delivery::Frame(time, Picture::Cpu(image)) = &frames[0] else {
         panic!("expected a frame")
     };
     assert_eq!(*time, from);
     assert_eq!(image.resolution(), [160, 90]);
+    assert!(image.pixels().iter().all(|p| p.a() == 255));
+
+    // The reader has closed before the first texture is imported. Its
+    // buffer must still be readable, including in a headless context.
+    output.side = MAX_SIDE;
+    output.last = None;
+    native::play(path, track, &mut output).expect("full-size native reader");
+    let Delivery::Frame(time, Picture::Native(surface)) = rx.try_recv().unwrap() else {
+        panic!("expected a retained video surface")
+    };
+    assert_eq!(time, from);
+    assert_eq!(surface.size(), [320, 180]);
+    assert!(surface.import(&egui::Context::default()).is_none());
+    let image = surface.image(surface.size()).unwrap();
     assert!(image.pixels().iter().all(|p| p.a() == 255));
 }

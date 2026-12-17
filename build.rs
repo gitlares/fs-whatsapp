@@ -26,6 +26,7 @@ fn main() {
             "CoreVideo",
             "CoreMedia",
             "Accelerate",
+            "Metal",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
