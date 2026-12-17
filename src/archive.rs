@@ -26,6 +26,7 @@ mod labels;
 pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
 mod pins;
 pub use pins::{Pinned, Pinner};
+mod notes;
 mod polls;
 mod receipts;
 mod reconcile;
@@ -136,6 +137,15 @@ CREATE TABLE IF NOT EXISTS chats (
     muted_until INTEGER,
     locked INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS local_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    sent INTEGER NOT NULL,
+    snapshot TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS local_notes_chat ON local_notes(chat,id);
 CREATE TABLE IF NOT EXISTS messages (
     chat TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -1606,6 +1616,10 @@ impl Archive {
         let transaction = Batch::begin(&self.connection)?;
         let lid_chat = format!("{lid}@lid");
         let phone_chat = format!("{pn}@s.whatsapp.net");
+        transaction.execute(
+            "UPDATE local_notes SET chat = ?2 WHERE chat = ?1",
+            params![lid_chat, phone_chat],
+        )?;
         Self::merge_group_recipient(&transaction, &lid_chat, &phone_chat)?;
         let favorite = Self::move_favorite(&transaction, &lid_chat, &phone_chat)?;
         self.connection.execute(
@@ -3643,7 +3657,7 @@ impl Archive {
     /// Clears all archived data during unlinking.
     pub fn clear(&self) -> Result<()> {
         self.connection.execute_batch(
-            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
+            "DELETE FROM local_notes; DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
         )
     }
 }

@@ -1023,6 +1023,21 @@ Members who are not admins see **Add members** and **Invite via link** only
 when the group lets every member add people or share its link. ZapFast keeps
 the link only while the details are open, never on disk.
 
+### Private notes
+
+Right-click a message in the conversation and choose **Add private note**.
+Write your note and click **Save**. The folded-page button beside Media
+opens the notes for that chat. In a narrow window use **More → Private notes**.
+Search the note, sender or saved message text. The pencil edits your own
+note only. The trash button asks for confirmation.
+
+Notes stay in the account’s local encrypted archive. Editing or deleting
+the original message does not change its saved text. Attachments retain a
+text description, not the file. Unlinking and clearing the account archive
+removes its notes. Offline demo notes last only for that demo session.
+
+### Shared media
+
 Click the photo button beside Search in the chat header to open the media
 panel directly. Click it again to close the panel. In a tight window, use
 **More → Media, links and docs**.

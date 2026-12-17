@@ -5,6 +5,8 @@
 //! room, the list steps aside. In the narrow window mode it is a page of its
 //! own over the chat, with Back.
 
+pub(crate) mod notes;
+
 use egui::{Align, Align2, Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Vec2};
 use egui::{pos2, vec2};
 
@@ -149,10 +151,11 @@ fn contents(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
     match view {
         InfoView::Overview => overview(app, ui, &chat, overlay),
         // A locked chat's media is never drawn: the overview shows instead.
-        InfoView::Media(_) if !app.info_media_allowed() => {
+        InfoView::Media(_) | InfoView::Notes if !app.info_media_allowed() => {
             app.actions.push(Action::ShowInfo(InfoView::Overview));
             overview(app, ui, &chat, overlay);
         }
+        InfoView::Notes => notes::show(app, ui, &chat),
         InfoView::Media(tab) => media_view(app, ui, &chat, tab, overlay),
         // Only the group's admins see its permissions.
         InfoView::Permissions

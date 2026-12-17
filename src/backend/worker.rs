@@ -8445,6 +8445,18 @@ impl Worker {
                     }
                 }
             }
+            Command::Notes { chat, request, op } => {
+                let result = if self.privacy_ready {
+                    self.archive.notes(&chat, op).ok()
+                } else {
+                    None
+                };
+                self.emit(Event::Notes {
+                    chat,
+                    request,
+                    result,
+                });
+            }
             Command::ListChatShared { chat, request } => self.load_chat_media(chat, request),
             Command::EnsureChat { chat, name } => {
                 let is_new = self.archive.chat(&chat).ok().flatten().is_none();

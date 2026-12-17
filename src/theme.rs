@@ -824,6 +824,7 @@ fastframe_icons::icons! {
         ExternalLink => lucide "external-link",
         Eye => lucide "eye",
         EyeOff => lucide "eye-off",
+        StickyNote => "sticky-note",
         FileText => "file-text",
         Forward => "forward",
         Gif => "gif",

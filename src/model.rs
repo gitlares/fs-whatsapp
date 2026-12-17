@@ -2707,6 +2707,7 @@ pub enum MediaTab {
 /// of the tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InfoView {
+    Notes,
     Overview,
     Media(MediaTab),
     /// A group's permissions, for its admins.
@@ -2963,9 +2964,52 @@ pub fn forward_limit(frequently_forwarded: bool) -> usize {
     }
 }
 
+pub const NOTE_PAGE: usize = 12;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub id: Option<i64>,
+    pub sender: String,
+    pub sent: i64,
+    pub snapshot: String,
+    pub text: String,
+}
+
+impl Note {
+    pub fn from_message(message: &Message, sender: String) -> Self {
+        let snapshot = match &message.content {
+            Content::Document {
+                file_name,
+                caption: Some(caption),
+                ..
+            } => format!("{file_name}\n{caption}"),
+            content => content.full_summary(),
+        };
+        Self {
+            id: None,
+            sender,
+            sent: message.timestamp,
+            snapshot,
+            text: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoteOp {
+    List(String, usize),
+    Save(Note),
+    Delete(i64),
+}
+
 /// Actions queued by views and applied after drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    OpenNotes {
+        chat: ChatId,
+        message: Option<String>,
+    },
+    Notes(NoteOp),
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,

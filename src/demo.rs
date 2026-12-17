@@ -3448,6 +3448,25 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     message.status = crate::model::Delivery::Failed;
                 }
             }
+            "info-notes" => {
+                if let Some(chat) = app.open_chat.clone() {
+                    let row = app
+                        .conversations
+                        .get(&chat)
+                        .and_then(|c| c.message("ada-photo"));
+                    if let Some(row) = row {
+                        let mut note = crate::model::Note::from_message(row, "Ada Lovelace".into());
+                        note.text = "Include this photo in the presentation".into();
+                        let db = crate::archive::Archive::in_memory().unwrap();
+                        db.notes(&chat, crate::model::NoteOp::Save(note)).unwrap();
+                        app.demo_notes = Some(Box::new(db));
+                    }
+                    app.actions.push(crate::model::Action::OpenNotes {
+                        chat,
+                        message: None,
+                    });
+                }
+            }
             "info" | "info-media" | "info-docs" | "info-links" => {
                 let view = match part {
                     "info-media" => InfoView::Media(MediaTab::Media),
@@ -16310,6 +16329,76 @@ mod tests {
     }
 
     #[test]
+    fn private_notes_editor_saves_the_annotation_and_message_together() {
+        use crate::model::{Action, NoteOp};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let chat = app.open_chat.clone().unwrap();
+        app.actions.push(Action::OpenNotes {
+            chat: chat.clone(),
+            message: Some("ada-photo".into()),
+        });
+        for _ in 0..8 {
+            render(&mut app, &ctx);
+        }
+        let editor = egui::Id::unique("private-note-editor").with((&app.id, &chat, None::<i64>));
+        assert!(ctx.memory(|m| m.has_focus(editor)), "editor focus");
+        let original = app.composer.clone();
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("Review tomorrow".into())],
+        );
+        let shapes = info_frame(&mut app, &ctx, (1180.0, 780.0), vec![]);
+        assert!(drawn_text(&shapes).iter().any(|s| s == "Review tomorrow"));
+        assert_eq!(app.composer, original);
+        press_labelled(&mut app, &ctx, "Save", egui::accesskit::Role::Button);
+        crate::demo::tour::respond(&mut app);
+        render(&mut app, &ctx);
+        let db = app.demo_notes.as_ref().unwrap();
+        let rows = db.notes(&chat, NoteOp::List("tomorrow".into(), 0)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].snapshot.contains("difference engine"));
+        assert_eq!(rows[0].text, "Review tomorrow");
+    }
+
+    #[test]
+    fn private_notes_button_opens_without_loading_media() {
+        use crate::ui::focus::{Stop, stops};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let size = (1340.0, 760.0);
+        for opening in [true, false] {
+            for _ in 0..16 {
+                info_frame(&mut app, &ctx, size, vec![]);
+            }
+            let (_, id) = stops(&ctx)
+                .into_iter()
+                .find(|(stop, _)| *stop == Stop::ChatNotes)
+                .expect("notes shortcut");
+            info_click(
+                &mut app,
+                &ctx,
+                size,
+                ctx.read_response(id).unwrap().rect.center(),
+            );
+            crate::demo::tour::respond(&mut app);
+            for _ in 0..16 {
+                info_frame(&mut app, &ctx, size, vec![]);
+            }
+            assert_eq!(
+                app.info.as_ref().map(|i| i.view),
+                opening.then_some(InfoView::Notes)
+            );
+            assert!(!app.info_media_pending && app.info_media.is_none());
+        }
+    }
+
+    #[test]
     fn chat_media_button_opens_the_grid_directly_and_closes_it() {
         use crate::ui::focus::{Stop, stops};
         let mut app = app();
@@ -16361,7 +16450,14 @@ mod tests {
             assert!(app.jump_highlight.is_none());
             assert!(app.viewer_media[0].thumbnail.is_some());
             crate::demo::tour::respond(&mut app);
-            assert!(app.image_preview.as_ref().unwrap().path().unwrap().is_file());
+            assert!(
+                app.image_preview
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .is_file()
+            );
         }
     }
 
@@ -27148,6 +27244,7 @@ mod tests {
                 Stop::Send,
                 Stop::Attach,
                 Stop::Emoji,
+                Stop::ChatNotes,
                 Stop::ChatMedia,
                 Stop::ChatSearch,
                 Stop::Messages,
@@ -27268,6 +27365,7 @@ mod tests {
                         Stop::Send,
                         Stop::Attach,
                         Stop::Emoji,
+                        Stop::ChatNotes,
                         Stop::ChatMedia,
                         Stop::ChatSearch,
                         Stop::Messages,

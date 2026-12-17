@@ -524,6 +524,26 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     palette.vibrant(),
                 );
                 let buttons = buttons + f32::from(show_media);
+                let show_notes = header_fits(
+                    ui.available_width(),
+                    buttons + 1.0,
+                    extra,
+                    palette.vibrant(),
+                );
+                let buttons = buttons + f32::from(show_notes);
+                let notes_active = app.info.as_ref().is_some_and(|info| {
+                    info.chat == chat.id && info.view == crate::model::InfoView::Notes
+                });
+                let notes_action = || {
+                    if notes_active {
+                        Action::CloseInfo
+                    } else {
+                        Action::OpenNotes {
+                            chat: chat.id.clone(),
+                            message: None,
+                        }
+                    }
+                };
                 let media_active = app.info.as_ref().is_some_and(|info| {
                     info.chat == chat.id && matches!(info.view, crate::model::InfoView::Media(_))
                 });
@@ -711,6 +731,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         ui.painter()
                             .set(more_glass, glass_button(&palette, more.rect));
                     }
+                    let notes_label = crate::i18n::gettext(app.locale, "Private notes");
                     let media_label = crate::i18n::gettext(app.locale, "Media, links and docs");
                     let info_label = crate::i18n::gettext(app.locale, "Info");
                     let pin_label = if chat.pinned {
@@ -738,6 +759,11 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     fastframe_ui::Menu::new()
                         .id(more.id.with("popup"))
                         .show(&more, |ui| {
+                            if !show_notes
+                                && super::menu::item(ui, Some(Icon::StickyNote), &notes_label)
+                            {
+                                app.actions.push(notes_action());
+                            }
                             if !show_media && super::menu::item(ui, Some(Icon::Image), &media_label)
                             {
                                 toggle_chat_media(app, chat, media_active);
@@ -999,6 +1025,32 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         }
                         if media.clicked() {
                             toggle_chat_media(app, chat, media_active);
+                        }
+                    }
+                    if show_notes {
+                        if palette.vibrant() {
+                            ui.add_space(BUTTON_GAP);
+                        }
+                        let backdrop = ui.painter().add(egui::Shape::Noop);
+                        let notes = theme::icon_button(
+                            ui,
+                            Icon::StickyNote,
+                            18.0,
+                            if notes_active {
+                                palette.accent
+                            } else {
+                                palette.secondary
+                            },
+                            palette.text,
+                            &notes_label,
+                        )
+                        .tab_stop(Stop::ChatNotes);
+                        if palette.vibrant() {
+                            ui.painter()
+                                .set(backdrop, glass_button(&palette, notes.rect));
+                        }
+                        if notes.clicked() {
+                            app.actions.push(notes_action());
                         }
                     }
                     // A narrow window shows the list or the chat, not both;
@@ -6506,7 +6558,12 @@ fn bubble_frame(
         || (album.is_some()
             && view.reaction_menu
             && view.reaction == Some(menu_target.id.as_str()));
-    let width = menu_width(ui, view.locale, view.reaction_emoji, menu_target);
+    let width =
+        menu_width(ui, view.locale, view.reaction_emoji, menu_target).max(widgets::menu_width(
+            ui,
+            &[&crate::i18n::gettext(view.locale, "Add private note")],
+            true,
+        ));
     let keyboard_clicked =
         bubble.clicked() && bubble.has_focus() && !ui.input(|input| input.pointer.any_click());
     let popup_id = bubble_id.with("popup");
@@ -8339,6 +8396,23 @@ fn context_menu(
             chat: chat.clone(),
             message: message.id.clone(),
             starred: !starred,
+        });
+        ui.close();
+    }
+    if matches!(origin, MenuOrigin::Chat)
+        && !matches!(
+            message.content,
+            Content::Revoked | Content::PhoneOnly { .. }
+        )
+        && item(
+            ui,
+            Icon::StickyNote,
+            &crate::i18n::gettext(view.locale, "Add private note"),
+        )
+    {
+        actions.push(Action::OpenNotes {
+            chat: chat.clone(),
+            message: Some(message.id.clone()),
         });
         ui.close();
     }

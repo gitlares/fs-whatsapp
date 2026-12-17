@@ -166,6 +166,11 @@ pub struct SendTurn {
 
 #[derive(Debug)]
 pub enum Command {
+    Notes {
+        chat: ChatId,
+        request: u64,
+        op: crate::model::NoteOp,
+    },
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,
@@ -1342,6 +1347,11 @@ pub enum Command {
 
 #[derive(Debug)]
 pub enum Event {
+    Notes {
+        chat: ChatId,
+        request: u64,
+        result: Option<Vec<crate::model::Note>>,
+    },
     Blocklist {
         state: crate::blocking::Blocklist,
         error: Option<crate::blocking::Failure>,

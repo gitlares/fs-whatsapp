@@ -29,6 +29,8 @@ pub struct Account {
     pub dirs: AccountDirs,
     pub settings: AccountSettings,
     pub(crate) settings_dirty: bool,
+    #[cfg(any(test, feature = "demo"))]
+    pub(crate) demo_notes: Option<Box<crate::archive::Archive>>,
     pub backend: Backend,
     pub link: LinkStatus,
     pub syncing: bool,
@@ -245,6 +247,8 @@ impl Account {
             dirs,
             settings,
             settings_dirty: false,
+            #[cfg(any(test, feature = "demo"))]
+            demo_notes: None,
             backend,
             link: LinkStatus::Starting,
             syncing: false,

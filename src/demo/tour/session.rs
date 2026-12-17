@@ -9,6 +9,18 @@ use crate::{
 pub fn respond(app: &mut App) {
     for command in app.backend.take_demo_commands() {
         match command {
+            Command::Notes { chat, request, op } => {
+                let db = app
+                    .demo_notes
+                    .get_or_insert_with(|| Box::new(crate::archive::Archive::in_memory().unwrap()));
+                let result = db.notes(&chat, op).ok();
+                app.backend
+                    .deliver_demo_event(crate::backend::Event::Notes {
+                        chat,
+                        request,
+                        result,
+                    });
+            }
             Command::ListChatShared { chat, .. }
                 if app.info_media_allowed()
                     && app.info.as_ref().is_some_and(|info| info.chat == chat) =>

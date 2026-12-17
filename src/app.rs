@@ -669,6 +669,8 @@ pub struct App {
     /// Texture names a new listing or another chat's left out, freed on
     /// the panel's next frame though the panel stays open.
     pub(crate) info_released: Vec<String>,
+    pub(crate) notes: crate::ui::info::notes::Panel,
+    notes_request: u64,
     /// The request the panel is waiting for; an earlier one's answer is
     /// ignored.
     info_media_request: u64,
@@ -677,9 +679,9 @@ pub struct App {
     /// The shown group's members in display order, sorted once per change
     /// rather than every frame.
     pub(crate) info_members: Option<(ChatId, Vec<(String, String)>)>,
+    pub(crate) info_media_search: crate::ui::info::MediaSearch,
     /// What the Members page's search holds. It starts empty each time the
     /// page opens.
-    pub(crate) info_media_search: crate::ui::info::MediaSearch,
     pub(crate) info_member_search: String,
     /// The overview's sections opened in full for the chat shown, until the
     /// panel shows another chat or closes.
@@ -1789,6 +1791,8 @@ impl App {
             info_textures: HashSet::new(),
             info_uris: Vec::new(),
             info_released: Vec::new(),
+            notes: Default::default(),
+            notes_request: 0,
             info_media_request: 0,
             info_media_failed: false,
             info_members: None,
@@ -4762,6 +4766,15 @@ impl App {
                     }
                 }
             }
+            Event::Notes {
+                chat,
+                request,
+                result,
+            } => {
+                if live && request == self.notes_request && self.notes_visible(&chat) {
+                    self.notes.receive(result);
+                }
+            }
             Event::ChatShared { request, result } => {
                 // Only the answer to the request being waited for counts:
                 // an earlier request's, or one for a chat the panel no
@@ -6250,10 +6263,80 @@ impl App {
         self.info.is_some() && self.chat_view() && self.open_chat.is_some()
     }
 
+    fn notes_visible(&self, chat: &str) -> bool {
+        self.info_media_allowed()
+            && self.open_chat.as_deref() == Some(chat)
+            && self
+                .info
+                .as_ref()
+                .is_some_and(|info| info.chat == chat && info.view == InfoView::Notes)
+    }
+
+    fn open_notes(&mut self, chat: ChatId, message: Option<String>) {
+        if !self.chat_view()
+            || self.open_chat.as_ref() != Some(&chat)
+            || (self.chat(&chat).is_some_and(|c| c.locked) && !self.locked_folder_open())
+        {
+            return;
+        }
+        let draft = if let Some(id) = message {
+            let Some(row) = self.conversations.get(&chat).and_then(|c| c.message(&id)) else {
+                return;
+            };
+            if matches!(row.content, Content::Revoked | Content::PhoneOnly { .. }) {
+                return;
+            }
+            let sender = if row.from_me {
+                crate::i18n::gettext(self.locale, "You").to_string()
+            } else {
+                self.person_name(&row.sender, row.sender_name.as_deref())
+            };
+            Some(crate::model::Note::from_message(row, sender))
+        } else {
+            None
+        };
+        self.close_chat_search();
+        self.close_info();
+        self.info = Some(InfoPanel {
+            chat,
+            view: InfoView::Notes,
+        });
+        if let Some(draft) = draft {
+            self.focus_composer = false;
+            self.notes.edit(draft);
+        } else {
+            self.request_notes(crate::model::NoteOp::List(String::new(), 0));
+        }
+    }
+
+    fn request_notes(&mut self, op: crate::model::NoteOp) {
+        let Some(chat) = self
+            .open_chat
+            .clone()
+            .filter(|chat| self.notes_visible(chat))
+        else {
+            return;
+        };
+        self.notes_request += 1;
+        self.notes.start(&op);
+        self.backend.send(Command::Notes {
+            chat,
+            request: self.notes_request,
+            op,
+        });
+    }
+
     /// Opens the info panel on a chat's overview, in the search pane's
     /// place. The listing is asked for once per chat shown; opening the
     /// same chat again only returns to the overview.
     fn open_info(&mut self, chat: ChatId) {
+        if self
+            .info
+            .as_ref()
+            .is_some_and(|info| info.view == InfoView::Notes)
+        {
+            self.close_info();
+        }
         if self.open_chat.is_none() || !self.chat_view() {
             return;
         }
@@ -6309,6 +6392,8 @@ impl App {
         {
             self.image_preview = None;
         }
+        self.notes_request += 1;
+        self.notes = Default::default();
         self.info = None;
         self.reset_info_media();
         self.info_members = None;
@@ -6401,7 +6486,12 @@ impl App {
     }
 
     fn request_info_media(&mut self) {
-        if !self.info_media_allowed() {
+        if !self.info_media_allowed()
+            || self
+                .info
+                .as_ref()
+                .is_some_and(|info| info.view == InfoView::Notes)
+        {
             return;
         }
         if let Some(info) = &self.info {
@@ -10918,6 +11008,8 @@ impl App {
                 }
             }
             Action::OpenChatSearch => self.open_chat_search(),
+            Action::OpenNotes { chat, message } => self.open_notes(chat, message),
+            Action::Notes(op) => self.request_notes(op),
             Action::OpenInfo(chat) => self.open_info(chat),
             Action::CloseInfo => {
                 self.close_info();

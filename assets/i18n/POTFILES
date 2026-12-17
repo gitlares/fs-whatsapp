@@ -39,6 +39,7 @@ src/backend/worker/stickers.rs
 src/opener.rs
 src/ui/accounts.rs
 src/ui/info.rs
+src/ui/info/notes.rs
 src/ui/login.rs
 src/ui/rail.rs
 src/ui/mod.rs
