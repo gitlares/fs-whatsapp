@@ -878,6 +878,10 @@ between the chat list, Settings, and the wallpaper picker. Forward repeats a
 step until you visit something new. The buttons do nothing while a dialog,
 menu, or other overlay is open; close it first, with Escape or its own button.
 
+On macOS, 15 seconds after switching chats, FS Whats can release older
+pages of inactive chats from memory. Scroll up to load them again from
+the local archive.
+
 Sending while reading older messages keeps your place. Use the
 newest-message button or `End` to return to the latest message when you are
 ready. After you send, the chat moves to the top of the chat list, and the list

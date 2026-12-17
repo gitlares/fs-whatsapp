@@ -1103,6 +1103,9 @@ pub struct App {
     tray_locale: crate::i18n::Locale,
     /// Whether the app is running without a window.
     pub window_hidden: bool,
+    /// One delayed cleanup for a burst of chat switches, never a polling timer.
+    #[cfg(target_os = "macos")]
+    history_trim_due: Option<Instant>,
     /// Whether window close should keep the process running.
     pub hide_intent: bool,
     /// Whether a headless app should create a window.
@@ -1990,6 +1993,8 @@ impl App {
             tray_lockable,
             tray_locale: locale,
             window_hidden: false,
+            #[cfg(target_os = "macos")]
+            history_trim_due: None,
             hide_intent: false,
             wants_show: false,
             tray_wait: None,
@@ -6340,6 +6345,8 @@ impl App {
         self.close_info();
         self.open_message_menu = None;
         if let Some(chat) = self.open_chat.take() {
+            #[cfg(target_os = "macos")]
+            self.schedule_history_trim();
             self.invalidate_composer_undo();
             self.save_attachment_draft(&chat);
             self.stop_composing(&chat);
@@ -7152,6 +7159,8 @@ impl App {
             self.emoji_jump = None;
             self.jump_highlight = None;
             if let Some(previous) = self.open_chat.take() {
+                #[cfg(target_os = "macos")]
+                self.schedule_history_trim();
                 self.save_attachment_draft(&previous);
                 let draft = std::mem::take(&mut self.composer);
                 // Text a link brought, and the reader never changed, is not
@@ -7868,6 +7877,8 @@ impl App {
 
     fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
+        #[cfg(target_os = "macos")]
+        self.tick_history_trim(ctx, now);
         self.tick_call(ctx);
         if self.composing
             && let Some(last) = self.last_keystroke
@@ -8073,6 +8084,24 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn schedule_history_trim(&mut self) {
+        self.history_trim_due = Some(Instant::now() + Duration::from_secs(15));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tick_history_trim(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(due) = self.history_trim_due else {
+            return;
+        };
+        if now < due {
+            ctx.request_repaint_after(due - now);
+        } else {
+            self.history_trim_due = None;
+            self.trim_inactive_history();
+        }
+    }
+
     /// Reclaim reconstructible history only. The active transcript, playback,
     /// cross-chat replies, transfers and each account's drafts must survive.
     #[cfg(target_os = "macos")]
@@ -8087,7 +8116,6 @@ impl App {
             self.reply_to.as_ref().and_then(|reply| reply.chat.as_ref()),
         ];
         for (index, account) in self.accounts.iter_mut().enumerate() {
-            account.search_keys.get_mut().clear();
             for (id, chat) in &mut account.conversations {
                 if account.open_chat.as_ref() == Some(id)
                     || (index == self.active && protected.contains(&Some(id)))
@@ -8140,6 +8168,10 @@ impl App {
                 crate::markup::clear_cache(ctx);
                 if minimized {
                     crate::animation::release(ctx, egui::Id::unique("default"));
+                }
+                self.history_trim_due = None;
+                for account in &mut self.accounts {
+                    account.search_keys.get_mut().clear();
                 }
                 self.trim_inactive_history();
             }
@@ -26210,6 +26242,38 @@ mod tests {
             conversation.messages[0].content,
             Content::text("updated first")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inactive_cleanup_is_delayed_and_respects_a_reopened_chat() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        for id in ["first", "second"] {
+            let chat = app.conversations.entry(id.into()).or_default();
+            chat.rows.insert(
+                "cached".into(),
+                RowHeight {
+                    height: 42.0,
+                    pass: None,
+                },
+            );
+        }
+        app.open_chat = Some("first".into());
+        app.open_chat("second".into());
+        let first = app.history_trim_due.unwrap();
+        app.tick_history_trim(&ctx, first - Duration::from_secs(1));
+        assert!(!app.conversations["first"].rows.is_empty());
+        app.open_chat("first".into());
+        let next = app.history_trim_due.unwrap();
+        app.tick_history_trim(&ctx, next);
+        assert!(!app.conversations["first"].rows.is_empty());
+        assert!(app.conversations["second"].rows.is_empty());
+        assert!(app.history_trim_due.is_none());
+        app.close_open_chat();
+        let final_due = app.history_trim_due.unwrap();
+        app.tick_history_trim(&ctx, final_due);
+        assert!(app.conversations["first"].rows.is_empty());
     }
 
     #[test]
