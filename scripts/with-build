@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Run a local build task in disposable storage, with a disk reserve."""
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+GIB = 1024**3
+START = 30 * GIB
+RESERVE = 12 * GIB
+
+
+def free():
+    return shutil.disk_usage(ROOT).free
+
+
+def report(label):
+    available = free()
+    temporary = shutil.disk_usage(os.environ.get("TMPDIR") or "/tmp").free
+    print(f"{label}: checkout {available / GIB:.1f} GiB free, "
+          f"system temp {temporary / GIB:.1f} GiB free", file=sys.stderr)
+    return available
+
+
+def group_alive(proc):
+    # Reap the leader first. On macOS killpg(..., 0) can return EPERM
+    # while an exited descendant is still waiting to be reaped.
+    proc.poll()
+    rows = subprocess.check_output(
+        ["/bin/ps", "-axo", "pgid=,stat="], text=True
+    ).splitlines()
+    return any(group == str(proc.pid) and not state.startswith("Z")
+               for group, state in (row.split() for row in rows))
+
+
+def stop_group(proc):
+    # Cargo can exit before its compiler or test children.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not group_alive(proc):
+            return
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            proc.poll()
+            return
+        except PermissionError:
+            if group_alive(proc):
+                raise
+            return
+        for _ in range(30):
+            time.sleep(0.1)
+            if not group_alive(proc):
+                return
+    raise RuntimeError(f"process group {proc.pid} is still running")
+
+
+def run(command, lock, work):
+    tmp = work / "tmp"
+    tmp.mkdir()
+    env = dict(os.environ, FS_WHATS_WORK=str(work), TMPDIR=str(tmp),
+               TMP=str(tmp), TEMP=str(tmp), CARGO_INCREMENTAL="0",
+               CARGO_TARGET_DIR=str(work / "target"),
+               CARGO_BUILD_BUILD_DIR=str(work / "target"),
+               PYTHONDONTWRITEBYTECODE="1",
+               XDG_CACHE_HOME=str(work / "cache"))
+    # Use installed dependencies. A cold build can opt into fetching
+    # inside the task with a disposable CARGO_HOME.
+    env["CARGO_NET_OFFLINE"] = "true"
+    interrupted = 0
+
+    def cancel(sig, _frame):
+        nonlocal interrupted
+        interrupted = sig
+
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, cancel)
+    if interrupted:
+        return 128 + interrupted
+    proc = subprocess.Popen(command, env=env, start_new_session=True, pass_fds=(lock,))
+    try:
+        while proc.poll() is None:
+            if interrupted:
+                return 128 + interrupted
+            if free() < RESERVE:
+                print("Stopping build to protect the 12 GiB disk reserve.", file=sys.stderr)
+                return 1
+            time.sleep(0.5)
+        return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+    finally:
+        try:
+            stop_group(proc)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError(f"Cannot verify process group {proc.pid}: {error}") from error
+
+
+def main(command):
+    if not command:
+        sys.exit("usage: scripts/with-build COMMAND [ARG ...]")
+    lock = os.open(ROOT, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Another build owns this checkout. Wait for it to finish.")
+    try:
+        if report("Before build") < START:
+            sys.exit("Build needs at least 30 GiB free. No files created.")
+        for old in ROOT.glob(".fs-build-*"):
+            print(f"Inspect existing workspace before proceeding: {old}", file=sys.stderr)
+            return 1
+        work = Path(tempfile.mkdtemp(dir=ROOT, prefix=".fs-build-"))
+        print(f"Build workspace: {work}", file=sys.stderr)
+        status = 1
+        try:
+            status = run(command, lock, work)
+        except OSError as error:
+            print(error, file=sys.stderr)
+        except RuntimeError as error:
+            print(f"{error}. Inspect {work} after stopping the group.", file=sys.stderr)
+            return 1
+        try:
+            shutil.rmtree(work)
+            if os.path.lexists(work):
+                raise OSError("workspace still exists")
+        except OSError as error:
+            print(f"Cleanup incomplete at {work}: {error}. Check ownership and open files.",
+                  file=sys.stderr)
+            return status or 1
+        return status
+    finally:
+        report("After build")
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$PWD"
+if [[ -z "${FS_WHATS_WORK:-}" ]]; then
+    exec scripts/with-build bash packaging/macos/release.sh "$@"
+fi
 repo=gitlares/fs-whatsapp
 build="${1:?usage: packaging/macos/release.sh BUILD [--publish]}"
 [[ "$build" =~ ^[1-9][0-9]*$ ]] || exit 2
@@ -29,11 +32,10 @@ PY
 fi
 cargo build --release --locked
 out="$root/dist/$version"
-mkdir -p "$out"
-work="$(mktemp -d "$out/staging.XXXXXX")"
+work="$(mktemp -d "$FS_WHATS_WORK/staging.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 app="$work/FS Whats.app"
-bash packaging/macos/bundle.sh target/release/fs-whats "$app" "$version" "$build"
+bash packaging/macos/bundle.sh "$CARGO_TARGET_DIR/release/fs-whats" "$app" "$version" "$build"
 codesign -dv --verbose=4 "$app" 2>&1 | grep -Fx 'TeamIdentifier=8VF4WQL462'
 notes="FS Whats $version para Mac con Apple Silicon (macOS 14 o posterior). Descomprime el ZIP y arrastra FS Whats a Aplicaciones. Cliente no oficial. Liquid Glass requiere macOS 26."
 if [[ -n "${FSWHATS_NOTARY_PROFILE:-}" ]]; then
@@ -49,10 +51,9 @@ ditto -x -k "$work/$zip" "$work/unpacked"
 codesign --verify --strict --deep "$work/unpacked/FS Whats.app"
 sig=$("$bin/sign_update" -p "$work/$zip")
 "$bin/sign_update" --verify "$work/$zip" "$sig"
-mv "$work/$zip" "$out/$zip"
-(cd "$out" && shasum -a 256 "$zip" > SHA256SUMS)
+(cd "$work" && shasum -a 256 "$zip" > SHA256SUMS)
 url="https://github.com/$repo/releases/download/$tag/$zip"
-python3 - "$version" "$build" "$url" "$sig" "$out/$zip" <<'PY'
+python3 - "$version" "$build" "$url" "$sig" "$work/$zip" <<'PY'
 from pathlib import Path
 import sys, email.utils, xml.etree.ElementTree as ET
 version, build, url, sig, archive = sys.argv[1:]
@@ -76,6 +77,8 @@ ET.SubElement(item, "enclosure", url=url, length=str(Path(archive).stat().st_siz
 ET.indent(root)
 ET.ElementTree(root).write(Path(archive).with_name("appcast.xml"), encoding="utf-8", xml_declaration=True)
 PY
+mkdir -p "$out"
+mv "$work/$zip" "$work/SHA256SUMS" "$work/appcast.xml" "$out/"
 echo "$out/$zip"
 [[ "${2:-}" == --publish ]] || exit 0
 pre=()

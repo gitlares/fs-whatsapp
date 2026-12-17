@@ -5,6 +5,10 @@ FS Whats is a small native WhatsApp client: Rust, egui, and the
 protocol. This fork targets macOS only. These notes are for coding agents and
 new contributors.
 
+**Before any local work**, read and follow [LIMPIEZA.md](LIMPIEZA.md) and [Disk use](#disk-use).
+Use `scripts/check` or `scripts/with-build COMMAND ...`. Leave no generated
+files behind except explicitly requested deliverables.
+
 ## Product boundaries
 
 - Keep it a small native client. No browser engine, no telemetry, no
@@ -844,15 +848,10 @@ A release is not finished when the tag is pushed. Do these in order:
   `--demo-shot` to look at the result.
 - Update the docs site (`docs/`) when user-visible behaviour, settings,
   files, or network access changes. The README stays a short pointer to it.
-- Run the full checks before finishing:
+- Run only relevant checks. For release validation or a change requiring the full suite, run:
 
   ```sh
-  cargo fmt --all --check
-  cargo clippy --locked --all-targets -- -D warnings
-  cargo clippy --locked --all-targets --all-features -- -D warnings
-  cargo test --locked --all-targets
-  cargo test --locked --all-targets --all-features
-  RUSTDOCFLAGS='-D warnings' cargo doc --locked --all-features --no-deps
+  scripts/check
   ```
 
   Do not weaken a lint, delete a test, or add an `allow` merely to make
@@ -864,30 +863,39 @@ A release is not finished when the tag is pushed. Do these in order:
 
 ## Disk use
 
-Builds go through [mbx](https://mr-boxington.jdx.dev), enabled for mise users
-by `mise.toml` (run `mise trust` once in each new checkout or worktree, or
-mise refuses to run `cargo` there). It keeps compiled work in one shared
-store, places each checkout's `target/` under a disk budget, and collects old
-outputs on its own. Plain `cargo` still works for contributors who do not use
-mise or mbx.
+This policy applies to every agent and local task, including demos, tests,
+profiling, documentation, packaging and release verification.
 
-- Give each worktree and each parallel agent its own target directory. A
-  worktree's own `target/` is enough, and mbx manages it; a second build in
-  the same checkout uses `CARGO_TARGET_DIR=target/<name>`, which stays inside
-  the managed target. Never point builds at a shared target directory: Cargo's
-  lock serializes them, one worktree's test run can execute another's binary,
-  and the store already shares compiled outputs.
-- Never vary `codegen-units` or other compiler flags per agent. Each variant
-  is a separate cache entry and fills the disk.
-- Do not `cargo clean` to save space. `mbx gc --dry-run` previews collection
-  and `mbx gc` runs it now; `mbx cache stats` shows what is held.
-- When a build is colder than expected, `mbx explain --last` says what missed
-  the cache and why.
-- Never put build output or large scratch files in `/tmp`. It is a small
-  in-memory filesystem with a per-user quota, and filling it breaks every
-  shell on the machine.
-- Delete one-off QA, packaging, and release-validation directories (under
-  `.cache/` or `~/.cache/`) once their result is recorded.
+1. Check `df -h . "${TMPDIR:-/tmp}"`, `git status --short`, existing build directories and running
+   jobs first. Coordinate with other agents. Never interrupt their work or
+   remove anything they may still be using.
+2. Use `scripts/check` for the full suite. For individual commands use
+   `scripts/with-build cargo test --locked --lib FILTER`, or wrap a foreground
+   shell for multiple steps. Use one workspace for the entire task. Never
+   run bare Cargo builds, override the temporary paths, launch detached jobs
+   or leave a test server running. The release script wraps itself.
+   The local macOS Cargo guard refuses unwrapped builds. Do not bypass
+   it with compiler wrappers or target overrides. GitHub Actions uses
+   disposable runners and is exempt from the local guard.
+3. Reserve 30 GiB free before starting. The runner serializes jobs in this
+   checkout, disables incremental compilation and stops the process group
+   below 12 GiB free. If space is insufficient, stop and report it. Never
+   solve this by deleting other projects, shared Cargo/mbx caches, account
+   data, installed apps or user files.
+4. Keep logs, QA output, profiles, screenshots, test databases and unpacked
+   bundles inside `$FS_WHATS_WORK`. Use `$CARGO_TARGET_DIR` for build products.
+   Never write scratch data to /tmp, Downloads or a permanent target directory.
+   Only explicitly requested deliverables may survive, e.g. signed release
+   artifacts in `dist/<version>/`. Keep release validation downloads temporary.
+5. Cleanup is part of the task on success, failure, cancellation and timeout.
+   The runner removes its workspace on exit, including INT, TERM and HUP.
+   After a crash, power loss or SIGKILL, inspect any leftover `.fs-build-*`
+   directories before continuing. Remove only confirmed abandoned workspaces
+   belonging to this checkout. Never use broad cleanup globs.
+6. Verify the workspace is gone, no task processes remain, and check
+   `git status --short` and `df -h . "${TMPDIR:-/tmp}"` again. Report before/after free space,
+   retained deliverables and any leftovers or cleanup failures explicitly.
+   A clean Git status alone cannot verify ignored files.
 
 <!-- github-automation: pull-requests -->
 ## Pull requests

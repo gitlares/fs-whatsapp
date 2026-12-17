@@ -1,0 +1,11 @@
+#!/bin/bash
+# Cargo probes the compiler before building dependencies. Refuse local Mac
+# builds early, before an unattended agent can fill the default target.
+if [[ "$OSTYPE" == darwin* && "${GITHUB_ACTIONS:-}" != true ]]; then
+    if [[ -z "${FS_WHATS_WORK:-}" || ! -d "$FS_WHATS_WORK" ||
+          "${CARGO_TARGET_DIR:-}" != "$FS_WHATS_WORK/target" ]]; then
+        echo 'FS Whats: use scripts/with-build cargo <command> or scripts/check for automatic cleanup.' >&2
+        exit 1
+    fi
+fi
+exec "$@"

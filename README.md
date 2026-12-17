@@ -57,18 +57,32 @@ suspended. Use it at your own risk. WhatsApp is a trademark of WhatsApp LLC.
 
 ## Build from source
 
+Read the [mandatory local cleanup policy](LIMPIEZA.md) before working in this checkout.
+
 Requires Rust 1.98 or newer (see `rust-toolchain.toml`).
 
 ```sh
 git clone https://github.com/gitlares/fs-whatsapp.git
 cd fs-whatsapp
-cargo build --locked --release
+scripts/with-build cargo build --locked --release
+```
+
+Local macOS builds use `scripts/with-build` and installed dependencies.
+The runner requires Python 3 and 30 GiB free. It removes the binary and
+temporary files on exit. Use `scripts/check` for the complete suite.
+For a signed package, see the release instructions below.
+
+If dependencies are missing, fetch them into a temporary Cargo home and
+build in the same task. This requires network access.
+
+```sh
+scripts/with-build sh -ec 'export CARGO_HOME="$FS_WHATS_WORK/cargo" CARGO_NET_OFFLINE=false; cargo build --locked --release'
 ```
 
 To look at the interface without a WhatsApp account:
 
 ```sh
-cargo run --features demo -- --demo
+scripts/with-build cargo run --features demo -- --demo
 ```
 
 ## Signed Apple Silicon releases
