@@ -2446,6 +2446,7 @@ impl App {
         #[cfg(target_os = "macos")]
         if !self.reopen {
             self.video.park();
+            self.sync_prefetch(true);
             self.release_inactive_caches();
         }
         self.hide_intent = false;
@@ -7974,6 +7975,12 @@ impl App {
         self.follow_outgoing();
     }
 
+    fn visuals_suspended(&self, ctx: &egui::Context) -> bool {
+        self.window_hidden
+            || self.power.conditions().display_off
+            || ctx.input(|i| i.viewport().minimized == Some(true))
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         #[cfg(target_os = "macos")]
@@ -8023,7 +8030,7 @@ impl App {
                 account.save_settings(&self.files);
             }
         }
-        if let Some(wait) = self.typing_expiry(now) {
+        if let Some(wait) = self.typing_expiry(now, self.visuals_suspended(ctx)) {
             ctx.request_repaint_after(wait);
         }
         // A pin that has run out its seven days is no longer on the message,
@@ -8120,22 +8127,32 @@ impl App {
     /// account on screen has one: a hidden account's remembered chat is not
     /// being read. Sent only when it changes, so it can run every frame and
     /// follow every way a chat opens, closes or disappears.
-    fn sync_prefetch(&mut self) {
+    fn sync_prefetch(&mut self, suspended: bool) {
         let active = self.active;
         for (index, account) in self.accounts.iter_mut().enumerate() {
-            let wanted = (
-                account.settings.history_prefetch,
-                (index == active)
-                    .then(|| account.open_chat.clone())
-                    .flatten(),
-            );
-            if account.prefetch_sent.as_ref() != Some(&wanted) {
-                account.backend.send(Command::SetHistoryPrefetch {
-                    on: wanted.0,
-                    focused: wanted.1.clone(),
-                });
-                account.prefetch_sent = Some(wanted);
+            // A window can close before its first frame. The worker has
+            // not received a prefetch request, so there is nothing to pause.
+            if suspended && account.prefetch_sent.is_none() {
+                continue;
             }
+            let on = account.settings.history_prefetch && !suspended;
+            let focused = if !suspended && index == active {
+                account.open_chat.as_ref()
+            } else {
+                None
+            };
+            if account
+                .prefetch_sent
+                .as_ref()
+                .is_some_and(|(old, chat)| *old == on && chat.as_ref() == focused)
+            {
+                continue;
+            }
+            account.backend.send(Command::SetHistoryPrefetch {
+                on,
+                focused: focused.cloned(),
+            });
+            account.prefetch_sent = Some((on, focused.cloned()));
         }
     }
 
@@ -11964,7 +11981,7 @@ impl App {
     /// state `COMPOSING_TIMEOUT` after the last keystroke, or a contact's
     /// `TYPING_TIMEOUT` after their last update. `tick` drops each one at
     /// its frame, so one wake at the deadline replaces a frame every second.
-    fn typing_expiry(&self, now: Instant) -> Option<Duration> {
+    fn typing_expiry(&self, now: Instant, suspended: bool) -> Option<Duration> {
         // Both checks are strict, so wake just past the deadline.
         const PAST: Duration = Duration::from_millis(5);
         // As in `tick`, which ends composing only in an open chat: a state
@@ -11975,11 +11992,11 @@ impl App {
             .map(|last| last + COMPOSING_TIMEOUT);
         // Remote typing indicators are visual only. A hidden window has
         // nothing to redraw. The first tick on return prunes expired rows.
-        let typing = self
-            .typing
-            .values()
+        let typing = (!suspended)
+            .then(|| self.typing.values())
+            .into_iter()
             .flatten()
-            .filter(|_| !self.window_hidden)
+            .flatten()
             .map(|(_, _, since)| *since + TYPING_TIMEOUT);
         composing
             .into_iter()
@@ -12078,7 +12095,9 @@ impl App {
         self.tick_video(ctx);
         self.apply_actions(ctx);
         self.sync_chat_export_permission();
-        self.sync_prefetch();
+        // Only speculative history reads pause. Incoming events, manual
+        // requests and the response to an in-flight page still run.
+        self.sync_prefetch(self.visuals_suspended(ctx));
         self.hold_media();
         self.follow_receipts();
         self.sync_badge();
@@ -14665,12 +14684,12 @@ mod tests {
             vec![("sender".into(), crate::model::ChatActivity::Typing, now)],
         );
         app.window_hidden = true;
-        assert_eq!(app.typing_expiry(now), None);
+        assert_eq!(app.typing_expiry(now, app.window_hidden), None);
         app.open_chat = Some("chat".into());
         app.composing = true;
         app.last_keystroke = Some(now);
         assert_eq!(
-            app.typing_expiry(now),
+            app.typing_expiry(now, app.window_hidden),
             Some(COMPOSING_TIMEOUT + Duration::from_millis(5))
         );
     }
@@ -14680,7 +14699,7 @@ mod tests {
         let mut app = app();
         let now = Instant::now();
         let past = Duration::from_millis(5);
-        assert_eq!(app.typing_expiry(now), None);
+        assert_eq!(app.typing_expiry(now, app.window_hidden), None);
         app.typing.insert(
             "491702222222@s.whatsapp.net".into(),
             vec![(
@@ -14690,7 +14709,7 @@ mod tests {
             )],
         );
         assert_eq!(
-            app.typing_expiry(now),
+            app.typing_expiry(now, app.window_hidden),
             Some(TYPING_TIMEOUT - Duration::from_secs(3) + past)
         );
         // Our own composing state runs out sooner.
@@ -14698,17 +14717,17 @@ mod tests {
         app.composing = true;
         app.last_keystroke = Some(now - Duration::from_secs(1));
         assert_eq!(
-            app.typing_expiry(now),
+            app.typing_expiry(now, app.window_hidden),
             Some(COMPOSING_TIMEOUT - Duration::from_secs(1) + past)
         );
         // A deadline already passed wakes at once.
         app.last_keystroke = Some(now - COMPOSING_TIMEOUT * 2);
-        assert_eq!(app.typing_expiry(now), Some(past));
+        assert_eq!(app.typing_expiry(now, app.window_hidden), Some(past));
         // And the tick drops what ran out, leaving nothing to wake for.
         app.typing.clear();
         app.tick(&egui::Context::default());
         assert!(!app.composing);
-        assert_eq!(app.typing_expiry(Instant::now()), None);
+        assert_eq!(app.typing_expiry(Instant::now(), app.window_hidden), None);
     }
 
     /// A message ends its sender's typing state, so a lost pause does not
@@ -17085,22 +17104,29 @@ mod tests {
                 .collect()
         };
         app.accounts[1].open_chat = Some("hidden@s.whatsapp.net".into());
-        app.sync_prefetch();
+        app.sync_prefetch(false);
         assert_eq!(sent(), [(false, None)], "off by default, and hidden");
-        app.sync_prefetch();
+        app.sync_prefetch(false);
         assert!(sent().is_empty(), "nothing changed, nothing sent");
 
         app.accounts[1].settings.history_prefetch = true;
-        app.sync_prefetch();
+        app.sync_prefetch(false);
         assert_eq!(sent(), [(true, None)]);
 
         app.active = 1;
-        app.sync_prefetch();
+        app.sync_prefetch(false);
         assert_eq!(
             sent(),
             [(true, Some("hidden@s.whatsapp.net".into()))],
             "on screen, its open chat goes first"
         );
+        app.sync_prefetch(true);
+        assert_eq!(sent(), [(false, None)]);
+        assert!(app.accounts[1].settings.history_prefetch);
+        app.sync_prefetch(true);
+        assert!(sent().is_empty());
+        app.sync_prefetch(false);
+        assert_eq!(sent(), [(true, Some("hidden@s.whatsapp.net".into()))]);
         assert!(
             !app.accounts[0].settings.history_prefetch,
             "the other account keeps its own switch"

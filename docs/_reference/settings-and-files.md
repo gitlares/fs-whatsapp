@@ -169,7 +169,9 @@ name or description, in the interface language or in English.
 - **Fetch older history**: off by default, and set for
   each number. When on, ZapFast asks the phone for older messages without you
   scrolling: the open chat first, then pinned chats and the ten most recently
-  active ones (never channels). It sends at most one request every five
+  active ones (never channels). FS Whats pauses these automatic requests while
+  the window is hidden or minimized or the display is asleep. New messages
+  still arrive. It sends at most one request every five
   minutes, since each one wakes the phone, and only while no other history request is waiting. Each chat is
   asked for at most five pages each time ZapFast runs, and a chat the phone
   does not answer goes to the back of the queue. Unanswered requests back off
