@@ -49,9 +49,7 @@ release status stated. Reopen the issue if it persists after updating.
    settings, modes, and speculative features.
 3. **Honest integrations.** Use whatsapp-rust for what it supports. Do not
    advertise a capability merely because a protobuf field exists for it.
-4. **Cross-platform by default.** Linux, macOS, and Windows are supported
-   products. Platform-specific code must be isolated and the other targets
-   must keep compiling.
+4. **Apple Silicon only.** Use native macOS APIs and preserve standard Mac interactions.
 5. **Small dependency surface.** Reuse the standard library and existing
    crates where practical. A new dependency needs a concrete benefit worth its
    build time, binary size, maintenance, and security cost. Crates come from
@@ -106,12 +104,7 @@ description. A gist does not work: GitHub shows its HTML as source.
 Run the same checks CI runs before submitting:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets
-cargo test --locked --all-targets --all-features
-RUSTDOCFLAGS='-D warnings' cargo doc --locked --all-features --no-deps
+scripts/check
 ```
 
 Leave the translation template and catalogs (`fs-whats.pot` and the PO files)
@@ -123,10 +116,6 @@ itself edits its PO file and passes `.github/scripts/update-translations.sh
 --check`, using GNU gettext tools with Rust support. Normal Cargo builds compile
 the catalogs without gettext tools.
 
-Linux needs the development packages listed in
-[Getting started](https://github.com/gitlares/fs-whatsapp/getting-started/); `nix develop`
-provides the complete development environment. When changing `Cargo.lock` or
-`flake.nix`, also verify `nix build` on a Nix host or wait for the Nix CI job.
 Passing CI is required, but does not replace review for correctness, product
 fit, maintainability, or security.
 

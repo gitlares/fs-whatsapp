@@ -737,7 +737,7 @@ files behind except explicitly requested deliverables.
   gesture, glide included, with the pane it began over (`ScrollRoute`, #274),
   asking `Scrolling::gliding`; the image preview pans with a touchpad and
   zooms with a wheel by `Scrolling::from_trackpad`.
-- The target is macOS (Apple silicon and Intel). Do not add `cfg` branches,
+- The target is macOS (Apple Silicon only). Do not add `cfg` branches,
   dependencies or docs for Linux or Windows; if you find some, remove them
   in their own commit.
 
