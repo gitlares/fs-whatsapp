@@ -16973,6 +16973,16 @@ mod tests {
         let shapes = narrow(0.0);
         let (x, width, clip) = find(&shapes, name);
         let (fit, _, _) = find(&shapes, "Fit");
+        let fit_center = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == "Fit" => {
+                    Some(shape.pos.y + shape.galley.size().y / 2.0)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!((fit_center - 28.0).abs() < 2.0, "Fit at {fit_center}");
         assert!(clip.right() < fit, "the name runs under the buttons");
         assert!(
             width > clip.width(),

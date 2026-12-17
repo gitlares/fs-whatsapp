@@ -325,7 +325,10 @@ fn header(
             } => Some(motion.clone()),
             _ => None,
         });
-    ui.horizontal(|ui| {
+    // Give the row the full header height so the button hit areas and
+    // the title share its vertical center, independent of widget height.
+    let layout = Layout::left_to_right(Align::Center);
+    ui.allocate_ui_with_layout(ui.available_size(), layout, |ui| {
         // The actions are laid out from the right edge first, and the title
         // takes what is left of the row, truncated: a long chat name used to
         // run under the icons.
