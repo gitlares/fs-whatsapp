@@ -1056,6 +1056,20 @@ fn video(
     Some(media)
 }
 
+/// Center short albums. A scrolling album also needs room for the
+/// scrollbar below the tiles, outside their hit areas.
+fn album_row(rect: Rect, count: usize) -> (Rect, f32) {
+    let row = count as f32 * THUMB + count.saturating_sub(1) as f32 * STRIP_GAP;
+    let available = rect.width() - 2.0 * STRIP_PAD;
+    let pad = ((available - row) * 0.5).max(0.0);
+    let vertical = if row <= available {
+        (rect.height() - THUMB) * 0.5
+    } else {
+        STRIP_PAD
+    };
+    (rect.shrink2(vec2(STRIP_PAD, vertical)), pad)
+}
+
 /// The album along the bottom: a thumbnail per item, the current one ringed.
 #[allow(clippy::too_many_arguments)]
 fn strip_bar(
@@ -1070,12 +1084,7 @@ fn strip_bar(
     let palette = app.palette;
     let is_current = |item: &MediaItem| (item.id.as_str(), item.card) == current;
     ui.painter().rect_filled(rect, 0.0, palette.shadow);
-    let inner = rect.shrink2(vec2(STRIP_PAD, STRIP_PAD));
-    // Only the room the row cannot fill becomes padding. Adding half the width
-    // on each side whatever the row needs made the content wider than the
-    // strip, so the bar showed even for three items.
-    let row = album.len() as f32 * THUMB + album.len().saturating_sub(1) as f32 * STRIP_GAP;
-    let pad = ((inner.width() - row) * 0.5).max(0.0);
+    let (inner, pad) = album_row(rect, album.len());
     // The strip is centred on the current item once, when the viewer moves to
     // another one. Asking for it every frame fights the wheel and the bar: egui
     // pulls the strip back to the current thumbnail as soon as the user scrolls
@@ -1902,6 +1911,20 @@ mod tests {
             display_size(vec2(320.0, 240.0), vec2(800.0, 700.0), false, 2.0),
             vec2(640.0, 480.0)
         );
+    }
+
+    #[test]
+    fn album_centers_three_tiles_and_reserves_space_for_a_scrollbar_on_overflow() {
+        let strip = Rect::from_min_size(pos2(0.0, 487.0), vec2(1050.0, STRIP));
+        let (inner, pad) = album_row(strip, 3);
+        assert_eq!(inner.top() + THUMB / 2.0, strip.center().y);
+        assert_eq!(
+            inner.left() + pad + THUMB * 1.5 + STRIP_GAP,
+            strip.center().x
+        );
+        let (long, pad) = album_row(strip, 30);
+        assert_eq!(pad, 0.0);
+        assert!(long.height() >= THUMB + 11.0);
     }
 
     #[test]
