@@ -1,7 +1,7 @@
 //! In-app playback for video messages and round video notes.
 //!
 //! One video plays at a time. A thread demuxes the MP4 with `mp4`, decodes
-//! its H.264 track with `openh264` (as `animation` does for GIFs), and hands
+//! its H.264 track with AVFoundation or OpenH264, and hands
 //! over scaled RGBA frames tagged with their presentation time. The interface
 //! thread shows the newest frame that is due and uploads it into a single
 //! texture. `mp4` also reads the AAC track, symphonia's AAC decoder decodes
@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
 use crate::backend::Waker;
+
+#[cfg(target_os = "macos")]
+mod native;
 
 /// Longest side of a decoded frame in pixels: about twice the widest bubble.
 const MAX_SIDE: u32 = 720;
@@ -1322,6 +1325,21 @@ fn decode(
         return Ok(());
     }
     waker.wake();
+    let mut output = Output {
+        from,
+        turns,
+        side,
+        held: None,
+        last: None,
+        frames,
+        waker,
+    };
+    #[cfg(target_os = "macos")]
+    if native::play(path, &mp4.tracks()[&track_id], &mut output).is_some() {
+        return Ok(());
+    }
+    output.held = None;
+    let resume = output.last.unwrap_or(from);
     // Flushing after every packet, the default, breaks streams with
     // B-frames: the decoder then gives up at the first one. Reordered frames
     // come out on their own and the rest with `flush_remaining`.
@@ -1336,15 +1354,7 @@ fn decode(
     crate::animation::push_annex_b(&mut parameters, &pps);
     let _ = decoder.decode(&parameters);
     let mut order = Reorder::default();
-    let mut output = Output {
-        from,
-        turns,
-        side,
-        held: None,
-        frames,
-        waker,
-    };
-    for sample_id in timeline.first_sample(from)..=count {
+    for sample_id in timeline.first_sample(resume)..=count {
         let Ok(Some(sample)) = mp4.read_sample(track_id, sample_id) else {
             break;
         };
@@ -1387,6 +1397,7 @@ struct Output<'a> {
     /// The newest frame before `from`, which shows at `from` until the next
     /// frame is due.
     held: Option<ColorImage>,
+    last: Option<Duration>,
     frames: &'a SyncSender<Delivery>,
     waker: &'a Waker,
 }
@@ -1395,21 +1406,32 @@ impl Output<'_> {
     /// Sends a frame shown at `at`. Frames before the start only prime the
     /// decoder after a seek. Returns false once nobody is listening.
     fn frame(&mut self, at: Duration, yuv: &openh264::decoder::DecodedYUV<'_>) -> bool {
+        let (turns, side) = (self.turns, self.side);
+        self.deliver(at, || picture(yuv, turns, side))
+    }
+
+    fn deliver(&mut self, at: Duration, picture: impl FnOnce() -> Option<ColorImage>) -> bool {
+        if self.last.is_some_and(|last| at <= last) {
+            return true;
+        }
         if at < self.from {
             if at + FRAME >= self.from {
-                self.held = picture(yuv, self.turns, self.side);
+                self.held = picture();
             }
             return true;
         }
         if let Some(image) = self.held.take()
             && at > self.from
-            && self.frames.send(Delivery::Frame(self.from, image)).is_err()
         {
-            return false;
+            if self.frames.send(Delivery::Frame(self.from, image)).is_err() {
+                return false;
+            }
+            self.last = Some(self.from);
         }
-        let Some(image) = picture(yuv, self.turns, self.side) else {
+        let Some(image) = picture() else {
             return true;
         };
+        self.last = Some(at);
         let sent = self.frames.send(Delivery::Frame(at, image)).is_ok();
         self.waker.wake();
         sent
@@ -2302,4 +2324,38 @@ mod tests {
             "a second in left {missing} s less"
         );
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn native_reader_scales_and_seeks_without_software_fallback() {
+    let path = Path::new("tests/fixtures/video/sample.mp4");
+    let file = std::fs::File::open(path).unwrap();
+    let len = file.metadata().unwrap().len();
+    let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), len).unwrap();
+    let track = mp4
+        .tracks()
+        .values()
+        .find(|t| t.track_type().ok() == Some(mp4::TrackType::Video))
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let from = Duration::from_millis(1500);
+    let mut output = Output {
+        from,
+        turns: 0,
+        side: 160,
+        held: None,
+        last: None,
+        frames: &tx,
+        waker: &Waker::default(),
+    };
+    native::play(path, track, &mut output).expect("native reader");
+    let frames: Vec<_> = rx.try_iter().collect();
+    assert_eq!(frames.len(), 23);
+    let Delivery::Frame(time, image) = &frames[0] else {
+        panic!("expected a frame")
+    };
+    assert_eq!(*time, from);
+    assert_eq!(image.resolution(), [160, 90]);
+    assert!(image.pixels().iter().all(|p| p.a() == 255));
 }
