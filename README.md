@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 5 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.5/FS-Whats-0.1.0-alpha.5-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 6 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.6/FS-Whats-0.1.0-alpha.6-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats is a native desktop WhatsApp client written in Rust with
 [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev). It links to
@@ -14,10 +14,10 @@ engine: chats, media, calls, notifications and settings are drawn natively.
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. If you already have FS Whats, choose **FS Whats → Check for Updates…**.
 
-## [Alpha 5](packaging/release-notes/v0.1.0-alpha.5.md)
+## [Alpha 6](packaging/release-notes/v0.1.0-alpha.6.md)
 
-- **Larger emoji.** Emoji appear 50% larger alongside words, both as you type and in the conversation. The text stays the same size. Send one to three emoji without text to see them at triple the text size.
-- **Yucatán wallpaper.** The new repeating pattern adapts to light and dark themes, including Messages. You can still choose a plain background or your own photo.
+- **One updater.** Sparkle handles all updates from the FS Whats menu. The legacy updater and its helper are gone.
+- **Mac window controls and clipboard.** FS Whats uses AppKit for window controls and releases the clipboard handle after copying an image. The build and packaging tools now target Apple Silicon exclusively.
 
 ## Chats, notes and media
 

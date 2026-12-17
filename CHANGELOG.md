@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.6](packaging/release-notes/v0.1.0-alpha.6.md) · Sparkle build 6
+
+- Use Sparkle exclusively. Remove the previous update helper and test the bundled framework and feed configuration.
+- Keep AppKit window controls and simplify keyboard, notification and camera handling for macOS. Release the clipboard handle after copying an image.
+- Restrict builds, packaging and CI to Apple Silicon Macs. Remove remaining Linux desktop portal and theme integrations.
+
 ## [0.1.0-alpha.5](packaging/release-notes/v0.1.0-alpha.5.md) · Sparkle build 5
 
 - Enlarge inline emoji by 50% in messages and drafts without enlarging surrounding text. Messages containing only one to three emoji now use 3 times the text size, up from 2.4. Group descriptions keep their normal line height.

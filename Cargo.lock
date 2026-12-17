@@ -2661,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "fs-whats"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "aes 0.9.3",
  "anyhow",
