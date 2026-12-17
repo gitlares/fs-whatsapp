@@ -12,6 +12,8 @@ In FS Whats on macOS, the translucent message field keeps its frosted
 background in both light and dark themes, including full screen. Scroll
 through the chat to see messages blur behind it. At the bottom of the chat,
 the last message stays above the field so you can read it in full.
+The caret marks where you are typing. Tab moves focus to the next control,
+which keeps its keyboard outline.
 
 Undo and redo in the message field apply to its current chat and account.
 Switching chats or accounts, closing a chat, or unlinking clears the editor's

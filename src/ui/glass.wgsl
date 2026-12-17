@@ -36,7 +36,11 @@ struct Vertex {
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let weight = f32((2 - abs(x)) * (2 - abs(y))) / 16.0;
-            let tap = at + select(0.85, 1.65, field) * vec2f(f32(x), f32(y));
+            // Rotate the field taps so dark text behind the editor does not
+            // repeat in straight rows. Keep the same nine texture samples.
+            let grid = vec2f(f32(x), f32(y));
+            let rotated = grid * 2.15 + vec2f(-grid.y, grid.x) * 0.95;
+            let tap = at + select(grid * 0.85, rotated, field);
             let uv = clamp(tap, origin + 0.5, origin + size - 0.5) / dims;
             color += weight * textureSample(strip, linear_sampler, uv);
         }

@@ -403,22 +403,31 @@ pub(super) fn glass_button(palette: &Palette, button: Rect) -> egui::Shape {
         palette,
         Rect::from_center_size(button.center(), Vec2::splat(BUTTON_GLASS)),
         BUTTON_GLASS / 2.0,
-        palette.vibrant_pill(palette.chat),
     )
 }
 
-/// Glass under a vibrant header's name or one of its buttons: the veil
-/// thickened where they sit, with a faint edge, as Messages floats them.
-fn glass(palette: &Palette, rect: Rect, radius: f32, fill: Color32) -> egui::Shape {
+/// The name, toolbar buttons and composer share one tint over the Metal blur.
+fn chat_glass_fill(palette: &Palette) -> Color32 {
+    if palette.dark {
+        palette.overlay.gamma_multiply(0.65)
+    } else {
+        Color32::from_white_alpha(166)
+    }
+}
+
+fn chat_glass_shadow(palette: &Palette, rect: Rect, radius: CornerRadius) -> egui::Shape {
+    let mut lift = palette.float_shadow();
+    lift.offset = [0, 2];
+    lift.blur = 10;
+    lift.color = lift.color.gamma_multiply(0.55);
+    egui::Shape::Rect(lift.as_shape(rect, radius))
+}
+
+fn glass(palette: &Palette, rect: Rect, radius: f32) -> egui::Shape {
     let radius = CornerRadius::from(radius);
     egui::Shape::Vec(vec![
-        egui::Shape::rect_filled(rect, radius, fill),
-        egui::Shape::rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, palette.text.gamma_multiply(0.08)),
-            egui::StrokeKind::Inside,
-        ),
+        chat_glass_shadow(palette, rect, radius),
+        egui::Shape::rect_filled(rect, radius, chat_glass_fill(palette)),
     ])
 }
 
@@ -636,19 +645,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         pos2(text.center().x, avatar.center().y),
                         text.size() + 2.0 * padding,
                     );
-                    ui.painter().set(
-                        name_pill,
-                        glass(
-                            &palette,
-                            glass_rect,
-                            NAME_GLASS_RADIUS,
-                            if palette.dark {
-                                palette.overlay.gamma_multiply(0.82)
-                            } else {
-                                Color32::from_white_alpha(205)
-                            },
-                        ),
-                    );
+                    ui.painter()
+                        .set(name_pill, glass(&palette, glass_rect, NAME_GLASS_RADIUS));
                 }
                 let block = ui
                     .interact(
@@ -2310,7 +2308,6 @@ fn composer(
                     );
                 });
             field = Some(pill.response.rect);
-            theme::focus_outline(ui, id, pill.response.rect, f32::from(COMPOSER_RADIUS));
             ui.ctx()
                 .data_mut(|data| data.insert_temp(composer_pill_id(), pill.response.rect));
             if (send_key || send_click)
@@ -2413,7 +2410,7 @@ const COMPOSER_PADDING: f32 = 14.0;
 /// would stretch it and pull the text off its centre.
 const COMPOSER_CONTROL: f32 = 36.0;
 /// Space between the composer's rounded field and the buttons at its ends.
-const COMPOSER_INSET: i8 = 2;
+const COMPOSER_INSET: i8 = 3;
 /// Space between the plus and emoji buttons' hit areas. Each area pads its
 /// 22-point icon by six points a side, so this leaves eight between the
 /// icons, a pair.
@@ -2480,8 +2477,18 @@ fn composer_field<R>(
     }
     let layer = egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("chat-field"));
     ui.scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| {
+        let shadow = ui.painter().add(egui::Shape::Noop);
         let glass = ui.painter().add(egui::Shape::Noop);
         let pill = frame.show(ui, add);
+        // Put the shadow behind the Metal surface, never over the text.
+        ui.painter().set(
+            shadow,
+            chat_glass_shadow(
+                palette,
+                pill.response.rect,
+                CornerRadius::same(COMPOSER_RADIUS),
+            ),
+        );
         ui.painter()
             .set(glass, super::glass::composer(pill.response.rect));
         pill
@@ -2491,16 +2498,8 @@ fn composer_field<R>(
 
 /// The rounded field that holds the composer's controls, or the recorder.
 fn composer_pill(palette: &Palette) -> Frame {
-    // Keep the editor translucent even with a solid header or in fullscreen.
-    let fill = if palette.dark {
-        palette.chat.gamma_multiply(0.56)
-    } else {
-        Color32::from_white_alpha(112)
-    };
-    let rim = Color32::from_white_alpha(if palette.dark { 42 } else { 190 });
     Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, rim))
+        .fill(chat_glass_fill(palette))
         .corner_radius(CornerRadius::same(COMPOSER_RADIUS))
         // The end buttons are inset by as much at the sides as above and
         // below, so they sit evenly in the rounded ends.
@@ -15067,7 +15066,12 @@ END:VCARD"
             crate::theme::Palette::messages(),
         ] {
             let frame = super::composer_pill(&palette);
-            assert!((1..=160).contains(&frame.fill.a()));
+            assert!((1..=166).contains(&frame.fill.a()));
+            assert_eq!(frame.fill, super::chat_glass_fill(&palette));
+            if !palette.dark {
+                assert_eq!(frame.fill, egui::Color32::from_white_alpha(166));
+            }
+            assert_eq!(frame.stroke, egui::Stroke::NONE);
             assert_eq!(frame.shadow, egui::epaint::Shadow::NONE);
         }
     }

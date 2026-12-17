@@ -25686,7 +25686,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_focus_uses_the_whole_field_and_tab_uses_a_circular_record_ring() {
+    fn composer_focus_uses_the_caret_and_tab_uses_a_circular_record_ring() {
         let mut app = app();
         app.settings.show_shortcut_hints = true;
         let ctx = egui::Context::default();
@@ -25696,22 +25696,13 @@ mod tests {
         ctx.memory_mut(|memory| memory.request_focus(input));
         frame_sized(&mut app, &ctx, 780.0, Vec::new());
         let field = ctx
-            .data(|data| data.get_temp::<crate::theme::FocusOutline>(input.with("focus-outline")))
+            .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::composer_pill_id()))
             .unwrap();
         let text = ctx.read_response(input).unwrap();
-        assert!(field.rect.contains_rect(text.rect));
-        assert!(field.rect.width() > text.rect.width());
-        assert_eq!(
-            ring(&ctx),
-            Some(field.rect),
-            "input focus outlines the composer's rounded field"
-        );
-        assert_eq!(
-            ctx.data(
-                |data| data.get_temp::<egui::LayerId>(crate::ui::focus_ring_id().with("layer"))
-            ),
-            Some(text.layer_id)
-        );
+        assert!(field.contains_rect(text.rect));
+        assert!(field.width() > text.rect.width());
+        assert!(text.has_focus());
+        assert_eq!(ring(&ctx), None, "the glass field must stay borderless");
         frame_sized(&mut app, &ctx, 780.0, tab());
         frame_sized(&mut app, &ctx, 780.0, Vec::new());
         let focused = ctx.memory(|memory| memory.focused()).unwrap();
@@ -25730,8 +25721,8 @@ mod tests {
             if let Some(id) = ctx.memory(|memory| memory.focused()) {
                 let response = ctx.read_response(id).expect("focused target is rendered");
                 assert!(
-                    ring(&ctx).is_some(),
-                    "missing outline for {id:?}: {:?}",
+                    ring(&ctx).is_some() == (id != input),
+                    "unexpected outline state for {id:?}: {:?}",
                     response.rect
                 );
                 assert!(
@@ -26969,6 +26960,11 @@ mod tests {
         ctx: &egui::Context,
         shapes: &[egui::epaint::ClippedShape],
     ) {
+        if ctx.memory(|memory| memory.has_focus(crate::ui::conversation::composer_id())) {
+            assert_eq!(ring(ctx), None);
+            assert!(ctx.text_edit_focused());
+            return;
+        }
         let rect = ring(ctx).expect("a visible focus border at every stop");
         let outline = ctx.memory(|memory| memory.focused()).and_then(|id| {
             ctx.data(|data| data.get_temp::<crate::theme::FocusOutline>(id.with("focus-outline")))

@@ -512,8 +512,11 @@ fn focus_ring(app: &App, ctx: &egui::Context) {
     else {
         return;
     };
-    // Keep text fields visibly active even when reached by clicking or
-    // a shortcut. A caret alone is easy to lose in a large conversation.
+    // The glass composer shows its insertion caret instead of a focus frame.
+    // Its individual keyboard controls retain their own visible rings.
+    if response.id == conversation::composer_id() {
+        return;
+    }
     let custom = ctx
         .data(|data| data.get_temp::<theme::FocusOutline>(response.id.with("focus-outline")))
         .filter(|outline| outline.frame == ctx.cumulative_frame_nr());
