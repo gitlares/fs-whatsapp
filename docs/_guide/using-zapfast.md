@@ -544,7 +544,7 @@ Click a video to download it to the local cache and play it in its message,
 with sound, a seek bar, a speed chip, and a mute switch; round video messages
 play inside their circle. Click the speed chip to cycle 1x, 1.5x, and 2x, as on
 voice messages: voices keep their pitch, stereo sound stays stereo, and the
-speed stays for the next video until ZapFast quits. Already downloaded videos
+speed stays for the next video until FS Whats quits. Already downloaded videos
 play from their local file. Playback
 waits for the download to finish; videos over the
 [64 MiB automatic download limit](#attachments) download when you click them.
@@ -553,6 +553,10 @@ controls, to play it in the full-window viewer:
 Space plays and pauses, the arrows jump five seconds, M mutes, S changes the
 speed, and Escape closes the viewer and stops the video. The built-in player
 supports H.264 video in MP4 files; other formats open in your system player.
+
+Minimizing the window or closing it while FS Whats stays in the background
+pauses the video and releases buffered frames. Press Play to resume from
+the same position.
 
 Click a downloaded JPEG, PNG, or WebP photo to open it in the full-window
 viewer, with zoom (wheel, Ctrl+wheel, or a pinch, and a double-click between

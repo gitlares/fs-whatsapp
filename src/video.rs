@@ -24,8 +24,12 @@ use crate::backend::Waker;
 const MAX_SIDE: u32 = 720;
 /// Longest side of a frame while the video covers the window.
 const EXPANDED_SIDE: u32 = 1920;
-/// Frames decoded ahead of the clock.
-const AHEAD: usize = 4;
+/// The channel and the display queue each hold this many future frames.
+/// At 1080p a single RGBA frame takes almost 8 MiB. Keep a longer runway
+/// for small inline videos without buffering eight full-screen frames.
+fn ahead(side: u32) -> usize {
+    if side > MAX_SIDE { 2 } else { 4 }
+}
 /// How far the clock may drift from the sound before it follows it.
 const DRIFT: Duration = Duration::from_millis(60);
 /// How far ahead of the clock a decoder at another size starts, so its
@@ -560,7 +564,8 @@ struct Session {
     state: State,
     /// Whether playback starts once the first frame arrives.
     resume: bool,
-    frames: Receiver<Delivery>,
+    /// Absent when parked. Dropping the receiver stops the decoder.
+    frames: Option<Receiver<Delivery>>,
     queue: VecDeque<(Duration, ColorImage)>,
     /// Every frame of the current decode has arrived.
     decoded: bool,
@@ -755,7 +760,7 @@ impl Player {
                 if playing {
                     session.pause(now);
                 } else {
-                    session.play(now);
+                    self.resume();
                 }
             }
             _ => self.start(message, path, Duration::ZERO),
@@ -795,11 +800,12 @@ impl Player {
         session.decoded = false;
         session.side = side;
         session.resize = None;
-        session.frames = spawn_decoder(&session.path, to, side, self.waker.clone());
-        let speed = self.speed;
-        if let Some(sound) = &mut session.sound {
-            sound.restart(&session.path, to, muted, speed);
+        if session.frames.is_none() && self.audible {
+            session.sound = Sound::open(&session.path, to, muted, self.speed);
+        } else if let Some(sound) = &mut session.sound {
+            sound.restart(&session.path, to, muted, self.speed);
         }
+        session.frames = Some(spawn_decoder(&session.path, to, side, self.waker.clone()));
     }
 
     /// Decodes larger frames while the video covers the window, and the
@@ -816,6 +822,9 @@ impl Player {
             return;
         };
         let position = session.clock.position(Instant::now());
+        if session.frames.is_none() {
+            return;
+        }
         if session.state != State::Playing {
             // Nothing to interrupt: decode again from where it stands.
             self.restart(position);
@@ -888,10 +897,33 @@ impl Player {
         })
     }
 
+    /// Keep the current picture and clock, but stop decoding and drop all
+    /// buffered audio and video while the window is unavailable.
+    pub(crate) fn park(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        session.pause(Instant::now());
+        session.state = State::Paused;
+        session.frames = None;
+        session.resize = None;
+        session.queue.clear();
+        session.sound = None;
+        session.sound_retry = None;
+    }
+
     /// Plays the loaded video if it is paused.
     pub fn resume(&mut self) {
         if let Some(session) = self.session.as_mut() {
-            session.play(Instant::now());
+            let now = Instant::now();
+            self.seen.set(now);
+            if session.frames.is_none() {
+                let position = session.clock.position(now);
+                session.play(now);
+                self.restart(position);
+            } else {
+                session.play(now);
+            }
         }
     }
 
@@ -945,7 +977,7 @@ impl Player {
             path: path.to_owned(),
             state: State::Loading,
             resume: true,
-            frames: spawn_decoder(path, from, self.side, self.waker.clone()),
+            frames: Some(spawn_decoder(path, from, self.side, self.waker.clone())),
             queue: VecDeque::new(),
             decoded: false,
             texture: None,
@@ -978,7 +1010,7 @@ impl Player {
         }
         let session = self.session.as_mut()?;
         if let Some(resize) = session.resize.as_mut() {
-            while resize.queue.len() < AHEAD {
+            while resize.queue.len() < ahead(resize.side) {
                 match resize.frames.try_recv() {
                     Ok(Delivery::Frame(at, image)) => resize.queue.push_back((at, image)),
                     Ok(Delivery::Length(_)) => {}
@@ -994,8 +1026,9 @@ impl Player {
                 }
             }
         }
-        while session.queue.len() < AHEAD {
-            match session.frames.try_recv() {
+        let frames = session.frames.as_ref()?;
+        while session.queue.len() < ahead(session.side) {
+            match frames.try_recv() {
                 Ok(Delivery::Length(total)) => session.total = total,
                 Ok(Delivery::Frame(at, image)) => session.queue.push_back((at, image)),
                 Ok(Delivery::End) | Err(TryRecvError::Disconnected) => {
@@ -1043,7 +1076,7 @@ impl Player {
             .is_some_and(|resize| resize.queue.front().is_some_and(|(at, _)| *at <= position))
             && let Some(resize) = session.resize.take()
         {
-            session.frames = resize.frames;
+            session.frames = Some(resize.frames);
             session.queue = resize.queue;
             session.side = resize.side;
             session.decoded = false;
@@ -1073,7 +1106,7 @@ impl Player {
 /// Starts decoding `path` from `from` on its own thread. Dropping the
 /// receiver stops the thread at its next frame.
 fn spawn_decoder(path: &Path, from: Duration, side: u32, waker: Waker) -> Receiver<Delivery> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(AHEAD);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(ahead(side));
     let path = path.to_owned();
     let spawned = std::thread::Builder::new()
         .name("video-decode".into())
@@ -1527,6 +1560,45 @@ mod tests {
         "/tests/fixtures/video/sample.mp4"
     );
 
+    /// Run explicitly against a synthetic H.264 clip. Hold both queues full
+    /// long enough to sample physical memory, then drain in display order.
+    #[test]
+    #[ignore = "manual playback footprint probe"]
+    fn playback_footprint() {
+        let path = std::env::var_os("FS_WHATS_TEST_CLIP").unwrap();
+        let frames = spawn_decoder(
+            Path::new(&path),
+            Duration::ZERO,
+            EXPANDED_SIDE,
+            Waker::default(),
+        );
+        let mut ready = VecDeque::new();
+        while ready.len() < ahead(EXPANDED_SIDE) {
+            match frames.recv().unwrap() {
+                Delivery::Length(_) => {}
+                Delivery::Frame(t, image) => ready.push_back((t, image)),
+                _ => panic!("expected a longer test clip"),
+            }
+        }
+        println!("sampling {}", std::process::id());
+        std::thread::sleep(Duration::from_secs(3));
+        let mut count = ready.len();
+        let mut last = ready.back().unwrap().0;
+        drop(ready);
+        loop {
+            match frames.recv().unwrap() {
+                Delivery::Frame(t, _) => {
+                    assert!(t > last);
+                    last = t;
+                    count += 1;
+                }
+                Delivery::End => break,
+                _ => panic!("decoder failed"),
+            }
+        }
+        println!("displayed {count} frames");
+    }
+
     fn collect(path: &Path, from: Duration) -> Vec<Delivery> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1024);
         let outcome = decode(path, from, MAX_SIDE, &sender, &Waker::default());
@@ -1545,6 +1617,40 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn parking_frees_both_queues_and_resumes_at_the_same_position() {
+        let ctx = egui::Context::default();
+        let mut player = Player::new(Waker::default());
+        player.silence();
+        let path = Path::new(SAMPLE);
+        player.toggle("clip", path);
+        let wait = |p: &mut Player| {
+            let start = Instant::now();
+            while p.status("clip").unwrap().state == State::Loading {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                p.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut player);
+        player.seek("clip", 0.5);
+        wait(&mut player);
+        player.set_expanded(true);
+        player.park();
+        let paused = player.status("clip").unwrap();
+        assert!(paused.position >= Duration::from_millis(1500));
+        assert_eq!(paused.state, State::Paused);
+        let s = player.session.as_ref().unwrap();
+        assert!(s.frames.is_none() && s.queue.is_empty() && s.resize.is_none());
+        assert!(s.last_frame.is_some());
+        player.poll(&ctx);
+        player.toggle("clip", path);
+        wait(&mut player);
+        let playing = player.status("clip").unwrap();
+        assert_eq!(playing.state, State::Playing);
+        assert!(playing.position >= paused.position);
     }
 
     #[test]

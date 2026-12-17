@@ -2443,6 +2443,11 @@ impl App {
         }
         self.window_hidden = true;
         self.window_focused = false;
+        #[cfg(target_os = "macos")]
+        if !self.reopen {
+            self.video.park();
+            self.release_inactive_caches();
+        }
         self.hide_intent = false;
         self.wants_show = false;
         // The window is gone with the full screen it was in; a new one starts
@@ -8243,6 +8248,15 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn release_inactive_caches(&mut self) {
+        self.history_trim_due = None;
+        for account in &mut self.accounts {
+            *account.search_keys.get_mut() = Default::default();
+        }
+        self.trim_inactive_history();
+    }
+
     /// What must happen in every pass of an open window, including the
     /// passes eframe runs without `ui` for a minimized or covered one. Call it
     /// from `eframe::App::logic`, after [`Self::background_frame`].
@@ -8263,11 +8277,10 @@ impl App {
                 if minimized {
                     crate::animation::release(ctx, egui::Id::unique("default"));
                 }
-                self.history_trim_due = None;
-                for account in &mut self.accounts {
-                    account.search_keys.get_mut().clear();
+                if minimized || !self.video.is_active() {
+                    self.video.park();
                 }
-                self.trim_inactive_history();
+                self.release_inactive_caches();
             }
         }
         // Close the window and continue headless when background mode is
@@ -11960,10 +11973,13 @@ impl App {
             .then_some(self.last_keystroke)
             .flatten()
             .map(|last| last + COMPOSING_TIMEOUT);
+        // Remote typing indicators are visual only. A hidden window has
+        // nothing to redraw. The first tick on return prunes expired rows.
         let typing = self
             .typing
             .values()
             .flatten()
+            .filter(|_| !self.window_hidden)
             .map(|(_, _, since)| *since + TYPING_TIMEOUT);
         composing
             .into_iter()
@@ -14638,6 +14654,25 @@ mod tests {
     fn app() -> App {
         let root = std::env::temp_dir().join(format!("fs-whats-app-{}", std::process::id()));
         App::headless(AppDirs::under(&root), Settings::default()).0
+    }
+
+    #[test]
+    fn hidden_typing_skips_visual_deadlines_but_keeps_our_timeout() {
+        let mut app = app();
+        let now = Instant::now();
+        app.typing.insert(
+            "chat".into(),
+            vec![("sender".into(), crate::model::ChatActivity::Typing, now)],
+        );
+        app.window_hidden = true;
+        assert_eq!(app.typing_expiry(now), None);
+        app.open_chat = Some("chat".into());
+        app.composing = true;
+        app.last_keystroke = Some(now);
+        assert_eq!(
+            app.typing_expiry(now),
+            Some(COMPOSING_TIMEOUT + Duration::from_millis(5))
+        );
     }
 
     #[test]
@@ -26365,6 +26400,27 @@ mod tests {
             conversation.messages[0].content,
             Content::text("updated first")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hiding_reclaims_inactive_layouts_without_a_later_wake() {
+        let mut app = app();
+        app.open_chat = Some("visible".into());
+        for id in ["visible", "other"] {
+            app.conversations.entry(id.into()).or_default().rows.insert(
+                "row".into(),
+                RowHeight {
+                    height: 32.0,
+                    pass: None,
+                },
+            );
+        }
+        app.schedule_history_trim();
+        app.window_gone();
+        assert!(app.history_trim_due.is_none());
+        assert!(app.conversations["other"].rows.is_empty());
+        assert!(!app.conversations["visible"].rows.is_empty());
     }
 
     #[cfg(target_os = "macos")]
