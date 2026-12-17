@@ -2,7 +2,8 @@
 
 FS Whats is a small native WhatsApp client: Rust, egui, and the
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library for the
-protocol. These notes are for coding agents and new contributors.
+protocol. This fork targets macOS only. These notes are for coding agents and
+new contributors.
 
 ## Product boundaries
 
@@ -37,9 +38,34 @@ protocol. These notes are for coding agents and new contributors.
 - The protocol comes from whatsapp-rust. Do not reimplement pieces of it
   here, and do not advertise a capability merely because a protobuf field
   for it exists.
-- Nothing ships for one platform only. A feature or theme works on Linux,
-  Windows and macOS, through each platform's own mechanism where they differ
-  and a sensible fallback where one lacks it.
+- macOS only. This fork is a 100% native macOS client: it does not build,
+  package or support Linux or Windows, and no code, setting, dependency or
+  doc is added for them. Anything written only for another platform is dead
+  weight and gets removed. A feature is judged by how it feels on a Mac:
+  system fonts, Apple Color Emoji, the traffic lights, the menu bar, the Dock,
+  trackpad scrolling, the Keychain, and the standard Mac shortcuts.
+- Behave like a good Mac app and stay light. The goal is a client that feels
+  faster than the official one, looks better, and costs the Mac little:
+  memory, CPU, battery. Prefer the platform's own mechanism over a portable
+  substitute when it measurably helps: Metal for drawing and image work,
+  system materials (vibrancy, blur) for depth, AVFoundation and VideoToolbox
+  (hardware H.264 instead of software `openh264` where it is better), App Nap
+  and energy assertions so a hidden or idle app sleeps, and the system's
+  memory-pressure notification to drop caches (decoded textures, thumbnails,
+  video frames) when the Mac asks.
+- Memory is a budget. Measure it as Activity Monitor does, the physical
+  footprint (`footprint <pid>`), not just RSS. The reference (0.1.0-alpha.2,
+  one linked account, idle) is about 66 MB resident; a change that raises it
+  needs a reason. Keep decoded media bounded and evictable, drop what is not
+  on screen, and never hold a whole chat history or a whole video in memory.
+  Report the before and after number with any change that touches caches,
+  textures, decoding or the archive.
+- Apple Intelligence and Core ML are optional extras, not the goal. If one is
+  added (summaries, translation, writing help) all processing stays on the
+  device (no cloud model, no Private Cloud Compute, no third party sees
+  message content), it only helps the person read or write and never sends,
+  replies or acts on its own (the no-automation rule), and the app says what
+  it does on an older macOS or a Mac without it.
 - Fewer settings. Prefer a good default to a new setting, and never add a
   setting per preference; a change that needs a new setting needs the
   maintainer's approval first.
@@ -85,8 +111,8 @@ protocol. These notes are for coding agents and new contributors.
   `AccountId`. `src/app.rs` is the process shell (theme, window, tray,
   updates). Each `Account` in `src/account.rs` owns a `Backend`/`Worker`.
   Views draw the active account through `App`'s `Deref` to `Account`.
-  A navigation rail (`src/ui/rail.rs`) runs down the left of the chat list
-  on every platform, 52 points wide and a shade darker than the list:
+  A navigation rail (`src/ui/rail.rs`) runs down the left of the chat list,
+  52 points wide and a shade darker than the list:
   Chats, Calls, Updates and Communities at the top, the one on screen lit
   (Calls, Updates, Communities and Starred are left through Chats or Escape,
   never toggled); Starred, Archived and
@@ -96,11 +122,10 @@ protocol. These notes are for coding agents and new contributors.
   list they would only repeat it. On macOS the traffic lights reach
   past it over the header beside it, which leaves `rail::lights_overhang`
   free (their footprint already ends AppKit's gap after them, so headers do
-  not add their own margin again); beside the list, wherever the window's
-  buttons sit over the rail (the lights, or GNOME's drawn on the left), the
-  rail's top 60 points take the list's colour, one title bar with the
-  headers. The first plate sits as far under whatever is above it (that
-  bar, the lights' strip, the buttons' row, or the window's top) as from the
+  not add their own margin again); beside the list, where the traffic
+  lights sit over the rail, the rail's top 60 points take the list's colour,
+  one title bar with the headers. The first plate sits as far under whatever
+  is above it (the lights' strip or the window's top) as from the
   rail's side (`rail::buttons_row`); a narrow window hides the rail with the list. The Calls tab keeps
   the open chat beside its history (`App::chat_view`), and a picked call row
   opens its chat there. Our avatar opens the account switcher
@@ -320,8 +345,7 @@ protocol. These notes are for coding agents and new contributors.
   only, never Settings. The speaker button silences the call's playback here
   (`AudioOutput::set_muted`, the peer is not told); it lives in that call's
   `AudioOutput`, so the next call starts with sound. Video: `src/camera.rs` reads
-  cameras through linuxvideo on Linux (pure Rust, no build-time bindings) and
-  nokhwa on macOS and Windows, converts every layout to YUV 4:2:0, and the
+  cameras through nokhwa (AVFoundation), converts every layout to YUV 4:2:0, and the
   call's capture thread encodes it with openh264 (Constrained Baseline, 720p
   at most, 25 fps) into the library's timed `VideoSource`. `src/video_rate.rs`
   adapts the bitrate (from 700 kbit/s) and the step of size and frame rate
@@ -398,17 +422,12 @@ protocol. These notes are for coding agents and new contributors.
   `fastframe_update::intercept` before anything else, so `--apply-update`,
   `--update-receipt` and `--update-error` keep working with older releases'
   helpers (`tests/update_flags.rs`). Portable releases carry
-  `packaging/fs-whats-portable.txt`; the Windows installer has its own marker.
+  `packaging/fs-whats-portable.txt`.
 - Custom themes come from fastframe-theme (`theme::Catalog`, FS Whats's
   `fastframe_theme::Palette` impl in `src/theme.rs`): it scans local JSON
   palettes off the UI thread, and the app caches the last usable choice in
-  settings, with the palettes shared with Spotifast embedded as defaults. On Linux filesystem notifications reload the catalog and the active
-  Omarchy palette without a repaint timer; following Omarchy does not require
-  packaged assets. Changing `contrib/omarchy/fs-whats.json.tpl` means saving the
-  old text in `contrib/omarchy/previous/` and listing it in
-  `omarchy_previous_templates`, so untouched installed copies are upgraded. Native packages ship optional hooks and templates, preserving
-  existing per-user files. `reload-themes` uses the single-instance channel
-  without opening a window.
+  settings, with the palettes shared with Spotifast embedded as defaults.
+  `reload-themes` uses the single-instance channel without opening a window.
 - `src/theme.rs` owns colours, fonts, and icons; `src/ui/widgets.rs` the
   shared controls. New icons go in `assets/icons/` as 24px Lucide-style SVGs
   and in the `fastframe_icons::icons!` table; an icon fastframe-icons already
@@ -416,9 +435,8 @@ protocol. These notes are for coding agents and new contributors.
 - `src/markup.rs` turns WhatsApp's text markup, links, and mentions into an
   egui `LayoutJob`; `src/emoji.rs` hands emoji to fastframe-emoji, which
   swaps every emoji for a placeholder glyph at layout time and paints the
-  platform's picture over it afterwards (Apple Color Emoji, Segoe UI Emoji
-  through DirectWrite, or the desktop's bitmap emoji font, with the bundled
-  Noto behind them). New pictures are drawn on its worker thread; tests and
+  platform's picture over it afterwards (Apple Color Emoji, with the bundled
+  Noto behind it). New pictures are drawn on its worker thread; tests and
   demo builds draw them inside the frame. Pickers and `:` completions list
   emoji through `emoji::catalogue` / `emoji::lookup`, which stop at the
   bundled font's emoji version (`BUNDLED_VERSION`), so an `emojis` update
@@ -439,8 +457,7 @@ protocol. These notes are for coding agents and new contributors.
   decodes the H.264 WhatsApp uses, samples converted from AVCC to Annex
   B); `ffmpeg` is only a fallback for other codecs. `openh264` compiles
   its C++ from source with the C++ compiler of the host; `nasm` is
-  optional and only adds the SIMD paths (the AUR recipes leave it out,
-  the build works without it). Frames become textures on the interface
+  optional and only adds the SIMD paths (the build works without it). Frames become textures on the interface
   thread and are dropped when unseen. A paused animation decodes only its
   first frame, the poster, and the rest once it plays: full decodes of a
   picker's paused stickers overran the frame budget and evicted each other.
@@ -566,18 +583,10 @@ protocol. These notes are for coding agents and new contributors.
   history request for such a chat is anchored at the present with an
   empty message id (`worker::fetch_older`), and the app asks the phone
   as soon as such a chat loads or opens, instead of never.
-- A Wayland compositor may stop sending frame callbacks to a window it isn't
-  showing without saying so (Hyprland does for a window covered by a
-  fullscreen or maximized one, #190), and a vsync swap there blocks the event
-  loop and its ping replies, so the compositor calls the app unresponsive.
-  egui 0.37 (emilk/egui#8631) presents without a blocking swap on Wayland,
-  paces frames by frame callbacks, and runs only `App::logic` when a redraw
-  is 250 ms overdue; the shared egui fork (crmne/egui apps-0.37) lets winit
-  commit for an occluded window, and the winit fork (apps-0.30,
-  rust-windowing/winit#4709) reports `suspended` as `Occluded`.
-  Vsync stays on elsewhere. Spotifast, RekordFlash and TonePush pin the same
-  two revisions; move them together. Repaints are event-driven, so nothing
-  spins.
+- egui and winit come from the shared forks (crmne/egui apps-0.37 and
+  winit apps-0.30). Spotifast, RekordFlash and TonePush pin the same two
+  revisions; move them together. Vsync stays on, and repaints are
+  event-driven, so nothing spins.
 - `src/voice.rs` is the codec for voice messages: OGG/Opus in and out
   (the `ogg` crate for the container, `opus` with libopus bundled and
   built by cmake for the codec, so cmake is a build dependency), plus
@@ -596,9 +605,7 @@ protocol. These notes are for coding agents and new contributors.
   so the system can lower other sound during a call. `Player` plays one clip at a time (OGG/Opus through
   `voice`, MP3/M4A/WAV through rodio's decoders, decoded on a thread) and
   `Recorder` reads the default microphone on a thread, keeping a loudness
-  per 50 ms for the live bars. Linux needs ALSA's and libpipewire's headers
-  and clang to build (`libasound2-dev libpipewire-0.3-dev clang
-  libclang-dev` on Debian, `alsa-lib pipewire clang` on Arch). `Action::PlayVoice/SeekVoice` drive the player from
+  per 50 ms for the live bars. `Action::PlayVoice/SeekVoice` drive the player from
   the bubble, and a clip that ends hands its message back
   (`Player::take_finished`) so the app plays the next unheard voice message
   of the same run (`App::next_voice_after`), keeping other apps' media paused
@@ -637,30 +644,24 @@ protocol. These notes are for coding agents and new contributors.
   where `fastframe_file::write` panics in debug: settings and the roster go
   through `App::files` (a `fastframe_file::Writer`) with `save_to`, flushed
   in `App::shutdown` and before a suspend is acknowledged, and `StallWatch`
-  in `main` logs any update of 250 ms or more. The tray item is
-  fastframe-tray (ksni on Linux, tray-icon on Windows and macOS; on macOS
-  made with the first window and served by fastframe-shell's headless
-  sleep while none exists), and `src/macos.rs` hands its menu events to `fastframe_tray::claim_menu_event` first.
+  in `main` logs any update of 250 ms or more. The menu-bar item is
+  fastframe-tray (tray-icon, made with the first window and served by
+  fastframe-shell's headless sleep while none exists), and `src/macos.rs`
+  hands its menu events to `fastframe_tray::claim_menu_event` first.
   The process Dock icon and unread badge use fastframe-dock; a Cargo run
   gets the embedded icon, while a packaged app keeps its bundle icon. The
   unread-chat count stays in FS Whats and survives window replacement.
   Clicking the macOS menu-bar icon opens its menu; **Show or hide FS Whats**
-  toggles the window, and clicking the Dock icon shows it. On macOS closing
-  always keeps FS Whats running, as other Mac apps do: `App::dock` (a
+  toggles the window, and clicking the Dock icon shows it. Closing always
+  keeps FS Whats running, as other Mac apps do: `App::dock` (a
   `fastframe_tray::Dock`) hears Dock clicks with or without a menu-bar item,
   and the setting, shown there as **Show in the menu bar**, decides only the
-  item. Elsewhere closing keeps FS Whats running only while `Tray::is_shown`: on Linux the
-  item exists before a panel shows it (a start at login beats the panel, and
-  GNOME's tray watcher) and registers once one appears. A hidden start with
-  an item no panel shows yet waits `TRAY_WAIT` (30 s) for one in
-  `App::check_tray_wait`, then shows the window (#429). A
-  hidden start makes the macOS item with `Tray::create_item`, which does not
-  bring FS Whats forward; a window's `attach` makes it otherwise.
+  item. A hidden start makes the item with `Tray::create_item`, which does
+  not bring FS Whats forward; a window's `attach` makes it otherwise.
   `src/single_instance.rs` claims fastframe-instance's slot in the runtime
   directory (`Slot::at(runtime, "fastsapp")`, so requests and replies stay
   `fastsapp:show` and `fastsapp:ok` for older copies), and a second launch
-  asks the first to surface over a private socket (a token-checked loopback
-  port on Windows); the handler queues `ControlCommand`s and declines unknown
+  asks the first to surface over a private socket; the handler queues `ControlCommand`s and declines unknown
   verbs. The fixed port 47119 that 0.15-era copies look for stays in FS Whats,
   answered once the slot is claimed. `src/notify.rs` sends desktop notifications
   for `Event::Incoming` (live messages from others, not history) when the
@@ -669,26 +670,12 @@ protocol. These notes are for coding agents and new contributors.
   the content runs to the top. `src/macos.rs` keeps native application menus alive across window
   recreation; `fastframe_titlebar::align_traffic_lights` centres the traffic
   lights on the chat header. Linking retains
-  `ui::titlebar_strip`; other headers reserve horizontal space for the buttons.
-  On Windows and Linux, Settings > Appearance > Custom title bar
-  (`settings.custom_titlebar`, off by default for Intel drivers that
-  mis-draw a frameless window, Spotifast #348/#554) draws fastframe-titlebar's
-  caption buttons instead: `main` calls `init` and `set_enabled` before the
-  first window, `native_options` sets `with_decorations(!enabled())`, and
-  `SetCustomTitlebar` replaces the window through `Closed::Reopen`.
-  `ui::window_chrome` draws the buttons last each frame and keeps their areas
-  on top, then `resize`. `theme::chrome_in_headers` is true for macOS and the
-  drawn bar alike (banners go under the chat header); `theme::caption_footprint`
-  is the drawn buttons' room (`traffic_light_inset` includes its left end,
-  so the rail starts under left-hand GNOME buttons; `rail::lights_overhang`
-  stays macOS-only, and headers beside the rail measure their own room),
-  and `ui::caption_room(ctx, rect, min_content)` gives any header reaching
-  a top corner its room beside the buttons or under them
-  (`Footprint::reserve`). Every pane's top drags the window
-  (`ui::caption_drag` where macOS has no drag). Mica is unaffected: the crate
-  leaves the frame alone. Layout tests preview the room per context with
-  `theme::preview_titlebar`, never `set_enabled`, which is process-wide;
-  `--demo-titlebar` makes the choice for real in the demo.
+  `ui::titlebar_strip`; other headers reserve horizontal space for the
+  lights, and `ui::caption_room(ctx, rect, min_content)` gives any header
+  reaching a top corner its room beside them (`Footprint::reserve`). Every
+  pane's top drags the window (`ui::caption_drag`). Layout tests preview the
+  room with `theme::preview_titlebar`, never `set_enabled`, which is
+  process-wide.
 - Group delivery uses `archive::receipts`: save the recipients when filing an
   outgoing message, record each person's receipt, then take the least advanced
   recipient. Never promote a group from one reader, apply a receipt to earlier
@@ -740,19 +727,15 @@ protocol. These notes are for coding agents and new contributors.
   one it cannot open is not filed.
   Count-only diagnostics can distinguish malformed snapshots from storage failures.
 - Scrolling comes from fastframe-scroll: `App::scrolling.apply` runs first
-  in each unlocked frame and sets the wheel step (Chrome's: 120 points a
-  notch on Linux, 100 on Windows, 40 a line on macOS), and on Linux glides
-  touchpad gestures after the lift and holds them to their axis (Shift turns
-  them sideways). The egui fork scrolls a Wayland touchpad as far as GTK 4
-  (emilk/egui#8985), so fastframe-scroll no longer scales it. egui's own
-  kinetic scrolling and rubber-banding apply only to drags and to macOS
-  trackpads, which report their source; Linux wheels and glides stop at the
-  edge. `App::route_scroll` then keeps a
+  in each unlocked frame and sets the wheel step (40 a line). egui's own
+  kinetic scrolling and rubber-banding apply to drags and to trackpads,
+  which report their source. `App::route_scroll` then keeps a
   gesture, glide included, with the pane it began over (`ScrollRoute`, #274),
   asking `Scrolling::gliding`; the image preview pans with a touchpad and
   zooms with a wheel by `Scrolling::from_trackpad`.
-- Platform-specific code belongs behind `cfg` blocks; a change for one
-  platform must keep the other two compiling.
+- The target is macOS (Apple silicon and Intel). Do not add `cfg` branches,
+  dependencies or docs for Linux or Windows; if you find some, remove them
+  in their own commit.
 
 egui pitfalls this code has already hit:
 
@@ -812,8 +795,7 @@ Before writing release notes, read the previous two stable releases of
 and `Fixed` sections with bold user-facing results, a `Thanks` section, and
 a full-changelog link. Credit who did what on the relevant item, with issue
 or PR numbers, and acknowledge reporters separately from implementers.
-Include screenshots or short videos of the main features, especially Omarchy
-theme integration when relevant. Capture only synthetic offline demo content,
+Include screenshots or short videos of the main features. Capture only synthetic offline demo content,
 never real chats. Upload the media as assets of the GitHub release and link
 those URLs from the notes; never commit screenshots or recordings to the
 repository. Verify every media link and do not leave generated notes
@@ -828,8 +810,8 @@ released, which goes out as soon as it is fixed.
 A release is not finished when the tag is pushed. Do these in order:
 
 1. From a clean, up-to-date `main`, bump `version` in `Cargo.toml`, add the
-   release to the `<releases>` list in the Flatpak metainfo, and update
-   `Cargo.lock` with a build. Write the release notes, in the style above, to
+   release to the release metadata where the app lists its versions, and
+   update `Cargo.lock` with a build. Write the release notes, in the style above, to
    `packaging/release-notes/vX.Y.Z.md`: the release workflow publishes that
    file as the release description, and a stable tag without it fails. Link
    screenshots at the release's asset URLs
@@ -844,7 +826,7 @@ A release is not finished when the tag is pushed. Do these in order:
    Run the full checks, commit, and push `main`. Before tagging, verify the
    release commit is reachable from `origin/main` so the binaries report the
    right version and the release contains the canonical history.
-2. Tag `vX.Y.Z` and push the tag. Wait for every platform build, artifact,
+2. Tag `vX.Y.Z` and push the tag. Wait for the macOS build, artifact,
    and `checksums.txt`.
 3. Upload the screenshots to the release as assets with the names the notes
    link, then open the published release and check the text, every image,
@@ -853,13 +835,6 @@ A release is not finished when the tag is pushed. Do these in order:
    download page offers the new version and every download link loads. Set
    `release_asset_prefix` to `fs-whats` and `release_app_name` to `FS Whats`
    only once those assets exist.
-5. Update the AUR packages from the templates in `packaging/arch/`. The shared
-   packaging workflow generates versions, hashes and `.SRCINFO` after the
-   release exists, and publishes when `PUBLISH_AUR` and the required secrets
-   are configured. Otherwise use `native-packages` to build, stage,
-   review and publish the generated recipes; see `PACKAGING.md`. Validate
-   native builds with `makepkg -f`. A recipe-only `fs-whats-git` change does
-   not require an application release.
 
 ## Definition of done
 
@@ -882,8 +857,8 @@ A release is not finished when the tag is pushed. Do these in order:
 
   Do not weaken a lint, delete a test, or add an `allow` merely to make
   them pass without explaining why the rule does not apply.
-- Report platform coverage honestly: say what was run and what was only
-  compiled.
+- Report coverage honestly: say what was run on a Mac and what was only
+  compiled or tested headless.
 - Never log message contents, phone numbers, keys, or QR payloads at a
   level that ships. The log file is meant to be attached to bug reports.
 
