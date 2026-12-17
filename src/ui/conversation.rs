@@ -375,23 +375,15 @@ fn controls_width(buttons: f32, vibrant: bool) -> f32 {
 }
 
 /// Whether a header `width` wide holds the avatar, a readable name and
-/// `buttons` and `extra` more on their right.
-fn header_fits(width: f32, buttons: f32, extra: f32, vibrant: bool) -> bool {
+/// `buttons`.
+fn header_fits(width: f32, buttons: f32, vibrant: bool) -> bool {
     const AVATAR: f32 = 40.0 + 14.0;
     const NAME: f32 = 140.0;
-    width >= AVATAR + NAME + controls_width(buttons, vibrant) + extra
-}
-
-/// Space between the header's last button and caption buttons `room` wide.
-fn caption_gap(room: f32) -> f32 {
-    if room > 0.0 { 8.0 } else { 0.0 }
+    width >= AVATAR + NAME + controls_width(buttons, vibrant)
 }
 
 /// The space between two of a vibrant header's buttons, beyond their glass.
 const BUTTON_GAP: f32 = 10.0;
-/// What the chat header needs beside the caption buttons FS Whats draws: its
-/// most buttons (Back, two calls, Search and More), the avatar, and a name.
-const HEADER_MIN_CONTENT: f32 = 320.0;
 
 /// The right inset and breathing room before Search belong to the name,
 /// even if a group's member list could fill the entire window.
@@ -465,20 +457,14 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
         )
         .show(ui, |ui| {
             // The chat list, expanded or collapsed, clears the traffic lights.
-            if theme::chrome_in_headers(ui.ctx()) {
-                super::titlebar_drag(ui, ui.max_rect());
-            }
-            // The caption buttons FS Whats draws over a corner the header
-            // reaches: beside its own buttons, or above them when narrow.
-            let room = super::caption_room(ui.ctx(), ui.max_rect(), HEADER_MIN_CONTENT);
-            ui.add_space(room.top);
+            super::titlebar_drag(ui, ui.max_rect());
             let narrow = super::narrow(ui.ctx());
             let row = ui.horizontal(|ui| {
                 // Give both rows a fixed height so their contents align.
                 ui.set_min_height(HEADER_ROW);
                 // With no chat list beside it, the header clears the traffic
                 // lights itself.
-                if narrow && theme::macos_chrome(ui.ctx()) {
+                if narrow {
                     ui.add_space(super::rail::lights_past(ui.ctx(), 0.0));
                 } else if app.sidebar_mode() == crate::model::SidebarDisplayMode::CollapsedIconsOnly
                     && app.page == crate::model::Page::Chats
@@ -488,7 +474,6 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     // unless they have the strip above it.
                     ui.add_space(super::rail::lights_overhang(ui.ctx()));
                 }
-                ui.add_space(room.left);
                 let picture = app.avatar(&chat.id);
                 let (mut subtitle, color) = subtitle(app, chat);
                 if subtitle == title {
@@ -507,31 +492,22 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 };
                 let community = app.community_of_chat(chat).cloned();
                 let community_button = if community.is_some() { 1.0 } else { 0.0 };
-                let extra = room.right + caption_gap(room.right);
                 let buttons = if narrow { 3.0 } else { 2.0 } + call_buttons + community_button;
                 // In a narrow pane, or on vibrant glass, which takes more room,
                 // Search and the call buttons go into More rather than push
                 // the name under them.
-                let folded = !header_fits(ui.available_width(), buttons, extra, palette.vibrant())
-                    && !call_here;
+                let folded =
+                    !header_fits(ui.available_width(), buttons, palette.vibrant()) && !call_here;
                 let (buttons, call_buttons) = if folded {
                     (buttons - call_buttons - community_button - 1.0, 0.0)
                 } else {
                     (buttons, call_buttons)
                 };
-                let show_media = header_fits(
-                    ui.available_width(),
-                    buttons + 1.0,
-                    extra,
-                    palette.vibrant(),
-                );
+                let show_media =
+                    header_fits(ui.available_width(), buttons + 1.0, palette.vibrant());
                 let buttons = buttons + f32::from(show_media);
-                let show_notes = header_fits(
-                    ui.available_width(),
-                    buttons + 1.0,
-                    extra,
-                    palette.vibrant(),
-                );
+                let show_notes =
+                    header_fits(ui.available_width(), buttons + 1.0, palette.vibrant());
                 let buttons = buttons + f32::from(show_notes);
                 let notes_active = app.info.as_ref().is_some_and(|info| {
                     info.chat == chat.id && info.view == crate::model::InfoView::Notes
@@ -549,7 +525,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 let media_active = app.info.as_ref().is_some_and(|info| {
                     info.chat == chat.id && matches!(info.view, crate::model::InfoView::Media(_))
                 });
-                let right_controls = controls_width(buttons, palette.vibrant()) + extra;
+                let right_controls = controls_width(buttons, palette.vibrant());
                 // On a vibrant window the name and the buttons sit on glass
                 // pills, drawn beneath them once they are measured.
                 let name_pill = ui.painter().add(egui::Shape::Noop);
@@ -714,7 +690,6 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 };
                 let select_messages_label = crate::i18n::gettext(app.locale, "Select messages");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(room.right + caption_gap(room.right));
                     // Each button on a vibrant window floats on its own glass,
                     // with room around it.
                     if palette.vibrant() {
@@ -13321,26 +13296,19 @@ mod tests {
         assert_eq!(super::name_width(1000.0), 320.0);
         assert!(super::name_width(180.0) + super::NAME_GLASS_PADDING.x <= 170.0);
         assert!(super::controls_width(4.0, true) > super::controls_width(4.0, false));
-        assert!(super::header_fits(500.0, 4.0, 0.0, true));
-        assert!(!super::header_fits(360.0, 4.0, 0.0, true));
+        assert!(super::header_fits(500.0, 4.0, true));
+        assert!(!super::header_fits(360.0, 4.0, true));
         // Folded, More alone leaves the name room.
-        assert!(super::header_fits(280.0, 1.0, 0.0, true));
-        assert!(!super::header_fits(460.0, 4.0, 120.0, true));
+        assert!(super::header_fits(280.0, 1.0, true));
     }
 
     /// The plain header beside an info panel: four buttons take about 164
     /// points there, and counting less slid the name under Search.
     #[test]
     fn a_plain_header_folds_its_buttons_beside_the_info_panel() {
-        assert!(!super::header_fits(353.0, 4.0, 0.0, false));
-        assert!(super::header_fits(353.0, 1.0, 0.0, false));
-        assert!(super::header_fits(500.0, 4.0, 0.0, false));
-    }
-
-    #[test]
-    fn more_stands_clear_of_drawn_caption_buttons_only() {
-        assert_eq!(super::caption_gap(0.0), 0.0);
-        assert!(super::caption_gap(120.0) > 0.0);
+        assert!(!super::header_fits(353.0, 4.0, false));
+        assert!(super::header_fits(353.0, 1.0, false));
+        assert!(super::header_fits(500.0, 4.0, false));
     }
 
     use super::*;

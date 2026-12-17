@@ -2681,7 +2681,6 @@ dependencies = [
  "env_logger",
  "fastframe-audio",
  "fastframe-autostart",
- "fastframe-desktop",
  "fastframe-dock",
  "fastframe-emoji",
  "fastframe-file",

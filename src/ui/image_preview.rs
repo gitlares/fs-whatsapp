@@ -93,18 +93,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
             // Inset from the window's edges, so the title does not touch the
             // left one and the close button keeps clear of the right.
-            // The header drags the window, and its actions stay clear of the
-            // caption buttons FS Whats draws over the window's corners.
-            super::caption_drag(ui, header_rect);
-            let room = super::caption_room(ui.ctx(), header_rect, 0.0);
             // AppKit draws its own buttons above the viewer. Their inset
             // includes the gap after the green button and vanishes fullscreen.
-            let left = room.left.max(super::rail::lights_past(ui.ctx(), 0.0));
+            let left = super::rail::lights_past(ui.ctx(), 0.0);
             let inset = header_rect.shrink2(vec2(14.0, 0.0));
-            let inset = Rect::from_min_max(
-                inset.min + vec2(left, 0.0),
-                inset.max - vec2(room.right, 0.0),
-            );
+            let inset = Rect::from_min_max(inset.min + vec2(left, 0.0), inset.max);
             let mut head = ui.new_child(UiBuilder::new().max_rect(inset));
             head.set_clip_rect(header_rect);
             header(
@@ -442,7 +435,6 @@ fn header(
                     actions.push(Action::ZoomImageOut);
                 }
             }
-            #[cfg(target_os = "macos")]
             if !clip
                 && !preview.stands_alone()
                 && preview.path().is_some()
@@ -1866,9 +1858,7 @@ fn fit_within(size: Vec2, rect: Rect) -> Rect {
 /// Zoom factor the wheel or a pinch asks for over the preview area, with the
 /// anchor point relative to the picture area. Each wheel notch is one header
 /// zoom step. A plain mouse wheel zooms instead of scrolling, so its delta is
-/// taken from the scroll area. Windows and X11 report touchpads as wheel
-/// lines, so two fingers zoom there; only scrolling reported in points
-/// (macOS, Wayland) keeps moving the picture.
+/// taken from the scroll area. Trackpad scrolling in points moves the picture.
 fn zoom_input(ui: &mut egui::Ui, area: Rect, trackpad: bool) -> Option<(f32, Vec2)> {
     let (touch, hover) = ui.input(|input| {
         (
@@ -1893,8 +1883,7 @@ fn zoom_input(ui: &mut egui::Ui, area: Rect, trackpad: bool) -> Option<(f32, Vec
                 .any(|event| matches!(event, egui::Event::Zoom(_)));
         let mut factor = input.zoom_delta();
         if !pinch {
-            // Without a pinch the zoom came from Ctrl/Cmd+wheel (Windows
-            // touchpad pinches included), to which egui applies its own curve,
+            // Without a pinch egui applies its own Command+wheel zoom curve,
             // exp(scroll_zoom_speed * points). It keeps the modifiers from the
             // start of the gesture, so this checks the source, not the keys.
             factor = factor.powf(step.ln() / (zoom_speed * line_speed));

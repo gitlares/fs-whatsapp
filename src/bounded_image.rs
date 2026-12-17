@@ -496,7 +496,6 @@ impl Decoders {
             return;
         }
         drop(guard);
-        #[cfg(target_os = "macos")]
         {
             // Avoid sweeping the allocator for an isolated avatar.
             let start = if previous == usize::MAX { 0 } else { previous };
@@ -573,7 +572,6 @@ fn decode_into(
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| err.to_string())?;
-    #[cfg(target_os = "macos")]
     let jpeg = reader.format() == Some(ImageFormat::Jpeg);
     reader.limits(limits(bound));
     let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
@@ -604,7 +602,6 @@ fn decode_into(
     if let (Some(cover), Some(channels)) = (cover, channels) {
         let (width, height) = decoder.dimensions();
         // Only after the usual header, allocation and orientation checks.
-        #[cfg(target_os = "macos")]
         if jpeg && channels == 3 && u64::from(width) * u64::from(height) >= 1_000_000 {
             let (source, size, _) = scaled_size([width, height], cover, orientation);
             if size[0] * size[1] <= (width as usize * height as usize) / 4
@@ -712,7 +709,6 @@ fn fit(image: &ColorImage, side: u32) -> ColorImage {
     .with_source_size(image.source_size())
 }
 
-#[cfg(target_os = "macos")]
 fn jpeg_thumbnail(bytes: &[u8], size: [usize; 2]) -> Option<ColorImage> {
     unsafe extern "C" {
         fn fs_whats_thumbnail(
@@ -1533,7 +1529,6 @@ mod tests {
     /// Scaling averages each output pixel's area, weighting colour by alpha
     /// so a transparent neighbour does not darken it, and a turned picture
     /// covers its box and reports its size as shown.
-    #[cfg(target_os = "macos")]
     #[test]
     fn imageio_decodes_large_jpeg_without_full_size_scratch() {
         let rgb = image::RgbImage::from_fn(1600, 1200, |_, y| {

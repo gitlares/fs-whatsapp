@@ -30,7 +30,6 @@ pub(super) fn thread_cpu() -> Duration {
 }
 
 /// Sample the test process only, outside the measured frame loop.
-#[cfg(target_os = "macos")]
 pub(super) fn rss_kib() -> u64 {
     std::process::Command::new("/bin/ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])

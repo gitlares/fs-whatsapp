@@ -20,14 +20,11 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 
 use crate::backend::Waker;
 
-#[cfg(target_os = "macos")]
 mod native;
-#[cfg(target_os = "macos")]
 pub use native::install;
 
 enum Picture {
     Cpu(ColorImage),
-    #[cfg(target_os = "macos")]
     Native(Arc<native::Surface>),
 }
 
@@ -35,7 +32,6 @@ impl Picture {
     fn image(self) -> Option<ColorImage> {
         match self {
             Self::Cpu(image) => Some(image),
-            #[cfg(target_os = "macos")]
             Self::Native(surface) => surface.image(surface.size()),
         }
     }
@@ -610,7 +606,6 @@ struct Session {
     /// Every frame of the current decode has arrived.
     decoded: bool,
     texture: Option<TextureHandle>,
-    #[cfg(target_os = "macos")]
     imported: Option<native::Imported>,
     /// The last frame can be uploaded again if the window is replaced.
     last_frame: Option<Arc<ColorImage>>,
@@ -698,7 +693,6 @@ impl Session {
     }
 
     fn frame(&self) -> Option<Frame> {
-        #[cfg(target_os = "macos")]
         if let Some(frame) = &self.imported {
             return Some(Frame {
                 id: frame.id,
@@ -712,7 +706,6 @@ impl Session {
     }
 
     fn show(&mut self, ctx: &egui::Context, frame: Picture) {
-        #[cfg(target_os = "macos")]
         if let Picture::Native(pixels) = &frame
             && let Some(imported) = pixels.import(ctx)
         {
@@ -724,7 +717,6 @@ impl Session {
         let Some(image) = frame.image() else {
             return;
         };
-        #[cfg(target_os = "macos")]
         {
             self.imported = None;
         }
@@ -764,7 +756,6 @@ impl Player {
     /// Re-upload the current frame when the player moves to a new window.
     pub fn attach(&mut self, ctx: &egui::Context) {
         if let Some(session) = &mut self.session {
-            #[cfg(target_os = "macos")]
             if let Some(frame) = session.imported.take() {
                 session.show(ctx, Picture::Native(frame.pixels.clone()));
                 return;
@@ -1058,7 +1049,6 @@ impl Player {
             queue: VecDeque::new(),
             decoded: false,
             texture: None,
-            #[cfg(target_os = "macos")]
             imported: None,
             last_frame: None,
             clock,
@@ -1410,7 +1400,6 @@ fn decode(
         frames,
         waker,
     };
-    #[cfg(target_os = "macos")]
     if native::play(path, &mp4.tracks()[&track_id], &mut output).is_some() {
         return Ok(());
     }
@@ -2402,7 +2391,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[test]
 fn native_reader_scales_and_seeks_without_software_fallback() {
     let path = Path::new("tests/fixtures/video/sample.mp4");

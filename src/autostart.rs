@@ -35,7 +35,6 @@ impl LoginItem {
     pub fn read(&mut self, wake: impl Fn() + Send + 'static) {
         self.spawn(
             move || {
-                #[cfg(target_os = "macos")]
                 move_launch_agent();
                 Outcome {
                     state: Ok(autostart().state()),
@@ -107,7 +106,6 @@ pub fn switch(state: State) -> Option<bool> {
 /// FS Whats 0.19 and earlier wrote their own LaunchAgent. Registers the bundled
 /// agent in its place and deletes the old file, once; a copy that cannot
 /// register (one run outside its bundle) leaves the file as it is.
-#[cfg(target_os = "macos")]
 fn move_launch_agent() {
     let Some(home) = std::env::var_os("HOME") else {
         return;

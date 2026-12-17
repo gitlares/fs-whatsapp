@@ -850,9 +850,7 @@ pub struct App {
     pub camera_texture: Option<CallTexture>,
     /// The staged picture being cropped, while the cropper is open.
     pub picture_edit: Option<crate::model::PictureEdit>,
-    #[cfg(target_os = "macos")]
     markup: Option<Box<crate::macos::markup::Session>>,
-    #[cfg(target_os = "macos")]
     quick_look: Option<AttachmentId>,
     /// The staged picture whose size was asked for, and whose cropper that
     /// answer may still open. A size that arrives for anything else has been
@@ -881,8 +879,7 @@ pub struct App {
     pub sticker_preview_pending: bool,
     /// A pack just created here, selected once the backend lists it.
     sticker_pack_created: Option<String>,
-    /// The wheel step, and on Linux the touchpad's scale, glide and axis
-    /// lock.
+    /// The wheel step.
     pub(crate) scrolling: fastframe_scroll::Scrolling,
     /// Keeps a scroll gesture with the pane it began over.
     pub scroll_route: ScrollRoute,
@@ -1063,8 +1060,6 @@ pub struct App {
     tray_badge: u32,
     /// A new window asks for the focus with its first frame.
     wants_focus: bool,
-    /// A new window that should open maximized and has not shown it yet.
-    pending_maximize: Option<PendingMaximize>,
     /// When the wheel last switched account.
     account_wheeled: Option<Instant>,
     /// When the panel's light or dark style was last read.
@@ -1085,32 +1080,18 @@ pub struct App {
     /// Whether the app is running without a window.
     pub window_hidden: bool,
     /// One delayed cleanup for a burst of chat switches, never a polling timer.
-    #[cfg(target_os = "macos")]
     history_trim_due: Option<Instant>,
     /// Whether window close should keep the process running.
     pub hide_intent: bool,
     /// Whether a headless app should create a window.
     pub wants_show: bool,
-    /// A hidden start whose tray item no panel shows yet waits until then
-    /// for one to appear, and shows the window if none has (#429).
-    tray_wait: Option<Instant>,
-    /// The last click on the Windows tray icon that did something.
-    tray_clicked: Option<Instant>,
-    /// Whether the window has the desktop's focus, as of the last frame.
-    has_focus: bool,
-    /// When the window last lost the focus.
-    focus_left: Option<Instant>,
     /// Whether the current window close should reopen a fresh one at once
     /// (`Closed::Reopen`) rather than stop drawing.
     reopen: bool,
     /// Requests received from later launches.
     control_commands: Option<std::sync::Arc<std::sync::Mutex<Vec<ControlCommand>>>>,
     /// Chats and messages from clicked notifications, with their tokens.
-    notification_opens: std::sync::Arc<std::sync::Mutex<Vec<crate::notify::Click>>>,
-    /// The activation token of the latest clicked notification, kept for the
-    /// window made to answer it (`take_window_activation`). A `Cell`, since
-    /// the shell lends the app out only by reference before that window.
-    window_activation: std::cell::Cell<Option<crate::notify::ActivationToken>>,
+    notification_opens: std::sync::Arc<std::sync::Mutex<Vec<crate::notify::NotificationTarget>>>,
     notifications: crate::notify::Notifications,
     /// Unread count on the taskbar icon, where the desktop reads it. `None`
     /// for demo and test runs, which must not touch the real taskbar.
@@ -1347,8 +1328,7 @@ impl fastframe_shell::Resident for App {
         if self.quit_requested {
             fastframe_shell::Closed::Quit
         } else if self.reopen {
-            // The window was closed only to make a fresh one, which is how a
-            // Wayland session brings a minimized or covered window forward.
+            // The new window needs a different transparency mode.
             fastframe_shell::Closed::Reopen
         } else if self.hide_intent {
             fastframe_shell::Closed::Hide
@@ -1364,7 +1344,6 @@ impl fastframe_shell::Resident for App {
     fn headless_frame(&mut self, ctx: &egui::Context) -> fastframe_shell::Headless {
         self.background_frame(ctx);
         let now = Instant::now();
-        self.check_tray_wait(now);
         // The shell sleeps until the soonest repaint asked for (or a wake),
         // so work that only the clock brings due asks for one.
         if let Some(left) = self.next_clock_deadline(now) {
@@ -1379,17 +1358,10 @@ impl fastframe_shell::Resident for App {
         }
     }
 
-    /// Without a tray there is no way back to a hidden window, so show it.
-    /// A tray item no panel shows yet may only be early: a start at login
-    /// can beat the desktop's tray watcher (GNOME's AppIndicator extension
-    /// loads after the session's autostart apps), so the window waits
-    /// `TRAY_WAIT` for a panel before it shows.
+    /// Start hidden only when the menu item can restore the first window.
     fn start_hidden(&mut self) -> bool {
-        if !self.has_tray() || !self.settings.keep_running_in_background {
+        if !self.tray_shown() || !self.settings.keep_running_in_background {
             return false;
-        }
-        if !self.tray_shown() {
-            self.tray_wait = Some(Instant::now() + TRAY_WAIT);
         }
         App::start_hidden(self);
         true
@@ -1409,9 +1381,6 @@ fn cycled(active: usize, len: usize, step: i8) -> Option<usize> {
     (len > 1).then(|| (active + len).wrapping_add_signed(step.signum() as isize) % len)
 }
 
-/// How long a hidden start waits for a panel to show the tray item.
-const TRAY_WAIT: Duration = Duration::from_secs(30);
-
 /// How long changed settings wait before they are saved, so a burst of
 /// changes is written once.
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_secs(2);
@@ -1424,22 +1393,7 @@ const TRAY_SHOW: &str = "show";
 const TRAY_LOCK: &str = "lock";
 const TRAY_QUIT: &str = "quit";
 
-/// Whether the tray's `Event::Show` is a click on the tray icon, which should
-/// toggle the window. macOS only ever shows it: the Dock's click brings the
-/// window up.
-const TRAY_CLICK_TOGGLES: bool = false;
-/// Pressing the Windows tray icon takes the focus from the window before the
-/// release reports the click, so a window that lost it this recently counts
-/// as in front.
-const TRAY_FOCUS_GRACE: Duration = Duration::from_millis(600);
-/// Windows reports each release of a double-click, one on either side of a
-/// new window: the second one must not undo the first.
-const TRAY_DOUBLE_CLICK: Duration = Duration::from_millis(500);
-
-/// What a tray click asks for: a left click on Linux, or the menu's first
-/// entry, toggles the window, and a left click on Windows does through
-/// [`App::tray_click`]; a Dock click on macOS shows it. Clicking the macOS
-/// menu-bar icon opens its menu.
+/// A Dock click shows the window. The menu item toggles visibility.
 fn tray_action(event: fastframe_tray::Event, window_hidden: bool) -> Option<Action> {
     use fastframe_tray::Event;
     Some(match event {
@@ -1480,9 +1434,7 @@ fn tray_config(lockable: bool, locale: crate::i18n::Locale) -> fastframe_tray::C
     }
 }
 
-/// Whether the tray item should be made now. Turning the setting off leaves
-/// an item already made until the next start: fastframe-tray removes one only
-/// on Windows, and an item dropped elsewhere stays with a dead menu.
+/// Keep a live menu item until the next launch to preserve its handlers.
 fn wants_tray_item(allowed: bool, keep_running: bool, exists: bool) -> bool {
     allowed && keep_running && !exists
 }
@@ -1568,35 +1520,18 @@ impl App {
             .min(accounts.len() - 1);
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
         app.call_tones = crate::call_tones::Tones::new(true);
-        app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
-            "fs-whats",
-        )));
+        app.badge = Some(crate::notify::Badge::new("fs-whats".to_owned()));
         app.custom_themes
             .enable_desktop_themes(crate::theme::DESKTOP_THEMES);
         app.load_custom_themes();
-        // Reading the desktop's font settings may wait on D-Bus; keep it off
-        // the first frame.
-        let text_waker = waker.clone();
-        std::thread::Builder::new()
-            .name("text-rendering".into())
-            .spawn(move || crate::theme::follow_text_rendering(move || text_waker.wake()))
-            .ok();
         let power_waker = waker.clone();
         app.power = fastframe_power::Power::spawn(move || power_waker.wake());
         app.tray_allowed = options.tray;
         app.spawn_tray_if_wanted();
-        if cfg!(target_os = "macos") && options.tray {
+        if options.tray {
             let dock_waker = waker.clone();
             app.dock = Some(fastframe_tray::Dock::spawn(move || dock_waker.wake()));
         }
-        // The clock preference may wait on the desktop portal on Linux; keep
-        // it off the first frame.
-        std::thread::Builder::new()
-            .name("clock-format".into())
-            .spawn(|| {
-                crate::util::twelve_hour_clock();
-            })
-            .ok();
         app.apply_device_preferences();
         let folder = app.settings.download_folder.clone();
         for account in &app.accounts {
@@ -1839,9 +1774,7 @@ impl App {
             camera_chat: None,
             camera_texture: None,
             picture_edit: None,
-            #[cfg(target_os = "macos")]
             markup: None,
-            #[cfg(target_os = "macos")]
             quick_look: None,
             picture_inspecting: None,
             picture_edit_followed: None,
@@ -1925,7 +1858,6 @@ impl App {
             dock: None,
             tray_badge: 0,
             wants_focus: false,
-            pending_maximize: None,
             account_wheeled: None,
             tray_colour_checked: None,
             power: fastframe_power::Power::fixed(Default::default()),
@@ -1934,18 +1866,12 @@ impl App {
             tray_lockable,
             tray_locale: locale,
             window_hidden: false,
-            #[cfg(target_os = "macos")]
             history_trim_due: None,
             hide_intent: false,
             wants_show: false,
-            tray_wait: None,
-            tray_clicked: None,
-            has_focus: false,
-            focus_left: None,
             reopen: false,
             control_commands: None,
             notification_opens: Default::default(),
-            window_activation: Default::default(),
             notifications: Default::default(),
             badge: None,
             app_lock,
@@ -2361,7 +2287,6 @@ impl App {
 
     /// Updates the linked app while no window exists.
     pub fn window_gone(&mut self) {
-        #[cfg(target_os = "macos")]
         if objc2::MainThreadMarker::new().is_some() {
             crate::macos::detach();
         }
@@ -2377,7 +2302,6 @@ impl App {
         }
         self.window_hidden = true;
         self.window_focused = false;
-        #[cfg(target_os = "macos")]
         if !self.reopen {
             self.video.park();
             self.sync_prefetch(true);
@@ -2415,10 +2339,7 @@ impl App {
         )
     }
 
-    /// Whether a panel shows the tray item now, so a hidden window can be
-    /// brought back from it. On Linux the item exists before a panel shows
-    /// it (FS Whats started at login before the panel), and on a desktop
-    /// without one it never is.
+    /// Whether the menu bar can bring back a hidden window.
     fn tray_shown(&self) -> bool {
         #[cfg(test)]
         if let Some(shown) = self.test_tray_shown {
@@ -2429,48 +2350,10 @@ impl App {
             .is_some_and(fastframe_tray::Tray::is_shown)
     }
 
-    /// Whether there is a tray item at all, shown by a panel or not.
-    fn has_tray(&self) -> bool {
-        #[cfg(test)]
-        if self.test_tray_shown.is_some() {
-            return true;
-        }
-        self.tray.is_some()
-    }
-
-    /// How long until the soonest work a hidden tick notices only by reading
-    /// the clock: the end of a hidden start's wait for a panel, or a debounced
-    /// settings save.
-    /// The check for vanished profile pictures is not among them: nothing
-    /// draws one while the window is hidden, and the check runs with the
-    /// next tick anything else brings.
+    /// A hidden window only needs a timed wake to persist changed settings.
     fn next_clock_deadline(&self, now: Instant) -> Option<Duration> {
-        let tray_wait = self.tray_wait;
-        let settings = self
-            .settings_dirty
-            .then(|| self.last_settings_save + SETTINGS_SAVE_DELAY);
-        let tray_colour = None;
-        [tray_wait, settings, tray_colour]
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|due| due.saturating_duration_since(now))
-    }
-
-    /// Ends a hidden start's wait for a panel: a panel showing the tray item
-    /// keeps the window hidden, and none by the deadline shows it, since
-    /// nothing else could bring it back.
-    fn check_tray_wait(&mut self, now: Instant) {
-        let Some(deadline) = self.tray_wait else {
-            return;
-        };
-        if self.tray_shown() {
-            self.tray_wait = None;
-        } else if now >= deadline {
-            log::info!("no panel showed the tray item; showing the window");
-            self.tray_wait = None;
-            self.wants_show = true;
-        }
+        self.settings_dirty
+            .then(|| (self.last_settings_save + SETTINGS_SAVE_DELAY).saturating_duration_since(now))
     }
 
     fn handle_tray(&mut self) {
@@ -2488,48 +2371,11 @@ impl App {
         let Some(events) = self.tray.as_ref().map(fastframe_tray::Tray::events) else {
             return;
         };
-        for event in events {
-            let action = if TRAY_CLICK_TOGGLES && event == fastframe_tray::Event::Show {
-                self.tray_click(Instant::now())
-            } else {
-                tray_action(event, hidden)
-            };
-            self.actions.extend(action);
-        }
-    }
-
-    /// What a click on the Windows tray icon asks for: hide the window when
-    /// it is in front, or else bring it up (also when it is open behind
-    /// others). The second release of a double-click asks for nothing.
-    fn tray_click(&mut self, now: Instant) -> Option<Action> {
-        if self
-            .tray_clicked
-            .is_some_and(|clicked| now.duration_since(clicked) < TRAY_DOUBLE_CLICK)
-        {
-            return None;
-        }
-        self.tray_clicked = Some(now);
-        let lost_focus_just_now = self
-            .focus_left
-            .is_some_and(|left| now.duration_since(left) < TRAY_FOCUS_GRACE);
-        Some(
-            if !self.window_hidden && (self.has_focus || lost_focus_just_now) {
-                Action::HideWindow
-            } else {
-                Action::ShowWindow
-            },
-        )
-    }
-
-    /// Follows the window's own focus, which `window_focused` does not: that
-    /// one stays false behind the app lock.
-    fn track_focus(&mut self, ctx: &egui::Context, now: Instant) {
-        let focused =
-            !self.window_hidden && ctx.input(|input| input.viewport().focused) == Some(true);
-        if self.has_focus && !focused {
-            self.focus_left = Some(now);
-        }
-        self.has_focus = focused;
+        self.actions.extend(
+            events
+                .into_iter()
+                .filter_map(|event| tray_action(event, hidden)),
+        );
     }
 
     /// Makes the tray item once "Keep running when the window closes" asks
@@ -2666,19 +2512,15 @@ impl App {
 
     /// Opens the messages announced by clicked notifications, creating a
     /// window when needed. The click carries the message, so the reader lands
-    /// on what the notification showed, not on the end of the chat, and the
-    /// activation token for the window that comes up (the latest click's).
+    /// on what the notification showed.
     fn handle_notification_opens(&mut self) {
-        let opened: Vec<crate::notify::Click> = std::mem::take(
+        let opened: Vec<crate::notify::NotificationTarget> = std::mem::take(
             &mut *self
                 .notification_opens
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
         );
-        for crate::notify::Click { target, activation } in opened {
-            if activation.is_some() {
-                self.window_activation.set(activation);
-            }
+        for target in opened {
             // Behind the app lock nothing changes yet: the message, with its
             // account, opens once unlocked.
             if self.app_lock.is_locked() {
@@ -2699,12 +2541,6 @@ impl App {
             }
             self.actions.push(Action::ShowWindow);
         }
-    }
-
-    /// The activation token for the window about to be made, once: the
-    /// token of the notification click that asked for it, if any.
-    pub fn take_window_activation(&self) -> Option<crate::notify::ActivationToken> {
-        self.window_activation.take()
     }
 
     fn clear_chat_notifications(&mut self, chat: &str) {
@@ -2892,12 +2728,7 @@ impl App {
             account.backend.attach_demo_window(ctx);
         }
         // A window is here, so a hidden start's wait for a panel is over.
-        self.tray_wait = None;
         self.wants_focus = true;
-        // egui reads macOS's maximized state only at creation, where the
-        // builder's request is enough.
-        self.pending_maximize = (!cfg!(target_os = "macos") && self.settings.window_maximized)
-            .then(|| PendingMaximize::new(Instant::now()));
         // Register transcript copy formatting once per egui context.
         ctx.add_plugin(crate::transcript::CopyAnnotator {
             rows: std::sync::Arc::clone(&self.copy_rows),
@@ -2908,9 +2739,6 @@ impl App {
                 std::sync::Arc::clone(&self.copy_rows),
             );
         });
-        // Stops the input method's empty preedits echoing every frame while
-        // a field has focus on Wayland (#1153).
-        ctx.add_plugin(crate::ime::ImeEcho::default());
         ctx.add_plugin(crate::ui::conversation::SelectionLeash::new(
             std::sync::Arc::clone(&self.selection_view),
         ));
@@ -2950,7 +2778,6 @@ impl App {
         // Before the tray: muda keeps the first menu handler it is given, and
         // the tray installs one when it makes its item on the first window.
         // Ours hands the tray its own events (#215).
-        #[cfg(target_os = "macos")]
         {
             if !self.backend.is_offline() {
                 crate::macos::sparkle::configure(&self.settings);
@@ -6284,7 +6111,6 @@ impl App {
         self.close_info();
         self.open_message_menu = None;
         if let Some(chat) = self.open_chat.take() {
-            #[cfg(target_os = "macos")]
             self.schedule_history_trim();
             self.invalidate_composer_undo();
             self.save_attachment_draft(&chat);
@@ -7104,7 +6930,6 @@ impl App {
             self.emoji_jump = None;
             self.jump_highlight = None;
             if let Some(previous) = self.open_chat.take() {
-                #[cfg(target_os = "macos")]
                 self.schedule_history_trim();
                 self.save_attachment_draft(&previous);
                 let draft = std::mem::take(&mut self.composer);
@@ -7828,7 +7653,6 @@ impl App {
 
     fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        #[cfg(target_os = "macos")]
         self.tick_history_trim(ctx, now);
         self.tick_call(ctx);
         if self.composing
@@ -7950,7 +7774,6 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        #[cfg(target_os = "macos")]
         if !self.backend.is_offline() {
             crate::macos::sparkle::configure(&self.settings);
         }
@@ -7967,25 +7790,7 @@ impl App {
     /// Remembers the window's size, position and maximized state in the
     /// settings, in logical pixels, so a window saved while zoomed opens at
     /// the same size; see [`fastframe_shell::window::Geometry`].
-    ///
-    /// A new window that should open maximized is asked again once it is on
-    /// screen, and its state is folded in only once it shows it (#1206).
     fn sync_window_state(&mut self, ctx: &egui::Context) {
-        if let Some(pending) = &mut self.pending_maximize {
-            let maximized = ctx.input(|input| input.viewport().maximized);
-            match pending.step(maximized, ctx.cumulative_frame_nr() > 0, Instant::now()) {
-                MaximizeStep::Done => self.pending_maximize = None,
-                MaximizeStep::Ask => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                    ctx.request_repaint_after(PendingMaximize::RETRY);
-                    return;
-                }
-                MaximizeStep::Wait(wait) => {
-                    ctx.request_repaint_after(wait);
-                    return;
-                }
-            }
-        }
         let mut geometry = self.settings.window_geometry();
         if geometry.remember(ctx) {
             self.settings.set_window_geometry(geometry);
@@ -7993,12 +7798,10 @@ impl App {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn schedule_history_trim(&mut self) {
         self.history_trim_due = Some(Instant::now() + Duration::from_secs(15));
     }
 
-    #[cfg(target_os = "macos")]
     fn tick_history_trim(&mut self, ctx: &egui::Context, now: Instant) {
         let Some(due) = self.history_trim_due else {
             return;
@@ -8013,7 +7816,6 @@ impl App {
 
     /// Reclaim reconstructible history only. The active transcript, playback,
     /// cross-chat replies, transfers and each account's drafts must survive.
-    #[cfg(target_os = "macos")]
     fn trim_inactive_history(&mut self) {
         let protected = [
             self.voice_clip_chat.as_ref(),
@@ -8058,7 +7860,6 @@ impl App {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn release_inactive_caches(&mut self) {
         self.history_trim_due = None;
         for account in &mut self.accounts {
@@ -8072,7 +7873,6 @@ impl App {
     /// from `eframe::App::logic`, after [`Self::background_frame`].
     pub fn window_logic(&mut self, ctx: &egui::Context) {
         self.sync_window_state(ctx);
-        #[cfg(target_os = "macos")]
         {
             let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
             let just_minimized = ctx.data_mut(|data| {
@@ -8182,11 +7982,8 @@ impl App {
                 Palette::light()
             }
         });
-        if crate::theme::apply_text_rendering_change(ctx) {
-            self.applied_dark = None;
-        }
         // A change of colours after the window's first is revealed from the
-        // middle outwards, as Omarchy does; the old palette stays until the
+        // middle outwards. The old palette stays until the
         // window's picture of it arrives.
         // A vibrant window's picture misses the desktop behind it, so changes
         // to or from one switch at once.
@@ -9636,7 +9433,6 @@ impl App {
             Action::SetPendingViewOnce(view_once) => {
                 self.set_pending_view_once(view_once);
             }
-            #[cfg(target_os = "macos")]
             Action::MarkupPicture(target) => {
                 if self.markup.is_none() {
                     self.markup =
@@ -9649,7 +9445,6 @@ impl App {
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
             Action::PreviewAttachment(target) => {
                 if let Some(at) = self.staged_at(target)
                     && let Pending::File(path) | Pending::Document(path) = &self.pending[at].item
@@ -10860,17 +10655,6 @@ impl App {
                 crate::theme::set_font(ctx, choice);
                 ctx.request_repaint();
             }
-            Action::SetCustomTitlebar(custom) => {
-                if self.settings.custom_titlebar != custom {
-                    self.settings.custom_titlebar = custom;
-                    self.mark_settings_dirty();
-                    // The choice is process-wide; tests share one process,
-                    // and a window drawn with it would change the layout
-                    // of every other test running beside this one.
-                    #[cfg(not(test))]
-                    fastframe_titlebar::set_enabled(custom);
-                }
-            }
             Action::SetInterfaceLanguage(choice) => {
                 self.settings.interface_language = choice;
                 self.locale = crate::i18n::resolve(choice);
@@ -11291,17 +11075,10 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Action::ShowWindow => {
-                // A clicked notification's token goes to the window made for
-                // it (`take_window_activation`). An open window cannot use
-                // one (winit cannot activate an existing window with a
-                // token), so it is dropped where no window is made.
                 if self.window_hidden {
                     // The headless loop in `main` will create the window.
                     self.wants_show = true;
                 } else {
-                    self.window_activation.take();
-                    // Focus alone leaves a minimized window where it is on
-                    // Windows, so restore it first.
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -11751,7 +11528,6 @@ impl App {
             self.window_focused = false;
         }
         self.tick_app_lock(ctx);
-        #[cfg(target_os = "macos")]
         if let Some(id) = self.quick_look
             && !crate::macos::preview_active(
                 self.window_hidden
@@ -11762,7 +11538,6 @@ impl App {
         {
             self.quick_look = None;
         }
-        #[cfg(target_os = "macos")]
         if let Some(session) = self.markup.as_ref() {
             if !session.current(self) {
                 session.cancel();
@@ -11797,9 +11572,7 @@ impl App {
         }
         self.report_presence();
         self.handle_power();
-        self.track_focus(ctx, Instant::now());
         self.handle_tray();
-        #[cfg(target_os = "macos")]
         self.actions.extend(crate::macos::drain(self.window_hidden));
         self.handle_control_commands();
         self.poll_custom_themes();
@@ -11843,8 +11616,7 @@ impl App {
     }
 
     /// Answers the system's sleep and wake. Every account reconnects its link
-    /// after a wake (Linux and Windows report it; macOS does not yet, so
-    /// there the worker's link watch notices the sleep on its own). Settings
+    /// after wake. The link watch also detects missed wake events. Settings
     /// waiting for their debounced save are saved before the machine sleeps
     /// or the session ends.
     fn handle_power(&mut self) {
@@ -12793,7 +12565,6 @@ impl App {
     }
 
     /// Replace a macOS window when the selected theme needs a different surface.
-    #[cfg(target_os = "macos")]
     pub fn match_window_transparency(&mut self, ctx: &egui::Context, transparent: bool) {
         let wanted = crate::backdrop::transparent_window(
             self.palette.vibrant(),
@@ -12874,7 +12645,6 @@ impl App {
                 ctx.input_mut(|input| input.events.push(paste.event));
                 self.focus_composer = true;
             }
-            Self::paste_shift_insert(ctx);
             // The camera covers the window: nothing is staged behind it.
             if self.camera.is_none() {
                 self.take_drops_and_pastes(ctx);
@@ -13115,57 +12885,6 @@ impl App {
         self.settings.recent_emoji.insert(0, emoji.to_owned());
         self.settings.recent_emoji.truncate(36);
         self.mark_settings_dirty();
-    }
-
-    /// Pastes the clipboard's text on Shift+Insert, as Linux applications do.
-    ///
-    /// egui-winit turns only Ctrl/Cmd+V into a `Paste` event, but on Wayland
-    /// espanso pastes clipboard-based expansions (non-ASCII text, long
-    /// replacements) with Shift+Insert, so without this their trigger is
-    /// deleted and nothing appears.
-    fn paste_shift_insert(ctx: &egui::Context) {
-        if !ctx.text_edit_focused() {
-            return;
-        }
-        let is_shift_insert = |event: &egui::Event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::Insert,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.shift && !modifiers.command && !modifiers.alt
-            )
-        };
-        if !ctx.input(|input| input.events.iter().any(&is_shift_insert)) {
-            return;
-        }
-        // Tests inject fixtures and must never read the system clipboard.
-        let text = if cfg!(test) {
-            ctx.data_mut(|data| {
-                data.remove_temp::<String>(egui::Id::unique("fixture-clipboard-text"))
-            })
-        } else {
-            clipboard_text()
-        };
-        let text = text.filter(|text| !text.is_empty());
-        // Replacing the key event where it is keeps the paste's place in the
-        // frame's event order, ahead of anything typed after it.
-        ctx.input_mut(|input| {
-            input.events.retain_mut(|event| {
-                if !is_shift_insert(event) {
-                    return true;
-                }
-                match &text {
-                    Some(text) => {
-                        *event = egui::Event::Paste(text.clone());
-                        true
-                    }
-                    None => false,
-                }
-            });
-        });
     }
 
     /// Handles dropped files and pasted images for the open chat.
@@ -13489,13 +13208,8 @@ struct PendingPaste {
     event: egui::Event,
 }
 
-/// only when the clipboard holds text, so on Linux and Windows a picture or
-/// file paste shows up only as the V release. That release carries the
-/// modifiers of its own moment, which no longer include Ctrl when a quick tap
-/// lets go of Ctrl first. So a V release is the shortcut when no V press of
-/// its own reached us (a delivered press is typing) and Ctrl/Cmd was down at
-/// most [`PASTE_RELEASE_GRACE`] before. macOS's Edit menu sends `Paste` for
-/// Cmd+V whatever the clipboard holds, and its release is then ignored.
+/// Match file and image pastes with keyboard releases. The Edit menu may
+/// deliver Paste before the key release, so handle each shortcut only once.
 #[derive(Debug, Default)]
 struct PasteKeys {
     /// Ctrl/Cmd is down, as of the last event that said.
@@ -13599,9 +13313,7 @@ impl PasteKeys {
             if !self.command {
                 // A new press starts another shortcut, including after a
                 // menu paste that had no V release. One right after a paste
-                // with Ctrl/Cmd held is still that shortcut: Omarchy's
-                // Super+V sends V down and up apart, with Control up in
-                // between.
+                // with Command held still belongs to that shortcut.
                 let same_shortcut = self
                     .held_paste_at
                     .is_some_and(|at| now - at <= PASTE_RELEASE_GRACE);
@@ -13724,28 +13436,15 @@ fn clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
 }
 
 /// Writes decoded straight-alpha RGBA image bytes to the system clipboard.
-///
-/// The handle stays open: on X11 the copying process serves the data, and
-/// dropping arboard's last handle leaves the image only to a clipboard
-/// manager, if there is one.
 fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), String> {
-    thread_local! {
-        static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> =
-            const { std::cell::RefCell::new(None) };
-    }
-    CLIPBOARD.with_borrow_mut(|slot| {
-        let clipboard = match slot {
-            Some(clipboard) => clipboard,
-            None => slot.insert(arboard::Clipboard::new().map_err(|error| error.to_string())?),
-        };
-        clipboard
-            .set_image(arboard::ImageData {
-                width: image.width,
-                height: image.height,
-                bytes: std::borrow::Cow::Borrowed(&image.bytes),
-            })
-            .map_err(|error| error.to_string())
-    })
+    arboard::Clipboard::new()
+        .map_err(|error| error.to_string())?
+        .set_image(arboard::ImageData {
+            width: image.width,
+            height: image.height,
+            bytes: std::borrow::Cow::Borrowed(&image.bytes),
+        })
+        .map_err(|error| error.to_string())
 }
 
 impl Delivery {
@@ -13821,68 +13520,6 @@ fn is_user_input(event: &egui::Event) -> bool {
             | egui::Event::Touch { .. }
             | egui::Event::Ime(_)
     )
-}
-
-/// A new window's remembered maximized state, until the window shows it.
-///
-/// The builder asks for it before the window exists, but eframe keeps a new
-/// window unmapped until its first frame is drawn, and an X11 window manager
-/// such as Muffin ignores a maximize request for a window it has not mapped:
-/// the window opened at its normal size, and folding that in forgot the
-/// maximized state for good (#1206). So the request is repeated once the
-/// window is on screen, and nothing is remembered until it shows maximized or
-/// [`PendingMaximize::SETTLE`] passes, after which a window manager that will
-/// not maximize it (a tiling one) is taken at its word.
-#[derive(Debug)]
-struct PendingMaximize {
-    since: Instant,
-    asked: Option<Instant>,
-}
-
-/// What [`PendingMaximize::step`] wants done this frame.
-#[derive(Debug, PartialEq)]
-enum MaximizeStep {
-    /// The window shows its state, or will not: remember it from now on.
-    Done,
-    /// Ask the window manager to maximize the window.
-    Ask,
-    /// Look again after this long, remembering nothing meanwhile.
-    Wait(Duration),
-}
-
-impl PendingMaximize {
-    /// How long a new window gets to show itself maximized.
-    const SETTLE: Duration = Duration::from_secs(2);
-    /// How often the request is repeated meanwhile, in case the window
-    /// manager had not taken the window in yet.
-    const RETRY: Duration = Duration::from_millis(250);
-
-    fn new(now: Instant) -> Self {
-        Self {
-            since: now,
-            asked: None,
-        }
-    }
-
-    /// One frame: `maximized` as the window reports it, `shown` once its
-    /// first frame was drawn (and eframe made it visible).
-    fn step(&mut self, maximized: Option<bool>, shown: bool, now: Instant) -> MaximizeStep {
-        if maximized != Some(false) || now.saturating_duration_since(self.since) >= Self::SETTLE {
-            return MaximizeStep::Done;
-        }
-        if !shown {
-            return MaximizeStep::Wait(Duration::ZERO);
-        }
-        match self.asked {
-            Some(asked) if now.saturating_duration_since(asked) < Self::RETRY => {
-                MaximizeStep::Wait(Self::RETRY - now.saturating_duration_since(asked))
-            }
-            _ => {
-                self.asked = Some(now);
-                MaximizeStep::Ask
-            }
-        }
-    }
 }
 
 fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
@@ -15038,11 +14675,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = app();
         app.attach(&ctx);
-        let command = if cfg!(target_os = "macos") {
-            egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND
-        } else {
-            egui::Modifiers::CTRL | egui::Modifiers::COMMAND
-        };
+        let command = egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND;
         for (modifiers, should_quit) in [(command | egui::Modifiers::ALT, false), (command, true)] {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -17210,14 +16843,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _commands) = two_accounts(directory.path());
         app.app_lock = crate::app_lock::AppLock::new(true);
-        app.notification_opens.lock().unwrap().push(
-            crate::notify::NotificationTarget {
+        app.notification_opens
+            .lock()
+            .unwrap()
+            .push(crate::notify::NotificationTarget {
                 account: AccountId::parse("2").unwrap(),
                 chat: "15550003333@s.whatsapp.net".into(),
                 message: Some("m1".into()),
-            }
-            .into(),
-        );
+            });
         app.handle_notification_opens();
         assert_eq!(
             app.account().id,
@@ -17716,37 +17349,6 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_tray_click_hides_a_window_in_front_and_shows_one_behind() {
-        let mut app = app();
-        let start = Instant::now();
-        let later = |millis| start + Duration::from_millis(millis);
-        // Open behind other windows: brought up.
-        assert!(matches!(app.tray_click(start), Some(Action::ShowWindow)));
-        // The second release of that click, on the window it just showed.
-        app.has_focus = true;
-        assert!(app.tray_click(later(200)).is_none());
-        // In front, with the press having taken the focus just before.
-        app.has_focus = false;
-        app.focus_left = Some(later(900));
-        assert!(matches!(
-            app.tray_click(later(1000)),
-            Some(Action::HideWindow)
-        ));
-        // Hidden meanwhile: however recently it had the focus, it comes back.
-        app.window_hidden = true;
-        assert!(matches!(
-            app.tray_click(later(1600)),
-            Some(Action::ShowWindow)
-        ));
-        // Left long ago for another window: brought up, not hidden.
-        app.window_hidden = false;
-        assert!(matches!(
-            app.tray_click(later(2600)),
-            Some(Action::ShowWindow)
-        ));
-    }
-
-    #[test]
     fn demo_and_test_runs_do_not_publish_a_taskbar_badge() {
         let app = app();
         assert!(app.badge.is_none());
@@ -17851,73 +17453,6 @@ mod tests {
         app.settings_dirty = false;
         run(&mut app, rect);
         assert!(!app.settings_dirty, "nothing changed, nothing to save");
-    }
-
-    /// #1206: an X11 window manager ignored the maximize asked for before the
-    /// window was mapped. The window asks again once on screen, and the
-    /// remembered state survives until the window shows it. macOS keeps the
-    /// builder's request, and egui reports no maximized state there to fold in.
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn a_window_that_should_open_maximized_asks_again_once_shown() {
-        let mut app = app();
-        app.settings.window_maximized = true;
-        app.pending_maximize = Some(PendingMaximize::new(Instant::now()));
-        let ctx = egui::Context::default();
-        let run = |app: &mut App, maximized: bool| {
-            let mut input = egui::RawInput::default();
-            let info = input.viewports.entry(egui::ViewportId::ROOT).or_default();
-            let rect =
-                egui::Rect::from_min_size(egui::pos2(504.0, 71.0), egui::vec2(1416.0, 936.0));
-            info.inner_rect = Some(rect);
-            info.outer_rect = Some(rect);
-            info.maximized = Some(maximized);
-            let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx()));
-            output.textures_delta.clear();
-            output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .contains(&egui::ViewportCommand::Maximized(true))
-        };
-        assert!(!run(&mut app, false), "not before the window is on screen");
-        assert!(run(&mut app, false), "asked once the window is shown");
-        assert!(
-            app.settings.window_maximized,
-            "the intent is kept meanwhile"
-        );
-        assert!(!run(&mut app, true));
-        assert!(app.pending_maximize.is_none());
-        assert!(app.settings.window_maximized);
-        assert!(
-            !run(&mut app, false),
-            "unmaximizing afterwards is the user's"
-        );
-        assert!(!app.settings.window_maximized);
-    }
-
-    #[test]
-    fn a_pending_maximize_repeats_its_request_and_then_gives_up() {
-        let start = Instant::now();
-        let mut pending = PendingMaximize::new(start);
-        assert_eq!(
-            pending.step(Some(false), false, start),
-            MaximizeStep::Wait(Duration::ZERO)
-        );
-        assert_eq!(pending.step(Some(false), true, start), MaximizeStep::Ask);
-        let soon = start + Duration::from_millis(100);
-        assert_eq!(
-            pending.step(Some(false), true, soon),
-            MaximizeStep::Wait(Duration::from_millis(150))
-        );
-        let later = start + PendingMaximize::RETRY;
-        assert_eq!(pending.step(Some(false), true, later), MaximizeStep::Ask);
-        // A tiling window manager never maximizes it: its word stands.
-        let settled = start + PendingMaximize::SETTLE;
-        assert_eq!(pending.step(Some(false), true, settled), MaximizeStep::Done);
-        // Platforms that do not report the state are left to the builder.
-        assert_eq!(
-            PendingMaximize::new(start).step(None, true, start),
-            MaximizeStep::Done
-        );
     }
 
     /// A short chat asks the phone by itself; only the reader scrolling to
@@ -18358,9 +17893,7 @@ mod tests {
         assert_eq!(app.pending.len(), 2);
     }
 
-    /// Omarchy's Super+V sends Ctrl+V with Hyprland's `send_key_state`, V down
-    /// and V up 50 ms apart. Control goes up in between and comes back for the
-    /// release, which must not paste the same file again.
+    /// A modifier released between the press and release must not duplicate a paste.
     #[test]
     fn a_synthetic_paste_that_presses_control_twice_stages_once() {
         let (mut app, ctx) = clipboard_app();
@@ -20189,11 +19722,7 @@ mod tests {
         assert!(!app.hide_intent);
     }
 
-    /// On Linux the tray item exists before a panel shows it (FS Whats started
-    /// at login before the panel, or a desktop without one). Until a panel
-    /// shows it, closing quits and the window is not hidden, since nothing
-    /// could bring it back. A hidden start waits for a panel instead; see
-    /// `a_hidden_start_waits_for_a_panel_to_show_the_tray`.
+    /// The first hidden launch needs a working menu item.
     #[test]
     fn a_tray_no_panel_shows_does_not_keep_the_app_running() {
         use fastframe_shell::Resident;
@@ -20201,6 +19730,7 @@ mod tests {
         let mut app = app();
         assert!(app.settings.keep_running_in_background);
         app.test_tray_shown = Some(false);
+        assert!(!Resident::start_hidden(&mut app));
         assert!(!app.keeps_running_on_close());
         app.apply(Action::HideWindow, &ctx);
         assert!(!app.hide_intent);
@@ -20244,38 +19774,12 @@ mod tests {
         );
         app.settings.keep_running_in_background = true;
         assert!(app.keeps_running_on_close());
-        assert!(Resident::start_hidden(&mut app));
-    }
-
-    /// At login on GNOME the tray watcher comes up after FS Whats (#429): a
-    /// hidden start keeps the window hidden while it waits for a panel, stays
-    /// hidden once one shows the item, and shows the window if none has
-    /// within `TRAY_WAIT`.
-    #[test]
-    fn a_hidden_start_waits_for_a_panel_to_show_the_tray() {
-        use fastframe_shell::{Headless, Resident};
-        let ctx = egui::Context::default();
-        let mut app = app();
-        app.test_tray_shown = Some(false);
-        assert!(Resident::start_hidden(&mut app), "waits for a panel");
-        assert!(app.hide_intent);
-        let started = Instant::now();
-        app.check_tray_wait(started + Duration::from_secs(5));
-        assert!(!app.wants_show, "still waiting");
-        assert_eq!(app.headless_frame(&ctx), Headless::Wait);
+        assert!(
+            !Resident::start_hidden(&mut app),
+            "the Dock alone cannot start hidden"
+        );
         app.test_tray_shown = Some(true);
-        app.check_tray_wait(started + Duration::from_secs(10));
-        assert!(app.tray_wait.is_none(), "a panel showed it");
-        app.test_tray_shown = Some(false);
-        app.check_tray_wait(started + TRAY_WAIT * 2);
-        assert!(!app.wants_show, "the panel came; nothing more to wait for");
-
-        let mut app = self::app();
-        app.test_tray_shown = Some(false);
         assert!(Resident::start_hidden(&mut app));
-        app.check_tray_wait(Instant::now() + TRAY_WAIT + Duration::from_secs(1));
-        assert!(app.wants_show, "no panel came: the window shows");
-        assert_eq!(app.headless_frame(&ctx), Headless::Show);
     }
 
     /// A hidden window's shell sleeps until a repaint is due, up to 30
@@ -20296,16 +19800,12 @@ mod tests {
         app.settings_dirty = true;
         app.last_settings_save = now;
         assert_eq!(app.next_clock_deadline(now), Some(SETTINGS_SAVE_DELAY));
-        app.settings_dirty = false;
-
-        app.tray_wait = Some(now + Duration::from_secs(1));
-        assert_eq!(app.next_clock_deadline(now), Some(Duration::from_secs(1)));
         assert_eq!(
             app.next_clock_deadline(now + Duration::from_secs(3)),
             Some(Duration::ZERO),
             "a deadline already passed is due at once"
         );
-        app.tray_wait = None;
+        app.settings_dirty = false;
 
         // The tick asks the shell's context for that repaint, as the shell
         // runs it: in a pass whose output it reads.
@@ -20340,7 +19840,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn minimizing_releases_cached_layouts_but_preserves_the_active_chat_and_draft() {
         let mut app = app();
@@ -20401,77 +19900,6 @@ mod tests {
         app.quit_requested = true;
         close_minimized(&mut app);
         assert_eq!(app.closed(), Closed::Quit);
-    }
-
-    /// A clicked notification's activation token goes to the window made to
-    /// answer the click, once: a hidden window shown again takes it, and a
-    /// window only focused drops it (#1072).
-    #[test]
-    fn a_clicked_notifications_token_activates_the_window_made_for_it_once() {
-        let ctx = egui::Context::default();
-        let click = |app: &mut App, token: &str| {
-            app.notification_opens
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(crate::notify::Click {
-                    target: crate::notify::NotificationTarget {
-                        account: crate::model::AccountId::first(),
-                        chat: "1@s.whatsapp.net".into(),
-                        message: Some("m1".into()),
-                    },
-                    activation: Some(crate::notify::ActivationToken::new(token.into())),
-                });
-            app.handle_notification_opens();
-            app.apply_actions(&ctx);
-        };
-        let token = |text: &str| Some(crate::notify::ActivationToken::new(text.into()));
-
-        // Closed to the tray: the shell makes a new window, which takes it.
-        let mut app = app();
-        app.window_hidden = true;
-        click(&mut app, "first");
-        assert!(app.wants_show);
-        assert_eq!(app.take_window_activation(), token("first"));
-        assert_eq!(app.take_window_activation(), None, "used once");
-
-        // Two clicks before a window: the latest token is the live one.
-        click(&mut app, "first");
-        click(&mut app, "second");
-        assert_eq!(app.take_window_activation(), token("second"));
-
-        // A window only focused makes no new window, so a later one, made
-        // for something else, does not replay the token.
-        let mut app = self::app();
-        app.window_hidden = false;
-        click(&mut app, "focus");
-        assert!(!app.reopen);
-        assert_eq!(app.take_window_activation(), None);
-    }
-
-    /// The title bar choice is saved and, because decorations are fixed when
-    /// a window is made, replaces the window on Windows and Linux. macOS has
-    /// no such choice: its traffic lights stay.
-    #[test]
-    fn choosing_the_custom_title_bar_replaces_the_window() {
-        use fastframe_shell::{Closed, Resident};
-        let ctx = egui::Context::default();
-        let mut app = app();
-        assert!(!app.settings.custom_titlebar, "off by default");
-        app.apply(Action::SetCustomTitlebar(true), &ctx);
-        assert!(app.settings.custom_titlebar);
-        let replaced = false;
-        assert_eq!(app.reopen, replaced);
-        assert_eq!(app.closed() == Closed::Reopen, replaced);
-
-        app.reopen = false;
-        app.apply(Action::SetCustomTitlebar(true), &ctx);
-        assert!(!app.reopen, "an unchanged choice keeps the window");
-
-        // A hidden app has no window to replace; the next one follows.
-        app.window_hidden = true;
-        app.apply(Action::SetCustomTitlebar(false), &ctx);
-        assert!(!app.settings.custom_titlebar);
-        assert!(!app.reopen);
     }
 
     /// #662: a file that is gone is not a safety question, and its folder
@@ -20619,7 +20047,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn switching_transparency_reopens_the_window_without_losing_the_chat() {
         use fastframe_shell::{Closed, Resident};
@@ -22674,14 +22101,11 @@ mod tests {
         app.notification_opens
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(
-                crate::notify::NotificationTarget {
-                    account: crate::model::AccountId::first(),
-                    chat: chat.into(),
-                    message: Some("secret".into()),
-                }
-                .into(),
-            );
+            .push(crate::notify::NotificationTarget {
+                account: crate::model::AccountId::first(),
+                chat: chat.into(),
+                message: Some("secret".into()),
+            });
 
         app.handle_notification_opens();
         app.apply_actions(&ctx);
@@ -22703,14 +22127,11 @@ mod tests {
         app.notification_opens
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(
-                crate::notify::NotificationTarget {
-                    account: crate::model::AccountId::first(),
-                    chat: chat.into(),
-                    message: Some("second".into()),
-                }
-                .into(),
-            );
+            .push(crate::notify::NotificationTarget {
+                account: crate::model::AccountId::first(),
+                chat: chat.into(),
+                message: Some("second".into()),
+            });
 
         app.handle_notification_opens();
         app.apply_actions(&ctx);
@@ -25807,7 +25228,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn hiding_reclaims_inactive_layouts_without_a_later_wake() {
         let mut app = app();
@@ -25828,7 +25248,6 @@ mod tests {
         assert!(!app.conversations["visible"].rows.is_empty());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn inactive_cleanup_is_delayed_and_respects_a_reopened_chat() {
         let mut app = app();
@@ -29868,14 +29287,14 @@ mod app_lock_tests {
         assert_eq!(app.page, Page::Chats);
         assert_eq!(app.dialog, None);
 
-        app.notification_opens.lock().unwrap().push(
-            crate::notify::NotificationTarget {
+        app.notification_opens
+            .lock()
+            .unwrap()
+            .push(crate::notify::NotificationTarget {
                 account: crate::model::AccountId::first(),
                 chat: CHAT.into(),
                 message: Some("m1".into()),
-            }
-            .into(),
-        );
+            });
         app.handle_notification_opens();
         app.apply_actions(&ctx);
         assert_eq!(app.open_chat, None, "not while locked");
@@ -29892,10 +29311,7 @@ mod app_lock_tests {
         })
     }
 
-    /// A message that notifies never asks the desktop for attention: on X11
-    /// that held the keyboard focus, KDE showed its hidden panel and COSMIC
-    /// raised the window (#1333, #958, #823). The notification and the
-    /// badge announce it, as on Windows and macOS.
+    /// Notifications and badges announce new messages without taking focus.
     #[test]
     fn a_notification_asks_the_desktop_for_no_attention() {
         let ctx = egui::Context::default();

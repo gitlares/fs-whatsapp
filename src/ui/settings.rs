@@ -216,22 +216,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     super::banner(app, ui);
     let palette = app.palette;
     let locale = app.locale;
-    // The caption buttons FS Whats draws, beside the column's title row when
-    // it reaches the top-right corner, or above it when the window is narrow.
-    // Measured where the row stands unscrolled, so scrolling moves it away.
-    let page = ui.max_rect();
-    let column_width = (page.width() - 2.0 * SIDE_MARGIN).clamp(0.0, COLUMN_WIDTH);
-    let room = super::caption_room(
-        ui.ctx(),
-        Rect::from_min_size(
-            pos2(
-                page.center().x - column_width / 2.0,
-                page.top() + TOP_MARGIN,
-            ),
-            vec2(column_width, 32.0),
-        ),
-        TITLE_MIN_CONTENT,
-    );
     egui::ScrollArea::vertical()
         .id_salt("settings")
         .auto_shrink([false, false])
@@ -252,9 +236,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
                     ui.set_width(width);
-                    ui.add_space(room.top);
                     ui.horizontal(|ui| {
-                        ui.add_space(room.left);
                         if theme::icon_button(
                             ui,
                             Icon::ArrowLeft,
@@ -304,9 +286,6 @@ const COLUMN_WIDTH: f32 = 640.0;
 const SIDE_MARGIN: f32 = 32.0;
 /// Space above and below the settings column.
 const TOP_MARGIN: f32 = 24.0;
-/// What the title row needs beside the caption buttons FS Whats draws: Back
-/// and the title.
-const TITLE_MIN_CONTENT: f32 = 220.0;
 
 /// Where the settings column was laid out, for layout tests.
 pub fn column_id() -> egui::Id {
@@ -700,22 +679,14 @@ fn sections(app: &App) -> Vec<Section> {
     let mut system = Section::new(translated(locale, "System"));
     // A closed Mac app stays in the Dock, which brings its window back, so
     // on macOS the same setting decides only the menu-bar item.
-    if cfg!(target_os = "macos") {
-        system.toggle(
-            translated(locale, "Show in the menu bar"),
-            keyed(translated(
-                locale,
-                "Closing the window keeps FS Whats in the Dock. Quit with Ctrl+Q.",
-            )),
-            |settings| &mut settings.keep_running_in_background,
-        );
-    } else {
-        system.toggle(
-            translated(locale, "Keep running when the window closes"),
-            keyed(translated(locale, "Quit from the tray or with Ctrl+Q.")),
-            |settings| &mut settings.keep_running_in_background,
-        );
-    }
+    system.toggle(
+        translated(locale, "Show in the menu bar"),
+        keyed(translated(
+            locale,
+            "Closing the window keeps FS Whats in the Dock. Quit with Ctrl+Q.",
+        )),
+        |settings| &mut settings.keep_running_in_background,
+    );
     if app.start_with_system.is_some() {
         system.row(
             translated(locale, "Start at login"),
@@ -776,7 +747,7 @@ fn sections(app: &App) -> Vec<Section> {
         }
         None => translated(
             locale,
-            "For WhatsApp, media, and updates. Empty uses ALL_PROXY or HTTPS_PROXY.",
+            "For WhatsApp and media. Empty uses ALL_PROXY or HTTPS_PROXY.",
         ),
     };
     system.row(translated(locale, "Proxy"), description, move |ui, app| {

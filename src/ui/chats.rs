@@ -152,151 +152,6 @@ fn search_keyboard(app: &mut App, ui: &egui::Ui) {
     }
 }
 
-fn header(app: &mut App, ui: &mut egui::Ui) {
-    if theme::macos_chrome(ui.ctx()) {
-        macos_header(app, ui);
-        return;
-    }
-    let palette = app.palette;
-    // The same margins as the conversation header beside it, and a row as
-    // tall as its own, so the two titles share a centre line. The right
-    // margin matches the left, so the search field and the chips end where
-    // the rows' timestamps do.
-    Frame::new()
-        .inner_margin(Margin {
-            left: 14,
-            right: 14,
-            top: 8,
-            bottom: HEADER_BOTTOM as i8,
-        })
-        .show(ui, |ui| {
-            // Where FS Whats draws the title bar, the header's top drags the
-            // window and keeps clear of the caption buttons over a corner it
-            // reaches: the left one, or both while it fills a narrow window.
-            let top = ui.max_rect();
-            let room = super::caption_room(ui.ctx(), top, LIST_HEADER_MIN_CONTENT);
-            super::caption_drag(
-                ui,
-                Rect::from_min_size(
-                    top.min - vec2(14.0, 8.0),
-                    vec2(
-                        top.width() + 28.0,
-                        8.0 + room.top + super::conversation::HEADER_ROW,
-                    ),
-                ),
-            );
-            ui.add_space(room.top);
-            let row = ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), super::conversation::HEADER_ROW),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.add_space(room.left);
-                    let buttons = list_header_buttons(app, ui.ctx());
-                    // The title measures its room from the buttons and the
-                    // caption buttons' room after them.
-                    let buttons_width = header_buttons_width(ui, &buttons) + room.right;
-                    if app.page == Page::Calls && app.new_call {
-                        new_call_header(app, ui, 20.0, buttons_width);
-                    } else if app.page != Page::Calls && app.show_all_unread {
-                        if theme::icon_button(
-                            ui,
-                            Icon::ArrowLeft,
-                            18.0,
-                            palette.secondary,
-                            palette.text,
-                            "Back to chats",
-                        )
-                        .tab_stop(Stop::Back)
-                        .clicked()
-                        {
-                            app.actions.push(Action::ShowAllUnread(false));
-                        }
-                        header_title(
-                            ui,
-                            crate::i18n::gettext(app.locale, "All accounts").as_ref(),
-                            theme::bold(20.0),
-                            palette.text,
-                            buttons_width,
-                        );
-                    } else if app.page != Page::Calls && app.show_starred {
-                        if theme::icon_button(
-                            ui,
-                            Icon::ArrowLeft,
-                            18.0,
-                            palette.secondary,
-                            palette.text,
-                            &crate::i18n::gettext(app.locale, "Back to chats"),
-                        )
-                        .tab_stop(Stop::Back)
-                        .clicked()
-                        {
-                            app.actions.push(Action::ToggleStarred);
-                        }
-                        header_title(
-                            ui,
-                            crate::i18n::gettext(app.locale, "Starred").as_ref(),
-                            theme::bold(20.0),
-                            palette.text,
-                            buttons_width,
-                        );
-                    } else if app.page == Page::Chats && (app.show_archived || app.locked_folder) {
-                        if theme::icon_button(
-                            ui,
-                            Icon::ArrowLeft,
-                            18.0,
-                            palette.secondary,
-                            palette.text,
-                            &crate::i18n::gettext(app.locale, "Back to chats"),
-                        )
-                        .tab_stop(Stop::Back)
-                        .clicked()
-                        {
-                            app.show_archived = false;
-                            if app.locked_folder {
-                                app.actions.push(Action::CloseLockedFolder);
-                            }
-                        }
-                        header_title(
-                            ui,
-                            &if app.locked_folder {
-                                crate::i18n::gettext(app.locale, "Locked chats")
-                            } else {
-                                crate::i18n::gettext(app.locale, "Archived")
-                            },
-                            theme::bold(20.0),
-                            palette.text,
-                            buttons_width,
-                        );
-                    } else {
-                        // Our avatar and the account switcher are in the
-                        // rail beside the list.
-                        header_title(
-                            ui,
-                            &tab_title(app, &app.page),
-                            theme::bold(20.0),
-                            palette.text,
-                            buttons_width,
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(room.right);
-                        header_button_row(app, ui, &buttons, false);
-                    });
-                },
-            );
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(header_row_id(), row.response.rect));
-
-            // Updates and every account's unread chats have no search or
-            // chips: the header ends with its row, as tall as the chat
-            // header beside it, and the rows start under it.
-            if app.page != Page::Updates && !every_accounts_unread(app) {
-                ui.add_space(6.0);
-                search_and_filters(app, ui);
-            }
-        });
-}
-
 /// The header's margin under its row, as the conversation header's.
 const HEADER_BOTTOM: f32 = 8.0;
 
@@ -428,10 +283,6 @@ enum HeaderButton {
 
 /// The size of the header buttons' icons.
 const HEADER_ICON: f32 = 18.0;
-
-/// What the list header's first row needs beside the caption buttons
-/// FS Whats draws: the title and its buttons.
-const LIST_HEADER_MIN_CONTENT: f32 = 230.0;
 
 /// The buttons on the right of the chat list header, rightmost first, as
 /// `header_button_row` draws them: New chat, and Hide the chat list unless
@@ -616,7 +467,7 @@ pub(crate) fn header_row_id() -> egui::Id {
     egui::Id::unique("chat-list-header-row")
 }
 
-fn macos_header(app: &mut App, ui: &mut egui::Ui) {
+fn header(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     // The traffic lights sit over the rail and the start of this header.
     let mut drag = ui.max_rect();

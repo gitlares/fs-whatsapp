@@ -299,9 +299,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let target = item.id;
     let can_edit = editable(&item.item);
     let name = file_name(&item.item);
-    #[cfg(target_os = "macos")]
     let mut preview = false;
-    #[cfg(target_os = "macos")]
     let mut markup = false;
     let mut edit = false;
     let mut close = false;
@@ -326,11 +324,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 &crate::i18n::gettext(app.locale, "Discard attachments"),
                 Stop::ReviewClose,
             );
-            #[cfg(target_os = "macos")]
             if !matches!(item.item, Pending::Picture { .. }) {
                 preview = button(Icon::Eye, "Quick Look", Stop::ReviewPreview);
             }
-            #[cfg(target_os = "macos")]
             if can_edit {
                 markup = button(Icon::Pencil, "Markup", Stop::ReviewMarkup);
             }
@@ -385,11 +381,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
-    #[cfg(target_os = "macos")]
     if markup {
         app.actions.push(Action::MarkupPicture(Some(target)));
     }
-    #[cfg(target_os = "macos")]
     if preview {
         app.actions.push(Action::PreviewAttachment(target));
     }

@@ -69,17 +69,6 @@ struct Cli {
     #[arg(long, requires = "demo_tour_frames", value_name = "FPS", value_parser = clap::value_parser!(u32).range(1..=120))]
     demo_fps: Option<u32>,
 
-    /// Preview macOS content layout on another platform (demo only).
-    #[cfg(feature = "demo")]
-    #[arg(long, requires = "demo")]
-    demo_macos: bool,
-
-    /// Draw FS Whats's own title bar and window buttons, as Settings >
-    /// Appearance > Custom title bar does, on Windows and Linux (demo only).
-    #[cfg(feature = "demo")]
-    #[arg(long, conflicts_with = "demo_macos")]
-    demo_titlebar: bool,
-
     /// Demo view: `chat`, `phone-menu`, `empty`, `settings`, `login`,
     /// `pair`, `shortcuts`, `about`, `info`, `mention`, `voice-presence`, `light`, or a comma-separated
     /// mix such as `chat,light`.
@@ -161,11 +150,6 @@ fn control(command: &Control, sent: single_instance::Sent) -> (i32, Option<Strin
 /// `fastframe_fonts` logs, once at startup, which installed face draws each
 /// script Inter lacks, which is what a report of odd Arabic or CJK text
 /// needs first.
-///
-/// `arboard` warns on every clipboard open when a Wayland compositor has no
-/// data-control protocol (GNOME, mutter) and it falls back to X11, which works
-/// there. Quiet that one target so it does not fill the log file, without
-/// hiding real clipboard failures (`arboard=error`) or any other warning.
 fn default_log_filter(verbose: bool) -> &'static str {
     if verbose {
         "info,fs-whats=debug,whatsapp_rust=debug,wacore=debug"
@@ -173,7 +157,7 @@ fn default_log_filter(verbose: bool) -> &'static str {
         // env_logger treats '/' as a message-regex separator, so it cannot
         // select the literal target Client/AppState here. Enable Client INFO;
         // the protocol redactor reduces every such line to a fixed category.
-        "warn,fs-whats=info,fastframe_fonts=info,Client=info,arboard=error"
+        "warn,fs-whats=info,fastframe_fonts=info,Client=info"
     }
 }
 
@@ -327,14 +311,6 @@ fn run() -> eframe::Result<()> {
     });
     let settings = settings::Settings::load(&dirs.settings_file());
     fs_whats::util::prepare_phone_formats();
-    // The drawn title bar (Windows and Linux): GNOME's button layout and
-    // icons, read once, and the choice every window is made with.
-    fastframe_titlebar::init();
-    #[cfg(feature = "demo")]
-    let custom_titlebar = settings.custom_titlebar || cli.demo_titlebar;
-    #[cfg(not(feature = "demo"))]
-    let custom_titlebar = settings.custom_titlebar;
-    fastframe_titlebar::set_enabled(custom_titlebar);
     let demo_persistence = demo.then(|| dirs.state.join("window.ron"));
 
     #[allow(unused_mut)]
@@ -405,7 +381,7 @@ fn run() -> eframe::Result<()> {
         .start_hidden(start_hidden)
         .run(|lease| {
             // The latest geometry lives in the app waiting in the shell, so
-            // a reopened window (tray, notification, Wayland reopen) uses
+            // a reopened window (menu bar, notification, theme change) uses
             // what the last one remembered, not what the process started
             // with. Demo runs keep their fixed screenshot size.
             // Decided as each window is made: it cannot become transparent
@@ -438,16 +414,10 @@ fn run() -> eframe::Result<()> {
                         }),
                 )
             });
-            // A window made for a clicked notification activates itself with
-            // the token the click brought (#1072). Taken everywhere, so a token
-            // never waits for a later window.
-            let activation = lease.peek(app::App::take_window_activation);
-            drop(activation);
             eframe::run_native(
                 "FS Whats",
                 native_options(demo_persistence.clone(), geometry, transparent),
                 Box::new(move |cc| {
-                    #[cfg(target_os = "macos")]
                     install_dock_icon();
                     let mut app = lease.take(&cc.egui_ctx);
                     if let Some(state) = &cc.wgpu_render_state {
@@ -456,10 +426,6 @@ fn run() -> eframe::Result<()> {
                         fs_whats::video::install(&cc.egui_ctx, state);
                     }
                     app.attach(&cc.egui_ctx);
-                    #[cfg(feature = "demo")]
-                    if cli.demo_macos {
-                        fs_whats::theme::preview_macos(&cc.egui_ctx);
-                    }
                     Ok(Box::new(Shell {
                         app,
                         window_recovery_checked: false,
@@ -528,7 +494,7 @@ fn native_options(
         .with_app_id(if demo {
             "fs-whats-demo".to_owned()
         } else {
-            fastframe_desktop::desktop_entry("fs-whats")
+            "fs-whats".to_owned()
         });
     // The remembered size and position, from the settings, over the default
     // size. Demo runs keep their fixed screenshot size.
@@ -539,9 +505,6 @@ fn native_options(
         geometry.apply(viewport)
     };
     let viewport = viewport
-        // Keep the floor small enough that Windows can still snap the window
-        // into narrow Aero Snap and LG Screen Split zones (a 2560 px ultrawide
-        // split four ways is about 640 px wide, which a 720 px minimum blocks).
         .with_min_inner_size([400.0, 300.0])
         .with_icon(app_icon())
         // macOS uses a full-size content view under the traffic lights.
@@ -551,9 +514,7 @@ fn native_options(
         .with_transparent(transparent)
         .with_titlebar_shown(false)
         .with_title_shown(false)
-        // Windows and Linux: no frame when FS Whats draws its own title bar.
-        // Fixed for the window's life; a new choice replaces the window.
-        .with_decorations(!fastframe_titlebar::enabled());
+        .with_decorations(true);
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = wgpu::Backends::METAL;
     setup.power_preference = wgpu::PowerPreference::LowPower;
@@ -726,8 +687,7 @@ impl Shell {
         };
         fastframe_titlebar::align_traffic_lights(frame, ctx, title_bar);
         // In a full-screen Space the material samples black instead of the desktop.
-        let fullscreen = cfg!(target_os = "macos")
-            && ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
         fs_whats::backdrop::apply(frame, &app.palette, self.transparent && !fullscreen);
         #[cfg(feature = "demo")]
         {
@@ -751,7 +711,6 @@ impl Shell {
             egui::Popup::open_id(ui.ctx(), popup);
         }
         app.frame_ui(ui);
-        #[cfg(target_os = "macos")]
         app.match_window_transparency(ui.ctx(), self.transparent);
         for startup in app
             .accounts
@@ -772,7 +731,6 @@ impl Shell {
 
 /// Set the live Dock and application-switcher image after AppKit has
 /// launched. This also covers unbundled demos and stale icons after updates.
-#[cfg(target_os = "macos")]
 fn install_dock_icon() {
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
@@ -794,19 +752,9 @@ fn install_dock_icon() {
 }
 
 fn app_icon() -> egui::IconData {
-    #[cfg(target_os = "macos")]
     {
         // AppKit owns the image installed in the window creation callback.
         egui::IconData::default()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        const SIZE: usize = 128;
-        egui::IconData {
-            rgba: fs_whats::util::app_icon_rgba(SIZE),
-            width: SIZE as u32,
-            height: SIZE as u32,
-        }
     }
 }
 
@@ -1074,7 +1022,7 @@ mod log_filter_tests {
         assert!(matches(
             default_log_filter(true),
             log::Level::Warn,
-            "arboard::platform::linux"
+            "arboard::platform::osx"
         ));
     }
 }

@@ -9,7 +9,6 @@
 //! AppKit menus work only on the main thread, where libtest never runs a
 //! test, so this file has no harness and does its work in `main`.
 
-#[cfg(target_os = "macos")]
 fn main() {
     use fs_whats::model::Page;
     use objc2_app_kit::NSApplication;
@@ -54,6 +53,3 @@ fn main() {
     assert_eq!(app.page, Page::Settings, "Settings… opens Settings");
     println!("macos_menu: Settings… opens Settings");
 }
-
-#[cfg(not(target_os = "macos"))]
-fn main() {}

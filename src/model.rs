@@ -3691,10 +3691,6 @@ pub enum Action {
     SetTheme(crate::settings::ThemeChoice),
     /// Draws the interface in the platform's font or in the bundled Inter.
     SetFont(crate::settings::FontChoice),
-    /// Windows and Linux: draws FS Whats's own title bar and window buttons
-    /// (`true`) or the desktop's. Decorations are fixed when a window is
-    /// made, so the window is replaced.
-    SetCustomTitlebar(bool),
     SetInterfaceLanguage(Option<crate::i18n::Locale>),
     SetCustomTheme(String),
     SetWallpaperColor(crate::settings::WallpaperColor),
@@ -3847,10 +3843,8 @@ pub enum Action {
     /// Sends the one eligible staged photo as a WhatsApp view-once message.
     SetPendingViewOnce(bool),
     /// Annotate the viewed photo or the named staged picture.
-    #[cfg(target_os = "macos")]
     MarkupPicture(Option<crate::app::AttachmentId>),
     /// Opens a file-backed attachment in the system preview.
-    #[cfg(target_os = "macos")]
     PreviewAttachment(crate::app::AttachmentId),
     /// Opens the cropper on a staged picture.
     EditPicture(crate::app::AttachmentId),

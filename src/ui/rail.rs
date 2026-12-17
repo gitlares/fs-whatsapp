@@ -52,8 +52,7 @@ pub fn destination_id(destination: Destination) -> egui::Id {
 
 /// How far the macOS traffic lights reach past the rail: what a header
 /// beside the rail leaves free at its left. Zero elsewhere and in full
-/// screen. The caption buttons FS Whats draws on the left (GNOME) are not
-/// counted here: headers measure their room from `ui::caption_room`.
+/// screen.
 pub fn lights_overhang(ctx: &egui::Context) -> f32 {
     lights_past(ctx, WIDTH)
 }
@@ -63,9 +62,6 @@ pub fn lights_overhang(ctx: &egui::Context) -> f32 {
 /// footprint already ends AppKit's gap after the zoom button, so the margin
 /// is not added to it.
 pub(crate) fn lights_past(ctx: &egui::Context, left: f32) -> f32 {
-    if !theme::macos_chrome(ctx) {
-        return 0.0;
-    }
     (theme::traffic_light_inset(ctx) - left - HEADER_MARGIN).max(0.0)
 }
 
@@ -78,16 +74,12 @@ pub(crate) fn badge_rect_id(destination: Destination) -> egui::Id {
 /// plate starts [`GAP`] under it, as far as every plate sits from the rail's
 /// side. Beside the list the row is the title bar the buttons share with the
 /// headers. With the list hidden, macOS's lights have a strip of their own
-/// above the rail instead ([`super::macos_title_strip`]), and the caption
-/// buttons FS Whats draws on the left (GNOME's) their own row. Zero when no
-/// buttons sit over the rail.
-pub(crate) fn buttons_row(ctx: &egui::Context, hidden: bool, strip: bool) -> f32 {
+/// above the rail instead.
+pub(crate) fn buttons_row(ctx: &egui::Context, strip: bool) -> f32 {
     if strip || theme::traffic_light_inset(ctx) <= 0.0 {
         0.0
-    } else if !hidden || theme::macos_chrome(ctx) {
-        theme::TOP_BAR_HEIGHT
     } else {
-        theme::caption_footprint(ctx).height
+        theme::TOP_BAR_HEIGHT
     }
 }
 
@@ -218,10 +210,8 @@ impl Destination {
 pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
     let palette = app.palette;
     let strip = super::macos_title_strip(app, ui.ctx());
-    // Beside the list, the window's buttons over the rail (the traffic
-    // lights, or the caption buttons FS Whats draws on the left) sit in one
-    // title bar with the headers, so the rail's top takes the list's colour.
-    let title_bar = !hidden && buttons_row(ui.ctx(), hidden, strip) > 0.0;
+    // The traffic lights share the header background with the chat list.
+    let title_bar = !hidden && buttons_row(ui.ctx(), strip) > 0.0;
     // Its own panel id: sharing the list's would hand that resizable panel
     // this narrow width, and it would save it as the list's width.
     let panel = egui::Panel::left("chat-rail")
@@ -250,7 +240,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         let row_gap = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
         let width = ui.available_width();
-        let above = buttons_row(ui.ctx(), hidden, strip);
+        let above = buttons_row(ui.ctx(), strip);
         if above > 0.0 || strip {
             // The window's buttons take the rail's top, or the strip above
             // it: the first plate starts as far under them as it sits from

@@ -354,12 +354,9 @@ fn header(
         .fill(palette.panel)
         .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {
-            let room = super::pane::caption_header(ui, vec2(14.0, 8.0));
             ui.horizontal(|ui| {
                 ui.set_min_height(super::conversation::HEADER_ROW);
-                ui.add_space(room.left);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(room.right);
                     close = theme::icon_button(
                         ui,
                         Icon::X,

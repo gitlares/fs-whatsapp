@@ -364,11 +364,7 @@ fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
 }
 
 fn alt() -> egui::Modifiers {
-    if cfg!(target_os = "macos") {
-        egui::Modifiers::CTRL
-    } else {
-        egui::Modifiers::ALT
-    }
+    egui::Modifiers::CTRL
 }
 
 fn long_chat(app: &mut App, count: usize) {

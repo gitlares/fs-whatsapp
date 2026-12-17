@@ -140,7 +140,6 @@ fn identity_for(parent: &Path) -> Result<String> {
 }
 
 fn platform_store() -> Result<std::sync::Arc<dyn CredentialStoreApi>> {
-    #[cfg(target_os = "macos")]
     let store = apple_native_keyring_store::keychain::Store::new();
     Ok(store
         .map_err(keyring_error)
@@ -179,28 +178,9 @@ fn key_from_entry(path: &Path, entry: &keyring_core::Entry) -> Result<Zeroizing<
     }
 }
 
-/// How the Windows store names `ERROR_NOT_ENOUGH_MEMORY`, which `CredWriteW`
-/// returns when Credential Manager holds as many credentials as it can take.
-/// The store keeps its error type private, so its text is what can be matched.
-const WINDOWS_CREDENTIALS_FULL: &str = "Windows error code 8";
-
-/// A keyring error as one message.
-///
-/// keyring-core's text already includes the error underneath and also reports
-/// it as the source, so a chain printed with `{:#}` repeated it ("Platform
-/// failure: Windows error code 8: Windows error code 8"). A full Credential
-/// Manager is also named for what it is, with what to do about it.
+/// Keychain errors already include the underlying cause in their display text.
 fn keyring_error(error: keyring_core::Error) -> anyhow::Error {
-    match &error {
-        keyring_core::Error::PlatformFailure(inner)
-            if inner.to_string() == WINDOWS_CREDENTIALS_FULL =>
-        {
-            anyhow::anyhow!(
-                "Windows Credential Manager is full. Remove entries you no longer need in Credential Manager and try again"
-            )
-        }
-        _ => anyhow::anyhow!("{error}"),
-    }
+    anyhow::anyhow!("{error}")
 }
 
 fn create_key(entry: &keyring_core::Entry) -> Result<Zeroizing<[u8; 32]>> {
@@ -410,46 +390,11 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
     }
 
-    /// Stands in for the Windows store's private error type, whose text for
-    /// code 8 is "Windows error code 8".
-    #[derive(Debug)]
-    struct WindowsCode(u32);
-
-    impl std::fmt::Display for WindowsCode {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "Windows error code {}", self.0)
-        }
-    }
-
-    impl std::error::Error for WindowsCode {}
-
-    fn saving(error: keyring_core::Error) -> String {
-        let error: Result<()> =
-            Err(keyring_error(error)).context("Could not save the archive key in the OS keyring");
-        format!("{:#}", error.unwrap_err())
-    }
-
     #[test]
-    fn a_full_credential_manager_says_what_to_do() {
-        assert_eq!(
-            saving(keyring_core::Error::PlatformFailure(Box::new(WindowsCode(
-                8
-            )))),
-            "Could not save the archive key in the OS keyring: Windows Credential Manager is full. Remove entries you no longer need in Credential Manager and try again"
-        );
-        // Any other platform failure is reported once, as the keyring put it.
-        assert_eq!(
-            saving(keyring_core::Error::PlatformFailure(Box::new(WindowsCode(
-                5
-            )))),
-            "Could not save the archive key in the OS keyring: Platform failure: Windows error code 5"
-        );
-        assert_eq!(
-            saving(keyring_core::Error::NoStorageAccess(Box::new(WindowsCode(
-                8
-            )))),
-            "Could not save the archive key in the OS keyring: Couldn't access platform storage: Windows error code 8"
-        );
+    fn keychain_errors_report_the_cause_once() {
+        let cause = std::io::Error::other("fixture failure");
+        let error = keyring_error(keyring_core::Error::PlatformFailure(Box::new(cause)));
+        assert_eq!(format!("{error:#}").matches("fixture failure").count(), 1);
     }
 
     #[test]

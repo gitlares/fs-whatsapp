@@ -271,12 +271,6 @@ fn archive_failure(locale: crate::i18n::Locale, error: &anyhow::Error) -> String
                         "The archive is encrypted but its OS keyring key is missing. Restore the original keyring; the archive has not been changed",
                     )
                 }
-                "Windows Credential Manager is full. Remove entries you no longer need in Credential Manager and try again" => {
-                    crate::i18n::gettext(
-                        locale,
-                        "Windows Credential Manager is full. Remove entries you no longer need in Credential Manager and try again",
-                    )
-                }
                 "Could not generate an archive key" => crate::i18n::gettext(
                     locale,
                     "Could not generate an archive key",

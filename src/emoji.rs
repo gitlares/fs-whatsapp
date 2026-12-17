@@ -86,10 +86,8 @@ pub fn append(
     format: &TextFormat,
 ) -> usize {
     setup();
-    #[cfg(target_os = "macos")]
     let start = job.sections.len();
     let count = fastframe_emoji::append(ui, job, placements, text, format);
-    #[cfg(target_os = "macos")]
     crate::theme::track_text(job, start);
     count
 }
@@ -108,7 +106,6 @@ pub fn editor_job(
 ) -> (egui::text::LayoutJob, Vec<(usize, usize, String)>) {
     setup();
     let (mut job, clusters) = fastframe_emoji::editor_job(text, format);
-    #[cfg(target_os = "macos")]
     crate::theme::track_text(&mut job, 0);
     (job, clusters)
 }

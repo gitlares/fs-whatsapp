@@ -8,8 +8,7 @@ use egui::{Color32, CornerRadius, Response, Sense, Stroke, Vec2};
 /// A local JSON palette, known by its filename in the themes directory.
 pub type CustomTheme = fastframe_theme::CustomTheme<Palette>;
 
-/// The palettes Settings offers: local files, the shared presets, and on
-/// Linux the live Omarchy palette.
+/// Local JSON palettes and built-in presets.
 pub type Catalog = fastframe_theme::Catalog<Palette>;
 
 /// What a normal launch adds to the catalogue. Demos and tests leave it out
@@ -523,9 +522,7 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
         egui::Visuals::light()
     };
     visuals.dark_mode = palette.dark;
-    // Hinting, sub-pixel positions and glyph coverage as the desktop draws
-    // them. On Linux coverage stays linear in both themes, as FreeType and
-    // cairo draw it; egui's dark curve (2c - c²) made text heavier than GTK's.
+    // Use the macOS glyph coverage and positioning defaults.
     text_rendering().apply_to_visuals(visuals);
     visuals.panel_fill = palette.panel;
     visuals.window_fill = palette.overlay;
@@ -649,7 +646,6 @@ fn install_fonts(ctx: &egui::Context) {
         .primary(primary)
         .monospace(fastframe_fonts::Monospace::System)
         .definitions();
-    #[cfg(target_os = "macos")]
     if primary == fastframe_fonts::Primary::System {
         // NSFont.systemFont uses these SF variable weights at text sizes.
         use fastframe_fonts::Weight;
@@ -677,7 +673,6 @@ fn install_fonts(ctx: &egui::Context) {
 
 /// SF Text's normal tracking (font units per 2048 em) at 10–17 pt.
 /// epaint shapes the runs but does not apply the macOS trak table.
-#[cfg(target_os = "macos")]
 pub(crate) fn track_text(job: &mut egui::text::LayoutJob, start: usize) {
     if primary_font() != fastframe_fonts::Primary::System {
         return;
@@ -685,7 +680,6 @@ pub(crate) fn track_text(job: &mut egui::text::LayoutJob, start: usize) {
     apply_sf_tracking(job, start);
 }
 
-#[cfg(target_os = "macos")]
 fn apply_sf_tracking(job: &mut egui::text::LayoutJob, start: usize) {
     for section in &mut job.sections[start..] {
         let format = &mut section.format;
@@ -730,58 +724,9 @@ fn add_tabular(fonts: &mut egui::FontDefinitions) {
     }
 }
 
-/// The desktop's text rendering: read once, on the first window, and kept
-/// current by [`follow_text_rendering`].
-static TEXT_RENDERING: std::sync::Mutex<Option<fastframe_text::TextRendering>> =
-    std::sync::Mutex::new(None);
-
-/// Set when the desktop's text rendering changed and no window has applied
-/// it yet.
-static TEXT_RENDERING_CHANGED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// How the desktop draws text. The first call reads its settings, which can
-/// block for about a second on Linux when the desktop portal does not answer;
-/// tests use the platform's defaults, so the machine does not decide them.
+/// The macOS backend uses the platform defaults for every appearance.
 pub fn text_rendering() -> fastframe_text::TextRendering {
-    *TEXT_RENDERING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert_with(|| {
-            if cfg!(test) {
-                fastframe_text::TextRendering::platform_default()
-            } else {
-                fastframe_text::detect()
-            }
-        })
-}
-
-/// Follows changes to the desktop's font settings (the desktop portal on
-/// Linux) and calls `wake` so a window picks them up through
-/// [`apply_text_rendering_change`]. Elsewhere, and without a portal, the
-/// settings read at start stay.
-pub fn follow_text_rendering(wake: impl Fn() + Send + 'static) {
-    let current = text_rendering();
-    let watched = fastframe_text::watch::watch(current, move |rendering| {
-        *TEXT_RENDERING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rendering);
-        TEXT_RENDERING_CHANGED.store(true, std::sync::atomic::Ordering::Release);
-        wake();
-    });
-    if let Err(error) = watched {
-        log::debug!("not following the desktop's font settings: {error}");
-    }
-}
-
-/// Reinstalls the fonts when the desktop's text rendering changed since the
-/// last call. Returns whether it did, so the caller reapplies its visuals.
-pub fn apply_text_rendering_change(ctx: &egui::Context) -> bool {
-    let changed = TEXT_RENDERING_CHANGED.swap(false, std::sync::atomic::Ordering::AcqRel);
-    if changed {
-        install_fonts(ctx);
-    }
-    changed
+    fastframe_text::TextRendering::platform_default()
 }
 
 fastframe_icons::icons! {
@@ -1320,101 +1265,14 @@ pub fn readable_on(background: Color32, color: Color32, toward: Color32, target:
     }
 }
 
-/// Native macOS layout, also selectable in offline layout previews.
-pub fn macos_chrome(ctx: &egui::Context) -> bool {
-    #[cfg(any(test, feature = "demo"))]
-    if ctx.data(|data| {
-        data.get_temp::<bool>(egui::Id::unique("macos-preview"))
-            .unwrap_or(false)
-    }) {
-        return true;
-    }
-    let _ = ctx;
-    cfg!(target_os = "macos")
-}
-
-#[cfg(any(test, feature = "demo"))]
-pub fn preview_macos(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("macos-preview"), true));
-}
-
-/// Horizontal clearance for the window's buttons at the left of its top
-/// edge: the traffic lights on macOS, which do not scale with UI zoom, or the
-/// caption buttons FS Whats draws where the desktop puts them on the left.
+/// AppKit reserves traffic lights at the leading edge outside fullscreen.
 pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
-    if cfg!(target_os = "macos") {
-        fastframe_titlebar::footprint(ctx, TOP_BAR_HEIGHT).left
-    } else if macos_chrome(ctx) && !ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
-    {
-        // The demo's preview of the macOS layout on other platforms.
-        fastframe_titlebar::TRAFFIC_LIGHTS_WIDTH / ctx.zoom_factor()
-    } else {
-        caption_footprint(ctx).left
-    }
-}
-
-/// Whether FS Whats draws the window's title bar itself: on Windows and
-/// Linux when Settings > Appearance > Custom title bar is on
-/// (fastframe-titlebar), or in a layout test's preview of it.
-pub fn drawn_titlebar(ctx: &egui::Context) -> bool {
-    #[cfg(any(test, feature = "demo"))]
-    if ctx.data(|data| {
-        data.get_temp::<fastframe_titlebar::Footprint>(titlebar_preview_id())
-            .is_some()
-    }) {
-        return true;
-    }
-    let _ = ctx;
-    fastframe_titlebar::enabled()
-}
-
-/// Whether the headers run to the window's top edge and share it with the
-/// window's buttons: macOS's hidden title bar, or the one FS Whats draws.
-/// Status banners then go under the open chat's header, not across the top.
-pub fn chrome_in_headers(ctx: &egui::Context) -> bool {
-    macos_chrome(ctx) || drawn_titlebar(ctx)
-}
-
-/// The room the caption buttons FS Whats draws take at each end of the top
-/// edge, beside a header [`TOP_BAR_HEIGHT`] tall. Zero on macOS (the traffic
-/// lights are [`traffic_light_inset`]), under the desktop's own title bar,
-/// and in full screen.
-pub fn caption_footprint(ctx: &egui::Context) -> fastframe_titlebar::Footprint {
-    #[cfg(any(test, feature = "demo"))]
-    if let Some(preview) =
-        ctx.data(|data| data.get_temp::<fastframe_titlebar::Footprint>(titlebar_preview_id()))
-    {
-        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-        return if fullscreen {
-            fastframe_titlebar::Footprint::default()
-        } else {
-            preview
-        };
-    }
-    if cfg!(target_os = "macos") {
-        return fastframe_titlebar::Footprint::default();
-    }
-    fastframe_titlebar::footprint(ctx, TOP_BAR_HEIGHT)
-}
-
-#[cfg(any(test, feature = "demo"))]
-fn titlebar_preview_id() -> egui::Id {
-    egui::Id::unique("titlebar-preview")
-}
-
-/// Lays the window out around drawn caption buttons taking `footprint`, for
-/// layout tests. The buttons themselves follow the process-wide choice
-/// (`fastframe_titlebar::set_enabled`), which tests running side by side
-/// must not change, so only the room they take is previewed here; the demo
-/// binary's `--demo-titlebar` makes the choice for real.
-#[cfg(any(test, feature = "demo"))]
-pub fn preview_titlebar(ctx: &egui::Context, footprint: fastframe_titlebar::Footprint) {
-    ctx.data_mut(|data| data.insert_temp(titlebar_preview_id(), footprint));
+    fastframe_titlebar::footprint(ctx, TOP_BAR_HEIGHT).left
 }
 
 /// Traffic-light strip used only while linking, before the chat header exists.
 pub fn titlebar_inset(ctx: &egui::Context) -> f32 {
-    if macos_chrome(ctx) && !ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
+    if !ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
         28.0 / ctx.zoom_factor()
     } else {
         0.0
@@ -1425,7 +1283,6 @@ pub fn titlebar_inset(ctx: &egui::Context) -> f32 {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn sf_tracking_preserves_code_emoji_and_other_scripts() {
         let mut job = egui::text::LayoutJob::default();
@@ -1544,8 +1401,7 @@ mod tests {
         }
     }
 
-    /// The palette decides the theme, and the desktop's rendering its text
-    /// options: linear coverage in both themes on Linux, as GTK draws it.
+    /// Both appearances use the platform text rendering settings.
     #[test]
     fn text_follows_the_desktop_rendering_in_both_themes() {
         let rendering = text_rendering();

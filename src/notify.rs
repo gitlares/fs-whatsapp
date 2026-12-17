@@ -2,8 +2,7 @@
 //!
 //! Delivery uses the platform notification service. Each notification runs on
 //! its own thread because delivery and click handling can block. A click hands
-//! back the chat and the message it announced, with the activation token the
-//! notification server sent for the window raised in answer.
+//! back the chat and the message it announced.
 
 use crate::settings::NotificationSound;
 use std::path::PathBuf;
@@ -23,50 +22,6 @@ pub struct NotificationTarget {
     pub message: Option<String>,
 }
 
-/// The xdg-activation token a notification server sends with a click (GNOME
-/// and KDE do), for the window raised in answer. GNOME shows FS Whats as
-/// starting until a window is activated with it (#1072). Each is single use.
-/// It is never logged: `Debug` leaves it out.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ActivationToken(String);
-
-impl ActivationToken {
-    pub fn new(token: String) -> Self {
-        Self(token)
-    }
-}
-
-impl std::fmt::Debug for ActivationToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ActivationToken(..)")
-    }
-}
-
-/// A clicked notification: what it opens, and the token for the window that
-/// comes up for it, when the server sent one.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Click {
-    pub target: NotificationTarget,
-    pub activation: Option<ActivationToken>,
-}
-
-impl Click {
-    fn new(target: NotificationTarget, activation_token: Option<String>) -> Self {
-        Self {
-            target,
-            activation: activation_token
-                .filter(|token| !token.is_empty())
-                .map(ActivationToken),
-        }
-    }
-}
-
-impl From<NotificationTarget> for Click {
-    fn from(target: NotificationTarget) -> Self {
-        Self::new(target, None)
-    }
-}
-
 /// The key a call's notification waits under, apart from the chat's message
 /// notifications: answering a call takes back its own notification and leaves
 /// a message that arrived meanwhile on the desktop.
@@ -74,12 +29,7 @@ fn call_key(chat: &str) -> String {
     format!("call:{chat}")
 }
 
-/// Notifications that may still wait for a click. Each one waiting holds a
-/// thread, a runtime, and a D-Bus connection, about five file descriptors,
-/// and the desktop may never say it closed: KDE Plasma files notifications
-/// that arrive during Do Not Disturb (on by default while sharing the screen)
-/// straight into its history without a signal. Without a limit they piled up
-/// until the process ran out of descriptors and aborted.
+/// Bound the worker threads retained by notifications awaiting a click.
 const WAITING_LIMIT: usize = 32;
 
 /// How long a chat stays quiet after a notification when its notifications
@@ -288,7 +238,7 @@ impl Notifications {
         picture: Option<PathBuf>,
         sound: NotificationSound,
         target: NotificationTarget,
-        opened: Arc<Mutex<Vec<Click>>>,
+        opened: Arc<Mutex<Vec<NotificationTarget>>>,
         wake: impl Fn() + Send + 'static,
         limited: bool,
     ) {
@@ -489,7 +439,7 @@ fn deliver(
     picture: Option<&std::path::Path>,
     sound: &NotificationSound,
     target: NotificationTarget,
-    opened: Arc<Mutex<Vec<Click>>>,
+    opened: Arc<Mutex<Vec<NotificationTarget>>>,
     wake: impl Fn() + Send + 'static,
     mut cancelled: tokio::sync::oneshot::Receiver<Stop>,
     failed: impl FnOnce(),
@@ -500,25 +450,14 @@ fn deliver(
     let Some(may_wait) = before_showing(&mut cancelled) else {
         return;
     };
-    let client = match CLIENT.get_or_init(|| {
-        Client::new(
-            App::new(notification_app_id(), "FS Whats")
-                .desktop_entry("fs-whats")
-                .icon("fs-whats")
-                // FS Whats's green, the theme's accent, behind the logo on
-                // Windows toasts, so Windows 11's dark theme leaves it as drawn.
-                .logo(
-                    include_bytes!("../packaging/macos/FS-Wink-Plano.png"),
-                    [0x00, 0xa8, 0x84],
-                ),
-        )
-    }) {
-        Ok(client) => client,
-        Err(_) => {
-            failed();
-            return;
-        }
-    };
+    let client =
+        match CLIENT.get_or_init(|| Client::new(App::new(notification_app_id(), "FS Whats"))) {
+            Ok(client) => client,
+            Err(_) => {
+                failed();
+                return;
+            }
+        };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -559,8 +498,8 @@ fn deliver(
                 response = responses.recv() => match response {
                     Some(Event::Shown) if may_wait => {},
                     Some(Event::Shown) => return,
-                    Some(Event::Activated { activation_token }) => {
-                        opened.lock().unwrap_or_else(|p| p.into_inner()).push(Click::new(target, activation_token));
+                    Some(Event::Activated { .. }) => {
+                        opened.lock().unwrap_or_else(|p| p.into_inner()).push(target);
                         wake();
                         return;
                     }
@@ -587,7 +526,6 @@ mod tests {
             .and_then(|rest| rest.split_once("</string>"))
             .map(|(value, _)| value);
         assert_eq!(value, Some(super::MACOS_BUNDLE_ID));
-        #[cfg(target_os = "macos")]
         assert_eq!(super::notification_app_id(), super::MACOS_BUNDLE_ID);
     }
 
@@ -829,30 +767,6 @@ mod tests {
             false,
         );
         std::thread::sleep(std::time::Duration::from_secs(2));
-    }
-
-    #[test]
-    fn a_click_carries_its_activation_token_without_showing_it() {
-        let target = NotificationTarget {
-            account: crate::model::AccountId::first(),
-            chat: "1@s.whatsapp.net".into(),
-            message: Some("m1".into()),
-        };
-        let click = Click::new(target.clone(), Some("gnome-shell/FS Whats/42".into()));
-        assert_eq!(click.target, target);
-        assert_eq!(
-            click.activation,
-            Some(ActivationToken::new("gnome-shell/FS Whats/42".into()))
-        );
-        assert!(
-            !format!("{click:?}").contains("gnome-shell"),
-            "the token is never logged"
-        );
-        assert_eq!(
-            Click::new(target.clone(), Some(String::new())).activation,
-            None
-        );
-        assert_eq!(Click::from(target).activation, None);
     }
 
     #[test]

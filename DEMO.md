@@ -5,15 +5,14 @@ screenshots, and recorded tours. `AGENTS.md` describes the architecture and
 the rules for changes; `CONTRIBUTING.md` lists the checks.
 
 ```sh
-cargo run --features demo -- --demo            # sample chats, no connection
-cargo run --features demo -- --demo-page login # or settings, pair, info, light, …
-cargo run --features demo -- --demo-shot shot.png --demo-page chat,light
-cargo run --features demo -- --demo-tour      # Space starts/replays a 41-second tour
-cargo run --features demo -- --demo-tour --demo-tour-script whats-new # what 0.16 added
-cargo run --features demo -- --demo-hover 900,400 # holds a fake pointer there
-cargo run --features demo -- --demo --demo-titlebar # Windows/Linux: the drawn title bar
-cargo test --all-features                      # includes a headless layout of every screen
-cargo clippy --all-targets --all-features -- -D warnings
+scripts/with-build cargo run --features demo -- --demo            # sample chats, no connection
+scripts/with-build cargo run --features demo -- --demo-page login # or settings, pair, info, light, …
+scripts/with-build cargo run --features demo -- --demo-shot shot.png --demo-page chat,light
+scripts/with-build cargo run --features demo -- --demo-tour      # Space starts/replays a 41-second tour
+scripts/with-build cargo run --features demo -- --demo-tour --demo-tour-script whats-new # what 0.16 added
+scripts/with-build cargo run --features demo -- --demo-hover 900,400 # holds a fake pointer there
+scripts/with-build cargo test --all-features                      # includes a headless layout of every screen
+scripts/with-build cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 To include a default GIPHY key for GIF search, set it at build time. A key in
@@ -35,7 +34,7 @@ It does not open your linked account, read your message archive, connect to
 WhatsApp, or register a tray icon. You can run it alongside your regular app.
 
 ```sh
-cargo build --locked --features demo
+scripts/with-build cargo build --locked --features demo
 ./target/debug/fs-whats --demo-tour --demo-size 1280x800
 ```
 
@@ -105,9 +104,6 @@ group being named, and `new-group-creating` it on its way; `group-info`,
 editable info; `meta-ai` a Meta AI reply with code and a table.
 The editable group includes a multiline description; the locked group has none.
 `archived-unread-120` archives that many unread chats, for the rail's count.
-For deterministic theme screenshots, `--demo-page settings,omarchy` and
-`--demo-page settings,omarchy-light` preview following dark and light Omarchy
-palettes without changing the desktop theme.
 Use `--demo-page communities` for the Communities tab with a community's
 overview, `communities-list` for the list alone, `communities-chat` for one of
 its groups open beside the list, and `community-chat` for a linked group with
@@ -134,11 +130,6 @@ content:
 ./target/debug/fs-whats --demo --demo-page interactive-media,light --demo-shot interactive-light.png
 ```
 
-On Omarchy, run `omarchy screenrecord`, select the demo window, then press Space
-in FS Whats. Recording has no audio unless you explicitly enable desktop or
-microphone audio. Stop with `omarchy screenrecord --stop-recording` after the
-tour finishes. The default capture records a fixed rectangle, so keep the demo
-window visible and stationary until recording stops.
 
 To annotate the video with a visible pointer, click rings, and outlined shortcut
 labels, add `--demo-tour-events tour.json` when launching the tour. After
@@ -165,7 +156,7 @@ rate (30 by default). The window still has to be shown somewhere; a virtual
 output keeps it off your screens. Then assemble and annotate the frames:
 
 ```sh
-cargo build --release --locked --features demo
+scripts/with-build cargo build --release --locked --features demo
 ./target/release/fs-whats --demo-tour --demo-tour-script whats-new \
   --demo-size 1280x800 --demo-tour-frames frames --demo-tour-events tour.json
 ffmpeg -framerate 30 -i frames/frame-%05d.png -c:v libx264 -crf 12 -pix_fmt yuv420p raw.mp4

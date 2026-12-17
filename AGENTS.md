@@ -667,12 +667,7 @@ files behind except explicitly requested deliverables.
   the content runs to the top. `src/macos.rs` keeps native application menus alive across window
   recreation; `fastframe_titlebar::align_traffic_lights` centres the traffic
   lights on the chat header. Linking retains
-  `ui::titlebar_strip`; other headers reserve horizontal space for the
-  lights, and `ui::caption_room(ctx, rect, min_content)` gives any header
-  reaching a top corner its room beside them (`Footprint::reserve`). Every
-  pane's top drags the window (`ui::caption_drag`). Layout tests preview the
-  room with `theme::preview_titlebar`, never `set_enabled`, which is
-  process-wide.
+  `ui::titlebar_strip`. Headers use `theme::traffic_light_inset` for the native buttons and `ui::titlebar_drag` to move the window.
 - Group delivery uses `archive::receipts`: save the recipients when filing an
   outgoing message, record each person's receipt, then take the least advanced
   recipient. Never promote a group from one reader, apply a receipt to earlier

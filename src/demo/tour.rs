@@ -255,8 +255,8 @@ struct Cue {
 fn command() -> Modifiers {
     Modifiers {
         command: true,
-        ctrl: !cfg!(target_os = "macos"),
-        mac_cmd: cfg!(target_os = "macos"),
+        ctrl: false,
+        mac_cmd: true,
         ..Modifiers::NONE
     }
 }

@@ -171,15 +171,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             && (app.call.is_none() || app.call_surface_hidden)
             && messages_key_free
         {
-            key(
-                if cfg!(target_os = "macos") {
-                    Modifiers::CTRL
-                } else {
-                    Modifiers::ALT
-                },
-                Key::Num2,
-                Action::FocusMessages,
-            );
+            key(Modifiers::CTRL, Key::Num2, Action::FocusMessages);
         }
         // The rail's Chats and Calls, by the digit's place on the keyboard:
         // with Shift held, layouts report the digits as their symbols.
@@ -560,14 +552,11 @@ pub fn focused_message(app: &App, ctx: &egui::Context) -> Option<(ChatId, String
 fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec<Action> {
     use crate::ui::conversation as view;
     // Every key below is a press: a frame without one has nothing to take.
-    // On Windows, Shift+Delete arrives as Cut alone.
     if !ctx.input(|input| {
-        input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key { pressed: true, .. } | egui::Event::Cut
-            )
-        })
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
     }) {
         return Vec::new();
     }
@@ -641,8 +630,7 @@ fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec
 /// Takes this frame's first press of the Delete key with exactly
 /// `modifiers`. A Mac's Delete key is Backspace, and Fn with it is Delete.
 fn take_delete(input: &mut egui::InputState, modifiers: Modifiers) -> bool {
-    take_exact(input, modifiers, Key::Delete)
-        || (cfg!(target_os = "macos") && take_exact(input, modifiers, Key::Backspace))
+    take_exact(input, modifiers, Key::Delete) || take_exact(input, modifiers, Key::Backspace)
 }
 
 /// Takes an exact Command/Ctrl+1..9 press, leaving modified number keys alone.
@@ -895,19 +883,9 @@ pub(crate) fn keyboard_or_reader(ctx: &egui::Context) -> bool {
     keyboard || screen_reader
 }
 
-/// Drops the text of a digit shortcut taken this frame: a digit with Alt,
-/// or with Control on macOS, such as Alt+2. Windows delivers Alt+2 as the
-/// key and as the text "2": with the key taken by its shortcut, the text
-/// would still reach a focused field and be typed there. Control with a
-/// digit types nothing.
+/// Suppress duplicate digit text after handling a Control shortcut.
 fn drop_shortcut_text(ctx: &egui::Context) {
-    let held = |modifiers: &Modifiers| {
-        if cfg!(target_os = "macos") {
-            modifiers.ctrl
-        } else {
-            modifiers.alt
-        }
-    };
+    let held = |modifiers: &Modifiers| modifiers.ctrl;
     ctx.input_mut(|input| {
         // Taken: in this frame's input, but no longer among its events.
         let taken: Vec<&str> = input
@@ -1116,37 +1094,21 @@ fn control_alone(modifiers: Modifiers) -> bool {
     modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd && !modifiers.alt && !modifiers.shift
 }
 
-/// The message list's modifier held alone: Control on macOS, Alt elsewhere.
+/// The message list's modifier held alone: Control.
 fn messages_modifier_alone(modifiers: Modifiers) -> bool {
-    if cfg!(target_os = "macos") {
-        control_alone(modifiers)
-    } else {
-        modifiers.matches_exact(Modifiers::ALT)
-    }
+    control_alone(modifiers)
 }
 
-/// The message list's shortcut: Alt+2, but Control+2 on macOS, where
+/// The message list's shortcut: Control+2 on macOS, where
 /// Command with a digit opens a chat. `label` shows "Control" as ⌃ there.
-const MESSAGES_KEYS: &str = if cfg!(target_os = "macos") {
-    "Control+2"
-} else {
-    "Alt+2"
-};
+const MESSAGES_KEYS: &str = "Control+2";
 
 /// Deletes the current message for me. A Mac's Delete key is Backspace, and
 /// Fn+Delete is Delete.
-const DELETE_KEYS: &str = if cfg!(target_os = "macos") {
-    "Delete / Fn+Delete"
-} else {
-    "Delete"
-};
+const DELETE_KEYS: &str = "Delete / Fn+Delete";
 
 /// Deletes the current message for everyone, the same keys with Shift.
-const DELETE_FOR_EVERYONE_KEYS: &str = if cfg!(target_os = "macos") {
-    "Shift+Delete / Shift+Fn+Delete"
-} else {
-    "Shift+Delete"
-};
+const DELETE_FOR_EVERYONE_KEYS: &str = "Shift+Delete / Shift+Fn+Delete";
 
 /// Shortcuts shown in the help dialog.
 pub const SHORTCUTS: &[(&str, &str)] = &[
@@ -1324,15 +1286,11 @@ pub fn does(locale: crate::i18n::Locale, what: &'static str) -> std::borrow::Cow
 
 /// Uses Command and Option labels on macOS.
 pub fn label(keys: &str) -> String {
-    if cfg!(target_os = "macos") {
-        keys.replace("Shift+Enter", "⇧↩ / ⌥↩")
-            .replace("Control", "⌃")
-            .replace("Ctrl", "⌘")
-            .replace("Strg", "⌘")
-            .replace("Alt", "⌥")
-    } else {
-        keys.to_owned()
-    }
+    keys.replace("Shift+Enter", "⇧↩ / ⌥↩")
+        .replace("Control", "⌃")
+        .replace("Ctrl", "⌘")
+        .replace("Strg", "⌘")
+        .replace("Alt", "⌥")
 }
 
 #[cfg(test)]
@@ -1560,7 +1518,7 @@ mod tests {
         (std::mem::take(&mut app.actions), spoken)
     }
 
-    /// Shift+Delete, as egui reports it outside Windows.
+    /// Shift+Delete key press.
     fn shift_delete() -> egui::Event {
         egui::Event::Key {
             key: Key::Delete,
@@ -1585,8 +1543,7 @@ mod tests {
 
     /// Shift+Delete on our own recent message opens the confirmation that
     /// the menu's "Delete for everyone" opens, and deletes nothing itself.
-    /// On Windows egui reports the press as Cut alone, with Shift held;
-    /// Ctrl+X, also Cut, deletes nothing.
+    /// Cut events alone must never delete a message.
     #[test]
     fn shift_delete_asks_to_delete_the_message_for_everyone() {
         let (_root, mut app, chat, ctx) = focused_list();
@@ -1755,14 +1712,10 @@ mod tests {
             actions
         };
         let actions = key(Key::Backspace, Modifiers::NONE);
-        if cfg!(target_os = "macos") {
-            assert_eq!(
-                actions,
-                [crate::ui::conversation::delete_for_me_action(&chat, "text")]
-            );
-        } else {
-            assert!(actions.is_empty(), "{actions:?}");
-        }
+        assert_eq!(
+            actions,
+            [crate::ui::conversation::delete_for_me_action(&chat, "text")]
+        );
         let actions = key(Key::Backspace, Modifiers::COMMAND);
         assert!(actions.is_empty(), "only plain: {actions:?}");
     }
@@ -2910,11 +2863,7 @@ mod tests {
         let (_root, mut app, ids) = app_with_chats(1);
         app.open_chat = Some(ids[0].clone());
         let ctx = egui::Context::default();
-        let modifiers = if cfg!(target_os = "macos") {
-            Modifiers::CTRL
-        } else {
-            Modifiers::ALT
-        };
+        let modifiers = Modifiers::CTRL;
         assert!(!press(&mut app, &ctx, Key::Num2, modifiers));
         assert_eq!(app.actions, [Action::FocusMessages]);
         // The call screen covers the list, so the shortcut leaves it be.
@@ -2955,11 +2904,7 @@ mod tests {
         app.link = crate::backend::LinkStatus::Connected;
         app.open_chat = Some(ids[0].clone());
         let ctx = egui::Context::default();
-        let messages = if cfg!(target_os = "macos") {
-            Modifiers::CTRL
-        } else {
-            Modifiers::ALT
-        };
+        let messages = Modifiers::CTRL;
         press(&mut app, &ctx, Key::Num2, messages);
         assert_eq!(app.actions, [Action::FocusMessages]);
         app.actions.clear();
