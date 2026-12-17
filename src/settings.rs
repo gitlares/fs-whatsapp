@@ -444,12 +444,6 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub custom_theme_cache: Option<crate::theme::CustomTheme>,
-    #[serde(
-        default,
-        deserialize_with = "fastframe_theme::read_cached_theme",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub system_theme_cache: Option<crate::theme::CustomTheme>,
     /// egui zoom factor.
     pub zoom: f32,
     pub sidebar_width: f32,
@@ -680,7 +674,6 @@ impl Default for Settings {
             interface_language: None,
             custom_theme: None,
             custom_theme_cache: None,
-            system_theme_cache: None,
             zoom: 1.0,
             sidebar_width: 300.0,
             search_pane_width: 380.0,
@@ -757,8 +750,6 @@ impl Settings {
     pub(crate) fn cached_palette(&self) -> Option<crate::theme::Palette> {
         let theme = if self.custom_theme.is_some() {
             self.custom_theme_cache.as_ref()
-        } else if self.theme == ThemeChoice::System {
-            self.system_theme_cache.as_ref()
         } else {
             None
         };

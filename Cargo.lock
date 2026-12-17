@@ -1875,7 +1875,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot 0.12.5",
  "percent-encoding",
- "pollster 1.0.3",
+ "pollster",
  "profiling",
  "raw-window-handle",
  "ron",
@@ -2269,14 +2269,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fastframe-dirs"
-version = "0.20.0"
-source = "git+https://github.com/crmne/fastframe?tag=v0.20.0#f142683166d072838277c8502e83786d492c00b2"
-dependencies = [
- "directories",
-]
-
-[[package]]
 name = "fastframe-dock"
 version = "0.20.0"
 source = "git+https://github.com/crmne/fastframe?tag=v0.20.0#f142683166d072838277c8502e83786d492c00b2"
@@ -2499,22 +2491,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fastframe-update"
-version = "0.20.0"
-source = "git+https://github.com/crmne/fastframe?tag=v0.20.0#f142683166d072838277c8502e83786d492c00b2"
-dependencies = [
- "anyhow",
- "fastframe-dirs",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "sha2",
- "url",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2723,7 +2699,6 @@ dependencies = [
  "fastframe-titlebar",
  "fastframe-tray",
  "fastframe-ui",
- "fastframe-update",
  "gethostname",
  "getrandom 0.4.3",
  "hkdf",
@@ -5506,12 +5481,6 @@ dependencies = [
 
 [[package]]
 name = "pollster"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
-
-[[package]]
-name = "pollster"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
@@ -5956,9 +5925,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "futures-channel",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -6029,13 +5996,9 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "percent-encoding",
- "pollster 0.4.0",
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
 ]

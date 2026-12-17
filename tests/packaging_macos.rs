@@ -60,3 +60,20 @@ fn fs_wink_is_used_for_the_bundle_and_the_menu_bar() {
         include_str!("../packaging/icons/fs-whats-small.svg").replace("\r\n", "\n")
     );
 }
+
+#[test]
+fn sparkle_uses_the_signed_fs_whats_feed() {
+    let plist = packaging("Info.plist");
+    let feed = "https://raw.githubusercontent.com/gitlares/fs-whatsapp/main/appcast.xml";
+    assert!(plist.contains(&format!("<key>SUFeedURL</key><string>{feed}</string>")));
+    let key = plist
+        .split_once("<key>SUPublicEDKey</key><string>")
+        .unwrap()
+        .1
+        .split_once("</string>")
+        .unwrap()
+        .0;
+    assert_eq!(key.len(), 44);
+    assert!(packaging("bundle.sh").contains("Contents/Frameworks/Sparkle.framework"));
+    assert!(packaging("release.sh").contains("sign_update"));
+}

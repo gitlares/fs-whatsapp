@@ -415,12 +415,6 @@ pub fn https_ready() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// The Settings proxy as a reqwest proxy. reqwest reads the environment
-/// itself when this is `None`.
-pub fn reqwest_proxy() -> Option<reqwest::Proxy> {
-    from_settings().and_then(|proxy| reqwest::Proxy::all(&proxy.url).ok())
-}
-
 /// Opens the WhatsApp WebSocket through a proxy.
 pub struct ProxyTransportFactory {
     proxy: Proxy,

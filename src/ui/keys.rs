@@ -136,7 +136,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         if app.chat_view()
             && app.open_chat.is_some()
             && app.dialog.is_none()
-            && !app.show_update
             && app.picker.is_none()
             && app.reaction_target.is_none()
             && app.recording.is_none()
@@ -165,7 +164,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         // Command+1 to 9 open chats there, and Option with a digit types
         // characters some keyboard layouts need, such as # and €.
         if app.dialog.is_none()
-            && !app.show_update
             && app.picker.is_none()
             && app.reaction_target.is_none()
             && app.recording.is_none()
@@ -205,7 +203,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             app.open_chat.as_ref() == Some(chat) && !selected.is_empty()
         })
         && app.dialog.is_none()
-        && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && app.recording.is_none()
@@ -229,7 +226,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     // to move its current message, ahead of the scrolling below.
     if app.chat_view()
         && app.dialog.is_none()
-        && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && (app.call.is_none() || app.call_surface_hidden)
@@ -243,7 +239,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     }
     // The focused list's current message takes the keys that act on it.
     if app.dialog.is_none()
-        && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && app.recording.is_none()
@@ -268,7 +263,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     if app.chat_view()
         && app.open_chat.is_some()
         && app.dialog.is_none()
-        && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && !menu_open
@@ -293,9 +287,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     let escape = (!menu_open || app.reaction_target.is_some())
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
     if escape {
-        if app.show_update {
-            actions.push(Action::CloseUpdate);
-        } else if app.dialog.is_some() {
+        if app.dialog.is_some() {
             actions.push(Action::CloseDialog);
         } else if app.recording.is_some() {
             actions.push(Action::CancelRecording);
@@ -428,7 +420,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     // Numbered shortcuts use the same ordering and filters as the sidebar.
     let number = if app.page == Page::Chats
         && app.dialog.is_none()
-        && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && app.recording.is_none()
@@ -493,7 +484,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && app.dialog.is_none()
-        && !app.show_update
         && app.recording.is_none()
         && !menu_open
         && ctx.input_mut(|input| take_plain(input, Key::ArrowUp));
@@ -854,7 +844,7 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
 /// closing the chat does, focus goes with it once the widget is no longer
 /// drawn, as before; with nothing to close, focus stays where it was.
 fn keep_focus_on_escape(app: &App, ctx: &egui::Context) {
-    if app.dialog.is_some() || app.show_update || ctx.memory(|memory| memory.focused().is_some()) {
+    if app.dialog.is_some() || ctx.memory(|memory| memory.focused().is_some()) {
         return;
     }
     // Only for the keyboard: a pointer user who clicked into a field sees
@@ -1093,7 +1083,6 @@ fn find_action(app: &App) -> Action {
 fn archive_action(app: &App) -> Option<Action> {
     if !app.chat_view()
         || app.dialog.is_some()
-        || app.show_update
         || app.picker.is_some()
         || app.reaction_target.is_some()
         || app.recording.is_some()
@@ -1111,7 +1100,6 @@ fn next_account_action(app: &App) -> Option<Action> {
     if !app.has_several_accounts()
         || app.adding_account
         || app.dialog.is_some()
-        || app.show_update
         || app.picker.is_some()
         || app.reaction_target.is_some()
         || app.recording.is_some()
@@ -2266,36 +2254,6 @@ mod tests {
         assert!(matches!(app.actions.as_slice(), [Action::CloseChat]));
     }
 
-    #[test]
-    fn escape_closes_the_update_before_touching_an_unfinished_message() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            crate::settings::Settings::default(),
-        )
-        .0;
-        app.show_update = true;
-        app.page = Page::Settings;
-        app.reply_to = Some("reply-fixture".into());
-        app.stage(crate::app::Pending::File("unsent.png".into()));
-        let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }],
-                ..Default::default()
-            },
-            |ui| handle(&mut app, ui.ctx()),
-        );
-        output.textures_delta.clear();
-        assert!(matches!(app.actions.as_slice(), [Action::CloseUpdate]));
-    }
-
     fn app_with_chats(count: usize) -> (tempfile::TempDir, App, Vec<String>) {
         let root = tempfile::tempdir().unwrap();
         let mut app = App::headless(
@@ -2723,9 +2681,6 @@ mod tests {
         app.dialog = Some(Dialog::Shortcuts);
         assert!(press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND));
         app.dialog = None;
-        app.show_update = true;
-        assert!(press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND));
-        app.show_update = false;
         app.reaction_target = Some(("chat-fixture".into(), "message-fixture".into()));
         assert!(press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND));
         assert!(app.actions.is_empty());

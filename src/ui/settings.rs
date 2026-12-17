@@ -360,10 +360,6 @@ fn theme_status(locale: Locale, status: fastframe_theme::Status) -> Text {
             locale,
             "Only 128 custom palettes can be listed. Keep fewer JSON files in the themes folder to see the rest.",
         ),
-        Status::Problem(Problem::OmarchyUnreadable) => translated(
-            locale,
-            "The Omarchy palette could not be loaded. Keeping the last usable appearance. See the log for details.",
-        ),
         Status::Problem(Problem::LoaderFailed | _) => translated(
             locale,
             "Custom themes could not be loaded. Run fs-whats reload-themes to try again.",
@@ -382,8 +378,6 @@ fn sections(app: &App) -> Vec<Section> {
         .status(app.settings.custom_theme.as_deref());
     let detail = if let Some(status) = status {
         theme_status(locale, status)
-    } else if app.custom_themes.follows_omarchy() {
-        translated(locale, "Follow system uses your Omarchy colours.")
     } else {
         Text::default()
     };
@@ -1936,13 +1930,6 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if let Some(update) = &app.update {
-            let label = crate::i18n::gettext(app.locale, "Update to {version}")
-                .replace("{version}", &update.version);
-            if theme::soft_button(ui, &palette, Some(Icon::Download), &label, false).clicked() {
-                app.actions.push(Action::ShowUpdate);
-            }
-        }
         if theme::soft_button(
             ui,
             &palette,

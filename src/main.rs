@@ -191,11 +191,7 @@ fn main() -> eframe::Result<()> {
 }
 
 fn run() -> eframe::Result<()> {
-    // First, before parsing the command line or touching any state: run the
-    // update helper when asked (`--apply-update <job>`, then exit), and take
-    // `--update-receipt` and `--update-error` off the command line.
-    let launch = fastframe_update::intercept(&fs_whats::updates::CONFIG);
-    let cli = Cli::parse_from(&launch.arguments);
+    let cli = Cli::parse();
     let discovered = paths::AppDirs::discover();
     // A control command only talks to the running copy: whatever the answer,
     // it never starts FS Whats and never stops a process itself.
@@ -348,12 +344,6 @@ fn run() -> eframe::Result<()> {
         app::App::new(&waker, dirs, settings, app::AppOptions { tray: true })
             .map_err(|error| eframe::Error::AppCreation(error.into()))?
     };
-    if cli.verbose {
-        app.update_arguments.push("--verbose".into());
-    }
-    if let Some(error) = launch.error {
-        app.toast_error(error);
-    }
     if let Some(guard) = &instance {
         if let Some(error) = guard.legacy_unavailable() {
             log::info!("not answering launches from 0.15 and earlier: {error}");
@@ -405,22 +395,15 @@ fn run() -> eframe::Result<()> {
         .demo_page
         .as_deref()
         .and_then(fs_whats::demo::page_popup);
-    let mut update_receipt = launch.receipt;
     // The link, archive, and tray outlive windows. The shell recreates a
     // window when the tray, a notification, or another launch requests one;
     // without a tray a hidden start shows the window (App::start_hidden).
     // A link asked to be seen, so it overrides a hidden start: the chat it
     // named would otherwise open behind a tray nobody is looking at.
-    let start_hidden = start_hidden(
-        cli.start_hidden,
-        target.is_some() || invite.is_some(),
-        demo,
-        update_receipt.is_some(),
-    );
+    let start_hidden = start_hidden(cli.start_hidden, target.is_some() || invite.is_some(), demo);
     fastframe_shell::Shell::new(app, &waker)
         .start_hidden(start_hidden)
         .run(|lease| {
-            let receipt = update_receipt.take();
             // The latest geometry lives in the app waiting in the shell, so
             // a reopened window (tray, notification, Wayland reopen) uses
             // what the last one remembered, not what the process started
@@ -482,7 +465,6 @@ fn run() -> eframe::Result<()> {
                         window_recovery_checked: false,
                         stalls: Default::default(),
                         transparent,
-                        update_receipt: receipt,
                         #[cfg(feature = "demo")]
                         shot,
                         #[cfg(feature = "demo")]
@@ -514,10 +496,9 @@ fn redact_protocol(
 /// Whether the first window starts in the tray.
 ///
 /// A link overrides a hidden start: the chat it named would otherwise open
-/// behind a tray nobody is looking at. A demo and an update receipt have
-/// their own reasons to keep it hidden.
-fn start_hidden(requested: bool, has_target: bool, demo: bool, receipt: bool) -> bool {
-    requested && !has_target && !demo && !receipt
+/// behind a tray nobody is looking at. Demos always open visibly.
+fn start_hidden(requested: bool, has_target: bool, demo: bool) -> bool {
+    requested && !has_target && !demo
 }
 
 /// Parses `--demo-size WxH`.
@@ -608,7 +589,6 @@ struct Shell {
     stalls: fastframe_shell::StallWatch,
     /// Whether this window was made transparent, for the Messages theme.
     transparent: bool,
-    update_receipt: Option<fastframe_update::Receipt>,
     app: fastframe_shell::Held<app::App>,
     #[cfg(feature = "demo")]
     shot: Option<Shot>,
@@ -773,25 +753,12 @@ impl Shell {
         app.frame_ui(ui);
         #[cfg(target_os = "macos")]
         app.match_window_transparency(ui.ctx(), self.transparent);
-        let startups: Vec<_> = app
+        for startup in app
             .accounts
             .iter_mut()
             .filter_map(|account| account.backend.take_startup())
-            .collect();
-        if let Some(receipt) = self.update_receipt.take() {
-            std::thread::spawn(move || {
-                if let Err(error) = receipt.acknowledge() {
-                    log::warn!("could not acknowledge the update: {error:#}");
-                    return;
-                }
-                for startup in startups {
-                    let _ = startup.send(());
-                }
-            });
-        } else {
-            for startup in startups {
-                let _ = startup.send(());
-            }
+        {
+            let _ = startup.send(());
         }
         #[cfg(feature = "demo")]
         match self.tour.as_mut() {
@@ -960,20 +927,10 @@ mod target_cli_tests {
     /// leave the chat behind a tray nobody is looking at.
     #[test]
     fn a_link_overrides_a_hidden_start() {
-        assert!(!start_hidden(true, true, false, false), "a link is shown");
-        assert!(
-            start_hidden(true, false, false, false),
-            "autostart stays hidden"
-        );
-        assert!(!start_hidden(false, false, false, false));
-        assert!(
-            !start_hidden(true, false, true, false),
-            "a demo is its own run"
-        );
-        assert!(
-            !start_hidden(true, false, false, true),
-            "an update is not seen"
-        );
+        assert!(!start_hidden(true, true, false), "a link is shown");
+        assert!(start_hidden(true, false, false), "autostart stays hidden");
+        assert!(!start_hidden(false, false, false));
+        assert!(!start_hidden(true, false, true), "a demo is its own run");
     }
 }
 

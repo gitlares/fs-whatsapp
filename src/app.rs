@@ -946,14 +946,6 @@ pub struct App {
     /// applied: they update that account only, never the window's composer,
     /// dialogs, playback, or read state.
     events_hidden: bool,
-    /// A newer release than this build, once GitHub has said so.
-    pub update: Option<crate::updates::Release>,
-    last_update_check: Option<Instant>,
-    pub show_update: bool,
-    pub update_download: crate::updates::DownloadState,
-    pub update_support: Option<Result<crate::updates::Installation, String>>,
-    update_inspecting: bool,
-    pub update_arguments: Vec<String>,
     /// Whether to scroll the conversation to its newest message.
     pub scroll_to_bottom: bool,
     /// One-shot: an explicit jump (Ctrl+End, or the return-to-bottom button)
@@ -1886,13 +1878,6 @@ impl App {
             prefilled: None,
             deferred_account_actions: Vec::new(),
             events_hidden: false,
-            update: None,
-            last_update_check: None,
-            show_update: false,
-            update_download: Default::default(),
-            update_support: None,
-            update_inspecting: false,
-            update_arguments: Vec::new(),
             scroll_to_bottom: true,
             scroll_to_bottom_forced: false,
             scroll_page: None,
@@ -5574,39 +5559,6 @@ impl App {
                     }
                 }
             }
-            Event::UpdateAvailable { version, url } => {
-                let notice = crate::updates::Release {
-                    version,
-                    url,
-                    published_at: None,
-                };
-                if self.update.as_ref() != Some(&notice) {
-                    self.toast(
-                        crate::i18n::gettext(self.locale, "FS Whats {} is available")
-                            .replace("{}", &notice.version),
-                    );
-                }
-                self.update = Some(notice);
-            }
-            Event::UpdateSupport(result) => {
-                self.update_support = Some(result);
-                self.update_inspecting = false;
-                self.maybe_download_update();
-            }
-            Event::UpdateProgress { received, total } => {
-                self.update_download =
-                    crate::updates::DownloadState::Downloading { received, total };
-            }
-            Event::UpdateDownloaded(result) => {
-                self.update_download = match result {
-                    Ok(prepared) => crate::updates::DownloadState::Ready(prepared),
-                    Err(error) => crate::updates::DownloadState::Failed(error),
-                };
-            }
-            Event::UpdateInstalling(result) => match result {
-                Ok(()) => self.actions.push(Action::Quit),
-                Err(error) => self.update_download = crate::updates::DownloadState::Failed(error),
-            },
             Event::SendRefused {
                 chat,
                 quoting,
@@ -7893,17 +7845,6 @@ impl App {
         self.toasts.retain(|toast| {
             toast.kind == ToastKind::Error || toast.created.elapsed() < INFO_TOAST_LIFETIME
         });
-        if !cfg!(target_os = "macos")
-            && self.settings.check_for_updates
-            && !self.backend.is_offline()
-            && self
-                .last_update_check
-                .is_none_or(|at| at.elapsed() >= crate::updates::CHECK_INTERVAL)
-        {
-            self.last_update_check = Some(now);
-            self.backend.send(Command::CheckForUpdates);
-        }
-        self.maybe_download_update();
         if self.settings_dirty && self.last_settings_save.elapsed() > SETTINGS_SAVE_DELAY {
             self.save_settings();
         }
@@ -7939,47 +7880,6 @@ impl App {
             ids.retain(|id| {
                 rows.iter()
                     .any(|row| row.id == *id && row.expires_at > stamp)
-            });
-        }
-    }
-
-    fn inspect_update(&mut self) {
-        if self.update_support.is_none() && !self.update_inspecting {
-            self.update_inspecting = true;
-            self.backend.send(Command::InspectUpdate);
-        }
-    }
-
-    fn maybe_download_update(&mut self) {
-        if !self.settings.check_for_updates
-            || !self.settings.download_updates_automatically
-            || self.update.is_none()
-            || !matches!(self.update_download, crate::updates::DownloadState::Idle)
-        {
-            return;
-        }
-        self.inspect_update();
-        if matches!(self.update_support, Some(Ok(_))) {
-            self.download_update();
-        }
-    }
-
-    fn download_update(&mut self) {
-        if !matches!(
-            self.update_download,
-            crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)
-        ) || !matches!(self.update_support, Some(Ok(_)))
-        {
-            return;
-        }
-        if let Some(release) = self.update.clone() {
-            self.update_download = crate::updates::DownloadState::Downloading {
-                received: 0,
-                total: 0,
-            };
-            self.backend.send(Command::DownloadUpdate {
-                release,
-                source: crate::updates::Source::github(),
             });
         }
     }
@@ -8231,16 +8131,6 @@ impl App {
             && self.settings.custom_theme_cache.as_ref() != Some(theme)
         {
             self.settings.custom_theme_cache = Some(theme.clone());
-            changed = true;
-        }
-        if self.custom_themes.follows_omarchy() {
-            if let Some(theme) = self.custom_themes.system_theme()
-                && self.settings.system_theme_cache.as_ref() != Some(theme)
-            {
-                self.settings.system_theme_cache = Some(theme.clone());
-                changed = true;
-            }
-        } else if self.settings.system_theme_cache.take().is_some() {
             changed = true;
         }
         if changed {
@@ -10957,29 +10847,6 @@ impl App {
                 }
                 self.request_chat_search();
             }
-            Action::ShowUpdate => {
-                self.show_update = self.update.is_some();
-                self.inspect_update();
-            }
-            Action::CloseUpdate => self.show_update = false,
-            Action::DownloadUpdate => self.download_update(),
-            Action::InstallUpdate => {
-                if matches!(
-                    self.update_download,
-                    crate::updates::DownloadState::Ready(_)
-                ) {
-                    let crate::updates::DownloadState::Ready(prepared) = std::mem::replace(
-                        &mut self.update_download,
-                        crate::updates::DownloadState::Installing,
-                    ) else {
-                        unreachable!()
-                    };
-                    self.backend.send(Command::InstallUpdate {
-                        prepared,
-                        arguments: self.update_arguments.clone(),
-                    });
-                }
-            }
             Action::SetTheme(choice) => {
                 self.settings.theme = choice;
                 self.settings.custom_theme = None;
@@ -13437,7 +13304,6 @@ impl App {
             && self.reaction_target.is_none()
             && self.recording.is_none()
             && !egui::Popup::is_any_open(ctx)
-            && !self.show_update
             && self
                 .open_chat
                 .as_deref()
@@ -21431,14 +21297,6 @@ mod tests {
         assert_eq!(app.palette, first.palette);
         app.apply(Action::SetTheme(ThemeChoice::System), &ctx);
         assert!(app.settings.custom_theme.is_none());
-        let mut system = first;
-        system.filename = "omarchy.json".into();
-        system.palette.accent = egui::Color32::GREEN;
-        app.custom_themes = Catalog::preview(vec![system.clone()], true);
-        app.cache_custom_themes();
-        assert_eq!(app.settings.system_theme_cache.as_ref(), Some(&system));
-        app.apply_theme(&ctx);
-        assert_eq!(app.palette.accent, egui::Color32::GREEN);
         app.apply(Action::SetTheme(ThemeChoice::Light), &ctx);
         assert_eq!(app.palette, Palette::light());
     }
@@ -21485,44 +21343,6 @@ mod tests {
             Palette::light(),
             "no picture came: applied anyway"
         );
-    }
-
-    #[test]
-    fn automatic_updates_require_opt_in_and_explicit_restart() {
-        use crate::updates::{DownloadState, Installation, Kind, Prepared};
-        let mut app = app();
-        let ctx = egui::Context::default();
-        app.update = Some(crate::updates::Release {
-            version: "99.0.0".into(),
-            url: "https://github.com/gitlares/fs-whatsapp/releases/latest".into(),
-            published_at: None,
-        });
-        app.update_support = Some(Err("Use your package manager".into()));
-        app.settings.download_updates_automatically = true;
-        app.maybe_download_update();
-        assert!(matches!(app.update_download, DownloadState::Idle));
-        let installation = Installation {
-            executable: PathBuf::from("/fixture/fs-whats"),
-            kind: Kind::Portable,
-        };
-        app.update_support = Some(Ok(installation.clone()));
-        app.settings.download_updates_automatically = false;
-        app.maybe_download_update();
-        assert!(matches!(app.update_download, DownloadState::Idle));
-        app.settings.download_updates_automatically = true;
-        app.maybe_download_update();
-        assert!(matches!(
-            app.update_download,
-            DownloadState::Downloading { .. }
-        ));
-        app.update_download =
-            DownloadState::Ready(Box::new(Prepared::sample(installation, "99.0.0")));
-        app.maybe_download_update();
-        assert!(matches!(app.update_download, DownloadState::Ready(_)));
-        assert!(!app.quit_requested);
-        app.apply(Action::InstallUpdate, &ctx);
-        assert!(matches!(app.update_download, DownloadState::Installing));
-        assert!(!app.quit_requested, "wait for the helper before closing");
     }
 
     #[test]

@@ -1332,17 +1332,6 @@ pub enum Command {
         code: String,
         result: Result<(ChatId, bool), String>,
     },
-    /// Ask GitHub whether a newer release exists.
-    CheckForUpdates,
-    InspectUpdate,
-    DownloadUpdate {
-        release: crate::updates::Release,
-        source: crate::updates::Source,
-    },
-    InstallUpdate {
-        prepared: Box<crate::updates::Prepared>,
-        arguments: Vec<String>,
-    },
 }
 
 #[derive(Debug)]
@@ -1776,18 +1765,6 @@ pub enum Event {
     Info(String),
     /// A decoded image ready to be written to the clipboard on the interface thread.
     ClipboardImage(Result<crate::model::DecodedImage, String>),
-    /// A newer release than this build exists.
-    UpdateAvailable {
-        version: String,
-        url: String,
-    },
-    UpdateSupport(Result<crate::updates::Installation, String>),
-    UpdateProgress {
-        received: u64,
-        total: u64,
-    },
-    UpdateDownloaded(Result<Box<crate::updates::Prepared>, String>),
-    UpdateInstalling(Result<(), String>),
     /// A send was refused before anything left this computer. It returns
     /// what was being sent so the user loses neither text nor a recording.
     SendRefused {

@@ -16,12 +16,8 @@ pub type Catalog = fastframe_theme::Catalog<Palette>;
 /// and stay isolated from the desktop and its files.
 pub const DESKTOP_THEMES: fastframe_theme::DesktopThemes = fastframe_theme::DesktopThemes {
     slug: "fs-whats",
-    omarchy_template: include_str!("../contrib/omarchy/fs-whats.json.tpl"),
-    // Every template FS Whats shipped before, so an untouched copy installed
-    // by an older release is replaced with the current one.
-    omarchy_previous_templates: &[include_str!(
-        "../contrib/omarchy/previous/fs-whats-1.json.tpl"
-    )],
+    omarchy_template: "",
+    omarchy_previous_templates: &[],
     presets: true,
 };
 
@@ -1803,47 +1799,6 @@ mod tests {
         assert!(
             fastframe_theme::parse_palette::<Palette>(r##"{"colors":{"typo":"#ffffff"}}"##)
                 .is_err()
-        );
-    }
-
-    /// FS Whats's Omarchy template adds the chat colours to the base ones and
-    /// renders as Omarchy's own renderer does.
-    #[test]
-    fn the_omarchy_template_renders_like_omarchy_in_light_and_dark_themes() {
-        const TEMPLATE: &str = include_str!("../contrib/omarchy/fs-whats.json.tpl");
-        for (colors, expected) in [
-            (
-                include_str!("../tests/fixtures/omarchy/catppuccin.tsv"),
-                include_str!("../tests/fixtures/omarchy/catppuccin.json"),
-            ),
-            (
-                include_str!("../tests/fixtures/omarchy/catppuccin-latte.tsv"),
-                include_str!("../tests/fixtures/omarchy/catppuccin-latte.json"),
-            ),
-        ] {
-            let actual =
-                fastframe_theme::omarchy::render_seed::<Palette>(TEMPLATE, colors).unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&actual).unwrap(),
-                serde_json::from_str::<serde_json::Value>(expected).unwrap()
-            );
-        }
-        assert_eq!(DESKTOP_THEMES.omarchy_template, TEMPLATE);
-        // A copy of the current template is never taken for an outdated one.
-        assert!(
-            !DESKTOP_THEMES
-                .omarchy_previous_templates
-                .contains(&TEMPLATE)
-        );
-    }
-
-    /// The hook packages install must be the one fastframe-theme describes.
-    /// A Windows checkout may turn its line endings into CRLF.
-    #[test]
-    fn the_shipped_omarchy_hook_has_not_drifted() {
-        assert_eq!(
-            include_str!("../contrib/omarchy/fs-whats-theme").replace("\r\n", "\n"),
-            fastframe_theme::omarchy::hook_script("fs-whats")
         );
     }
 

@@ -419,14 +419,7 @@ files behind except explicitly requested deliverables.
 - Chat ids are canonical strings: a chat behind a privacy id (`@lid`) is
   filed under its phone number once the mapping is known. Use
   `Worker::canonical` for anything that arrives as a `Jid`.
-- Updates come from fastframe-update: `src/updates.rs` holds FS Whats's
-  `UpdateConfig` (legacy `fastsapp` names, the publisher key) and the
-  proxy-aware client. It downloads verified GitHub releases and hands
-  installation to a helper after an explicit restart action. `main` calls
-  `fastframe_update::intercept` before anything else, so `--apply-update`,
-  `--update-receipt` and `--update-error` keep working with older releases'
-  helpers (`tests/update_flags.rs`). Portable releases carry
-  `packaging/fs-whats-portable.txt`.
+- Sparkle handles updates through `src/macos/sparkle.rs` and the signed ZIP feed in `appcast.xml`. Keep the feed URL and public key in the bundle.
 - Custom themes come from fastframe-theme (`theme::Catalog`, FS Whats's
   `fastframe_theme::Palette` impl in `src/theme.rs`): it scans local JSON
   palettes off the UI thread, and the app caches the last usable choice in

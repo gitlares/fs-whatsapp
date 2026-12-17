@@ -3688,10 +3688,6 @@ pub enum Action {
     GoToReplied(String),
     /// Updates chat-list search text.
     Search(String),
-    ShowUpdate,
-    CloseUpdate,
-    DownloadUpdate,
-    InstallUpdate,
     SetTheme(crate::settings::ThemeChoice),
     /// Draws the interface in the platform's font or in the bundled Inter.
     SetFont(crate::settings::FontChoice),
