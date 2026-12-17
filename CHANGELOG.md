@@ -1,5 +1,12 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.5](packaging/release-notes/v0.1.0-alpha.5.md) · Sparkle build 5
+
+- Enlarge inline emoji by 50% in messages and drafts without enlarging surrounding text. Messages containing only one to three emoji now use 3 times the text size, up from 2.4. Group descriptions keep their normal line height.
+- Replace the previous chat pattern with a seamless Yucatán illustration tinted for each theme. The Messages theme now respects the wallpaper selection.
+- Remove Windows and Linux integrations and dependencies from the Apple Silicon client.
+- Isolate local builds and tests, monitor free disk space and clean up temporary outputs after each task. Signed packages remain in `dist/<version>/`.
+
 ## [0.1.0-alpha.4](packaging/release-notes/v0.1.0-alpha.4.md) · Sparkle build 4
 
 - Preview text formatting while composing. Keep markup editable and emoji aligned. Both Shift + Return and Option + Return insert a line break with either **Enter sends** setting.

@@ -14,12 +14,10 @@ engine: chats, media, calls, notifications and settings are drawn natively.
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. If you already have FS Whats, choose **FS Whats → Check for Updates…**.
 
-## New in [alpha 4](packaging/release-notes/v0.1.0-alpha.4.md)
+## [Alpha 5](packaging/release-notes/v0.1.0-alpha.5.md)
 
-- **See formatting as you type.** Write `*bold*`, `_italic_` or `~strikethrough~`. The markers stay visible so you can edit them. Press **Shift + Return** or **Option + Return** to add a line without sending.
-- **Follow replies more easily.** Quoted text sits inside the message bubble with a coloured edge. Chat text is more compact. Dragging the window by the chat header keeps your place in the conversation.
-- **Use less memory during playback.** Compatible H.264 videos pass directly from AVFoundation to Metal. FS Whats limits buffered frames and releases large photos as they scroll out of view.
-- **Reduce background work.** When the window is hidden or minimized, or the display sleeps, automatic requests for older history pause. New messages still arrive.
+- **Larger emoji.** Emoji appear 50% larger alongside words, both as you type and in the conversation. The text stays the same size. Send one to three emoji without text to see them at triple the text size.
+- **Yucatán wallpaper.** The new repeating pattern adapts to light and dark themes, including Messages. You can still choose a plain background or your own photo.
 
 ## Chats, notes and media
 
