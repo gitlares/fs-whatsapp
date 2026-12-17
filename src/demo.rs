@@ -4030,6 +4030,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.typing.clear();
                 app.scroll_to_bottom = true;
             }
+            "composer-format" => {
+                app.composer = "Meet *tomorrow* at _noon_, ~Monday~ Tuesday. `Room 42` 👍🏽".into();
+                app.focus_composer = true;
+            }
             "typing" => {
                 app.composer = (1..=9)
                     .map(|line| format!("line {line}"))

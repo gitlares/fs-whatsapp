@@ -38,6 +38,7 @@ pub fn layout_editor(
     multiline: bool,
 ) -> (Arc<Galley>, Vec<(usize, usize, String)>) {
     let (mut job, clusters) = crate::emoji::editor_job(text, format);
+    crate::markup::style_draft(&mut job);
     job.wrap.max_width = wrap;
     job.break_on_newline = multiline;
     job.keep_trailing_whitespace = true;

@@ -401,58 +401,74 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
     spans
 }
 
-/// Inline markers within one line.
+#[derive(Clone, Copy)]
+enum Inline {
+    Text([bool; 3]),
+    Code,
+    Marker,
+}
+
+/// Bubbles omit the delimiters. Editors keep them at their original offsets.
 fn inline(line: &str) -> Vec<Span> {
-    let chars: Vec<char> = line.chars().collect();
     let mut spans = Vec::new();
-    let mut run = String::new();
-    // bold, italic, strike
-    let mut flags = [false; 3];
-    let flush = |run: &mut String, spans: &mut Vec<Span>, flags: [bool; 3]| {
-        if !run.is_empty() {
-            spans.push(Span {
-                text: std::mem::take(run),
-                bold: flags[0],
-                italic: flags[1],
-                strike: flags[2],
-                ..Default::default()
-            });
-        }
-    };
+    inline_runs(line, |range, kind| {
+        let (mono, [bold, italic, strike]) = match kind {
+            Inline::Marker => return,
+            Inline::Code => (true, [false; 3]),
+            Inline::Text(flags) => (false, flags),
+        };
+        spans.push(Span {
+            text: line[range].to_owned(),
+            bold,
+            italic,
+            strike,
+            mono,
+            ..Default::default()
+        });
+    });
+    spans
+}
+
+/// Emit disjoint UTF-8 byte ranges in order, including the formatting marks.
+fn inline_runs(line: &str, mut emit: impl FnMut(Range<usize>, Inline)) {
+    let chars: Vec<char> = line.chars().collect();
     let literal = in_links(line);
     let last_closer = last_closers(&chars, &literal);
+    let mut flags = [false; 3];
+    let mut start = 0;
+    let mut byte = 0;
     let mut i = 0;
-    let triple = |at: usize| {
-        at + 2 < chars.len() && chars[at] == '`' && chars[at + 1] == '`' && chars[at + 2] == '`'
-    };
+    let triple = |at: usize| chars.get(at..at + 3) == Some(&['`'; 3]);
     while i < chars.len() {
         let c = chars[i];
-        // WhatsApp inline monospace: ```text```.
-        if triple(i)
-            && let Some(close) = (i + 3..chars.len()).find(|&at| triple(at))
-            && close > i + 3
-        {
-            flush(&mut run, &mut spans, flags);
-            spans.push(Span {
-                text: chars[i + 3..close].iter().collect(),
-                mono: true,
-                ..Default::default()
-            });
-            i = close + 3;
-            continue;
-        }
-        if c == '`'
-            && let Some(close) = chars[i + 1..].iter().position(|c| *c == '`')
-        {
-            let close = i + 1 + close;
-            if close > i + 1 {
-                flush(&mut run, &mut spans, flags);
-                spans.push(Span {
-                    text: chars[i + 1..close].iter().collect(),
-                    mono: true,
-                    ..Default::default()
+        if c == '`' {
+            let code = triple(i)
+                .then(|| (i + 3..chars.len()).find(|&at| triple(at)))
+                .flatten()
+                .filter(|&end| end > i + 3)
+                .map(|end| (end, 3))
+                .or_else(|| {
+                    (i + 1..chars.len())
+                        .find(|&at| chars[at] == '`')
+                        .filter(|&end| end > i + 1)
+                        .map(|end| (end, 1))
                 });
-                i = close + 1;
+            if let Some((close, width)) = code {
+                if start < byte {
+                    emit(start..byte, Inline::Text(flags));
+                }
+                let body = byte + width;
+                let end = body
+                    + chars[i + width..close]
+                        .iter()
+                        .map(|c| c.len_utf8())
+                        .sum::<usize>();
+                emit(byte..body, Inline::Marker);
+                emit(body..end, Inline::Code);
+                emit(end..end + width, Inline::Marker);
+                i = close + width;
+                byte = end + width;
+                start = byte;
                 continue;
             }
         }
@@ -462,25 +478,100 @@ fn inline(line: &str) -> Vec<Span> {
                 '_' => 1,
                 _ => 2,
             };
-            if flags[index] {
-                if is_closer(&chars, i) {
-                    flush(&mut run, &mut spans, flags);
-                    flags[index] = false;
-                    i += 1;
-                    continue;
+            let toggle = if flags[index] {
+                is_closer(&chars, i)
+            } else {
+                is_opener(&chars, i) && last_closer[index].is_some_and(|close| close > i)
+            };
+            if toggle {
+                if start < byte {
+                    emit(start..byte, Inline::Text(flags));
                 }
-            } else if is_opener(&chars, i) && last_closer[index].is_some_and(|close| close > i) {
-                flush(&mut run, &mut spans, flags);
-                flags[index] = true;
-                i += 1;
-                continue;
+                emit(byte..byte + 1, Inline::Marker);
+                flags[index] = !flags[index];
+                start = byte + 1;
             }
         }
-        run.push(c);
+        byte += c.len_utf8();
         i += 1;
     }
-    flush(&mut run, &mut spans, flags);
-    spans
+    if start < byte {
+        emit(start..byte, Inline::Text(flags));
+    }
+}
+
+impl Inline {
+    fn apply(self, fmt: &mut TextFormat) {
+        if fmt.color == Color32::TRANSPARENT {
+            return;
+        }
+        match self {
+            Self::Marker => fmt.color = fmt.color.gamma_multiply(0.6),
+            Self::Code => {
+                fmt.font_id = FontId::monospace(fmt.font_id.size * 0.95);
+                fmt.extra_letter_spacing = 0.0;
+            }
+            Self::Text([bold, italic, strike]) => {
+                if bold {
+                    fmt.font_id = theme::bold(fmt.font_id.size);
+                }
+                fmt.italics = italic;
+                if strike {
+                    fmt.strikethrough = Stroke::new(1.0, fmt.color);
+                }
+            }
+        }
+    }
+}
+
+/// Walk the draft and its emoji sections together. Only split a section
+/// when formatting changes within it. Cursor positions remain logical.
+pub(crate) fn style_draft(job: &mut LayoutJob) {
+    const MARKERS: [char; 4] = ['*', '_', '~', '`'];
+    if !job.text.contains(MARKERS) {
+        return;
+    }
+    let mut sections = std::mem::take(&mut job.sections).into_iter().peekable();
+    let mut append = |end: usize, kind: Option<Inline>| {
+        while let Some(section) = sections.peek_mut() {
+            if section.byte_range.start.0 >= end {
+                break;
+            }
+            let mut part = if section.byte_range.end.0 <= end {
+                sections.next().unwrap()
+            } else {
+                let mut part = section.clone();
+                part.byte_range.end.0 = end;
+                section.byte_range.start.0 = end;
+                section.leading_space = 0.0;
+                part
+            };
+            if let Some(style) = kind {
+                style.apply(&mut part.format);
+            }
+            job.sections.push(part);
+        }
+    };
+    let mut offset = 0;
+    let mut block = false;
+    for line in job.text.split('\n') {
+        let mut style = |range: Range<usize>, kind| {
+            if !matches!(kind, Inline::Text([false, false, false])) {
+                append(offset + range.start, None);
+                append(offset + range.end, Some(kind));
+            }
+        };
+        if line.trim() == "```" {
+            block = !block;
+            style(0..line.len(), Inline::Marker);
+        } else if block {
+            style(0..line.len(), Inline::Code);
+        } else if line.contains(MARKERS) {
+            inline_runs(line, &mut style);
+        }
+        offset += line.len() + 1;
+    }
+    job.sections.extend(sections);
 }
 
 /// Where `*`, `_` and `~` last close in the line, in that order. An opener
@@ -1240,6 +1331,67 @@ const KNOWN_TLDS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draft(text: &str) -> LayoutJob {
+        let format = TextFormat::simple(theme::regular(14.0), Color32::WHITE);
+        let (mut job, _) = emoji::editor_job(text, &format);
+        style_draft(&mut job);
+        assert_eq!(job.text, text);
+        let mut cursor = 0;
+        for section in &job.sections {
+            assert_eq!(section.byte_range.start.0, cursor);
+            cursor = section.byte_range.end.0;
+            assert!(text.is_char_boundary(cursor));
+        }
+        assert_eq!(cursor, text.len());
+        job
+    }
+
+    fn format_at<'a>(job: &'a LayoutJob, needle: &str) -> &'a TextFormat {
+        let byte = job.text.find(needle).unwrap();
+        &job.sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= byte && byte < s.byte_range.end.0)
+            .unwrap()
+            .format
+    }
+
+    #[test]
+    fn draft_previews_styles_without_changing_emoji_or_edit_offsets() {
+        let job =
+            draft("¡Hola! *café 👍🏽 _sí_* ~ayer~ `día` ```漢字```\n```\n*literal*\n```\nnormal");
+        assert_eq!(format_at(&job, "café").font_id, theme::bold(14.0));
+        assert_eq!(format_at(&job, "👍").color, Color32::TRANSPARENT);
+        assert_eq!(format_at(&job, "sí").font_id, theme::bold(14.0));
+        assert!(format_at(&job, "sí").italics);
+        assert_ne!(format_at(&job, "ayer").strikethrough, Stroke::NONE);
+        for word in ["día", "漢字", "literal"] {
+            assert_eq!(
+                format_at(&job, word).font_id.family,
+                egui::FontFamily::Monospace
+            );
+        }
+        assert_eq!(format_at(&job, "normal").font_id, theme::regular(14.0));
+        assert_ne!(format_at(&job, "*").color, Color32::WHITE);
+    }
+
+    #[test]
+    fn draft_reverts_when_a_marker_is_removed_and_leaves_urls_alone() {
+        let job = draft("*text*");
+        assert_eq!(format_at(&job, "text").font_id, theme::bold(14.0));
+        for text in [
+            "*text",
+            "text*",
+            "https://example.org/_file_/a",
+            "a_b_c",
+            "* list",
+        ] {
+            let job = draft(text);
+            assert!(job.sections.iter().all(|s| !s.format.italics
+                && s.format.font_id == theme::regular(14.0)
+                && s.format.color == Color32::WHITE));
+        }
+    }
 
     fn kinds(text: &str) -> Vec<(String, bool, bool, bool, bool)> {
         parse(text, &[])
