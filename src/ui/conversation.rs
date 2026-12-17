@@ -92,14 +92,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             })
             .inner;
         let review = attachment_review(app, ui, &chat);
-        composer(app, ui, &chat, review);
+        let field_bottom = composer(app, ui, &chat, review);
         if review.is_some() {
             super::attachment_preview::show(app, ui);
             return;
         }
         let list = ui.available_rect_before_wrap().with_min_y(bar.top());
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
-            messages(app, ui, &chat, bar.height());
+            messages(app, ui, &chat, bar.height(), field_bottom);
         });
         // A vibrant window is flat, as Messages is: no shadows over the chat.
         return;
@@ -109,11 +109,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     super::voice_bar::show(app, ui);
     pin_banner(app, ui, &chat);
     let review = attachment_review(app, ui, &chat);
-    composer(app, ui, &chat, review);
+    let field_bottom = composer(app, ui, &chat, review);
     if review.is_some() {
         super::attachment_preview::show(app, ui);
     } else {
-        messages(app, ui, &chat, 0.0);
+        messages(app, ui, &chat, 0.0, field_bottom);
     }
     // Over the messages, which scroll under the header.
     widgets::paint_shadow_below(
@@ -285,8 +285,7 @@ fn empty(app: &mut App, ui: &mut egui::Ui) {
         ui,
         center - vec2(0.0, 60.0),
         72.0,
-        palette.surface,
-        palette.dim,
+        palette.dim.gamma_multiply(0.38),
     );
     ui.painter().text(
         center,
@@ -1552,7 +1551,13 @@ fn attachment_review(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Option<bo
 }
 
 /// Draws the composer and queues sends with the originating account and selected mentions.
-fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<bool>) {
+fn composer(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    chat: &Chat,
+    review_send: Option<bool>,
+) -> Option<f32> {
+    let mut field = None;
     let palette = app.palette;
     let shown = egui::Panel::bottom("composer")
         .show_separator_line(false)
@@ -1578,7 +1583,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             }
             if app.blocklist.contains(&chat.id) {
                 if app.recording.is_some() {
-                    widgets::raised(ui, &palette, composer_pill(&palette), |ui| recording_strip(app, ui));
+                    composer_field(ui, &palette, |ui| recording_strip(app, ui));
                 }
                 ui.vertical_centered(|ui| {
                     theme::text(ui, crate::i18n::gettext(app.locale, "You blocked this contact"), theme::regular(13.5), palette.secondary);
@@ -1722,7 +1727,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 (has_focus && typed(":"), has_focus && typed("@"))
             });
             if app.recording.is_some() {
-                widgets::raised(ui, &palette, composer_pill(&palette), |ui| {
+                composer_field(ui, &palette, |ui| {
                     recording_strip(app, ui)
                 });
                 return;
@@ -1802,7 +1807,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 .unwrap_or(line_height)
                 .clamp(min_text_height, min_text_height * 6.0);
             let row_height = (text_height + 2.0 * field_margin).max(line);
-            let pill = widgets::raised(ui, &palette, composer_pill(&palette), |ui| {
+            let pill = composer_field(ui, &palette, |ui| {
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), row_height),
                 Layout::left_to_right(Align::Max),
@@ -2238,6 +2243,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             },
                     );
                 });
+            field = Some(pill.response.rect);
             theme::focus_outline(ui, id, pill.response.rect, f32::from(COMPOSER_RADIUS));
             ui.ctx()
                 .data_mut(|data| data.insert_temp(composer_pill_id(), pill.response.rect));
@@ -2323,6 +2329,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
     // Toasts sit above the composer so they never cover its buttons.
     ui.ctx()
         .data_mut(|data| data.insert_temp(super::composer_rect_id(), shown.response.rect));
+    // Never draw through a reply, upload, link preview or selection bar.
+    field
+        .filter(|r| {
+            super::glass::enabled(ui.ctx()) && (r.top() - shown.response.rect.top()).abs() < 2.0
+        })
+        .map(|r| r.bottom())
 }
 
 /// Corner radius of the composer's rounded field.
@@ -2391,17 +2403,38 @@ fn last_line<R>(ui: &mut egui::Ui, line: f32, add: impl FnOnce(&mut egui::Ui) ->
         .inner
 }
 
+fn composer_field<R>(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let frame = composer_pill(palette);
+    if !super::glass::enabled(ui.ctx()) {
+        return frame.show(ui, add);
+    }
+    let layer = egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("chat-field"));
+    ui.scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| {
+        let glass = ui.painter().add(egui::Shape::Noop);
+        let pill = frame.show(ui, add);
+        ui.painter()
+            .set(glass, super::glass::composer(pill.response.rect));
+        pill
+    })
+    .inner
+}
+
 /// The rounded field that holds the composer's controls, or the recorder.
 fn composer_pill(palette: &Palette) -> Frame {
-    // Glass over a vibrant conversation, as the header's.
-    let (fill, edge) = if palette.vibrant() {
-        (palette.glass(), palette.glass_edge())
+    // Keep the editor translucent even with a solid header or in fullscreen.
+    let fill = if palette.dark {
+        palette.chat.gamma_multiply(0.56)
     } else {
-        (palette.bubble_in, Stroke::NONE)
+        Color32::from_white_alpha(112)
     };
+    let rim = Color32::from_white_alpha(if palette.dark { 42 } else { 190 });
     Frame::new()
         .fill(fill)
-        .stroke(edge)
+        .stroke(Stroke::new(1.0, rim))
         .corner_radius(CornerRadius::same(COMPOSER_RADIUS))
         // The end buttons are inset by as much at the sides as above and
         // below, so they sit evenly in the rounded ends.
@@ -3161,7 +3194,7 @@ struct TextSelectionRows {
 
 /// The conversation's messages. `under` is how much of the list's top lies
 /// beneath the header, which a vibrant window lays over it.
-fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bottom: Option<f32>) {
     let palette = app.palette;
     // Taken up front: `names_or` below borrows the rest of `app` for the
     // whole function, so a pending scroll must come out before that.
@@ -3675,6 +3708,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                 .inner_margin(Margin::symmetric(side, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // Keep scroll metrics, keyboard navigation and the last row
+                    // above the editor. Only paint farther while scrolling.
+                    if let Some(bottom) = field_bottom {
+                        ui.set_clip_rect(viewport.with_max_y(bottom.max(viewport.bottom())));
+                    }
                     // Every row lays out in the view's width, never in the
                     // width a row before it grew the list to: a row wider than
                     // the view would otherwise carry every row after it to its
@@ -14950,6 +14988,20 @@ END:VCARD"
         seen.sort();
         seen.dedup();
         assert!(seen.len() >= 9, "{} different steps", seen.len());
+    }
+
+    #[test]
+    fn composer_stays_translucent_with_or_without_a_glass_header() {
+        for palette in [
+            crate::theme::Palette::light(),
+            crate::theme::Palette::dark(),
+            crate::theme::Palette::messages_light(),
+            crate::theme::Palette::messages(),
+        ] {
+            let frame = super::composer_pill(&palette);
+            assert!((1..=160).contains(&frame.fill.a()));
+            assert_eq!(frame.shadow, egui::epaint::Shadow::NONE);
+        }
     }
 
     #[test]

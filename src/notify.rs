@@ -544,7 +544,7 @@ fn deliver(
                 // FS Whats's green, the theme's accent, behind the logo on
                 // Windows toasts, so Windows 11's dark theme leaves it as drawn.
                 .logo(
-                    include_bytes!("../packaging/macos/icon-1024.png"),
+                    include_bytes!("../packaging/macos/FS-Wink-Plano.png"),
                     [0x00, 0xa8, 0x84],
                 ),
         )

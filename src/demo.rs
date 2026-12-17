@@ -27322,7 +27322,7 @@ mod tests {
         render(&mut app, &ctx);
         let texture = ctx
             .data_mut(|data| {
-                data.get_temp::<egui::TextureHandle>(egui::Id::unique(("fs-whats-mark", 44_usize)))
+                data.get_temp::<egui::TextureHandle>(egui::Id::unique(("fs-wink", 44_usize, false)))
             })
             .expect("the mark was drawn at 44 pixels");
         assert_eq!(texture.resolution(), [44, 44]);

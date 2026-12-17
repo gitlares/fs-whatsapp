@@ -1,16 +1,30 @@
-//! Frost only the transcript behind the header. Metal's drawable is never
+//! Frost the header and composer in one packed pass. Metal's drawable is never
 //! read back. A small render target and the existing egui textures suffice.
 use eframe::egui_wgpu::{self, RenderState, ScreenDescriptor};
 use egui::{Rect, Shape};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
-struct Header(f32);
+enum Surface {
+    Header(f32),
+    Composer,
+}
+
+pub(super) fn composer(rect: Rect) -> Shape {
+    Shape::Callback(egui::PaintCallback {
+        rect,
+        callback: Arc::new(Surface::Composer),
+    })
+}
+
+pub(super) fn enabled(ctx: &egui::Context) -> bool {
+    ctx.plugin_opt::<Glass>().is_some()
+}
 
 pub(super) fn shape(rect: Rect, fade: f32) -> Shape {
     Shape::Callback(egui::PaintCallback {
         rect,
-        callback: Arc::new(Header(fade)),
+        callback: Arc::new(Surface::Header(fade)),
     })
 }
 
@@ -30,7 +44,7 @@ struct Glass {
 
 struct Strip {
     size: [u32; 2],
-    fade: f32,
+    params: [f32; 4],
     view: wgpu::TextureView,
     bindings: wgpu::BindGroup,
 }
@@ -40,12 +54,12 @@ impl Strip {
         state: &RenderState,
         pipeline: &wgpu::RenderPipeline,
         size: [u32; 2],
-        fade: f32,
+        params: [f32; 4],
     ) -> Self {
         let device = &state.device;
         let view = device
             .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Chat header"),
+                label: Some("Chat glass"),
                 size: wgpu::Extent3d {
                     width: size[0],
                     height: size[1],
@@ -66,12 +80,12 @@ impl Strip {
             ..Default::default()
         });
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Header fade"),
-            contents: &fade.to_ne_bytes(),
+            label: Some("Glass regions"),
+            contents: params.map(f32::to_ne_bytes).as_flattened(),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Header glass"),
+            label: Some("Chat glass"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
@@ -90,7 +104,7 @@ impl Strip {
         });
         Self {
             size,
-            fade,
+            params,
             view,
             bindings,
         }
@@ -104,7 +118,7 @@ fn pipeline(state: &RenderState) -> wgpu::RenderPipeline {
     state
         .device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Frosted header"),
+            label: Some("Frosted chat"),
             layout: None,
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -130,7 +144,7 @@ fn pipeline(state: &RenderState) -> wgpu::RenderPipeline {
         })
 }
 
-struct Paint(wgpu::RenderPipeline, wgpu::BindGroup);
+struct Paint(wgpu::RenderPipeline, wgpu::BindGroup, u32);
 
 impl egui_wgpu::CallbackTrait for Paint {
     fn paint(
@@ -141,32 +155,47 @@ impl egui_wgpu::CallbackTrait for Paint {
     ) {
         pass.set_pipeline(&self.0);
         pass.set_bind_group(0, &self.1, &[]);
-        pass.draw(0..3, 0..1);
+        pass.draw(self.2..self.2 + 3, 0..1);
     }
 }
 
 impl egui::Plugin for Glass {
     fn debug_name(&self) -> &'static str {
-        "Metal header"
+        "Metal chat glass"
     }
 
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
-        let Some((index, rect, fade)) = output.shapes.iter().enumerate().find_map(|(i, s)| {
+        let mut header = None;
+        let mut composer = None;
+        for (i, s) in output.shapes.iter_mut().enumerate() {
             let Shape::Callback(cb) = &s.shape else {
-                return None;
+                continue;
             };
-            let header = cb.callback.downcast_ref::<Header>()?;
-            Some((i, cb.rect, header.0))
-        }) else {
+            let Some(surface) = cb.callback.downcast_ref::<Surface>() else {
+                continue;
+            };
+            let rect = cb.rect;
+            if rect.is_positive() && rect.is_finite() {
+                match surface {
+                    Surface::Header(fade) => header = Some((i, rect, *fade)),
+                    Surface::Composer => composer = Some((i, rect)),
+                }
+            }
+            s.shape = Shape::Noop;
+        }
+        if header.is_none() && composer.is_none() {
             self.strip = None;
             return;
-        };
-        output.shapes[index].shape = Shape::Noop;
-        if !rect.is_positive() || !rect.is_finite() {
-            return;
         }
-        let size = [rect.width().ceil() as u32, rect.height().ceil() as u32];
-        let fade = (fade / rect.height()).clamp(0.001, 1.0);
+        // The blur needs no Retina detail. Two points per texel keep both
+        // surfaces smaller than the old one-point header at normal heights.
+        let top = header.map_or(egui::Vec2::ZERO, |(_, r, _)| r.size());
+        let field = composer.map_or(egui::Vec2::ZERO, |(_, r)| r.size());
+        let (size, split) = atlas_size(top, field);
+        let fade = header.map_or(1.0, |(_, rect, fade)| {
+            (fade / rect.height()).clamp(0.001, 1.0)
+        });
+        let params = [split, fade, field.x, field.y];
         let state = &self.state;
         if size
             .iter()
@@ -175,27 +204,36 @@ impl egui::Plugin for Glass {
             return;
         }
 
-        // Only replay visible geometry below the header, never other callbacks.
-        let offset = -rect.min.to_vec2();
-        let shapes = output.shapes[..index]
-            .iter()
-            .filter_map(|s| {
-                let clip = s.clip_rect.intersect(rect);
+        // Both areas use the same scene, before any glass or its controls.
+        let end = header
+            .map_or(output.shapes.len(), |(i, _, _)| i)
+            .min(composer.map_or(output.shapes.len(), |(i, _)| i));
+        let mut shapes = Vec::new();
+        let mut replay = |region: Rect, y: f32| {
+            let offset = egui::vec2(0.0, y) - region.min.to_vec2();
+            for s in &output.shapes[..end] {
+                let clip = s.clip_rect.intersect(region);
                 if !clip.is_positive()
                     || matches!(s.shape, Shape::Callback(_))
                     || !clip.intersects(s.shape.visual_bounding_rect())
                 {
-                    return None;
+                    continue;
                 }
                 let mut shape = s.shape.clone();
                 shape.translate(offset);
-                Some(egui::epaint::ClippedShape {
+                shapes.push(egui::epaint::ClippedShape {
                     transform_after_tessellation: s.transform_after_tessellation,
                     clip_rect: clip.translate(offset),
                     shape,
-                })
-            })
-            .collect();
+                });
+            }
+        };
+        if let Some((_, rect, _)) = header {
+            replay(rect, 0.0);
+        }
+        if let Some((_, pill)) = composer {
+            replay(pill, split * 2.0);
+        }
         let mut jobs = ctx.tessellate(shapes, output.pixels_per_point);
         jobs.retain(|j| matches!(j.primitive, egui::epaint::Primitive::Mesh(_)));
         if jobs.is_empty() {
@@ -206,14 +244,14 @@ impl egui::Plugin for Glass {
         if self
             .strip
             .as_ref()
-            .is_none_or(|s| s.size != size || s.fade != fade)
+            .is_none_or(|s| s.size != size || s.params != params)
         {
-            self.strip = Some(Strip::new(state, pipeline, size, fade));
+            self.strip = Some(Strip::new(state, pipeline, size, params));
         }
         let strip = self.strip.as_ref().unwrap();
         let screen = ScreenDescriptor {
             size_in_pixels: size,
-            pixels_per_point: 1.0,
+            pixels_per_point: 0.5,
         };
         let mut renderer = state.renderer.write();
         // Upload once, before either pass. eframe still frees textures after presentation.
@@ -244,9 +282,38 @@ impl egui::Plugin for Glass {
         state
             .queue
             .submit(commands.into_iter().chain([encoder.finish()]));
-        output.shapes[index].shape = Shape::Callback(egui_wgpu::Callback::new_paint_callback(
-            rect,
-            Paint(pipeline.clone(), strip.bindings.clone()),
-        ));
+        let paint = |rect, first| {
+            Shape::Callback(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                Paint(pipeline.clone(), strip.bindings.clone(), first),
+            ))
+        };
+        if let Some((index, rect, _)) = header {
+            output.shapes[index].shape = paint(rect, 0);
+        }
+        if let Some((i, pill)) = composer {
+            output.shapes[i].shape = paint(pill, 3);
+        }
     }
+}
+
+fn atlas_size(top: egui::Vec2, field: egui::Vec2) -> ([u32; 2], f32) {
+    let split = (top.y * 0.5).ceil();
+    (
+        [
+            (top.x.max(field.x) * 0.5).ceil() as u32,
+            (split + (field.y * 0.5).ceil()) as u32,
+        ],
+        split,
+    )
+}
+
+#[test]
+fn composer_can_use_the_atlas_without_a_header() {
+    let field = egui::vec2(901.0, 43.0);
+    assert_eq!(atlas_size(egui::Vec2::ZERO, field), ([451, 22], 0.0));
+    assert_eq!(
+        atlas_size(egui::vec2(917.0, 73.0), field),
+        ([459, 59], 37.0)
+    );
 }

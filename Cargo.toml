@@ -407,3 +407,6 @@ opt-level = 2
 # Compiles the PO catalogs to Rust, leaving out unfinished entries. Ordinary
 # builds do not need gettext tools.
 fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0", features = ["build"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

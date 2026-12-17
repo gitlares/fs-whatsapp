@@ -16,9 +16,7 @@ fn packaging(file: &str) -> String {
 
 #[test]
 fn the_bundle_carries_the_agent_that_starts_in_the_tray() {
-    // The identifier from before the rename, which the linked device and the
-    // keychain entries still go by.
-    let id = "me.paolino.fastsapp";
+    let id = "com.gitlares.fswhats";
     assert!(packaging("Info.plist").contains(&format!("<string>{id}</string>")));
     assert_eq!(
         packaging("autostart.plist"),
@@ -37,11 +35,28 @@ fn the_bundle_carries_the_agent_that_starts_in_the_tray() {
 }
 
 #[test]
-fn the_bundle_follows_the_gpu_that_drives_the_screen() {
-    // Without it, a dual-GPU Intel Mac keeps FS Whats's OpenGL context on the
-    // discrete GPU, and a forced switch to the integrated one leaves every
-    // window it opens blank until a relaunch.
+fn the_bundle_requires_apple_silicon_and_metal() {
+    // The Intel OpenGL switching flag applied to dual-GPU Macs. FS Whats
+    // now rejects non-arm64 executables and renders exclusively on Metal.
+    assert!(packaging("bundle.sh").contains(r#"[[ "$(lipo -archs "$binary")" == arm64 ]]"#));
     assert!(
-        packaging("Info.plist").contains("<key>NSSupportsAutomaticGraphicsSwitching</key><true/>")
+        include_str!("../src/main.rs")
+            .contains("setup.instance_descriptor.backends = wgpu::Backends::METAL;")
+    );
+}
+
+#[test]
+fn fs_wink_is_used_for_the_bundle_and_the_menu_bar() {
+    assert!(
+        packaging("Info.plist")
+            .contains("<key>CFBundleIconFile</key><string>FS-Wink.icns</string>")
+    );
+    let bundle = packaging("bundle.sh");
+    assert!(bundle.contains("$here/FS-Wink-Plano.png"));
+    assert!(bundle.contains("$app/Contents/Resources/FS-Wink.icns"));
+    assert!(packaging("FS-Wink-Plano.svg").contains("<title>FS Wink</title>"));
+    assert_eq!(
+        packaging("FS-Wink-Plano.svg"),
+        include_str!("../packaging/icons/fs-whats-small.svg").replace("\r\n", "\n")
     );
 }

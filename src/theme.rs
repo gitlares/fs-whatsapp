@@ -973,45 +973,43 @@ pub fn circle_button(
     }
 }
 
-/// Draws the app's mark as it ships: the lit disc and the ink bubble of
-/// `packaging/icons/fs-whats.svg`, rendered once per pixel size.
+/// FS Wink, rasterized once per size.
 pub fn mark(ui: &egui::Ui, center: egui::Pos2, diameter: f32) {
-    let ctx = ui.ctx();
-    let pixels = (diameter * ctx.pixels_per_point()).round().max(1.0) as usize;
-    let id = egui::Id::unique(("fs-whats-mark", pixels));
-    let texture = match ctx.data_mut(|data| data.get_temp::<egui::TextureHandle>(id)) {
-        Some(texture) => texture,
-        None => {
-            let rgba = crate::util::app_icon_rgba(pixels);
-            let image = egui::ColorImage::from_rgba_unmultiplied([pixels, pixels], &rgba);
-            let texture = ctx.load_texture(
-                format!("fs-whats-mark-{pixels}"),
-                image,
-                egui::TextureOptions::LINEAR,
-            );
-            ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-            texture
-        }
-    };
-    let rect = egui::Rect::from_center_size(center, Vec2::splat(diameter));
-    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+    wink(ui, center, diameter, None);
 }
 
-/// Draws the logo's shape in two flat colours, for the empty conversation's
-/// faint watermark.
-pub fn logo(ui: &egui::Ui, center: egui::Pos2, diameter: f32, disc: Color32, glyph: Color32) {
-    ui.painter().circle_filled(center, diameter / 2.0, disc);
-    // Match `packaging/icons/fs-whats-small.svg`: the bubble sits a little
-    // right of and above the centre, where its tail balances it.
-    let icon_size = diameter * 0.674;
-    let icon_rect = egui::Rect::from_center_size(
-        center + Vec2::new(diameter * 0.009, -diameter * 0.009),
-        Vec2::splat(icon_size),
+/// The empty chat uses the same silhouette as the menu bar.
+pub fn logo(ui: &egui::Ui, center: egui::Pos2, diameter: f32, tint: Color32) {
+    wink(ui, center, diameter, Some(tint));
+}
+
+fn wink(ui: &egui::Ui, center: egui::Pos2, diameter: f32, tint: Option<Color32>) {
+    let ctx = ui.ctx();
+    let pixels = (diameter * ctx.pixels_per_point()).round().max(1.0) as usize;
+    let id = egui::Id::unique(("fs-wink", pixels, tint.is_some()));
+    let texture = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let rgba = if tint.is_some() {
+                let mut rgba = crate::util::tray_template_rgba(pixels);
+                for pixel in rgba.as_chunks_mut::<4>().0 {
+                    pixel[..3].fill(255);
+                }
+                rgba
+            } else {
+                crate::util::app_icon_rgba(pixels)
+            };
+            let image = egui::ColorImage::from_rgba_unmultiplied([pixels, pixels], &rgba);
+            let texture = ctx.load_texture("fs-wink", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+            texture
+        });
+    ui.painter().image(
+        texture.id(),
+        egui::Rect::from_center_size(center, Vec2::splat(diameter)),
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        tint.unwrap_or(Color32::WHITE),
     );
-    Icon::MessageCircle
-        .image(glyph, icon_size)
-        .paint_at(ui, icon_rect);
 }
 
 /// A pill-shaped text button: filled for the primary action, outlined

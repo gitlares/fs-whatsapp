@@ -41,7 +41,7 @@ cp "$here/autostart.plist" "$app/Contents/Library/LaunchAgents/$identifier.autos
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 # PNG-backed ICNS representations, including all Retina sizes.
-python3 - "$here/icon-1024.png" "$temporary" "$app/Contents/Resources/fs-whats.icns" <<'PYICON'
+python3 - "$here/FS-Wink-Plano.png" "$temporary" "$app/Contents/Resources/FS-Wink.icns" <<'PYICON'
 import pathlib, struct, subprocess, sys
 source, folder, dest = map(pathlib.Path, sys.argv[1:])
 def chunk(kind, data):

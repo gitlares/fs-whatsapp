@@ -518,6 +518,8 @@ fn decode_into(
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| err.to_string())?;
+    #[cfg(target_os = "macos")]
+    let jpeg = reader.format() == Some(ImageFormat::Jpeg);
     reader.limits(limits(bound));
     let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
     let orientation = decoder.orientation().map_err(|err| err.to_string())?;
@@ -535,6 +537,17 @@ fn decode_into(
     };
     if let (Some(cover), Some(channels)) = (cover, channels) {
         let (width, height) = decoder.dimensions();
+        // Only after the usual header, allocation and orientation checks.
+        #[cfg(target_os = "macos")]
+        if jpeg && channels == 3 && u64::from(width) * u64::from(height) >= 1_000_000 {
+            let (source, size, _) = scaled_size([width, height], cover, orientation);
+            if size[0] * size[1] <= (width as usize * height as usize) / 4
+                && size[0].max(size[1]) <= texture_side.min(2048) as usize
+                && let Some(image) = jpeg_thumbnail(bytes, size)
+            {
+                return Ok(image.with_source_size(source));
+            }
+        }
         let total = usize::try_from(decoder.total_bytes()).map_err(|err| err.to_string())?;
         scratch.clear();
         scratch.resize(total, 0);
@@ -548,6 +561,22 @@ fn decode_into(
             cover,
             orientation,
         );
+        return Ok(fitted(decoded, texture_side));
+    }
+    // Decode straight into the final texture pixels when no rotation is required.
+    // ColorImage uses premultiplied alpha, unlike the decoder.
+    if channels == Some(4) && orientation == image::metadata::Orientation::NoTransforms {
+        let (w, h) = decoder.dimensions();
+        let mut decoded = ColorImage::filled([w as usize, h as usize], egui::Color32::TRANSPARENT);
+        decoder
+            .read_image(decoded.as_raw_mut())
+            .map_err(|err| err.to_string())?;
+        for pixel in decoded.as_raw_mut().as_chunks_mut::<4>().0 {
+            let [r, g, b, a] = *pixel;
+            if a != 255 {
+                *pixel = egui::Color32::from_rgba_unmultiplied(r, g, b, a).to_array();
+            }
+        }
         return Ok(fitted(decoded, texture_side));
     }
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(|err| err.to_string())?;
@@ -565,6 +594,12 @@ fn decode_into(
         }
     }
     let size = [image.width() as usize, image.height() as usize];
+    if let Some(rgb) = image.as_rgb8() {
+        return Ok(fitted(
+            ColorImage::from_rgb(size, rgb.as_raw()).with_source_size(source),
+            texture_side,
+        ));
+    }
     // `into_rgba8` reuses an RGBA buffer instead of copying it.
     let buffer = image.into_rgba8();
     let decoded = ColorImage::from_rgba_unmultiplied(size, buffer.as_flat_samples().as_slice())
@@ -592,16 +627,18 @@ fn fitted(decoded: ColorImage, texture_side: u32) -> ColorImage {
 /// way: a transparent pixel then adds nothing to its neighbours' colours, only
 /// to their coverage.
 fn fit(image: &ColorImage, side: u32) -> ColorImage {
-    let bytes: Vec<u8> = image
-        .pixels()
-        .iter()
-        .flat_map(|pixel| pixel.to_array())
-        .collect();
-    let picture = image::RgbaImage::from_raw(image.width() as u32, image.height() as u32, bytes)
+    // Borrow the premultiplied source. A full copy of a 12 MP photo costs 46 MiB.
+    let (w, h) = (image.width() as u32, image.height() as u32);
+    let picture = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, image.as_raw())
         .expect("an image holds four bytes per pixel");
-    let scaled = image::DynamicImage::ImageRgba8(picture)
-        .resize(side, side, image::imageops::FilterType::Triangle)
-        .into_rgba8();
+    let ratio = f64::from(side) / f64::from(w.max(h));
+    let dimension = |n| ((f64::from(n) * ratio).round() as u32).max(1);
+    let scaled = image::imageops::resize(
+        &picture,
+        dimension(w),
+        dimension(h),
+        image::imageops::FilterType::Triangle,
+    );
     ColorImage::from_rgba_premultiplied(
         [scaled.width() as usize, scaled.height() as usize],
         scaled.as_raw(),
@@ -609,17 +646,37 @@ fn fit(image: &ColorImage, side: u32) -> ColorImage {
     .with_source_size(image.source_size())
 }
 
-/// Scales decoded 8-bit pixels down to the smallest size that covers
-/// `cover` once oriented (never up), averaging each output pixel's area of
-/// the source with its alpha weighted, then orients the result. The source
-/// size is the oriented picture's own.
-fn scaled(
-    pixels: &[u8],
+#[cfg(target_os = "macos")]
+fn jpeg_thumbnail(bytes: &[u8], size: [usize; 2]) -> Option<ColorImage> {
+    unsafe extern "C" {
+        fn fs_whats_thumbnail(
+            bytes: *const u8,
+            length: usize,
+            rgba: *mut u8,
+            width: usize,
+            height: usize,
+        ) -> bool;
+    }
+    let mut output = ColorImage::filled(size, egui::Color32::TRANSPARENT);
+    // SAFETY: ImageIO copies the input and draws synchronously into exactly
+    // width * height premultiplied RGBA pixels. Neither pointer is retained.
+    let ok = unsafe {
+        fs_whats_thumbnail(
+            bytes.as_ptr(),
+            bytes.len(),
+            output.as_raw_mut().as_mut_ptr(),
+            size[0],
+            size[1],
+        )
+    };
+    ok.then_some(output)
+}
+
+fn scaled_size(
     [width, height]: [u32; 2],
-    channels: usize,
     [cover_width, cover_height]: [u32; 2],
     orientation: image::metadata::Orientation,
-) -> ColorImage {
+) -> (egui::Vec2, [usize; 2], [usize; 2]) {
     use image::metadata::Orientation;
     let turned = matches!(
         orientation,
@@ -638,6 +695,31 @@ fn scaled(
         .min(1.0);
     let out_width = ((width as f32 * scale).round() as usize).clamp(1, width as usize);
     let out_height = ((height as f32 * scale).round() as usize).clamp(1, height as usize);
+    let size = if turned {
+        [out_height, out_width]
+    } else {
+        [out_width, out_height]
+    };
+    (
+        egui::vec2(shown_width as f32, shown_height as f32),
+        size,
+        [out_width, out_height],
+    )
+}
+
+/// Scales decoded 8-bit pixels down to the smallest size that covers
+/// `cover` once oriented (never up), averaging each output pixel's area of
+/// the source with its alpha weighted, then orients the result. The source
+/// size is the oriented picture's own.
+fn scaled(
+    pixels: &[u8],
+    [width, height]: [u32; 2],
+    channels: usize,
+    cover: [u32; 2],
+    orientation: image::metadata::Orientation,
+) -> ColorImage {
+    use image::metadata::Orientation;
+    let (source, size, [out_width, out_height]) = scaled_size([width, height], cover, orientation);
     let (width, height) = (width as usize, height as usize);
     let span = |index: usize, out: usize, source: usize| {
         let start = index * source / out;
@@ -645,7 +727,7 @@ fn scaled(
         start..end
     };
     let columns: Vec<_> = (0..out_width).map(|x| span(x, out_width, width)).collect();
-    let mut rgba = vec![0_u8; out_width * out_height * 4];
+    let mut result = ColorImage::filled(size, egui::Color32::TRANSPARENT);
     for out_y in 0..out_height {
         let rows = span(out_y, out_height, height);
         for (out_x, columns) in columns.iter().enumerate() {
@@ -670,25 +752,33 @@ fn scaled(
                     count += 1;
                 }
             }
-            let out = &mut rgba[(out_y * out_width + out_x) * 4..][..4];
-            // A wholly transparent area keeps no colour.
-            for (out, colour) in out[..3].iter_mut().zip(&sum[..3]) {
-                if let Some(value) = (colour + sum[3] / 2).checked_div(sum[3]) {
-                    *out = value as u8;
-                }
+            // Write in display order, without a second RGBA or rotation buffer.
+            if sum[3] != 0 {
+                let x = out_x;
+                let y = out_y;
+                let rx = out_width - 1 - x;
+                let ry = out_height - 1 - y;
+                let dest = match orientation {
+                    Orientation::NoTransforms => [x, y],
+                    Orientation::FlipHorizontal => [rx, y],
+                    Orientation::FlipVertical => [x, ry],
+                    Orientation::Rotate180 => [rx, ry],
+                    Orientation::Rotate90 => [ry, x],
+                    Orientation::Rotate270 => [y, rx],
+                    Orientation::Rotate90FlipH => [y, x],
+                    Orientation::Rotate270FlipH => [ry, rx],
+                };
+                let channel = |v: u64| ((v + sum[3] / 2) / sum[3]) as u8;
+                result[dest.into()] = egui::Color32::from_rgba_unmultiplied(
+                    channel(sum[0]),
+                    channel(sum[1]),
+                    channel(sum[2]),
+                    ((sum[3] + count / 2) / count) as u8,
+                );
             }
-            out[3] = ((sum[3] + count / 2) / count) as u8;
         }
     }
-    let mut image = image::DynamicImage::ImageRgba8(
-        image::RgbaImage::from_raw(out_width as u32, out_height as u32, rgba)
-            .expect("a buffer of the image's size"),
-    );
-    image.apply_orientation(orientation);
-    let size = [image.width() as usize, image.height() as usize];
-    let buffer = image.into_rgba8();
-    ColorImage::from_rgba_unmultiplied(size, buffer.as_flat_samples().as_slice())
-        .with_source_size(egui::vec2(shown_width as f32, shown_height as f32))
+    result.with_source_size(source)
 }
 
 /// Whether to leave these bytes to egui_extras' own loaders, decided by the
@@ -1373,6 +1463,60 @@ mod tests {
     /// Scaling averages each output pixel's area, weighting colour by alpha
     /// so a transparent neighbour does not darken it, and a turned picture
     /// covers its box and reports its size as shown.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn imageio_decodes_large_jpeg_without_full_size_scratch() {
+        let rgb = image::RgbImage::from_fn(1600, 1200, |_, y| {
+            if y < 600 {
+                image::Rgb([248, 16, 10])
+            } else {
+                image::Rgb([10, 16, 248])
+            }
+        });
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&rgb)
+            .unwrap();
+        let mut scratch = Vec::new();
+        let image = decode_into(&bytes, PHOTO, Some([120, 120]), 4096, &mut scratch).unwrap();
+        assert_eq!(image.resolution(), [160, 120]);
+        assert_eq!(image.source_size(), egui::vec2(1600.0, 1200.0));
+        assert_eq!(scratch.capacity(), 0);
+        assert!(image[(5, 5)].r() > 230 && image[(5, 110)].b() > 230);
+        assert_eq!(image[(5, 5)].a(), 255);
+        assert!(
+            decode_into(
+                &bytes,
+                Bound {
+                    max_side: 1024,
+                    ..PHOTO
+                },
+                Some([120, 120]),
+                4096,
+                &mut scratch
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn scaled_pixels_match_all_eight_exif_transforms() {
+        let source = image::RgbaImage::from_fn(3, 2, |x, y| {
+            image::Rgba([x as u8 * 100, y as u8 * 80, 55, 150])
+        });
+        for exif in 1..=8 {
+            let orientation = image::metadata::Orientation::from_exif(exif).unwrap();
+            let mut reference = image::DynamicImage::ImageRgba8(source.clone());
+            reference.apply_orientation(orientation);
+            let expected = ColorImage::from_rgba_unmultiplied(
+                [reference.width() as usize, reference.height() as usize],
+                reference.as_bytes(),
+            );
+            let actual = scaled(source.as_raw(), [3, 2], 4, [3, 3], orientation);
+            assert_eq!(actual, expected, "EXIF {exif}");
+        }
+    }
+
     #[test]
     fn scaling_averages_by_area_and_follows_orientation() {
         use image::metadata::Orientation;

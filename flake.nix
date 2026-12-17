@@ -208,8 +208,8 @@
                 makeWrapper $app/Contents/MacOS/fs-whats $out/bin/fs-whats
                 sed "s/__VERSION__/''${version%%-*}/g" packaging/macos/Info.plist \
                   > $app/Contents/Info.plist
-                icnsify packaging/macos/icon-1024.png \
-                  --output $app/Contents/Resources/fs-whats.icns
+                icnsify packaging/macos/FS-Wink-Plano.png \
+                  --output $app/Contents/Resources/FS-Wink.icns
               '';
 
             meta = {
