@@ -388,8 +388,7 @@ fn restrict_directory(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-/// Private directory for the instance lock and control channel. Uses
-/// `$XDG_RUNTIME_DIR` where there is one. Elsewhere the directory sits
+/// Private directory for the instance lock and control channel. It sits
 /// beside the state directory rather than inside it, because the state
 /// directory must not exist before an earlier name's data is adopted.
 fn runtime_dir(project: &ProjectDirs, state: &Path) -> PathBuf {

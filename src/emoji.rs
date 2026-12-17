@@ -1,8 +1,5 @@
 //! Colour emoji in the platform's own style, from fastframe-emoji: Apple
-//! Color Emoji on macOS, Segoe UI Emoji on Windows, the desktop's emoji font
-//! on Linux, and the bundled Noto Color Emoji for whatever they lack (the
-//! country flags Segoe UI Emoji has none of, or a desktop without an emoji
-//! font).
+//! Color Emoji, and the bundled Noto Color Emoji for whatever it lacks.
 //!
 //! Layout replaces each emoji sequence with a transparent placeholder, and
 //! its picture is painted over it. New pictures are drawn on a worker
@@ -126,7 +123,7 @@ pub fn paint(ui: &egui::Ui, galley: &egui::Galley, origin: Pos2, placements: &[S
 mod tests {
     use super::*;
 
-    /// The bundled font alone, as a Mac or Windows machine falls back to it.
+    /// The bundled font alone, as a Mac falls back to it.
     fn bundled() -> fastframe_emoji::Emoji {
         fastframe_emoji::EmojiSetup::default()
             .system(false)

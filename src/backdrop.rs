@@ -1,8 +1,6 @@
-//! The translucent window behind the Messages theme, with what each platform
-//! offers: AppKit's sidebar material on macOS, Mica through DWM on Windows,
-//! and on Hyprland a transparent window its compositor blurs. Elsewhere, or
-//! where the platform refuses, the window stays opaque in the theme's
-//! colours, which still looks right.
+//! The translucent window behind the Messages theme: AppKit's sidebar
+//! material. Where the system refuses it, the window stays opaque in the
+//! theme's colours, which still looks right.
 //!
 //! The theme draws its frosted header, glass and tints itself, everywhere;
 //! only whether the desktop shows through the window is decided here, once

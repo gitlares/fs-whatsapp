@@ -3,8 +3,8 @@
 //!
 //! The platform's own login-item record is the only state: Settings reads it
 //! back rather than keeping a copy that could disagree with it. Every read and
-//! change may block (`SMAppService`, the registry, the Flatpak portal, which can
-//! ask the person first), so each runs on a thread of its own.
+//! change may block (`SMAppService`, which can ask the person first), so each
+//! runs on a thread of its own.
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 

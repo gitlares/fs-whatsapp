@@ -557,25 +557,11 @@ mod tests {
         );
     }
 
-    /// Sends `line` the way a copy from before fastframe-instance does, with
-    /// `token` first on Windows, and returns the raw reply.
-    fn raw_request(dir: &Path, line: &str, token: Option<&str>) -> String {
-        #[cfg(unix)]
-        let mut stream = {
-            let _ = token;
-            std::os::unix::net::UnixStream::connect(dir.join("instance.sock")).unwrap()
-        };
-        #[cfg(not(unix))]
-        let mut stream = {
-            let key = std::fs::read_to_string(dir.join("instance.key")).unwrap();
-            let mut key = key.lines();
-            let port: u16 = key.next().unwrap().parse().unwrap();
-            let written = key.next().unwrap().to_owned();
-            let mut stream = connect(port);
-            let token = token.map_or(written, str::to_owned);
-            stream.write_all(format!("{token}\n").as_bytes()).unwrap();
-            stream
-        };
+    /// Sends `line` the way a copy from before fastframe-instance does, and
+    /// returns the raw reply.
+    fn raw_request(dir: &Path, line: &str) -> String {
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(dir.join("instance.sock")).unwrap();
         stream.write_all(format!("{line}\n").as_bytes()).unwrap();
         let mut reply = String::new();
         let _ = stream.read_to_string(&mut reply);
@@ -585,8 +571,7 @@ mod tests {
     /// A second launch reaches the first, whether it is this version or one
     /// from before fastframe-instance, which writes and expects the same
     /// lines: `fastsapp:show` in, `fastsapp:ok` out. Themes reload without a
-    /// window. Unknown verbs are declined, and on Windows a wrong token gets
-    /// no reply.
+    /// window. Unknown verbs are declined.
     #[test]
     fn a_second_launch_reaches_the_queue_on_the_old_wire() {
         let home = tempfile::tempdir().unwrap();
@@ -612,17 +597,11 @@ mod tests {
         ));
 
         // A launch of an older version.
-        assert_eq!(raw_request(&dir, "fastsapp:show", None), "fastsapp:ok\n");
+        assert_eq!(raw_request(&dir, "fastsapp:show"), "fastsapp:ok\n");
         assert_eq!(
-            raw_request(&dir, "fastsapp:frobnicate", None),
+            raw_request(&dir, "fastsapp:frobnicate"),
             "fastsapp!declined\n",
             "which an older copy reads as no answer"
-        );
-        #[cfg(not(unix))]
-        assert_eq!(
-            raw_request(&dir, "fastsapp:show", Some(&"0".repeat(64))),
-            "",
-            "a wrong token is refused"
         );
 
         assert_eq!(

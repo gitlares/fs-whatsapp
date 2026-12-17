@@ -158,8 +158,8 @@ pub fn twelve_hour_clock() -> bool {
     *TWELVE_HOUR.get_or_init(clock_preference::twelve_hour)
 }
 
-/// Whether a time pattern uses a 12-hour hour field. Windows patterns spell
-/// it `h`, ICU patterns `h` or `K`, and C formats `%I`, `%l`, or `%r`.
+/// Whether a time pattern uses a 12-hour hour field. ICU patterns spell it
+/// `h` or `K`, and C formats `%I`, `%l`, or `%r`.
 fn pattern_is_twelve_hour(pattern: &str) -> bool {
     if pattern.contains('%') {
         return ["%I", "%l", "%r", "%p"]
