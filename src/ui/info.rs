@@ -2679,6 +2679,7 @@ fn linked_text_inner(
     clamped: &mut bool,
 ) -> Option<String> {
     let style = crate::markup::Style {
+        message_emoji: false,
         size,
         color: palette.text,
         secondary: palette.secondary,

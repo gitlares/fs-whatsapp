@@ -24,6 +24,8 @@ pub struct Mention {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Style {
+    /// Chat bubbles enlarge emoji. Descriptions keep their usual line height.
+    pub message_emoji: bool,
     pub size: f32,
     pub color: Color32,
     pub secondary: Color32,
@@ -159,6 +161,7 @@ fn cache_key(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> 
         mention.name.hash(&mut hasher);
     }
     mentions.len().hash(&mut hasher);
+    style.message_emoji.hash(&mut hasher);
     style.size.to_bits().hash(&mut hasher);
     for color in [style.color, style.secondary, style.link, style.mention] {
         color.to_array().hash(&mut hasher);
@@ -212,7 +215,7 @@ fn enlarge_emoji(job: &mut LayoutJob, from: usize) {
 }
 
 fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Prepared {
-    let big = emoji::only_emoji(text).is_some_and(|count| count <= 3);
+    let big = style.message_emoji && emoji::only_emoji(text).is_some_and(|count| count <= 3);
     let size = if big {
         style.size * BIG_EMOJI_SIZE
     } else {
@@ -258,7 +261,7 @@ fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Pr
         let before = characters;
         let first_section = job.sections.len();
         let after = before + emoji::append(ui, &mut job, &mut placements, &span.text, &format);
-        if !big {
+        if style.message_emoji && !big {
             enlarge_emoji(&mut job, first_section);
         }
         if let Some(url) = span.link {
@@ -2204,6 +2207,7 @@ mod monospace_tests {
 
     fn style() -> Style {
         Style {
+            message_emoji: true,
             size: 14.0,
             color: Color32::WHITE,
             secondary: Color32::GRAY,

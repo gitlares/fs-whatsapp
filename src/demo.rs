@@ -6987,6 +6987,7 @@ mod tests {
                 "*Fixture body* 🙂",
                 &[],
                 &crate::markup::Style {
+                    message_emoji: true,
                     size: 14.0,
                     color: palette.text,
                     secondary: palette.secondary,

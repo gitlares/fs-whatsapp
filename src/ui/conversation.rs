@@ -6880,6 +6880,7 @@ fn natural_text_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f3
         _ => return None,
     };
     let style = markup::Style {
+        message_emoji: true,
         size: BODY_SIZE,
         color: palette.text,
         secondary: palette.secondary,
@@ -7172,6 +7173,7 @@ fn quote_block(
                     ui.spacing_mut().item_spacing.y = 3.0;
                     widgets::rich_text(ui, &who, theme::bold(13.0), colours.name);
                     let style = markup::Style {
+                        message_emoji: true,
                         size: 12.5,
                         color: colours.text,
                         secondary: colours.text,
@@ -10874,6 +10876,7 @@ fn rich_body(
     let palette = view.palette;
     let mentions = mentions_of(view, message);
     let style = markup::Style {
+        message_emoji: true,
         size: BODY_SIZE,
         color: palette.text,
         secondary: palette.secondary,
@@ -14581,6 +14584,7 @@ END:VCARD"
                 },
                 |ui| {
                     let style = markup::Style {
+                        message_emoji: true,
                         size: BODY_SIZE,
                         color: Color32::WHITE,
                         secondary: Color32::GRAY,
@@ -14756,6 +14760,7 @@ END:VCARD"
                 },
                 |ui| {
                     let style = markup::Style {
+                        message_emoji: true,
                         size: BODY_SIZE,
                         color: Color32::WHITE,
                         secondary: Color32::GRAY,

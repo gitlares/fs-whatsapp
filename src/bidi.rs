@@ -733,6 +733,7 @@ mod tests {
                 },
                 |ui| {
                     let style = crate::markup::Style {
+                        message_emoji: true,
                         size: 14.5,
                         color: Color32::WHITE,
                         secondary: Color32::GRAY,
@@ -764,6 +765,7 @@ mod tests {
                 },
                 |ui| {
                     let style = crate::markup::Style {
+                        message_emoji: true,
                         size: 14.5,
                         color: Color32::WHITE,
                         secondary: Color32::GRAY,
