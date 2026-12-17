@@ -4,7 +4,8 @@
 //! it has loaded. It only ever evicts the textures of `.svg` files, so left
 //! alone a session that scrolls through photos holds every one of them for
 //! good. Each draw site registers its URI here, and [`sweep`] forgets the ones
-//! drawn longest ago once the images off screen hold more than a byte budget.
+//! above the large-image threshold once off screen. Smaller images are
+//! evicted oldest first when the decoded pixel budget is exceeded.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -12,11 +13,13 @@ use std::sync::{Arc, Mutex};
 /// Decoded pixels kept resident, in bytes. Anything the current frame drew is
 /// always kept, so this only bounds what has scrolled away. A count would
 /// hold a hundred small thumbnails and a hundred full photos alike.
-const BUDGET: usize = 8 * 1024 * 1024;
+const BUDGET: usize = 4 * 1024 * 1024;
+/// One off-screen photo should not displace a whole strip of thumbnails.
+const LARGE: usize = 1024 * 1024;
 
 /// What an image counts against [`BUDGET`] until its decoder reports its size
 /// ([`sized`]): one still loading, or one decoded by egui_extras' own loaders
-/// (GIF, WebP, SVG). 16 such images fill the budget.
+/// (GIF, WebP, SVG). Eight such images fill the budget.
 const UNSIZED: usize = 512 * 1024;
 
 struct Entry {
@@ -129,7 +132,7 @@ pub fn forget(ctx: &egui::Context, uri: &str) {
 }
 
 /// Forgets the images that have not been drawn for the longest, until the
-/// rest fit in the budget (8 MiB of decoded pixels).
+/// rest fit in the budget (4 MiB of decoded pixels).
 ///
 /// Images the current frame drew are never forgotten, so a frame that shows
 /// more than the budget holds does not reload them on the next one.
@@ -143,24 +146,32 @@ pub(crate) fn trim(ctx: &egui::Context, budget: usize) {
     let stale: Vec<String> = {
         let registry = registry(ctx);
         let mut entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
-        let mut held: usize = entries.values().map(Entry::cost).sum();
-        if held <= budget {
-            return;
-        }
-        let mut idle: Vec<(u64, String, usize)> = entries
-            .iter()
-            .filter(|(_, entry)| entry.frame < frame)
-            .map(|(uri, entry)| (entry.frame, uri.clone(), entry.cost()))
-            .collect();
-        idle.sort_unstable();
+        let mut held = 0;
         let mut stale = Vec::new();
-        for (_, uri, cost) in idle {
-            if held <= budget {
-                break;
+        entries.retain(|uri, entry| {
+            if entry.frame < frame && entry.cost() >= LARGE {
+                stale.push(uri.clone());
+                false
+            } else {
+                held += entry.cost();
+                true
             }
-            held -= cost;
-            entries.remove(&uri);
-            stale.push(uri);
+        });
+        if held > budget {
+            let mut idle: Vec<_> = entries
+                .iter()
+                .filter(|(_, entry)| entry.frame < frame)
+                .map(|(uri, entry)| (entry.frame, uri.clone(), entry.cost()))
+                .collect();
+            idle.sort_unstable();
+            for (_, uri, cost) in idle {
+                if held <= budget {
+                    break;
+                }
+                held -= cost;
+                entries.remove(&uri);
+                stale.push(uri);
+            }
         }
         stale
     };
@@ -273,6 +284,21 @@ mod tests {
             "the scaled copy goes with its file"
         );
         assert!(registered(&ctx, &other), "another file's copy stays");
+    }
+
+    #[test]
+    fn a_large_photo_leaves_immediately_but_a_thumbnail_stays_warm() {
+        let ctx = context();
+        for (index, size) in [(0, LARGE), (1, 64 * 64 * 4)] {
+            include(&ctx, &uri(index), b"fixture");
+            sized(&ctx, &uri(index), size);
+        }
+        sweep(&ctx);
+        assert!(registered(&ctx, &uri(0)));
+        frame(&ctx);
+        sweep(&ctx);
+        assert!(!registered(&ctx, &uri(0)));
+        assert!(registered(&ctx, &uri(1)));
     }
 
     #[test]
