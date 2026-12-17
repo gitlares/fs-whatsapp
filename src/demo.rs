@@ -16904,6 +16904,24 @@ mod tests {
         assert_eq!(ctx.zoom_factor(), interface_zoom);
     }
 
+    #[test]
+    fn macos_viewer_title_clears_native_window_buttons() {
+        let mut app = app();
+        apply_flags(&mut app, Some("preview"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        crate::theme::preview_macos(&ctx);
+        render(&mut app, &ctx);
+        let shapes = frame_sized(&mut app, &ctx, 780.0, vec![]);
+        let title = shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.job.text == "Ada Lovelace" => {
+                Some(shape.pos.x)
+            }
+            _ => None,
+        });
+        assert!(title.unwrap() >= crate::theme::traffic_light_inset(&ctx) - 0.5);
+    }
+
     /// In a narrow window a long image name stays clear of the preview's
     /// buttons: cut before the first of them, it rests at its start, scrolls
     /// to its end, rests, and scrolls back.

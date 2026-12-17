@@ -94,9 +94,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             // caption buttons FS Whats draws over the window's corners.
             super::caption_drag(ui, header_rect);
             let room = super::caption_room(ui.ctx(), header_rect, 0.0);
+            // AppKit draws its own buttons above the viewer. Their inset
+            // includes the gap after the green button and vanishes fullscreen.
+            let left = room.left.max(super::rail::lights_past(ui.ctx(), 0.0));
             let inset = header_rect.shrink2(vec2(14.0, 0.0));
             let inset = Rect::from_min_max(
-                inset.min + vec2(room.left, 0.0),
+                inset.min + vec2(left, 0.0),
                 inset.max - vec2(room.right, 0.0),
             );
             let mut head = ui.new_child(UiBuilder::new().max_rect(inset));
