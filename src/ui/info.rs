@@ -1458,7 +1458,7 @@ fn common_groups(app: &mut App, ui: &mut egui::Ui, groups: &[(String, String)]) 
 
 /// The "Media, links and docs" row: its count once the listing is in, a
 /// chevron, and the newest pictures under it. The row opens the media view;
-/// downloaded pictures and videos open the viewer.
+/// pictures and videos open the viewer.
 fn media_row(app: &mut App, ui: &mut egui::Ui, chat: &str, overlay: bool) {
     let palette = app.palette;
     // Taken for the frame rather than cloned: the cells only push actions.
@@ -1725,7 +1725,7 @@ fn media_grid(
 }
 
 /// One square picture or video: its preview cropped to the square, with a
-/// play mark and the length on a video. Unavailable files lead to the message.
+/// play mark and the length on a video. A missing file opens its download view.
 fn media_cell(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -1790,38 +1790,18 @@ fn media_cell(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
     {
-        if let Some(action) = media_action(app.open_chat.as_deref(), message) {
-            app.actions.push(action);
+        if app.open_chat.as_ref() == Some(&message.chat) && message.content.gallery_kind().is_some()
+        {
+            app.actions.push(Action::OpenSharedMedia {
+                chat: message.chat.clone(),
+                message: message.id.clone(),
+            });
         } else {
+            // Inline GIFs and contacts opened from a different chat have
+            // no album in the current viewer.
             go_to(app, message, overlay);
         }
     }
-}
-
-/// The viewer belongs to the open chat. A contact opened from another
-/// conversation must never borrow that conversation's album or player.
-fn media_action(open: Option<&str>, message: &Message) -> Option<Action> {
-    use crate::model::GalleryKind;
-    if open != Some(message.chat.as_str()) {
-        return None;
-    }
-    let kind = message.content.gallery_kind()?;
-    let path = message.content.media()?.path.as_ref()?;
-    if crate::model::gallery_kind_for_path(path)? != kind || !path.is_file() {
-        return None;
-    }
-    Some(match kind {
-        GalleryKind::Photo => Action::PreviewImage {
-            chat: message.chat.clone(),
-            message: message.id.clone(),
-            card: None,
-            path: path.clone(),
-        },
-        GalleryKind::Video => Action::ExpandVideo {
-            message: message.id.clone(),
-            path: path.clone(),
-        },
-    })
 }
 
 /// Goes to a listed message. Over a narrow chat the panel would hide it,

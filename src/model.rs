@@ -3220,6 +3220,11 @@ pub enum Action {
     SendRecording,
     /// Drops a voice message the worker refused to send.
     DiscardUnsentVoice,
+    /// Opens an item of the shared media panel, including a pending download.
+    OpenSharedMedia {
+        chat: ChatId,
+        message: String,
+    },
     /// Opens a downloaded image in FS Whats's native preview. Only the file
     /// extension and existence are checked here, and anything else opens
     /// externally; an image that then fails to decode shows a message with an

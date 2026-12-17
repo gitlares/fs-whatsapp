@@ -28,6 +28,25 @@ pub fn respond(app: &mut App) {
             Command::LoadChatMedia { chat, .. }
                 if app.viewer_media_chat.as_ref() == Some(&chat) =>
             {
+                // Supply the bundled originals for the two sample messages
+                // that demonstrate undownloaded media in the conversation.
+                let dir = app.dirs.media_cache_dir();
+                if let Some(conversation) = app.conversations.get_mut(&chat) {
+                    for row in &mut conversation.messages {
+                        if let Some(media) = row.content.media_mut()
+                            && media.path.is_none()
+                        {
+                            use crate::demo::stock;
+                            media.path = match row.id.as_str() {
+                                "ada-photo" => Some(stock::save_photo(&dir, stock::ENGINE)),
+                                "ada-video" => {
+                                    Some(stock::save(&dir, "demo-video.mp4", stock::VIDEO))
+                                }
+                                _ => None,
+                            };
+                        }
+                    }
+                }
                 app.viewer_media = app
                     .conversations
                     .get(&chat)
@@ -35,6 +54,15 @@ pub fn respond(app: &mut App) {
                     .flat_map(|conversation| &conversation.messages)
                     .flat_map(crate::model::MediaItem::of_message)
                     .collect();
+                if let Some(preview) = &mut app.image_preview
+                    && preview.path().is_none()
+                    && let Some(item) = app
+                        .viewer_media
+                        .iter()
+                        .find(|item| item.id == preview.message())
+                {
+                    preview.show_album_item(item.path.clone(), item.id.clone(), item.card);
+                }
             }
             Command::SetArchived(chat, archived) => {
                 if let Some(shown) = app.chats.iter_mut().find(|shown| shown.id == chat) {

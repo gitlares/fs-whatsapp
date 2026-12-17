@@ -16342,6 +16342,30 @@ mod tests {
     }
 
     #[test]
+    fn pending_info_thumbnails_open_in_place_without_jumping_to_the_chat() {
+        for message in ["ada-photo", "ada-video"] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            apply_flags(&mut app, Some("info-media"));
+            let size = (1280.0, 800.0);
+            for _ in 0..16 {
+                info_frame(&mut app, &ctx, size, vec![]);
+            }
+            let id = egui::Id::unique(("info-media-cell", message));
+            let tile = ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap();
+            info_click(&mut app, &ctx, size, tile.center());
+            let preview = app.image_preview.as_ref().unwrap();
+            assert_eq!(preview.message(), message);
+            assert!(preview.path().is_none());
+            assert!(app.jump_highlight.is_none());
+            assert!(app.viewer_media[0].thumbnail.is_some());
+            crate::demo::tour::respond(&mut app);
+            assert!(app.image_preview.as_ref().unwrap().path().unwrap().is_file());
+        }
+    }
+
+    #[test]
     fn info_thumbnail_opens_the_album_and_escape_returns_to_the_grid() {
         let mut app = app();
         let ctx = egui::Context::default();

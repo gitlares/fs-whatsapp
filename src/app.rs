@@ -8996,6 +8996,33 @@ impl App {
                     media.state = MediaState::Idle;
                 }
             }
+            Action::OpenSharedMedia { chat, message } => {
+                if self.open_chat.as_ref() != Some(&chat)
+                    || !self.info_media_allowed()
+                    || self.info.as_ref().is_none_or(|info| info.chat != chat)
+                {
+                    return;
+                }
+                let Some(item) = self
+                    .info_media
+                    .as_ref()
+                    .filter(|listing| listing.chat == chat)
+                    .and_then(|listing| listing.media.iter().find(|row| row.id == message))
+                    .and_then(|row| crate::model::MediaItem::of_message(row).into_iter().next())
+                else {
+                    return;
+                };
+                // Seed only this thumbnail while the worker pages in the album.
+                // A missing original stays in the viewer until the user downloads it.
+                if item.video
+                    && let Some(path) = &item.path
+                {
+                    self.expand_video(message, path.clone(), ctx);
+                } else {
+                    self.open_viewer(PreviewState::new(item.path.clone(), chat, message), ctx);
+                }
+                self.viewer_media.push(item);
+            }
             Action::PreviewImage {
                 path,
                 chat,
