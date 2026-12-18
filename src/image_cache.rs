@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 /// Decoded pixels kept resident, in bytes. Anything the current frame drew is
 /// always kept, so this only bounds what has scrolled away. A count would
 /// hold a hundred small thumbnails and a hundred full photos alike.
-const BUDGET: usize = 4 * 1024 * 1024;
+const BUDGET: usize = 2 * 1024 * 1024;
 /// One off-screen photo should not displace a whole strip of thumbnails.
 const LARGE: usize = 1024 * 1024;
 
 /// What an image counts against [`BUDGET`] until its decoder reports its size
 /// ([`sized`]): one still loading, or one decoded by egui_extras' own loaders
-/// (GIF, WebP, SVG). Eight such images fill the budget.
+/// (GIF, WebP, SVG). Four such images fill the budget.
 const UNSIZED: usize = 512 * 1024;
 
 struct Entry {
@@ -132,7 +132,7 @@ pub fn forget(ctx: &egui::Context, uri: &str) {
 }
 
 /// Forgets the images that have not been drawn for the longest, until the
-/// rest fit in the budget (4 MiB of decoded pixels).
+/// rest fit in the decoded pixel budget.
 ///
 /// Images the current frame drew are never forgotten, so a frame that shows
 /// more than the budget holds does not reload them on the next one.
@@ -204,15 +204,16 @@ pub(crate) fn trim(ctx: &egui::Context, budget: usize) {
         let mut entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
         let mut held = 0;
         let mut stale = Vec::new();
-        entries.retain(|uri, entry| {
+        for (uri, _) in entries.extract_if(|_, entry| {
             if entry.frame < frame && entry.cost() >= LARGE {
-                stale.push(uri.clone());
-                false
+                true
             } else {
                 held += entry.cost();
-                true
+                false
             }
-        });
+        }) {
+            stale.push(uri);
+        }
         if held > budget {
             let mut idle: Vec<_> = entries
                 .iter()
@@ -439,6 +440,24 @@ mod tests {
             .filter(|index| registered(&ctx, &uri(*index)))
             .count();
         assert_eq!(kept, thumbnails, "small images all fit the budget");
+    }
+
+    #[test]
+    fn offscreen_texture_budget_after_scrolling() {
+        let ctx = context();
+        ctx.add_image_loader(Arc::new(ReadyLoader));
+        let bytes = egui::ColorImage::example().as_raw().len();
+        for index in 0..160 {
+            let name = uri(index);
+            include(&ctx, &name, b"fixture");
+            sized(&ctx, &name, bytes);
+            draw(&ctx, &[name]).textures_delta.clear();
+        }
+        draw(&ctx, &[]).textures_delta.clear();
+        let retained = registry(&ctx).0.lock().unwrap().len();
+        println!("retained {} textures, {} bytes", retained, retained * bytes);
+        assert_eq!(retained, BUDGET / bytes);
+        assert_eq!(allocated(&ctx), retained + 1); // plus the font atlas
     }
 
     #[test]
