@@ -61,7 +61,7 @@ impl Frame {
 const MAX_SIDE: u32 = 720;
 /// Longest side of a frame while the video covers the window.
 const EXPANDED_SIDE: u32 = 1920;
-/// The channel and the display queue each hold this many future frames.
+/// Future frames in the display queue. Keep half as many in transit.
 /// At 1080p a single RGBA frame takes almost 8 MiB. Keep a longer runway
 /// for small inline videos without buffering eight full-screen frames.
 fn ahead(side: u32) -> usize {
@@ -1077,7 +1077,12 @@ impl Player {
         let session = self.session.as_mut()?;
         let now = Instant::now();
         if now.saturating_duration_since(self.seen.get()) > UNSEEN {
-            session.pause(now);
+            // No more frames will be consumed. Release the AVAssetReader,
+            // its IOSurfaces and any resize decoder, keeping the poster.
+            if session.frames.is_some() {
+                self.park();
+            }
+            return None;
         }
         // Paused while another size was on its way: that decoder aimed past
         // where the video stopped, so decode again from here instead.
@@ -1183,7 +1188,7 @@ impl Player {
 /// Starts decoding `path` from `from` on its own thread. Dropping the
 /// receiver stops the thread at its next frame.
 fn spawn_decoder(path: &Path, from: Duration, side: u32, waker: Waker) -> Receiver<Delivery> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(ahead(side));
+    let (sender, receiver) = std::sync::mpsc::sync_channel(ahead(side) / 2);
     let path = path.to_owned();
     let spawned = std::thread::Builder::new()
         .name("video-decode".into())
@@ -1841,6 +1846,12 @@ mod tests {
             .set(Instant::now() - UNSEEN - Duration::from_millis(1));
         player.poll(&ctx);
         assert_eq!(player.status("clip").unwrap().state, State::Paused);
+        let session = player.session.as_ref().unwrap();
+        assert!(session.frames.is_none() && session.resize.is_none());
+        assert_eq!(player.queued_frames(), 0);
+        assert!(session.frame().is_some());
+        player.toggle("clip", path);
+        wait_for(&mut player, State::Playing);
         player.stop();
         assert!(player.message().is_none());
     }
