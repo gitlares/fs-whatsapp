@@ -1,5 +1,7 @@
 //! Offline sample data for screenshots, recorded tours, and headless UI tests.
 
+#[cfg(feature = "demo")]
+pub mod appkit;
 pub mod stock;
 pub mod tour;
 

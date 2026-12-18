@@ -23,6 +23,11 @@ struct Cli {
     #[arg(long)]
     demo: bool,
 
+    /// Use the native AppKit conversation browser with offline fixtures only.
+    #[cfg(feature = "demo")]
+    #[arg(long, requires = "demo", conflicts_with_all = ["demo_tour", "target", "demo_hover"])]
+    demo_appkit: bool,
+
     /// Prepare an offline, scripted tour. Press Space to play or replay it.
     #[cfg(feature = "demo")]
     #[arg(long, conflicts_with = "demo_page")]
@@ -350,6 +355,16 @@ fn run() -> eframe::Result<()> {
     if demo {
         fs_whats::demo::populate(&mut app);
         fs_whats::demo::apply_flags(&mut app, cli.demo_page.as_deref());
+        if cli.demo_appkit {
+            let size = demo_size_arg().unwrap_or([1180.0, 760.0]);
+            return fs_whats::demo::appkit::run(
+                &app,
+                size,
+                cli.demo_shot.as_deref(),
+                cli.demo_shot_delay,
+            )
+            .map_err(|e| eframe::Error::AppCreation(e.into()));
+        }
         if cli.demo_tour {
             tour_script(&cli.demo_tour_script).prepare(&mut app);
         }

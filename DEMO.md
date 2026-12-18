@@ -4,6 +4,21 @@ The `demo` feature builds FS Whats with offline sample chats, for development,
 screenshots, and recorded tours. `AGENTS.md` describes the architecture and
 the rules for changes; `CONTRIBUTING.md` lists the checks.
 
+## Native AppKit preview
+
+Run `scripts/with-build cargo run --locked --features demo -- --demo --demo-appkit --demo-page chat --demo-size 1180x760`.
+Use Command-F to search chats and Control-Command-S to toggle the sidebar.
+The window and reusable rows use AppKit with the same offline Rust fixtures
+as the regular demo. The conversation shows read-only, single-line summaries.
+It does not load a linked account, display full attachments or send messages.
+
+For a smoke test of selection, search and filters, run
+`scripts/with-build sh -ec 'FS_WHATS_APPKIT_CHECK=1 cargo run --locked --features demo -- --demo --demo-appkit --demo-shot "$FS_WHATS_WORK/native.png"'`.
+The runner removes the capture on exit. For a list-only memory comparison,
+use `--demo-page empty` with and without `--demo-appkit` at the same size
+and measure physical footprint externally. The AppKit path skips the egui
+render loop and its counters.
+
 ## Memory on Apple Silicon
 
 Run `FS_WHATS_MEMORY=1 scripts/with-build cargo run --locked --features demo -- --demo-page chat`
