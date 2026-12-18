@@ -140,6 +140,62 @@ pub fn sweep(ctx: &egui::Context) {
     trim(ctx, BUDGET);
 }
 
+/// Local diagnostics only. Never schedule a repaint or print a URI. The
+/// counters overlap on unified memory and must not be added together.
+pub(crate) fn report_memory(ctx: &egui::Context, video: &crate::video::Player) {
+    use std::time::{Duration, Instant};
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FS_WHATS_MEMORY").is_some_and(|v| v == "1"));
+    if !*ENABLED {
+        return;
+    }
+    thread_local! {
+        static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = Instant::now();
+    if LAST
+        .get()
+        .is_some_and(|last| now.duration_since(last) < Duration::from_secs(5))
+    {
+        return;
+    }
+    LAST.set(Some(now));
+    let frame = ctx.cumulative_frame_nr();
+    let (mut visible, mut idle) = (0usize, 0usize);
+    {
+        let registry = registry(ctx);
+        let entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
+        for entry in entries.values() {
+            if entry.frame == frame {
+                visible += entry.cost();
+            } else {
+                idle += entry.cost();
+            }
+        }
+    }
+    let (count, bytes) = {
+        let manager = ctx.tex_manager();
+        let textures = manager.read();
+        (
+            textures.num_allocated(),
+            textures
+                .allocated()
+                .map(|(_, meta)| meta.bytes_used())
+                .sum::<usize>(),
+        )
+    };
+    unsafe extern "C" {
+        fn fs_physical_footprint() -> u64;
+    }
+    // SAFETY: reads only the current task's counters, taking no pointers.
+    let footprint = unsafe { fs_physical_footprint() };
+    let metal = crate::video::metal_bytes(ctx).unwrap_or_default();
+    eprintln!(
+        "FS_WHATS_MEMORY footprint_bytes={footprint} metal_bytes={metal} textures={count} texture_bytes={bytes} visible_est_bytes={visible} idle_est_bytes={idle} display_frames={}",
+        video.queued_frames()
+    );
+}
+
 /// Under memory pressure keep only the images being displayed.
 pub(crate) fn trim(ctx: &egui::Context, budget: usize) {
     let frame = ctx.cumulative_frame_nr();

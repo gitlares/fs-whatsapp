@@ -12665,6 +12665,7 @@ impl App {
         self.theme_transition.paint(ctx);
         // Release the image caches of everything that scrolled away.
         crate::image_cache::sweep(ctx);
+        crate::image_cache::report_memory(ctx, &self.video);
         // Only fading info toasts animate. Errors wait for the reader.
         if self
             .toasts

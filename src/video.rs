@@ -22,6 +22,7 @@ use crate::backend::Waker;
 
 mod native;
 pub use native::install;
+pub(crate) use native::metal_bytes;
 
 enum Picture {
     Cpu(ColorImage),
@@ -962,6 +963,13 @@ impl Player {
     pub fn is_active(&self) -> bool {
         self.session.as_ref().is_some_and(|session| {
             session.state == State::Playing || (session.state == State::Loading && session.resume)
+        })
+    }
+
+    /// Display queues only. The decoder channel and AVFoundation pool are separate.
+    pub(crate) fn queued_frames(&self) -> usize {
+        self.session.as_ref().map_or(0, |s| {
+            s.queue.len() + s.resize.as_ref().map_or(0, |r| r.queue.len())
         })
     }
 

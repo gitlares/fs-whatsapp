@@ -4,6 +4,30 @@ The `demo` feature builds FS Whats with offline sample chats, for development,
 screenshots, and recorded tours. `AGENTS.md` describes the architecture and
 the rules for changes; `CONTRIBUTING.md` lists the checks.
 
+## Memory on Apple Silicon
+
+Run `FS_WHATS_MEMORY=1 scripts/with-build cargo run --locked --features demo -- --demo-page chat`
+to print local counters to stderr. Sampling is off by default. It runs on a
+draw at most once every five seconds and never wakes an idle window. The
+sample contains only numbers, with no paths, account IDs or chat content.
+
+Use `footprint_bytes` for the process footprint. Metal allocations
+(`metal_bytes`), egui managed textures (`textures`, `texture_bytes`) and
+image cache estimates (`visible_est_bytes`, `idle_est_bytes`) overlap.
+Do not sum them. Zero for an unavailable native counter means the reading
+was unavailable or empty. `display_frames` counts queued frames for playback
+and resizing, excluding the decoder channel and AVFoundation's own pool.
+Compare the same build profile, window size, page and time since launch.
+
+For isolated measurements use synthetic files in `$FS_WHATS_WORK` and
+run the ignored `thumbnail_footprint` and `playback_footprint` library tests
+inside the same `scripts/with-build` session. Set `FS_WHATS_TEST_JPEG` to a
+960 × 720 or larger 4:3 JPEG and `FS_WHATS_TEST_CLIP` to an H.264 MP4
+with at least two seconds of video. The tests print scratch capacity and
+frame count. Measure each test process separately.
+
+## Demo commands
+
 ```sh
 scripts/with-build cargo run --features demo -- --demo            # sample chats, no connection
 scripts/with-build cargo run --features demo -- --demo-page login # or settings, pair, info, light, …

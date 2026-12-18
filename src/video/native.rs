@@ -59,6 +59,18 @@ pub fn install(ctx: &egui::Context, state: &RenderState) {
     ctx.data_mut(|d| d.insert_temp(key(), Arc::new(state.clone())));
 }
 
+/// Includes buffers as well as textures on the renderer's own Metal device.
+pub(crate) fn metal_bytes(ctx: &egui::Context) -> Option<usize> {
+    use objc2_metal::MTLDevice;
+    let state = ctx.data(|d| d.get_temp::<Arc<RenderState>>(key()))?;
+    // SAFETY: the guard keeps the device alive for this read-only MTLDevice
+    // property, whose native type is NSUInteger.
+    unsafe {
+        let metal = state.device.as_hal::<wgpu::hal::api::Metal>()?;
+        Some(metal.raw_device().currentAllocatedSize())
+    }
+}
+
 impl Surface {
     pub(super) fn size(&self) -> [usize; 2] {
         let p = self.0.as_ptr();
