@@ -1,5 +1,5 @@
 //! In-place AppKit editor for the list and conversation searches. Rust still owns the query,
-//! navigation and results. The editor lives only while this field has focus.
+//! navigation and results. AppKit draws the text even between edits.
 use crate::{
     app::App,
     model::{AccountId, ChatId},
@@ -14,6 +14,8 @@ type Notify = extern "C" fn(*const u8, usize, i32);
 unsafe extern "C" {
     fn fs_chat_search(
         view: *mut c_void,
+        conversation: bool,
+        focus: bool,
         geometry: *const f64,
         text: *const u8,
         size: usize,
@@ -117,24 +119,29 @@ pub(crate) fn take_query(app: &App, id: Id) -> Option<String> {
 }
 
 #[derive(Clone)]
-struct Placement(Id, Rect, Color32, String);
+struct Placement(Rect, Color32, String);
+
+/// Only live windows can host AppKit. Keep headless fixtures on the software path.
+pub fn begin(ctx: &Context) {
+    ctx.data_mut(|data| data.insert_temp(list_field().with("bridge"), true));
+}
 
 pub(crate) fn place(ui: &Ui, id: Id, rect: Rect, ink: Color32, hint: &str) -> bool {
     if (id != list_field() && id != pane::field_id())
         || !ui.is_enabled()
         || !ui.clip_rect().contains_rect(rect)
-        || !ui.memory(|m| m.has_focus(id))
+        || !ui.ctx().data(|data| {
+            data.get_temp::<bool>(list_field().with("bridge"))
+                .unwrap_or(false)
+        })
         || egui::Popup::is_any_open(ui.ctx())
     {
         return false;
     }
     ui.ctx().data_mut(|data| {
-        data.insert_temp(
-            list_field().with("native"),
-            Some(Placement(id, rect, ink, hint.into())),
-        )
+        data.insert_temp(id.with("native"), Some(Placement(rect, ink, hint.into())))
     });
-    EDITOR.with_borrow(|slot| slot.as_ref().is_some_and(|editor| editor.field == id))
+    true
 }
 
 /// Release the old window's repaint handle before the shell reopens.
@@ -144,14 +151,6 @@ pub fn close() {
 
 /// Called after layout so a hidden sidebar or a modal cannot strand the editor.
 pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
-    let layout = ctx.data_mut(|data| {
-        data.remove_temp::<Option<Placement>>(list_field().with("native"))
-            .flatten()
-    });
-    let active = EDITOR.with_borrow(Option::is_some);
-    if layout.is_none() && !active {
-        return;
-    }
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
@@ -162,16 +161,43 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
         return;
     };
     let view = handle.ns_view.as_ptr();
-    // Tear down the shared field editor before switching searches. AppKit
-    // selection, marked text and undo history belong to the old search.
-    let show = layout.filter(|Placement(id, ..)| {
-        available(app, *id)
-            && ctx.memory(|m| m.has_focus(*id))
+    let focused = ctx.memory(|m| m.focused());
+    let mut editing = None;
+    for field in [list_field(), pane::field_id()] {
+        let conversation = field == pane::field_id();
+        let placement = ctx
+            .data_mut(|data| {
+                data.remove_temp::<Option<Placement>>(field.with("native"))
+                    .flatten()
+            })
+            .filter(|_| {
+                app.accounts.get(app.active).is_some()
+                    && !app.app_lock.is_locked()
+                    && app.dialog.is_none()
+                    && (!conversation || app.chat_search_visible())
+            });
+        let Some(Placement(rect, color, hint)) = placement else {
+            // SAFETY: null geometry removes only this field without reading slices.
+            unsafe {
+                fs_chat_search(
+                    view,
+                    conversation,
+                    false,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    notify,
+                );
+            }
+            continue;
+        };
+        let focus = focused == Some(field)
+            && available(app, field)
             && !egui::Popup::is_any_open(ctx)
-            && EDITOR
-                .with_borrow(|slot| slot.as_ref().is_none_or(|editor| editor.matches(app, *id)))
-    });
-    let mounted = if let Some(Placement(id, rect, color, hint)) = &show {
+            && EDITOR.with_borrow(|slot| slot.as_ref().is_none_or(|old| old.matches(app, field)));
         let geometry = [
             rect.left(),
             rect.center().y,
@@ -179,16 +205,18 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
             ctx.pixels_per_point(),
         ]
         .map(f64::from);
-        let text = if *id == pane::field_id() {
+        let text = if conversation {
             &app.chat_search
         } else {
             &app.search
         };
-        // SAFETY: eframe owns this main-thread NSView. AppKit copies the slices
+        // SAFETY: eframe owns the main-thread NSView. AppKit copies the slices
         // synchronously and retains only the static callback.
-        unsafe {
+        if unsafe {
             fs_chat_search(
                 view,
+                conversation,
+                focus,
                 geometry.as_ptr(),
                 text.as_ptr(),
                 text.len(),
@@ -197,29 +225,13 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
                 color.to_array().as_ptr(),
                 notify,
             )
+        } {
+            editing = Some(field);
         }
-    } else {
-        // SAFETY: null geometry removes the child without reading any slices.
-        unsafe {
-            fs_chat_search(
-                view,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                notify,
-            )
-        }
-    };
+    }
     EDITOR.with_borrow_mut(|slot| {
-        if !mounted {
-            *slot = None;
-        } else if slot.is_none()
-            && let Some(Placement(field, ..)) = show
-        {
-            *slot = Some(Editor {
+        if slot.as_ref().map(|old| old.field) != editing {
+            *slot = editing.map(|field| Editor {
                 ctx: ctx.clone(),
                 owner: app.id.clone(),
                 field,
@@ -231,16 +243,30 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
                 pending: None,
                 keys: Vec::new(),
             });
+            ctx.request_repaint();
         }
     });
-    if active != mounted {
-        ctx.request_repaint();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_fields_keep_their_placement_when_focus_moves() {
+        let ctx = Context::default();
+        begin(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(ui.min_rect().min, egui::vec2(140.0, 20.0));
+            for focused in [list_field(), pane::field_id(), list_field()] {
+                ui.memory_mut(|m| m.request_focus(focused));
+                for field in [list_field(), pane::field_id()] {
+                    assert!(place(ui, field, rect, Color32::BLACK, "Search"));
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn list_cannot_consume_pending_conversation_search() {

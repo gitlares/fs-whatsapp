@@ -18,6 +18,10 @@ typedef void (*SearchEvent)(const char *, size_t, int);
 
 @implementation FSChatSearch
 + (Class)cellClass { return FSChatSearchCell.class; }
+// The first click belongs to the sidebar's existing focus and tab order.
+- (NSView *)hitTest:(NSPoint)point {
+    return self.currentEditor ? [super hitTest:point] : nil;
+}
 - (void)controlTextDidChange:(NSNotification *)note {
     NSTextView *editor = (NSTextView *)self.currentEditor;
     if (editor.hasMarkedText) return;
@@ -41,23 +45,24 @@ typedef void (*SearchEvent)(const char *, size_t, int);
 }
 @end
 
-static char searchKey;
+static char searchKeys[2];
 
 static NSString *stringFromBytes(const char *bytes, size_t size) {
     return [[NSString alloc] initWithBytes:bytes length:size encoding:NSUTF8StringEncoding];
 }
 
-bool fs_chat_search(void *view, const double *geometry, const char *bytes, size_t size,
+bool fs_chat_search(void *view, bool conversation, bool focus, const double *geometry, const char *bytes, size_t size,
                     const char *label, size_t length, const uint8_t *rgb, SearchEvent callback) {
+    const void *key = &searchKeys[conversation];
     NSView *host = (__bridge NSView *)view;
-    FSChatSearch *field = objc_getAssociatedObject(host, &searchKey);
+    FSChatSearch *field = objc_getAssociatedObject(host, key);
     NSWindow *window = host.window;
     if (!geometry || !window) {
         if (field) {
             field.delegate = nil;
             if (field.currentEditor) [window makeFirstResponder:host];
             [field removeFromSuperview];
-            objc_setAssociatedObject(host, &searchKey, nil, OBJC_ASSOCIATION_ASSIGN);
+            objc_setAssociatedObject(host, key, nil, OBJC_ASSOCIATION_ASSIGN);
         }
         return false;
     }
@@ -80,7 +85,7 @@ bool fs_chat_search(void *view, const double *geometry, const char *bytes, size_
         field.notifyRust = callback;
         [field setAccessibilityLabel:stringFromBytes(label, length)];
         [host addSubview:field];
-        objc_setAssociatedObject(host, &searchKey, field, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(host, key, field, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!NSEqualRects(field.frame, rect)) field.frame = rect;
     NSFont *font = [NSFont systemFontOfSize:14*scale];
@@ -88,6 +93,7 @@ bool fs_chat_search(void *view, const double *geometry, const char *bytes, size_
     NSColor *ink = [NSColor colorWithSRGBRed:rgb[0]/255.0 green:rgb[1]/255.0
                                       blue:rgb[2]/255.0 alpha:1];
     if (![field.textColor isEqual:ink]) field.textColor = ink;
+    if (!focus && field.currentEditor) [window makeFirstResponder:host];
     NSTextView *editor = (NSTextView *)field.currentEditor;
     if (!editor.hasMarkedText) {
         NSString *value = stringFromBytes(bytes, size);
@@ -96,14 +102,9 @@ bool fs_chat_search(void *view, const double *geometry, const char *bytes, size_
             if (editor) editor.string = value;
         }
     }
-    if (!editor && window.isKeyWindow && [window makeFirstResponder:field]) {
+    if (focus && !editor && window.isKeyWindow && [window makeFirstResponder:field]) {
         editor = (NSTextView *)field.currentEditor;
         editor.selectedRange = NSMakeRange(editor.string.length, 0);
     }
-    if (!field.currentEditor) {
-        [field removeFromSuperview];
-        objc_setAssociatedObject(host, &searchKey, nil, OBJC_ASSOCIATION_ASSIGN);
-        return false;
-    }
-    return true;
+    return focus && field.currentEditor != nil;
 }

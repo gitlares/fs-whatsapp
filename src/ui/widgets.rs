@@ -1203,7 +1203,11 @@ pub fn search_field(
                 palette.dim,
             );
         }
-        child.interact(field_rect, id, Sense::click())
+        let response = child.interact(field_rect, id, Sense::click());
+        if response.clicked() {
+            response.request_focus();
+        }
+        response
     } else {
         let output = egui::TextEdit::singleline(text)
             .id(id)
