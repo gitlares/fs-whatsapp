@@ -309,8 +309,7 @@ archived** are not yet included in 0.19.0.
 Labels always get a chip each, in a row under the filter chips, once a label
 exists. They are kept in the message archive, next to your chats, and never
 leave this computer. Sender pictures appear in groups only, and names from your
-address book come before public profile names. Hiding the chat list (`Ctrl+B`)
-collapses it to a column of avatars with unread badges.
+address book come before public profile names.
 
 Settings from earlier versions that no longer exist are ignored and dropped
 the next time settings are saved. The two earlier media pause switches become

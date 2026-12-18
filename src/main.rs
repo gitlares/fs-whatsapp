@@ -505,7 +505,7 @@ fn native_options(
         geometry.apply(viewport)
     };
     let viewport = viewport
-        .with_min_inner_size([400.0, 300.0])
+        .with_min_inner_size([if demo { 400.0 } else { 720.0 }, 300.0])
         .with_icon(app_icon())
         // macOS uses a full-size content view under the traffic lights.
         .with_fullsize_content_view(true)
@@ -655,10 +655,10 @@ impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut stalls = std::mem::take(&mut self.stalls);
         fs_whats::macos::chat_search::begin(ui.ctx());
-        fs_whats::macos::header_button::begin(&self.app, ui.ctx());
+        fs_whats::macos::new_chat::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::header_button::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
         self.stalls = stalls;
     }
 

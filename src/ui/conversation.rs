@@ -456,7 +456,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 .inner_margin(Margin::symmetric(14, 8)),
         )
         .show(ui, |ui| {
-            // The chat list, expanded or collapsed, clears the traffic lights.
+            // The chat list clears the traffic lights.
             super::titlebar_drag(ui, ui.max_rect());
             let narrow = super::narrow(ui.ctx());
             let row = ui.horizontal(|ui| {
@@ -466,9 +466,6 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 // lights itself.
                 if narrow {
                     ui.add_space(super::rail::lights_past(ui.ctx(), 0.0));
-                } else if app.page == crate::model::Page::Chats {
-                    let start = super::chats::sidebar_slot(ui.ctx()).right() + 8.0;
-                    ui.add_space((start - ui.cursor().left()).max(0.0));
                 }
                 let picture = app.avatar(&chat.id);
                 let (mut subtitle, color) = subtitle(app, chat);

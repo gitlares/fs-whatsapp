@@ -40,7 +40,7 @@ use egui::{Align2, CornerRadius, Frame, Margin, Stroke, vec2};
 
 use crate::app::App;
 use crate::backend::LinkStatus;
-use crate::model::{Action, Page, SidebarDisplayMode, ToastKind};
+use crate::model::{Action, Page, ToastKind};
 use crate::theme::{self, Icon};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -156,23 +156,10 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
         chats::full_show(app, ui);
         return;
     }
-    // A narrow window gives the open chat or page all of its width; the
-    // conversation header's Back returns to the list, and the rail beside
-    // it. The info panel takes a column of its own, and when the list leaves
-    // too little room for it and the conversation, the list and the rail
-    // step aside while the panel is open.
-    let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded || app.page != Page::Chats;
-    let list_width = if full_list {
-        rail::WIDTH + app.settings.sidebar_width
-    } else {
-        0.0
-    };
-    let crowded = app.info_visible()
-        && ui.available_width() - list_width < pane::INFO_MIN + pane::INFO_CONVERSATION_MIN;
-    let can_toggle = !narrow(ui.ctx()) && !crowded && app.page == Page::Chats;
-    if !narrow(ui.ctx()) && !crowded {
-        rail::show_sidebar(app, ui, full_list);
-        chats::show(app, ui, full_list);
+    // If three columns do not fit, the detail pane overlays the conversation.
+    if !narrow(ui.ctx()) {
+        rail::show(app, ui);
+        chats::show(app, ui);
     }
     let search_overlay = pane::show(app, ui);
     let info_overlay = info::show(app, ui);
@@ -204,9 +191,6 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                 drop_target(app, ui, top);
             }
         });
-    if can_toggle {
-        chats::sidebar_button(app, ui, full_list);
-    }
     if let Some(region) = search_overlay {
         pane::show_overlay(app, ui.ctx(), region);
     }

@@ -11,49 +11,30 @@ use super::focus::{Stop, TabStop};
 use super::labels;
 use super::widgets;
 
-pub fn show(app: &mut App, ui: &mut egui::Ui, expanded: bool) {
-    if expanded {
-        search_keyboard(app, ui);
-    }
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    search_keyboard(app, ui);
+    let max_width = (ui.available_width() - 300.0).clamp(260.0, 520.0);
     let palette = app.palette;
     let panel = egui::Panel::left("chats")
         .resizable(true)
         .default_size(app.settings.sidebar_width)
-        .size_range(260.0..=520.0)
+        .size_range(260.0..=max_width)
         .show_separator_line(false)
         .frame(
             Frame::new()
                 .fill(palette.sidebar())
                 .inner_margin(Margin::ZERO),
         );
-    let contents = |ui: &mut egui::Ui| {
-        if !expanded {
-            ui.disable();
-        }
+    let response = panel.show(ui, |ui| {
         // With no search under it, the Updates header meets its rows.
         if app.page == Page::Updates {
             ui.spacing_mut().item_spacing.y = 0.0;
         }
         header(app, ui);
         body(app, ui);
-    };
-    let response = if super::reduce_motion() {
-        if !expanded {
-            return;
-        }
-        panel.show(ui, contents)
-    } else {
-        let mut open = expanded;
-        let Some(response) = panel
-            .drag_to_open(false)
-            .show_collapsible(ui, &mut open, contents)
-        else {
-            return;
-        };
-        response
-    };
+    });
     let width = response.response.rect.width();
-    if expanded && (width - app.settings.sidebar_width).abs() > 1.0 {
+    if (width - app.settings.sidebar_width.min(max_width)).abs() > 1.0 {
         app.settings.sidebar_width = width;
         app.actions.push(Action::SettingsChanged);
     }
@@ -66,7 +47,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, expanded: bool) {
 pub fn full_show(app: &mut App, ui: &mut egui::Ui) {
     search_keyboard(app, ui);
     let palette = app.palette;
-    super::rail::show(app, ui, false);
+    super::rail::show(app, ui);
     egui::CentralPanel::default()
         .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO))
         .show(ui, |ui| {
@@ -284,45 +265,6 @@ enum HeaderButton {
 /// The size of the header buttons' icons.
 const HEADER_ICON: f32 = 18.0;
 
-/// One fixed slot in window coordinates, independent of both animated panels.
-pub(super) fn sidebar_slot(ctx: &egui::Context) -> egui::Rect {
-    let edge = HEADER_ICON + theme::ICON_BUTTON_PAD;
-    let x = (theme::traffic_light_inset(ctx) + 5.0).max(super::rail::WIDTH + 14.0);
-    egui::Rect::from_min_size(
-        ctx.content_rect().min + vec2(x, (theme::TOP_BAR_HEIGHT - edge) / 2.0),
-        vec2(edge, edge),
-    )
-}
-
-pub(super) fn sidebar_button(app: &mut App, ui: &mut egui::Ui, expanded: bool) {
-    let slot = sidebar_slot(ui.ctx());
-    let mut button = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("sidebar-toggle")
-            .max_rect(slot)
-            .layout(egui::Layout::centered_and_justified(
-                egui::Direction::LeftToRight,
-            )),
-    );
-    let label = if expanded {
-        crate::i18n::gettext(app.locale, "Hide the chat list (⌘B)")
-    } else {
-        crate::i18n::gettext(app.locale, "Show the chat list (Ctrl+B)")
-    };
-    if crate::macos::header_button::Control::Sidebar
-        .button(
-            &mut button,
-            &app.palette,
-            HEADER_ICON,
-            &super::keys::label(&label),
-        )
-        .tab_stop(Stop::Sidebar)
-        .clicked()
-    {
-        app.actions.push(Action::ToggleSidebar);
-    }
-}
-
 /// The buttons the list header draws for what it shows: none over the
 /// new-call list or the starred messages, whose Back leads out of them.
 fn list_header_buttons(app: &App) -> Vec<HeaderButton> {
@@ -359,8 +301,7 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 } else {
                     name.into_owned()
                 };
-                if crate::macos::header_button::Control::NewChat
-                    .button(ui, &palette, HEADER_ICON, &tooltip)
+                if crate::macos::new_chat::button(ui, &palette, HEADER_ICON, &tooltip)
                     .tab_stop(Stop::NewChat)
                     .clicked()
                 {
@@ -478,13 +419,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             let row = ui.horizontal(|ui| {
                 ui.set_min_height(super::conversation::HEADER_ROW);
                 // The traffic lights reach past the rail over this header.
-                if app.page == Page::Chats && !super::narrow(ui.ctx()) {
-                    ui.add_space(
-                        (sidebar_slot(ui.ctx()).right() + 8.0 - ui.cursor().left()).max(0.0),
-                    );
-                } else {
-                    ui.add_space(super::rail::lights_overhang(ui.ctx()));
-                }
+                ui.add_space(super::rail::lights_overhang(ui.ctx()));
                 let buttons = list_header_buttons(app);
                 if app.page == Page::Calls && app.new_call {
                     new_call_header(app, ui, 16.0, header_buttons_width(ui, &buttons));
@@ -2152,300 +2087,6 @@ fn full_preview_tooltip(
         });
 }
 
-/// Height of one avatar cell in the collapsed list.
-const COMPACT_CELL: f32 = 52.0;
-/// Avatar size inside a collapsed cell.
-const COMPACT_AVATAR: f32 = 36.0;
-/// Height of the fade over the rail's avatars where they scroll on.
-const COMPACT_FADE: f32 = 16.0;
-
-/// Where one avatar in the collapsed chat list was drawn.
-pub fn compact_chat_id(chat: &str) -> egui::Id {
-    egui::Id::unique(("chat-rail", chat))
-}
-
-/// Width of the navigation rail, which the chats' avatars fill while the
-/// list is hidden. On macOS the traffic lights reach past it, over the
-/// header beside it.
-pub fn compact_width(_ctx: &egui::Context) -> f32 {
-    super::rail::WIDTH
-}
-
-/// The rail's avatars while the list is hidden: the chats the full list
-/// would show right now, under the same filter, search, archive, and
-/// locked-folder state.
-pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
-    // The copies a narrow window's slide draws show the real column's
-    // offset, and leave its requests and carried scroll to it.
-    let copy = ui
-        .ctx()
-        .data(|data| data.get_temp::<bool>(slide_copy_id()))
-        .is_some();
-    let to_top = !copy && std::mem::take(&mut app.scroll_chats_to_top);
-    if !app.locked_folder_open() && app.secret_code_matched() {
-        // As in the full list, the secret code reveals only the way in.
-        compact_locked_entry(app, ui);
-        return;
-    }
-    let order = app.visible_chat_indices();
-    // Exactly the height the rail gives it: egui's least scrolled height
-    // would reach past the window's bottom in a short one.
-    let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt("chat-rail")
-        .auto_shrink([false, false])
-        .min_scrolled_height(0.0);
-    let list_id = ui.make_persistent_id(egui::IdSalt::new("chat-rail"));
-    if let Some(offset) = widgets::take_scroll_offset(ui.ctx(), list_id) {
-        scroll_area = scroll_area.vertical_scroll_offset(offset.y);
-    }
-    if to_top && near_top(ui, "chat-rail", COMPACT_CELL) {
-        scroll_area = scroll_area.vertical_scroll_offset(0.0);
-    }
-    if copy
-        && let Some(offset) = ui
-            .ctx()
-            .data(|data| data.get_temp::<f32>(shared_offset_id().with("rail")))
-    {
-        scroll_area = scroll_area.vertical_scroll_offset(offset);
-    }
-    // While the rail shows only part of this column, egui would reveal a
-    // focused avatar in that part, and the rail then scrolls the column
-    // under it. The rail scrolls first; the avatar is revealed in the whole
-    // column the frame after.
-    let column_shown = ui
-        .clip_rect()
-        .contains_rect(ui.available_rect_before_wrap());
-    let refocus_id = list_id.with("refocus");
-    let refocus = ui
-        .ctx()
-        .data_mut(|data| data.remove_temp::<crate::model::ChatId>(refocus_id))
-        .filter(|_| !copy);
-    // Alt+Up/Down reveals the chat it opens here too.
-    let target_row = app
-        .scroll_chat_into_view
-        .as_ref()
-        .or(refocus.as_ref())
-        .filter(|_| !copy)
-        .and_then(|target| {
-            order
-                .iter()
-                .position(|&index| app.chats[index].id == *target)
-        });
-    if let Some(target_row) = target_row {
-        let current = egui::scroll_area::State::load(ui.ctx(), list_id)
-            .unwrap_or_default()
-            .clamped_offset()
-            .y;
-        let offset = row_scroll_offset(
-            current,
-            ui.available_height(),
-            target_row,
-            COMPACT_CELL,
-            ui.spacing().item_spacing.y,
-        );
-        scroll_area = scroll_area.vertical_scroll_offset(offset);
-        app.scroll_chat_into_view = None;
-    }
-    let pane = crate::app::ScrollPane::Chats;
-    let carried = if copy {
-        0.0
-    } else {
-        app.scroll_route.take(pane)
-    };
-    // Only the avatars on screen are laid out, however many chats there are.
-    let output = scroll_area.show_rows(ui, COMPACT_CELL, order.len(), |ui, range| {
-        let mut focused = None;
-        if carried != 0.0 {
-            ui.scroll_with_delta_animation(
-                vec2(0.0, carried),
-                egui::style::ScrollAnimation::none(),
-            );
-        }
-        let shown: Vec<Chat> = order[range]
-            .iter()
-            .map(|&index| app.chats[index].clone())
-            .collect();
-        for chat in &shown {
-            let response = ui
-                .push_id(("chat", &chat.id), |ui| {
-                    compact_row(app, ui, chat, column_shown)
-                })
-                .inner;
-            if response.clicked() && !app.locked_folder_open() && !app.show_archived {
-                app.actions.push(Action::KeepUnread(chat.id.clone()));
-            }
-            if response.has_focus() {
-                focused = Some((response, chat.id.clone()));
-            }
-        }
-        focused
-    });
-    // The rail itself scrolls in a short window. The inner scroll area has
-    // consumed the avatar's focus target; reveal its viewport in the outer
-    // one as well, so a focused avatar cannot stay clipped by the rail.
-    if let Some((mut focused, chat)) = output.inner {
-        let revealing = focused.gained_focus() && !column_shown;
-        focused.rect = output.inner_rect;
-        focused.interact_rect = focused.rect.intersect(ui.clip_rect());
-        theme::reveal_focus_in(ui, &focused);
-        if revealing && !copy {
-            ui.ctx().data_mut(|data| data.insert_temp(refocus_id, chat));
-            ui.ctx().request_repaint();
-        }
-    }
-    if !copy {
-        ui.ctx().data_mut(|data| {
-            data.insert_temp(
-                shared_offset_id().with("rail"),
-                output.state.clamped_offset().y,
-            );
-        });
-        app.scroll_route.place(pane, output.inner_rect);
-    }
-    // Avatars cut off at either end fade into the rail, which says the
-    // column scrolls on. A translucent rail would show the fade as a band.
-    let palette = app.palette;
-    if !palette.vibrant() {
-        let rect = output.inner_rect;
-        let offset = output.state.clamped_offset().y;
-        if offset > 0.5 {
-            widgets::fade_top(ui, rect, COMPACT_FADE, palette.rail());
-        }
-        if output.content_size.y - offset - rect.height() > 0.5 {
-            widgets::fade_bottom(ui, rect, COMPACT_FADE, palette.rail());
-        }
-    }
-    #[cfg(test)]
-    ui.ctx().data_mut(|data| {
-        data.insert_temp(
-            list_offset_id().with("compact"),
-            output.state.clamped_offset().y,
-        );
-        data.insert_temp(list_offset_id().with("compact-viewport"), output.inner_rect);
-        data.insert_temp(list_offset_id().with("compact-id"), output.id);
-    });
-}
-
-/// The collapsed form of the entry the secret code reveals.
-fn compact_locked_entry(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let label = crate::i18n::gettext(app.locale, "Locked chats");
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), COMPACT_CELL), Sense::click());
-    theme::reveal_focus(&response);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-    if ui.is_rect_visible(rect) {
-        if response.hovered() {
-            ui.painter().rect_filled(
-                Rect::from_center_size(rect.center(), Vec2::splat(COMPACT_CELL - 4.0)),
-                egui::CornerRadius::same(theme::RADIUS),
-                palette.surface_hover,
-            );
-        }
-        Icon::LockOpen
-            .image(palette.accent, 22.0)
-            .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(22.0)));
-    }
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(compact_locked_id(), response.rect));
-    if response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(label.as_ref())
-        .clicked()
-    {
-        app.actions.push(Action::OpenLockedFolder);
-    }
-}
-
-/// Where the collapsed locked-chats entry was drawn.
-fn compact_locked_id() -> egui::Id {
-    egui::Id::unique("chat-rail-locked")
-}
-
-/// One avatar in the collapsed chat list: a click opens the chat, hovering
-/// names it, and unread chats carry the same badge as a full row.
-fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, reveal: bool) -> egui::Response {
-    let palette = app.palette;
-    let locale = app.locale;
-    let title = app.chat_title(chat);
-    let selected = app.open_chat.as_deref() == Some(chat.id.as_str());
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), COMPACT_CELL), Sense::click());
-    // A short window leaves the rail's avatars little more than one row.
-    if reveal {
-        theme::reveal_focus_in(ui, &response);
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            ui.is_enabled(),
-            selected,
-            unread_announcement(locale, &title, chat),
-        )
-    });
-    if ui.is_rect_visible(rect) {
-        if response.hovered() {
-            ui.painter().rect_filled(
-                Rect::from_center_size(rect.center(), Vec2::splat(COMPACT_CELL - 4.0)),
-                egui::CornerRadius::same(theme::RADIUS),
-                palette.surface_hover,
-            );
-        }
-        let avatar_rect = Rect::from_center_size(rect.center(), Vec2::splat(COMPACT_AVATAR));
-        let picture = app.avatar(&chat.id);
-        widgets::paint_avatar(
-            ui,
-            &palette,
-            avatar_rect,
-            &title,
-            &chat.id,
-            picture.as_deref(),
-        );
-        if chat.disappearing_timer().is_some() {
-            widgets::paint_disappearing_badge(ui, &palette, avatar_rect);
-        }
-        if selected {
-            // A short accent bar stands in for the selected row's background.
-            ui.painter().rect_filled(
-                Rect::from_min_size(
-                    pos2(rect.left() + 1.0, rect.center().y - 11.0),
-                    vec2(3.0, 22.0),
-                ),
-                1.5,
-                palette.accent,
-            );
-        }
-        if chat.looks_unread() {
-            // Top right, clear of the disappearing-messages timer in the
-            // bottom right corner. A muted chat's badge is dimmed, as in the
-            // full row.
-            widgets::unread_indicator(
-                ui,
-                &palette,
-                compact_badge_center(avatar_rect),
-                chat.unread,
-                chat.marked_unread,
-                chat.muted(crate::util::now()),
-            );
-        }
-    }
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(compact_chat_id(&chat.id), response.rect));
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(title);
-    if response.clicked() {
-        app.actions.push(Action::OpenChat(chat.id.clone()));
-    }
-    response
-}
-
-/// Centre of the unread badge on a collapsed avatar. A "99+" badge, the
-/// widest, still ends inside the rail.
-fn compact_badge_center(avatar: Rect) -> egui::Pos2 {
-    pos2(avatar.right() - 10.0, avatar.top() + 2.0)
-}
-
 fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
     let locale = app.locale;
     if chat.looks_unread()
@@ -2725,7 +2366,7 @@ mod tests {
     /// hears of, so no catalog can translate it.
     #[test]
     fn the_lists_title_is_translated() {
-        let (_directory, mut app, _ids, _ctx) = rail_app(1);
+        let (_directory, mut app, _ids, _ctx) = chat_list_app(1);
         app.locale = crate::i18n::Locale::Dutch;
         let calls = crate::i18n::gettext(app.locale, "Calls");
         assert_ne!(calls, "Calls", "the catalog translates the name");
@@ -3088,7 +2729,7 @@ mod tests {
     /// row of the top; further down, the reader keeps their place.
     #[test]
     fn a_sent_message_scrolls_the_chat_list_to_the_top_only_from_near_it() {
-        let (_directory, mut app, ids, ctx) = rail_app(24);
+        let (_directory, mut app, ids, ctx) = chat_list_app(24);
         let frame = |app: &mut App| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -3127,7 +2768,7 @@ mod tests {
 
     #[test]
     fn a_send_while_search_results_show_does_not_move_the_list_later() {
-        let (_directory, mut app, ids, ctx) = rail_app(24);
+        let (_directory, mut app, ids, ctx) = chat_list_app(24);
         let frame = |app: &mut App| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -3154,7 +2795,7 @@ mod tests {
 
     #[test]
     fn numbered_shortcuts_reveal_locked_chats_and_consume_the_scroll_request() {
-        let (_directory, mut app, ids, ctx) = rail_app(24);
+        let (_directory, mut app, ids, ctx) = chat_list_app(24);
         for chat in &mut app.chats {
             chat.locked = true;
         }
@@ -3207,64 +2848,6 @@ mod tests {
         assert!(app.actions.contains(&Action::OpenChat(ids[8].clone())));
         assert!(app.actions.contains(&Action::OpenChat(ids[0].clone())));
         assert!(app.scroll_chat_into_view.is_none(), "reveal was consumed");
-    }
-
-    #[test]
-    fn the_collapsed_list_is_narrow_and_opens_a_chat_on_click() {
-        let directory = tempfile::tempdir().unwrap();
-        let (mut app, _events) =
-            App::headless(AppDirs::under(directory.path()), Settings::default());
-        let mut first = Chat::new("491700000001@s.whatsapp.net".into(), "Alice".into());
-        first.unread = 3;
-        first.last_activity = 20;
-        let second = Chat::new("491700000002@s.whatsapp.net".into(), "Bob".into());
-        app.chats.push(first.clone());
-        app.chats.push(second.clone());
-        app.open_chat = Some(second.id.clone());
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut frame = |events| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 400.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ui| super::super::rail::show(&mut app, ui, true),
-            );
-            output.textures_delta.clear();
-        };
-        frame(vec![]);
-        let rect = ctx
-            .data(|data| data.get_temp::<Rect>(compact_chat_id(&first.id)))
-            .expect("the rail draws every visible chat");
-        assert!(
-            ctx.data(|data| data.get_temp::<Rect>(compact_chat_id(&second.id)))
-                .is_some(),
-            "the rail draws the second chat too"
-        );
-        assert!(
-            (rect.width() - compact_width(&ctx)).abs() < 1.0,
-            "an avatar cell is one panel wide, not {} points",
-            rect.width()
-        );
-        let position = rect.center();
-        for pressed in [true, false] {
-            frame(vec![
-                egui::Event::PointerMoved(position),
-                egui::Event::PointerButton {
-                    pos: position,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-        }
-        assert!(
-            app.actions.contains(&Action::OpenChat(first.id.clone())),
-            "clicking an avatar opens that chat: {:?}",
-            app.actions
-        );
     }
 
     /// Both chip rows overflow in a narrow window (#444). Neither draws a
@@ -3371,9 +2954,8 @@ mod tests {
             all(&ctx).left()
         );
     }
-
     /// An app with `count` chats, newest first, and a context to draw it in.
-    fn rail_app(count: usize) -> (tempfile::TempDir, App, Vec<String>, egui::Context) {
+    fn chat_list_app(count: usize) -> (tempfile::TempDir, App, Vec<String>, egui::Context) {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _events) =
             App::headless(AppDirs::under(directory.path()), Settings::default());
@@ -3388,224 +2970,5 @@ mod tests {
         let ctx = egui::Context::default();
         app.attach(&ctx);
         (directory, app, ids, ctx)
-    }
-
-    fn rail_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 400.0))),
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                super::super::keys::handle(app, ui.ctx());
-                super::super::rail::show(app, ui, true);
-            },
-        );
-        output.textures_delta.clear();
-    }
-
-    #[test]
-    fn the_collapsed_list_lays_out_only_the_avatars_on_screen() {
-        let (_directory, mut app, ids, ctx) = rail_app(2_000);
-        rail_frame(&mut app, &ctx, vec![]);
-        let drawn = ids
-            .iter()
-            .filter(|id| ctx.data(|data| data.get_temp::<Rect>(compact_chat_id(id)).is_some()))
-            .count();
-        assert!(drawn > 0, "the first avatars are drawn");
-        assert!(
-            drawn < 20,
-            "a 400-point window has room for a few avatars, yet {drawn} were laid out"
-        );
-    }
-
-    /// A backlog reply keeps the collapsed sidebar scrolled down even when
-    /// normal activity ordering moves the recipient to the top.
-    #[test]
-    fn sending_far_down_leaves_the_collapsed_list_scrolled_down() {
-        let (_directory, mut app, ids, ctx) = rail_app(40);
-        let (backend, mut commands) = crate::backend::Backend::recording();
-        app.backend = backend;
-        app.open_chat = Some(ids[30].clone());
-        app.scroll_chat_into_view = Some(ids[30].clone());
-        rail_frame(&mut app, &ctx, vec![]);
-        rail_frame(&mut app, &ctx, vec![]);
-        let offset = || {
-            ctx.data(|data| data.get_temp::<f32>(list_offset_id().with("compact")))
-                .expect("the collapsed list was drawn")
-        };
-        let before = offset();
-        assert!(before > COMPACT_CELL, "the rail starts far down");
-        app.actions.push(Action::SendText {
-            chat: ids[30].clone(),
-            text: "Backlog reply fixture".into(),
-            quoting: None,
-        });
-        app.background_frame(&ctx);
-        assert!(
-            std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
-                command,
-                crate::backend::Command::SendText { chat, .. } if chat == ids[30]
-            ))
-        );
-        // Normal activity ordering still moves the replied-to chat up.
-        app.chats
-            .iter_mut()
-            .find(|chat| chat.id == ids[30])
-            .unwrap()
-            .last_activity = 20_000;
-        rail_frame(&mut app, &ctx, vec![]);
-        rail_frame(&mut app, &ctx, vec![]);
-        assert_eq!(offset(), before, "sending keeps the sidebar offset");
-        assert_eq!(app.visible_chats()[0].id, ids[30]);
-    }
-
-    #[test]
-    fn a_sent_message_scrolls_the_collapsed_list_to_the_top_only_from_near_it() {
-        let (_directory, mut app, ids, ctx) = rail_app(40);
-        let offset = || {
-            ctx.data(|data| data.get_temp::<f32>(list_offset_id().with("compact")))
-                .expect("the collapsed list was drawn")
-        };
-        app.scroll_chat_into_view = Some(ids[39].clone());
-        rail_frame(&mut app, &ctx, vec![]);
-        rail_frame(&mut app, &ctx, vec![]);
-        let scrolled = offset();
-        assert!(
-            scrolled > COMPACT_CELL,
-            "the rail starts scrolled to the end"
-        );
-        app.scroll_chats_to_top = true;
-        rail_frame(&mut app, &ctx, vec![]);
-        assert!(!app.scroll_chats_to_top, "the request was consumed");
-        assert_eq!(offset(), scrolled, "a reader far down keeps their place");
-
-        scroll_list_to(
-            &ctx,
-            list_offset_id().with("compact-id"),
-            COMPACT_CELL / 2.0,
-        );
-        rail_frame(&mut app, &ctx, vec![]);
-        assert_eq!(offset(), COMPACT_CELL / 2.0);
-        app.scroll_chats_to_top = true;
-        rail_frame(&mut app, &ctx, vec![]);
-        assert_eq!(offset(), 0.0, "the rail is back at the top");
-    }
-
-    #[test]
-    fn alt_navigation_scrolls_the_collapsed_list_too() {
-        let (_directory, mut app, ids, ctx) = rail_app(40);
-        app.open_chat = Some(ids[0].clone());
-        rail_frame(&mut app, &ctx, vec![]);
-        assert!(
-            ctx.data(|data| data.get_temp::<Rect>(compact_chat_id(&ids[39])))
-                .is_none(),
-            "the last avatar starts off screen"
-        );
-        let alt_up = egui::Event::Key {
-            key: egui::Key::ArrowUp,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::ALT,
-        };
-        rail_frame(&mut app, &ctx, vec![alt_up]);
-        assert!(app.actions.contains(&Action::OpenChat(ids[39].clone())));
-        assert!(app.scroll_chat_into_view.is_none(), "reveal was consumed");
-        rail_frame(&mut app, &ctx, vec![]);
-        let rect = ctx
-            .data(|data| data.get_temp::<Rect>(compact_chat_id(&ids[39])))
-            .expect("the destination avatar is laid out");
-        assert!(
-            rect.bottom() <= 400.0 + 0.5,
-            "the destination avatar is on screen: {rect:?}"
-        );
-    }
-
-    #[test]
-    fn the_secret_code_shows_only_the_way_into_the_locked_folder() {
-        let (_directory, mut app, ids, ctx) = rail_app(3);
-        app.chats[0].locked = true;
-        // A code that also matches an ordinary chat's number.
-        app.settings.set_chat_lock_code(Some("0001"));
-        app.search = "0001".into();
-        rail_frame(&mut app, &ctx, vec![]);
-        for id in &ids {
-            assert!(
-                ctx.data(|data| data.get_temp::<Rect>(compact_chat_id(id)))
-                    .is_none(),
-                "no chat shows while the code is typed"
-            );
-        }
-        let entry = ctx
-            .data(|data| data.get_temp::<Rect>(compact_locked_id()))
-            .expect("the locked entry is drawn");
-        let position = entry.center();
-        for pressed in [true, false] {
-            rail_frame(
-                &mut app,
-                &ctx,
-                vec![
-                    egui::Event::PointerMoved(position),
-                    egui::Event::PointerButton {
-                        pos: position,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
-        }
-        assert!(app.actions.contains(&Action::OpenLockedFolder));
-    }
-
-    #[test]
-    fn collapsing_and_expanding_keeps_the_saved_list_width() {
-        let (_directory, mut app, _ids, ctx) = rail_app(3);
-        app.settings.sidebar_width = 400.0;
-        let frame = |app: &mut App, collapsed: bool| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 600.0))),
-                    ..Default::default()
-                },
-                |ui| {
-                    if collapsed {
-                        super::super::rail::show(app, ui, true);
-                    }
-                    show(app, ui, !collapsed);
-                },
-            );
-            output.textures_delta.clear();
-        };
-        frame(&mut app, false);
-        frame(&mut app, true);
-        frame(&mut app, false);
-        assert!(
-            (app.settings.sidebar_width - 400.0).abs() < 1.0,
-            "the full list came back {} points wide",
-            app.settings.sidebar_width
-        );
-        assert!(!app.actions.contains(&Action::SettingsChanged));
-    }
-
-    #[test]
-    fn the_widest_badge_stays_inside_the_collapsed_list() {
-        let (_directory, _app, _ids, ctx) = rail_app(0);
-        let rail = Rect::from_min_size(
-            egui::Pos2::ZERO,
-            vec2(super::super::rail::WIDTH, COMPACT_CELL),
-        );
-        let avatar = Rect::from_center_size(rail.center(), Vec2::splat(COMPACT_AVATAR));
-        let mut width = 0.0;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let palette = Palette::dark();
-            width = widgets::badge(ui, &palette, compact_badge_center(avatar), 120, true);
-        });
-        output.textures_delta.clear();
-        let center = compact_badge_center(avatar);
-        assert!(center.x + width / 2.0 <= rail.right(), "{width} too wide");
-        assert!(center.y - 10.0 >= rail.top(), "the badge fits its cell");
     }
 }

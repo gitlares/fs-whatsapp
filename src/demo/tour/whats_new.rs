@@ -1,6 +1,6 @@
 //! "What's new in 0.16": the composer's plus menu, chat search, the photo
 //! preview, videos, sticker shelves, message info, chat list chips, voice
-//! recording and speeds, the avatar rail, multi-select, and Settings.
+//! recording and speeds, multi-select, and Settings.
 
 use super::{Cue, Gesture, Target, command};
 use crate::{
@@ -37,8 +37,6 @@ pub fn prepare(app: &mut App) {
     super::super::labels_sample(app);
     app.label_filter = None;
     app.chat_filter = crate::model::ChatFilter::All;
-    // Ctrl+B folds the list to avatars, with badges on chats the tour never
-    // opens.
     for (name, unread) in [("Section 8 Berlin", 3), ("Family", 5)] {
         if let Some(chat) = app.chats.iter_mut().find(|chat| chat.name == name) {
             chat.unread = unread;
@@ -237,16 +235,6 @@ pub(super) fn script() -> Vec<Cue> {
     add(60.2, Click(right));
     add(60.9, Move(Label("1.75x")));
     add(61.3, Click(left));
-
-    // The chat list folds to avatars with unread badges.
-    add(
-        62.2,
-        Key(K::B, command(), "Ctrl + B · Collapse the chat list"),
-    );
-    add(
-        64.6,
-        Key(K::B, command(), "Ctrl + B · Expand the chat list"),
-    );
 
     // Hover controls, then several messages forwarded at once.
     add(65.3, Move(Bubble("group-reply")));

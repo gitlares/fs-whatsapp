@@ -1056,10 +1056,9 @@ to the panel. A document takes you to its message. Links open in the browser.
 The square thumbnails here and along the media viewer's bottom edge show a
 centered crop without stretching the picture; opening it shows the full image.
 Press Escape to go back to the overview, and again to close the panel. Drag its
-edge to change its width. The conversation narrows beside the panel, and when the
-window is too tight for the chat list as well, the list steps aside until the
-panel closes. In a narrow window the panel is a page of its own: **Back**
-returns to the chat. A locked
+edge to change its width. When three columns cannot fit, the panel covers
+the conversation and leaves the chat list visible. **Back** returns to the
+chat. A locked
 chat's media is listed only while the locked folder is open.
 
 A person's details also list the groups you are both in, under a heading
@@ -1153,11 +1152,8 @@ A thin rail runs down the left of the chat list: **Chats**, **Calls**,
 macOS) at the top; **Unread in every account** (while two or more numbers are
 linked), **Starred**, **Archived** and **Locked** (while you have archived or
 locked chats), **Settings**, and your own picture (the account switcher) at the
-bottom. The one on screen is lit. The chat list's header keeps its title, **New
-chat**, and the button beside it (`Ctrl+B`), which hides the list: the chats'
-avatars then fill the rail between its top and bottom buttons. Unread chats
-show their badge, hovering names a chat, clicking opens it, and `Ctrl+B` or
-the button under the top buttons brings the full list back.
+bottom. The one on screen is lit. The chat list stays beside the conversation. Drag its right
+edge to resize it. **New chat** is next to the list title.
 In a short window, scroll the rail to reach its lower buttons. Tab and
 Shift+Tab bring the focused button into view, too.
 

@@ -37,8 +37,7 @@ pub enum Stop {
     /// The open chat's message list: one stop, the arrows walk its messages.
     Messages,
     /// The rail on the left, top to bottom, then the list header's Back
-    /// and buttons. Show the chat list takes the rail's top while the
-    /// list is hidden, and keeps Hide the chat list's place in the order.
+    /// and buttons.
     Chats,
     Calls,
     Updates,
@@ -51,7 +50,6 @@ pub enum Stop {
     Profile,
     Back,
     NewChat,
-    Sidebar,
     Search,
     /// The first chip, All, on the chat list and on the Calls page.
     All,

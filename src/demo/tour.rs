@@ -153,7 +153,6 @@ fn common_setup(app: &mut App) {
     app.scroll_to_bottom = true;
     app.scroll_anchor = None;
     app.focus_composer = false;
-    app.sidebar_visible = true;
     app.show_archived = false;
     app.backend.record_demo_commands();
     media::populate(app).expect("bundled demo media");
@@ -350,14 +349,6 @@ fn script() -> Vec<Cue> {
     add(
         23.0,
         Key(egui::Key::Enter, Modifiers::NONE, "Enter · Send message"),
-    );
-    add(
-        24.0,
-        Key(egui::Key::B, command(), "Ctrl + B · Hide chat list"),
-    );
-    add(
-        25.0,
-        Key(egui::Key::B, command(), "Ctrl + B · Show chat list"),
     );
     add(26.0, Move(Label("Rust Berlin")));
     add(26.5, Click(left));
@@ -1934,7 +1925,6 @@ mod tests {
             "voice recorder",
             "sent voice message",
             "playback speed",
-            "hidden sidebar",
             "hover reply control",
             "multi-select",
             "forward dialog",
@@ -1942,7 +1932,7 @@ mod tests {
             "settings search",
             "light theme",
         ];
-        let mut seen = [false; 28];
+        let mut seen = [false; 27];
         let duration = Script::WhatsNew.duration().as_secs_f32();
         let group = super::super::SAMPLES[1].id;
         for frame in 0..=((duration + 1.0) * 60.0) as usize {
@@ -1994,7 +1984,6 @@ mod tests {
                     app.recording.is_some(),
                     app.conversations[group].message("tour-voice").is_some(),
                     app.player.speed() == 1.75,
-                    app.sidebar_mode() == crate::model::SidebarDisplayMode::Hidden,
                     hovered && app.selection.is_none(),
                     app.selection
                         .as_ref()

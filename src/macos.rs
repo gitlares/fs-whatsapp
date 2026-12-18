@@ -4,8 +4,8 @@
 //! translucent sidebar is AppKit's own sidebar material, behind the window.
 
 pub mod chat_search;
-pub mod header_button;
 pub(crate) mod markup;
+pub mod new_chat;
 pub(crate) mod sparkle;
 
 /// Present a single local file. AppKit owns the URL after this call.
@@ -203,12 +203,6 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
     let view = Submenu::new(gettext(locale, "View").as_ref(), true);
     view.append_items(&[
         &item(
-            "sidebar",
-            gettext(locale, "Toggle Sidebar").as_ref(),
-            Some("Super+KeyB"),
-        ),
-        &Native::separator(),
-        &item(
             "zoom-in",
             gettext(locale, "Zoom In").as_ref(),
             Some("Super+Equal"),
@@ -383,7 +377,6 @@ fn action(id: &str) -> Option<Action> {
         "new" => Action::ShowDialog(Dialog::NewChat),
         "close" => Action::CloseWindow,
         "quit" => Action::Quit,
-        "sidebar" => Action::ToggleSidebar,
         "zoom-in" => Action::ZoomBy(0.1),
         "zoom-out" => Action::ZoomBy(-0.1),
         "zoom-reset" => Action::ResetZoom,

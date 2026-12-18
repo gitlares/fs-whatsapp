@@ -4225,10 +4225,6 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     )],
                 );
             }
-            // The chat list collapsed to avatars with unread badges.
-            "nosidebar" | "rail" => app.sidebar_visible = false,
-            // A list wide enough for the whole chip row, which scrolls out of
-            // sight at the default width.
             "wide" => app.settings.sidebar_width = 560.0,
             "search" => {
                 app.search = "do".into();
@@ -10832,9 +10828,7 @@ mod tests {
             "reaction-list",
             "reaction-list,light",
             "typers",
-            "nosidebar",
             "wide",
-            "rail",
             "search",
             "forward-portuguese",
             "staged",
@@ -10952,13 +10946,7 @@ mod tests {
             for page in [
                 "history-date",
                 "chat",
-                "nosidebar",
                 "settings",
-                "settings,nosidebar",
-                "empty,nosidebar",
-                "rail",
-                "settings,rail",
-                "empty,rail",
                 "archived",
                 "offline",
                 "login",
@@ -13882,7 +13870,6 @@ mod tests {
     fn a_row_wider_than_the_view_keeps_the_rows_after_it_inside() {
         for own in [false, true] {
             let mut app = app();
-            app.sidebar_visible = true;
             app.settings.sidebar_width = 400.0;
             let ctx = egui::Context::default();
             app.attach(&ctx);
@@ -15102,7 +15089,6 @@ mod tests {
             for width in [380.0, 640.0, 1180.0] {
                 let mut app = app();
                 apply_flags(&mut app, Some(page));
-                apply_flags(&mut app, Some("nosidebar"));
                 let ctx = egui::Context::default();
                 ctx.enable_accesskit();
                 app.attach(&ctx);
@@ -21548,14 +21534,18 @@ mod tests {
     #[test]
     fn confirming_a_pack_removal_keeps_the_picker_open() {
         let mut app = app();
-        // Without the chat list the picker sits left of the centred dialog.
-        apply_flags(&mut app, Some("remove-pack,nosidebar"));
+        apply_flags(&mut app, Some("remove-pack"));
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         app.attach(&ctx);
-        render(&mut app, &ctx);
+        // Keep the centred dialog clear of the picker with the list visible.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1200.0));
+        let frame = |app: &mut App, events| accessible_nodes_in(app, &ctx, screen, events);
+        for _ in 0..3 {
+            frame(&mut app, Vec::new());
+        }
         assert!(app.picker.is_some(), "the picker is open under the dialog");
-        let pos = accessible_nodes(&mut app, &ctx, Vec::new())
+        let pos = frame(&mut app, Vec::new())
             .into_iter()
             .find(|(label, role, _)| label == "Remove" && *role == egui::accesskit::Role::Button)
             .map(|(_, _, centre)| centre)
@@ -21573,12 +21563,8 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![egui::Event::PointerMoved(pos), press(true)],
-        );
-        frame_with(&mut app, &ctx, vec![press(false)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(pos), press(true)]);
+        frame(&mut app, vec![press(false)]);
         assert!(app.dialog.is_none(), "the dialog closes");
         assert_eq!(
             app.picker,
@@ -24949,7 +24935,6 @@ mod tests {
                 let mut app = app();
                 apply_flags(&mut app, Some("private-reply-locked-source"));
                 app.locale = locale;
-                app.sidebar_visible = false;
                 app.attach(&ctx);
                 let mut cancel = None;
                 let mut frame = |events| {
@@ -26821,7 +26806,6 @@ mod tests {
                 Stop::Settings,
                 Stop::Profile,
                 Stop::NewChat,
-                Stop::Sidebar,
                 Stop::Search,
                 Stop::All,
                 Stop::Unread,
@@ -26892,15 +26876,7 @@ mod tests {
     #[test]
     fn main_tab_cycle_tracks_hidden_and_read_only_controls() {
         use crate::ui::focus::Stop;
-        for page in [
-            "nosidebar",
-            "rail",
-            "empty",
-            "channel",
-            "search",
-            "chat",
-            "chat-search",
-        ] {
+        for page in ["empty", "channel", "search", "chat", "chat-search"] {
             let mut app = app();
             apply_flags(&mut app, Some(page));
             let ctx = egui::Context::default();
@@ -26912,30 +26888,6 @@ mod tests {
                 controls.iter().any(|(stop, _)| *stop == Stop::Composer),
                 !matches!(page, "empty" | "channel")
             );
-            assert_eq!(
-                controls
-                    .iter()
-                    .filter(|(stop, _)| *stop == Stop::Sidebar)
-                    .count(),
-                1,
-                "{page}: one button hides or shows the list"
-            );
-            if page == "nosidebar" {
-                assert_eq!(
-                    controls.iter().map(|(stop, _)| *stop).collect::<Vec<_>>(),
-                    [
-                        Stop::Composer,
-                        Stop::Send,
-                        Stop::Attach,
-                        Stop::Emoji,
-                        Stop::ChatNotes,
-                        Stop::ChatMedia,
-                        Stop::ChatSearch,
-                        Stop::Messages,
-                        Stop::Sidebar
-                    ]
-                );
-            }
             for backwards in [false, true] {
                 ctx.memory_mut(|memory| memory.request_focus(controls[0].1));
                 for step in 1..=controls.len() {
@@ -27317,34 +27269,6 @@ mod tests {
         assert!(reached_hidden, "Tab reached chats that were out of view");
     }
 
-    #[test]
-    fn hidden_sidebar_keeps_its_tab_stop_in_a_short_window() {
-        use crate::ui::focus::{self, Stop};
-        let mut app = app();
-        apply_flags(&mut app, Some("chat,rail"));
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        for _ in 0..3 {
-            frame_sized(&mut app, &ctx, 300.0, Vec::new());
-        }
-        let stops = focus::stops(&ctx);
-        let (_, toggle) = stops
-            .iter()
-            .find(|(stop, _)| *stop == Stop::Sidebar)
-            .unwrap();
-        assert!(
-            ctx.content_rect()
-                .contains_rect(ctx.read_response(*toggle).unwrap().rect)
-        );
-        for _ in 0..=stops.len() {
-            frame_sized(&mut app, &ctx, 300.0, tab());
-            if ctx.memory(|m| m.has_focus(*toggle)) {
-                return;
-            }
-        }
-        panic!("Tab never reached Show sidebar");
-    }
-
     /// Records the images the UI asks for, answering at once so a frame can be
     /// inspected without waiting on a decoding thread.
     struct CountingImages(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -27526,13 +27450,12 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_can_be_hidden_and_the_composer_sends() {
+    fn the_composer_sends_with_the_list_visible() {
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        app.actions.push(crate::model::Action::ToggleSidebar);
+
         render(&mut app, &ctx);
-        assert!(!app.sidebar_visible);
         app.composer = "hello".into();
         app.actions.push(crate::model::Action::SendText {
             chat: sample_ids()[0].into(),
@@ -29741,9 +29664,6 @@ mod rail_tests {
             data.remove::<egui::Rect>(rail::rect_id());
             data.remove::<egui::Rect>(crate::ui::chats::header_row_id());
             data.remove::<egui::Rect>(crate::ui::conversation::header_row_id());
-            for chat in &app.chats {
-                data.remove::<egui::Rect>(crate::ui::chats::compact_chat_id(&chat.id));
-            }
         });
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -29893,25 +29813,56 @@ mod rail_tests {
     }
 
     #[test]
-    fn sidebar_click_round_trip_keeps_the_same_target() {
-        let (mut app, ctx) = open("chat");
-        let slot = stop_rect(&ctx, Stop::Sidebar).unwrap();
-        for visible in [false, true] {
-            click(&mut app, &ctx, 1180.0, slot.center());
-            assert_eq!(app.sidebar_visible, visible);
-            assert_eq!(stop_rect(&ctx, Stop::Sidebar), Some(slot));
+    fn chat_list_stays_visible_with_details_at_minimum_width() {
+        let (mut app, ctx) = open("info");
+        assert!(app.info_visible());
+        app.settings.sidebar_width = 520.0;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, 720.0, Vec::new());
         }
+        assert!(list_header(&ctx).is_some());
+        assert!(rail_rect(&ctx).is_some());
+        assert!(conversation_header(&ctx).unwrap().width() >= 260.0);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<bool>(crate::ui::info::docked_id())),
+            Some(false)
+        );
+        assert!(app.info_visible());
     }
 
     #[test]
-    fn the_rail_and_list_hide_together() {
+    fn command_b_keeps_the_chat_list_visible() {
+        let (mut app, ctx) = open("chat");
+        let header = list_header(&ctx).unwrap();
+        frame(
+            &mut app,
+            &ctx,
+            1180.0,
+            vec![egui::Event::Key {
+                key: egui::Key::B,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, 1180.0, Vec::new());
+        }
+        assert_eq!(list_header(&ctx), Some(header));
+        assert!(rail_rect(&ctx).is_some());
+        assert!(conversation_header(&ctx).is_some());
+    }
+
+    #[test]
+    fn the_rail_stays_beside_the_chat_list() {
         {
             let (app, ctx) = open("chat");
             let rail = rail_rect(&ctx).expect("the rail is drawn");
             assert!(rail.left() < 1.0, "at the left edge: {rail:?}");
             assert!(
-                (rail.width() - crate::ui::chats::compact_width(&ctx)).abs() < 1.0,
-                "as wide as the collapsed list was: {rail:?}"
+                (rail.width() - rail::WIDTH).abs() < 1.0,
+                "fixed rail width: {rail:?}"
             );
             let header = list_header(&ctx).expect("the list is drawn");
             assert!(header.left() >= rail.right(), "the list is beside it");
@@ -29952,40 +29903,7 @@ mod rail_tests {
                 "below the title bar: {:?}",
                 top[0]
             );
-            let hide = stop_rect(&ctx, Stop::Sidebar).unwrap();
-            assert!(header.contains(hide.center()));
-            assert_eq!(
-                hide.center().x,
-                crate::theme::traffic_light_inset(&ctx) + 20.0
-            );
             assert!(Destination::Chats.lit(&app));
-            // Beside the list the rail does not repeat its chats.
-            let first = app.visible_chats()[0].id.clone();
-            assert!(
-                recorded(&ctx, crate::ui::chats::compact_chat_id(&first)).is_none(),
-                "no avatars in the rail beside the list"
-            );
-
-            let (_, ctx) = open("chat,rail");
-            assert!(rail_rect(&ctx).is_none());
-            assert!(list_header(&ctx).is_none());
-            let show = stop_rect(&ctx, Stop::Sidebar).unwrap();
-            assert_eq!(hide, show);
-            assert!(show.left() >= crate::theme::traffic_light_inset(&ctx));
-            {
-                let header = conversation_header(&ctx).unwrap();
-                assert!(header.top() < 12.0 && header.left() < 20.0, "{header:?}");
-                let lights =
-                    egui::Rect::from_min_max(egui::pos2(0.0, 21.0), egui::pos2(84.0, 39.0));
-                for (stop, id) in focus::stops(&ctx) {
-                    let response = ctx.read_response(id).unwrap();
-                    assert!(
-                        !response.rect.intersects(lights),
-                        "{stop:?} at {:?} is under the traffic lights",
-                        response.rect
-                    );
-                }
-            }
         }
     }
 
@@ -30061,20 +29979,9 @@ mod rail_tests {
 
     #[test]
     fn the_chats_plate_keeps_one_margin_to_the_side_and_above() {
-        for hidden in [true, false] {
-            let mut app = app();
-            apply_flags(&mut app, Some(if hidden { "chat,rail" } else { "chat" }));
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            for _ in 0..3 {
-                frame(&mut app, &ctx, 1180.0, Vec::new());
-            }
-            let case = format!("hidden={hidden}");
-            assert!(Destination::Chats.lit(&app), "{case}");
-            if hidden {
-                assert!(rail_rect(&ctx).is_none());
-                continue;
-            }
+        {
+            let (app, ctx) = open("chat");
+            assert!(Destination::Chats.lit(&app));
             let rail = rail_rect(&ctx).expect("the rail is drawn");
             let chats = destination_rect(&ctx, Destination::Chats);
             let edge = recorded(&ctx, crate::ui::conversation::header_rect_id())
@@ -30082,10 +29989,10 @@ mod rail_tests {
                 .bottom();
             let side = chats.left() - rail.left();
             let top = chats.top() - edge;
-            assert!(side > 0.0, "{case}: {chats:?} in {rail:?}");
+            assert!(side > 0.0, "{chats:?} in {rail:?}");
             assert!(
                 (top - side).abs() < 0.5,
-                "{case}: Chats {chats:?} is {top} under {edge} and {side} from the rail's side"
+                "Chats {chats:?} is {top} under {edge} and {side} from the rail's side"
             );
         }
     }
@@ -30401,7 +30308,7 @@ mod rail_tests {
         }
     }
 
-    /// The list header keeps only New chat and Hide the chat list beside its
+    /// The list header keeps only New chat beside its
     /// title; the starred messages' header has only Back and its title, and
     /// the Calls tab's only New call.
     #[test]
@@ -30419,7 +30326,7 @@ mod rail_tests {
         };
         {
             let (_app, ctx) = open("chat");
-            assert_eq!(in_header(&ctx), [Stop::NewChat, Stop::Sidebar]);
+            assert_eq!(in_header(&ctx), [Stop::NewChat]);
             let (_app, ctx) = open("starred");
             assert_eq!(in_header(&ctx), [Stop::Back]);
             let (_app, ctx) = open("calls");

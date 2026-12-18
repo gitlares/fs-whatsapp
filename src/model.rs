@@ -2294,16 +2294,6 @@ pub enum PickerTab {
     Stickers,
 }
 
-/// How the chat list is drawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SidebarDisplayMode {
-    /// The full list: names, previews, timestamps.
-    #[default]
-    Expanded,
-    /// Conversation spans the whole window.
-    Hidden,
-}
-
 /// Which list the sticker tab shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StickerShelf {
@@ -3563,7 +3553,6 @@ pub enum Action {
     SetFavorite(ChatId, bool),
     ShowDialog(Dialog),
     CloseDialog,
-    ToggleSidebar,
     SetChatFilter(ChatFilter),
     /// Picks the chip the Calls page's history shows.
     SetCallFilter(CallFilter),

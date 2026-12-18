@@ -97,8 +97,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
         }
         return None;
     }
-    // A narrow window shows the panel as a page of its own over the chat.
-    if super::narrow(ui.ctx()) {
+    // Keep the list visible when three columns would squeeze the conversation.
+    if super::narrow(ui.ctx())
+        || ui.available_width() < pane::INFO_MIN + pane::INFO_CONVERSATION_MIN
+    {
         return Some(ui.available_rect_before_wrap());
     }
     // Otherwise it takes a column beside the conversation, which narrows.

@@ -145,7 +145,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         if let Some(archive) = archive {
             key(Modifiers::COMMAND, Key::E, archive);
         }
-        key(Modifiers::COMMAND, Key::B, Action::ToggleSidebar);
         key(Modifiers::COMMAND, Key::Comma, Action::ToggleSettings);
         key(Modifiers::COMMAND, Key::W, Action::CloseWindow);
         key(
@@ -1140,7 +1139,6 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         "Paste text, or stage a picture from the clipboard",
     ),
     ("Ctrl+C", "Copy the selected messages"),
-    ("Ctrl+B", "Collapse or expand the chat list"),
     (
         "Ctrl+End",
         "Jump to the newest message (when the input is empty)",
@@ -1225,7 +1223,6 @@ pub fn does(locale: crate::i18n::Locale, what: &'static str) -> std::borrow::Cow
             gettext(locale, "Paste text, or stage a picture from the clipboard")
         }
         "Copy the selected messages" => gettext(locale, "Copy the selected messages"),
-        "Collapse or expand the chat list" => gettext(locale, "Collapse or expand the chat list"),
         "Jump to the newest message (when the input is empty)" => gettext(
             locale,
             "Jump to the newest message (when the input is empty)",

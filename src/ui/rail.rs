@@ -1,7 +1,7 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
 //! clients have it: Chats, Calls, Updates and Communities at the top;
 //! Starred, Archived and Locked chats (while there are any), Settings and our
-//! own avatar (the account switcher) at the bottom. It slides out with the list.
+//! own avatar (the account switcher) at the bottom.
 
 use egui::{Frame, Margin, Rect, Sense, Vec2, vec2};
 
@@ -15,8 +15,6 @@ use super::widgets;
 
 /// Width of the rail, on every platform.
 pub const WIDTH: f32 = 52.0;
-/// Height of the cell that holds the button bringing the chat list back.
-const CELL: f32 = 48.0;
 /// The lit square behind a destination's icon.
 const PLATE: f32 = 36.0;
 /// A destination's icon.
@@ -29,11 +27,6 @@ const AVATAR: f32 = 32.0;
 const GAP: f32 = 8.0;
 /// The least room between a destination's count and the rail's right edge.
 const BADGE_MARGIN: f32 = 2.0;
-/// The least height the chats' avatars take. If the rail cannot fit this
-/// and both groups, the whole rail scrolls below the window buttons.
-const MIN_AVATARS: f32 = 64.0;
-/// Width of the line between the destinations and the chats' avatars.
-const DIVIDER: f32 = 24.0;
 /// The left margin of the chat list's and the conversation's headers.
 const HEADER_MARGIN: f32 = 14.0;
 
@@ -181,10 +174,6 @@ impl Destination {
             Self::Archived => {
                 if !self.lit(app) {
                     to_chats(&mut actions);
-                    // The archive opens in the list column, as it did.
-                    if !app.sidebar_visible {
-                        actions.push(Action::ToggleSidebar);
-                    }
                     actions.push(Action::ShowArchived(true));
                 }
             }
@@ -200,19 +189,11 @@ impl Destination {
     }
 }
 
-/// The single-pane list always includes the rail.
-pub fn show(app: &mut App, ui: &mut egui::Ui, compact: bool) {
-    draw(app, ui, compact, true);
-}
-
-pub(super) fn show_sidebar(app: &mut App, ui: &mut egui::Ui, expanded: bool) {
-    draw(app, ui, false, expanded);
-}
-
-fn draw(app: &mut App, ui: &mut egui::Ui, hidden: bool, expanded: bool) {
+/// Navigation stays beside the resizable chat list.
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     // The traffic lights share the header background with the chat list.
-    let title_bar = !hidden && buttons_row(ui.ctx()) > 0.0;
+    let title_bar = buttons_row(ui.ctx()) > 0.0;
     // Its own panel id: sharing the list's would hand that resizable panel
     // this narrow width, and it would save it as the list's width.
     let panel = egui::Panel::left("chat-rail")
@@ -228,10 +209,7 @@ fn draw(app: &mut App, ui: &mut egui::Ui, hidden: bool, expanded: bool) {
                 })
                 .inner_margin(Margin::ZERO),
         );
-    let contents = |ui: &mut egui::Ui| {
-        if !expanded {
-            ui.disable();
-        }
+    let response = panel.show(ui, |ui| {
         if title_bar {
             // Side by side, never one over the other: a translucent palette
             // would show both.
@@ -240,8 +218,6 @@ fn draw(app: &mut App, ui: &mut egui::Ui, hidden: bool, expanded: bool) {
             ui.painter().rect_filled(bar, 0.0, palette.sidebar());
             ui.painter().rect_filled(rest, 0.0, palette.rail());
         }
-        // The avatars keep the spacing they always had; the rest is tight.
-        let row_gap = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
         let width = ui.available_width();
         let above = buttons_row(ui.ctx());
@@ -269,14 +245,7 @@ fn draw(app: &mut App, ui: &mut egui::Ui, hidden: bool, expanded: bool) {
             Destination::Updates,
             Destination::Communities,
         ];
-        let minimum = top.len() as f32 * PLATE
-            + (top.len() - 1) as f32 * GAP
-            + foot
-            + if hidden {
-                CELL + GAP + MIN_AVATARS
-            } else {
-                0.0
-            };
+        let minimum = top.len() as f32 * PLATE + (top.len() - 1) as f32 * GAP + foot;
         // Only a window too short for the rail scrolls it. One that fits
         // holds it still, so a touchpad over it cannot nudge the top plate
         // under the edge.
@@ -301,27 +270,6 @@ fn draw(app: &mut App, ui: &mut egui::Ui, hidden: bool, expanded: bool) {
                 }
                 destination_button(app, ui, &palette, destination, PLATE);
             }
-            if hidden {
-                // A cell of its own under the top buttons: nothing above it moves
-                // when the list comes and goes.
-                show_list_button(app, ui, &palette);
-                ui.add_space(GAP / 2.0);
-                let line = Rect::from_center_size(
-                    ui.cursor().min + vec2(width / 2.0, 0.0),
-                    vec2(DIVIDER, 1.0),
-                );
-                ui.painter().rect_filled(line, 0.0, palette.outline);
-                ui.add_space(GAP / 2.0);
-                let middle = (ui.available_height() - foot).max(MIN_AVATARS);
-                ui.allocate_ui_with_layout(
-                    vec2(width, middle),
-                    egui::Layout::top_down(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = row_gap;
-                        super::chats::compact_list(app, ui);
-                    },
-                );
-            }
             let rest = (ui.available_height() - foot).max(0.0);
             ui.add_space(rest);
             for destination in bottom {
@@ -333,54 +281,9 @@ fn draw(app: &mut App, ui: &mut egui::Ui, hidden: bool, expanded: bool) {
                 super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
             });
         });
-    };
-    let response = if super::reduce_motion() {
-        if !expanded {
-            return;
-        }
-        panel.show(ui, contents)
-    } else {
-        let mut open = expanded;
-        let Some(response) = panel
-            .drag_to_open(false)
-            .show_collapsible(ui, &mut open, contents)
-        else {
-            return;
-        };
-        response
-    };
+    });
     let rect = response.response.rect;
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
-    // No line between the rail and the list, whose shades tell them apart;
-    // beside the conversation the rail ends as the list does.
-    if hidden {
-        widgets::paint_edge_beside(ui, &palette, rect);
-    }
-}
-
-/// The button that brings the hidden chat list back.
-fn show_list_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), CELL),
-        egui::Layout::centered_and_justified(egui::Direction::TopDown),
-        |ui| {
-            if crate::macos::header_button::Control::Sidebar
-                .button(
-                    ui,
-                    palette,
-                    18.0,
-                    &super::keys::label(&crate::i18n::gettext(
-                        app.locale,
-                        "Show the chat list (Ctrl+B)",
-                    )),
-                )
-                .tab_stop(Stop::Sidebar)
-                .clicked()
-            {
-                app.actions.push(Action::ToggleSidebar);
-            }
-        },
-    );
 }
 
 /// One destination: its icon on a rounded plate, lit as the selected chat
@@ -665,12 +568,10 @@ mod tests {
         chat.last_activity = 1;
         app.chats.push(chat);
         assert!(Destination::Archived.offered(&app));
-        app.sidebar_visible = false;
         assert!(matches!(
             Destination::Archived.actions(&app).as_slice(),
-            [Action::ToggleSidebar, Action::ShowArchived(true)]
+            [Action::ShowArchived(true)]
         ));
-        app.sidebar_visible = true;
         app.show_archived = true;
         assert!(Destination::Archived.actions(&app).is_empty());
         assert!(matches!(

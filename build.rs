@@ -14,9 +14,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/markup.m");
     println!("cargo:rerun-if-changed=src/macos/video.m");
     println!("cargo:rerun-if-changed=src/macos/chat_search.m");
-    println!("cargo:rerun-if-changed=src/macos/header_button.m");
+    println!("cargo:rerun-if-changed=src/macos/new_chat.m");
     cc::Build::new()
-        .file("src/macos/header_button.m")
+        .file("src/macos/new_chat.m")
         .file("src/macos/chat_search.m")
         .file("src/macos/video.m")
         .file("src/macos/thumbnail.m")

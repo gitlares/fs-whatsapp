@@ -15,7 +15,7 @@ use crate::image_preview::PreviewState;
 use crate::model::{
     AccountId, Action, Chat, ChatFilter, ChatId, ChatMedia, Contact, Content, Delivery, Dialog,
     Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState, Message, Page, PickerTab, Scroll,
-    SidebarDisplayMode, StickerPack, StickerShelf, Toast, ToastKind,
+    StickerPack, StickerShelf, Toast, ToastKind,
 };
 use crate::nav::{History, Location};
 use crate::paths::AppDirs;
@@ -61,7 +61,7 @@ pub struct CallTexture {
 /// A pane that scrolls on its own, which a scroll gesture stays with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollPane {
-    /// The chat list, or the rail's avatars while the list is hidden.
+    /// The chat list.
     Chats,
     /// The open chat's messages.
     Messages,
@@ -921,7 +921,6 @@ pub struct App {
     pub group_description_edit: Option<String>,
     /// The new-contact dialog's "Save to phone" box.
     pub new_contact_to_phone: bool,
-    pub sidebar_visible: bool,
     /// Demo/test: keep this starred row's context menu open.
     #[cfg(any(test, feature = "demo"))]
     pub open_list_menu: Option<(ChatId, String)>,
@@ -1810,7 +1809,6 @@ impl App {
             group_name_edit: None,
             group_description_edit: None,
             new_contact_to_phone: true,
-            sidebar_visible: true,
             #[cfg(any(test, feature = "demo"))]
             open_list_menu: None,
             label_name: String::new(),
@@ -2812,15 +2810,6 @@ impl App {
 
     pub fn is_connected(&self) -> bool {
         self.link.is_connected()
-    }
-
-    /// How the chat list is drawn right now.
-    pub fn sidebar_mode(&self) -> SidebarDisplayMode {
-        if self.sidebar_visible {
-            SidebarDisplayMode::Expanded
-        } else {
-            SidebarDisplayMode::Hidden
-        }
     }
 
     /// Whether the device has linked data, including while offline.
@@ -5852,7 +5841,6 @@ impl App {
         self.chat_filter = ChatFilter::All;
         self.show_archived = false;
         self.page = Page::Chats;
-        self.sidebar_visible = true;
         // A locked chat's panel opened before this can be listed now.
         self.request_info_media_if_unloaded();
     }
@@ -10232,7 +10220,6 @@ impl App {
                     to_phone: to_phone.unwrap_or(self.account().settings.save_contacts_to_phone),
                 });
             }
-            Action::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
             Action::SetChatFilter(filter) => {
                 if self.locked_folder {
                     self.close_locked_folder();
@@ -10297,7 +10284,6 @@ impl App {
                 self.show_all_unread = show;
                 if show {
                     // It takes the list column, as the starred messages do.
-                    self.sidebar_visible = true;
                     self.page = Page::Chats;
                     self.show_starred = false;
                     self.show_archived = false;
@@ -10325,9 +10311,7 @@ impl App {
                 self.apply(Action::OpenChat(chat), ctx);
             }
             Action::ToggleStarred => {
-                // The rail, the list header's Back and Escape all land here. The
-                // sidebar has to be open for the list to be visible.
-                self.sidebar_visible = true;
+                // The rail, the list header's Back and Escape all land here.
                 self.show_all_unread = false;
                 self.show_starred = !self.show_starred;
                 if self.show_starred {
@@ -10436,7 +10420,6 @@ impl App {
             Action::FocusChatList => {
                 // The list search takes over Escape and Enter from the chat's.
                 self.close_chat_search();
-                self.sidebar_visible = true;
                 self.page = Page::Chats;
                 self.focus_composer = false;
                 self.focus_search = true;
@@ -17562,25 +17545,6 @@ mod tests {
         // A shared contact's Add follows the last choice.
         app.apply(add(None, "Bob"), &ctx);
         assert!(!to_phone(&mut commands));
-    }
-
-    #[test]
-    fn hiding_the_chat_list_is_reversible() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        assert_eq!(app.sidebar_mode(), SidebarDisplayMode::Expanded);
-        app.apply(Action::ToggleSidebar, &ctx);
-        assert_eq!(
-            app.sidebar_mode(),
-            SidebarDisplayMode::Hidden,
-            "hiding the list also hides the navigation rail"
-        );
-        app.apply(Action::ToggleSidebar, &ctx);
-        assert_eq!(
-            app.sidebar_mode(),
-            SidebarDisplayMode::Expanded,
-            "and brings the full list back"
-        );
     }
 
     #[test]
@@ -25125,12 +25089,10 @@ mod tests {
     }
 
     #[test]
-    fn toggling_starred_opens_the_sidebar() {
+    fn toggling_starred_shows_starred_messages() {
         let mut app = app();
-        app.sidebar_visible = false;
         app.apply(Action::ToggleStarred, &egui::Context::default());
         assert!(app.show_starred);
-        assert!(app.sidebar_visible);
     }
 
     #[test]
