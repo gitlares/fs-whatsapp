@@ -657,6 +657,7 @@ impl eframe::App for Shell {
         fs_whats::macos::chat_search::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
         self.stalls = stalls;
     }
 

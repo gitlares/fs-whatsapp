@@ -335,16 +335,9 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 } else {
                     name.into_owned()
                 };
-                if theme::icon_button(
-                    ui,
-                    Icon::SquarePen,
-                    HEADER_ICON,
-                    palette.secondary,
-                    palette.text,
-                    tooltip.as_ref(),
-                )
-                .tab_stop(Stop::NewChat)
-                .clicked()
+                if crate::macos::new_chat::button(ui, &palette, HEADER_ICON, &tooltip)
+                    .tab_stop(Stop::NewChat)
+                    .clicked()
                 {
                     app.actions.push(Action::ShowDialog(Dialog::NewChat));
                 }

@@ -5,6 +5,7 @@
 
 pub mod chat_search;
 pub(crate) mod markup;
+pub mod new_chat;
 pub(crate) mod sparkle;
 
 /// Present a single local file. AppKit owns the URL after this call.
