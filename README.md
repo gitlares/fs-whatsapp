@@ -66,7 +66,8 @@ scripts/with-build cargo build --locked --release
 ```
 
 Local macOS builds use `scripts/with-build` and installed dependencies.
-The runner requires Python 3 and 30 GiB free. It removes the binary and
+The Python 3 runner checks the same 12 GiB free-space reserve at startup
+and during the build. It removes the binary and
 temporary files on exit. Use `scripts/check` for the complete suite.
 For a signed package, see the release instructions below.
 

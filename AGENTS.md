@@ -890,9 +890,9 @@ profiling, documentation, packaging and release verification.
    The local macOS Cargo guard refuses unwrapped builds. Do not bypass
    it with compiler wrappers or target overrides. GitHub Actions uses
    disposable runners and is exempt from the local guard.
-3. Reserve 30 GiB free before starting. The runner serializes jobs in this
-   checkout, disables incremental compilation and stops the process group
-   below 12 GiB free. If space is insufficient, stop and report it. Never
+3. The runner serializes jobs in this checkout and disables incremental
+   compilation. It checks the 12 GiB free-space reserve before launch
+   and stops the process group if free space falls below that reserve. If space is insufficient, stop and report it. Never
    solve this by deleting other projects, shared Cargo/mbx caches, account
    data, installed apps or user files.
 4. Keep logs, QA output, profiles, screenshots, test databases and unpacked

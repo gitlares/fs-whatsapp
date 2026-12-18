@@ -12,7 +12,6 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024**3
-START = 30 * GIB
 RESERVE = 12 * GIB
 
 
@@ -108,8 +107,8 @@ def main(command):
     except BlockingIOError:
         sys.exit("Another build owns this checkout. Wait for it to finish.")
     try:
-        if report("Before build") < START:
-            sys.exit("Build needs at least 30 GiB free. No files created.")
+        if report("Before build") < RESERVE:
+            sys.exit("Below the 12 GiB disk reserve. No files created.")
         for old in ROOT.glob(".fs-build-*"):
             print(f"Inspect existing workspace before proceeding: {old}", file=sys.stderr)
             return 1
