@@ -3,20 +3,20 @@
 
 // A borderless button inherits the sidebar's material. Only the glyph
 // changes colour on hover or keyboard focus, just like its neighbour.
-@interface FSNewChatButton : NSButton
+@interface FSHeaderButton : NSButton
 @property(nonatomic, strong) NSTrackingArea *tracking;
 @property(nonatomic, strong) NSColor *normalInk;
 @property(nonatomic, strong) NSColor *hoverInk;
 @property(nonatomic) BOOL hovered;
 @property(nonatomic) BOOL keyboardFocus;
 @property(nonatomic) CGFloat iconSize;
-@property(nonatomic) void (*activateChat)(void);
+@property(nonatomic) void (*invokeAction)(void);
 @end
 
-@implementation FSNewChatButton
+@implementation FSHeaderButton
 - (BOOL)acceptsFirstResponder { return NO; } // The shared Tab order owns focus.
 - (BOOL)mouseDownCanMoveWindow { return NO; }
-- (void)openChat:(id)sender { self.activateChat(); }
+- (void)invokeButton:(id)sender { self.invokeAction(); }
 
 - (void)updateInk {
     NSColor *color = self.hovered || self.keyboardFocus ? self.hoverInk : self.normalInk;
@@ -47,22 +47,23 @@
 }
 @end
 
-static char newChatKey;
+static char buttonKeys[2];
 static NSColor *ink(const uint8_t *rgba) {
     return [NSColor colorWithSRGBRed:rgba[0]/255.0 green:rgba[1]/255.0
                                 blue:rgba[2]/255.0 alpha:rgba[3]/255.0];
 }
 
-bool fs_new_chat(void *view, const double *layout, bool focused,
+bool fs_header_button(void *view, bool sidebar, const double *layout, bool focused,
                  const uint8_t *normal, const uint8_t *hover,
                  const uint8_t *svg, size_t svgLen, const char *label, size_t labelLen,
                  void (*activate)(void)) {
+    const void *key = &buttonKeys[sidebar];
     NSView *host = (__bridge NSView *)view;
-    FSNewChatButton *button = objc_getAssociatedObject(host, &newChatKey);
+    FSHeaderButton *button = objc_getAssociatedObject(host, key);
     if (!layout || !host.window) {
         if (button) {
             [button removeFromSuperview];
-            objc_setAssociatedObject(host, &newChatKey, nil, OBJC_ASSOCIATION_ASSIGN);
+            objc_setAssociatedObject(host, key, nil, OBJC_ASSOCIATION_ASSIGN);
         }
         return true;
     }
@@ -73,7 +74,7 @@ bool fs_new_chat(void *view, const double *layout, bool focused,
         NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:svg length:svgLen]];
         if (!image.isValid) return false;
         image.template = YES;
-        button = [[FSNewChatButton alloc] initWithFrame:frame];
+        button = [[FSHeaderButton alloc] initWithFrame:frame];
         button.title = @"";
         button.bordered = NO;
         button.imagePosition = NSImageOnly;
@@ -81,11 +82,11 @@ bool fs_new_chat(void *view, const double *layout, bool focused,
         button.image = image;
         button.focusRingType = NSFocusRingTypeNone;
         button.target = button;
-        button.action = @selector(openChat:);
-        button.activateChat = activate;
+        button.action = @selector(invokeButton:);
+        button.invokeAction = activate;
         [(NSButtonCell *)button.cell setHighlightsBy:NSNoCellMask];
         [host addSubview:button];
-        objc_setAssociatedObject(host, &newChatKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(host, key, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!NSEqualRects(button.frame, frame)) button.frame = frame;
     if (button.iconSize != layout[3]*scale) {

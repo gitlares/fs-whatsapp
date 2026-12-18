@@ -26932,15 +26932,6 @@ mod tests {
                         Stop::ChatMedia,
                         Stop::ChatSearch,
                         Stop::Messages,
-                        Stop::Chats,
-                        Stop::Calls,
-                        Stop::Updates,
-                        Stop::Communities,
-                        Stop::Starred,
-                        Stop::Archived,
-                        Stop::Locked,
-                        Stop::Settings,
-                        Stop::Profile,
                         Stop::Sidebar
                     ]
                 );
@@ -27326,67 +27317,32 @@ mod tests {
         assert!(reached_hidden, "Tab reached chats that were out of view");
     }
 
-    /// The same with the list hidden, at the window's least height: the
-    /// chats' avatars scroll between the rail's groups, and the macOS layout,
-    /// which starts the rail under the traffic lights, leaves them least.
     #[test]
-    fn tab_scrolls_a_focused_collapsed_avatar_into_view() {
-        {
-            let mut app = app();
-            apply_flags(&mut app, Some("settings,rail"));
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            // `main`'s least window height.
-            let height = 300.0;
-            for _ in 0..3 {
-                frame_sized(&mut app, &ctx, height, Vec::new());
-            }
-            let avatar = |ctx: &egui::Context, id: &str| {
-                ctx.data(|data| data.get_temp::<egui::Rect>(crate::ui::chats::compact_chat_id(id)))
-            };
-            let ids: Vec<String> = app.chats.iter().map(|chat| chat.id.clone()).collect();
-            let hidden: Vec<&String> = ids
-                .iter()
-                .filter(|id| avatar(&ctx, id).is_none_or(|rect| rect.top() >= height))
-                .collect();
-            assert!(
-                !hidden.is_empty(),
-                "the window is short enough to hide avatars"
-            );
-            let mut reached_hidden = false;
-            for _ in 0..40 {
-                frame_sized(&mut app, &ctx, height, tab());
-                for _ in 0..3 {
-                    frame_sized(&mut app, &ctx, height, Vec::new());
-                }
-                let Some(focused) = ctx
-                    .memory(|memory| memory.focused())
-                    .and_then(|id| ctx.read_response(id))
-                else {
-                    continue;
-                };
-                // Settings has its own scrolling; only the rail is under test.
-                if !ids
-                    .iter()
-                    .any(|id| avatar(&ctx, id).is_some_and(|rect| rect == focused.rect))
-                {
-                    continue;
-                }
-                assert_eq!(
-                    focused.interact_rect, focused.rect,
-                    "the focused avatar is fully visible"
-                );
-                assert!(
-                    focused.rect.bottom() <= height,
-                    "inside the window: {:?}",
-                    focused.rect
-                );
-                reached_hidden |= hidden
-                    .iter()
-                    .any(|id| avatar(&ctx, id).is_some_and(|rect| rect == focused.rect));
-            }
-            assert!(reached_hidden, "Tab reached avatars that were out of view");
+    fn hidden_sidebar_keeps_its_tab_stop_in_a_short_window() {
+        use crate::ui::focus::{self, Stop};
+        let mut app = app();
+        apply_flags(&mut app, Some("chat,rail"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        for _ in 0..3 {
+            frame_sized(&mut app, &ctx, 300.0, Vec::new());
         }
+        let stops = focus::stops(&ctx);
+        let (_, toggle) = stops
+            .iter()
+            .find(|(stop, _)| *stop == Stop::Sidebar)
+            .unwrap();
+        assert!(
+            ctx.content_rect()
+                .contains_rect(ctx.read_response(*toggle).unwrap().rect)
+        );
+        for _ in 0..=stops.len() {
+            frame_sized(&mut app, &ctx, 300.0, tab());
+            if ctx.memory(|m| m.has_focus(*toggle)) {
+                return;
+            }
+        }
+        panic!("Tab never reached Show sidebar");
     }
 
     /// Records the images the UI asks for, answering at once so a frame can be
@@ -29936,12 +29892,19 @@ mod rail_tests {
         }
     }
 
-    /// The rail stands at the window's left edge beside the list, with Chats
-    /// and Calls at its top and Starred, Settings and our avatar at its foot;
-    /// with the list hidden, the chats' avatars fill it between the two. On
-    /// macOS it starts below the traffic lights.
     #[test]
-    fn the_rail_carries_the_destinations_with_the_list_shown_or_hidden() {
+    fn sidebar_click_round_trip_keeps_the_same_target() {
+        let (mut app, ctx) = open("chat");
+        let slot = stop_rect(&ctx, Stop::Sidebar).unwrap();
+        for visible in [false, true] {
+            click(&mut app, &ctx, 1180.0, slot.center());
+            assert_eq!(app.sidebar_visible, visible);
+            assert_eq!(stop_rect(&ctx, Stop::Sidebar), Some(slot));
+        }
+    }
+
+    #[test]
+    fn the_rail_and_list_hide_together() {
         {
             let (app, ctx) = open("chat");
             let rail = rail_rect(&ctx).expect("the rail is drawn");
@@ -29955,9 +29918,7 @@ mod rail_tests {
             let top = [Destination::Chats, Destination::Calls]
                 .map(|destination| destination_rect(&ctx, destination));
             let starred = destination_rect(&ctx, Destination::Starred);
-            let shown_starred = starred;
             let settings = destination_rect(&ctx, Destination::Settings);
-            let shown_settings = settings;
             let me = stop_rect(&ctx, Stop::Profile).expect("our avatar is drawn");
             for rect in top.iter().chain([&starred, &settings, &me]) {
                 assert!(rail.contains_rect(*rect), "{rect:?} in {rail:?}");
@@ -29991,13 +29952,11 @@ mod rail_tests {
                 "below the title bar: {:?}",
                 top[0]
             );
-            // The lights reach over the list header, whose title starts
-            // where their footprint ends, not a margin further on.
-            let title = header.left() + crate::ui::rail::lights_overhang(&ctx);
-            let lights = crate::theme::traffic_light_inset(&ctx);
-            assert!(
-                (title - lights).abs() < 0.5,
-                "the title starts at {title}, the lights end at {lights}"
+            let hide = stop_rect(&ctx, Stop::Sidebar).unwrap();
+            assert!(header.contains(hide.center()));
+            assert_eq!(
+                hide.center().x,
+                crate::theme::traffic_light_inset(&ctx) + 20.0
             );
             assert!(Destination::Chats.lit(&app));
             // Beside the list the rail does not repeat its chats.
@@ -30007,48 +29966,17 @@ mod rail_tests {
                 "no avatars in the rail beside the list"
             );
 
-            let (app, ctx) = open("rail");
-            let rail = rail_rect(&ctx).expect("the rail is drawn with the list hidden");
-            assert!(list_header(&ctx).is_none(), "the list is hidden");
-            let chats = destination_rect(&ctx, Destination::Chats);
-            let starred = destination_rect(&ctx, Destination::Starred);
-            let settings = destination_rect(&ctx, Destination::Settings);
-            let calls = destination_rect(&ctx, Destination::Calls);
-            let show = stop_rect(&ctx, Stop::Sidebar).expect("Show the chat list");
-            assert!(rail.contains_rect(show) && show.top() >= calls.bottom());
-            // Nothing the list's toggle leaves in place moves. On macOS the
-            // top group follows the lights' strip up when the list goes, as
-            // it sits under the title bar beside the list.
-            assert_eq!(chats.left(), top[0].left(), "Chats stays in its column");
-            assert!(chats.top() < top[0].top(), "Chats follows the strip up");
-            assert_eq!(calls.top() - chats.top(), top[1].top() - top[0].top());
-            assert_eq!(starred, shown_starred, "Starred stays put");
-            assert_eq!(settings, shown_settings, "Settings stays put");
-            let first = app.visible_chats()[0].id.clone();
-            let avatar = recorded(&ctx, crate::ui::chats::compact_chat_id(&first))
-                .expect("the chats' avatars fill the rail");
-            assert!(rail.contains_rect(avatar), "{avatar:?} in {rail:?}");
-            assert!(
-                avatar.top() >= calls.bottom() && avatar.bottom() <= starred.top(),
-                "between the top group and Starred: {avatar:?}"
-            );
-            // Under Show the chat list, which takes a cell of its own.
-            assert!(avatar.top() >= show.bottom());
+            let (_, ctx) = open("chat,rail");
+            assert!(rail_rect(&ctx).is_none());
+            assert!(list_header(&ctx).is_none());
+            let show = stop_rect(&ctx, Stop::Sidebar).unwrap();
+            assert_eq!(hide, show);
+            assert!(show.left() >= crate::theme::traffic_light_inset(&ctx));
             {
-                // Over the rail alone the lights get a strip of their own,
-                // and the rail and the open chat's header start under it.
-                assert!(crate::ui::macos_title_strip(&app, &ctx));
-                let strip = crate::ui::title_strip_height(&ctx);
-                assert_eq!(strip, 32.0);
-                assert_eq!(rail.top(), strip, "the rail starts under the strip");
-                let header = recorded(&ctx, crate::ui::conversation::header_rect_id())
-                    .expect("the open chat's header");
-                assert!(header.top() >= strip, "{header:?} starts under the strip");
-                // Nothing interactive under the lights, centred in the strip.
-                let lights = egui::Rect::from_min_max(
-                    egui::pos2(0.0, strip / 2.0 - 9.0),
-                    egui::pos2(84.0, strip / 2.0 + 9.0),
-                );
+                let header = conversation_header(&ctx).unwrap();
+                assert!(header.top() < 12.0 && header.left() < 20.0, "{header:?}");
+                let lights =
+                    egui::Rect::from_min_max(egui::pos2(0.0, 21.0), egui::pos2(84.0, 39.0));
                 for (stop, id) in focus::stops(&ctx) {
                     let response = ctx.read_response(id).unwrap();
                     assert!(
@@ -30143,15 +30071,15 @@ mod rail_tests {
             }
             let case = format!("hidden={hidden}");
             assert!(Destination::Chats.lit(&app), "{case}");
+            if hidden {
+                assert!(rail_rect(&ctx).is_none());
+                continue;
+            }
             let rail = rail_rect(&ctx).expect("the rail is drawn");
             let chats = destination_rect(&ctx, Destination::Chats);
-            let edge = if hidden {
-                rail.top()
-            } else {
-                recorded(&ctx, crate::ui::conversation::header_rect_id())
-                    .expect("the open chat's header")
-                    .bottom()
-            };
+            let edge = recorded(&ctx, crate::ui::conversation::header_rect_id())
+                .unwrap()
+                .bottom();
             let side = chats.left() - rail.left();
             let top = chats.top() - edge;
             assert!(side > 0.0, "{case}: {chats:?} in {rail:?}");
@@ -30162,18 +30090,8 @@ mod rail_tests {
         }
     }
 
-    /// With the list shown, the lights sit in its header's row and there is
-    /// no strip; in full screen there are no lights and no strip either.
     #[test]
-    fn the_macos_title_strip_appears_only_over_the_rail_alone() {
-        let (app, ctx) = open("chat");
-        assert!(!crate::ui::macos_title_strip(&app, &ctx));
-        assert_eq!(rail_rect(&ctx).unwrap().top(), 0.0);
-        // Over the rail alone there is a strip on macOS, and only there.
-        let (app, ctx) = open("rail");
-        assert!(crate::ui::macos_title_strip(&app, &ctx));
-        let strip = crate::ui::title_strip_height(&ctx);
-        assert_eq!(rail_rect(&ctx).unwrap().top(), strip);
+    fn traffic_lights_stay_pixel_aligned() {
         // Whole points of room around the 14-point buttons at any zoom.
         for zoom in [0.8_f32, 1.0, 1.1, 1.25, 1.5, 2.0] {
             for bar in [32.0, crate::theme::TOP_BAR_HEIGHT] {
@@ -30193,14 +30111,14 @@ mod rail_tests {
     #[test]
     fn tab_reveals_every_rail_control_in_a_short_window() {
         {
-            for page in ["chat", "rail"] {
+            for page in ["chat", "chat,archived"] {
                 for reverse in [false, true] {
                     let (mut app, ctx) = open(page);
                     let size = egui::vec2(1180.0, 300.0);
                     for _ in 0..3 {
                         frame_at(&mut app, &ctx, size, Vec::new());
                     }
-                    let mut expected = vec![
+                    let expected = vec![
                         Stop::Chats,
                         Stop::Calls,
                         Stop::Updates,
@@ -30210,9 +30128,6 @@ mod rail_tests {
                         Stop::Settings,
                         Stop::Profile,
                     ];
-                    if page == "rail" {
-                        expected.push(Stop::Sidebar);
-                    }
                     for stop in &expected {
                         assert!(stop_rect(&ctx, *stop).is_some(), "{stop:?} is offered");
                     }
@@ -30251,9 +30166,7 @@ mod rail_tests {
                         let mut viewport = rail_rect(&ctx).unwrap();
                         // Under the lights where they sit over the rail; the
                         // strip above it already ends where the rail starts.
-                        if crate::theme::traffic_light_inset(&ctx) > 0.0
-                            && !crate::ui::macos_title_strip(&app, &ctx)
-                        {
+                        if crate::theme::traffic_light_inset(&ctx) > 0.0 {
                             viewport.min.y = viewport
                                 .min
                                 .y
@@ -30280,7 +30193,7 @@ mod rail_tests {
     #[test]
     fn a_short_rail_scrolls_and_resets_when_the_window_grows() {
         {
-            for page in ["chat", "rail"] {
+            for page in ["chat", "chat,archived"] {
                 let (mut app, ctx) = open(page);
                 let chats = destination_rect(&ctx, Destination::Chats);
                 let profile = stop_rect(&ctx, Stop::Profile).unwrap();

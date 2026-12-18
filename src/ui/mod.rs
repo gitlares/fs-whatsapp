@@ -160,21 +160,18 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
     // conversation header's Back returns to the list, and the rail beside
     // it. The info panel takes a column of its own, and when the list leaves
     // too little room for it and the conversation, the list and the rail
-    // step aside while the panel is open. The Calls tab's history needs the
-    // full list pane: only the chats collapse into the rail's avatars.
-    let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
-        || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
-    let mut list_width = chats::compact_width(ui.ctx());
-    if full_list {
-        list_width += app.settings.sidebar_width;
-    }
+    // step aside while the panel is open.
+    let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded || app.page != Page::Chats;
+    let list_width = if full_list {
+        rail::WIDTH + app.settings.sidebar_width
+    } else {
+        0.0
+    };
     let crowded = app.info_visible()
         && ui.available_width() - list_width < pane::INFO_MIN + pane::INFO_CONVERSATION_MIN;
-    if macos_title_strip(app, ui.ctx()) {
-        title_strip(app, ui);
-    }
+    let can_toggle = !narrow(ui.ctx()) && !crowded && app.page == Page::Chats;
     if !narrow(ui.ctx()) && !crowded {
-        rail::show(app, ui, !full_list);
+        rail::show_sidebar(app, ui, full_list);
         chats::show(app, ui, full_list);
     }
     let search_overlay = pane::show(app, ui);
@@ -207,6 +204,9 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                 drop_target(app, ui, top);
             }
         });
+    if can_toggle {
+        chats::sidebar_button(app, ui, full_list);
+    }
     if let Some(region) = search_overlay {
         pane::show_overlay(app, ui.ctx(), region);
     }
@@ -826,69 +826,12 @@ fn titlebar_strip(app: &App, ui: &mut egui::Ui) {
         });
 }
 
-/// Height of the strip that holds the macOS traffic lights over the rail
-/// alone: AppKit's own title bar on macOS 26 and 27.
-pub const TITLE_STRIP_HEIGHT: f32 = 32.0;
-
-/// Whether the traffic lights get a strip of their own across the window's
-/// top: on macOS, out of full screen, while the hidden chat list leaves the
-/// rail alone at the left, too narrow for them. With the list shown they sit
-/// in its header's row instead. Decided from the state that lays the left
-/// column out, before anything is laid out, so `main` can place the lights
-/// for the same frame.
-pub fn macos_title_strip(app: &App, ctx: &egui::Context) -> bool {
-    if theme::traffic_light_inset(ctx) == 0.0
-        || !app.is_linked()
-        || app.app_lock.is_locked()
-        || narrow(ctx)
-    {
-        return false;
-    }
-    let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
-        || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
-    // The info panel can push the rail aside, as `main_view` decides.
-    let crowded = app.info_visible()
-        && ctx.content_rect().width() - chats::compact_width(ctx)
-            < pane::INFO_MIN + pane::INFO_CONVERSATION_MIN;
-    !full_list && !crowded
-}
-
-/// The strip's height in points at the current zoom, whole points of room
-/// above and below AppKit's 14-point buttons so they land on whole pixels.
-pub fn title_strip_height(ctx: &egui::Context) -> f32 {
-    appkit_bar_height(TITLE_STRIP_HEIGHT, ctx.zoom_factor())
-}
-
 /// `bar` adjusted so the room above and below the 14-point traffic lights
 /// is a whole number of window points at `zoom`.
 pub fn appkit_bar_height(bar: f32, zoom: f32) -> f32 {
     const BUTTON: f32 = 14.0;
     let room = ((bar * zoom - BUTTON) / 2.0).round().max(0.0);
     (2.0 * room + BUTTON) / zoom
-}
-
-/// The strip over the rail alone: the rail's surface, with the hairline the
-/// headers end on under it beside the rail. It drags the window.
-fn title_strip(app: &App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    egui::Panel::top("macos-title-strip")
-        .exact_size(title_strip_height(ui.ctx()))
-        .show_separator_line(false)
-        .frame(Frame::new().fill(palette.rail()))
-        .show(ui, |ui| {
-            let rect = ui.max_rect();
-            titlebar_drag(ui, rect);
-            let ppp = ui.ctx().pixels_per_point();
-            let left = ((rect.left() + rail::WIDTH - 1.0) * ppp).round() / ppp;
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(left, rect.bottom() - 1.0),
-                    egui::pos2(rect.right(), rect.bottom()),
-                ),
-                0.0,
-                palette.outline,
-            );
-        });
 }
 
 /// Makes `rect` drag the window, and answers a double click on it as the

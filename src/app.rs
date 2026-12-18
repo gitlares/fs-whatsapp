@@ -2814,13 +2814,12 @@ impl App {
         self.link.is_connected()
     }
 
-    /// How the chat list is drawn right now. Hiding it leaves a column of
-    /// avatars with unread badges.
+    /// How the chat list is drawn right now.
     pub fn sidebar_mode(&self) -> SidebarDisplayMode {
         if self.sidebar_visible {
             SidebarDisplayMode::Expanded
         } else {
-            SidebarDisplayMode::CollapsedIconsOnly
+            SidebarDisplayMode::Hidden
         }
     }
 
@@ -17566,15 +17565,15 @@ mod tests {
     }
 
     #[test]
-    fn hiding_the_chat_list_always_collapses_it_to_avatars() {
+    fn hiding_the_chat_list_is_reversible() {
         let mut app = app();
         let ctx = egui::Context::default();
         assert_eq!(app.sidebar_mode(), SidebarDisplayMode::Expanded);
         app.apply(Action::ToggleSidebar, &ctx);
         assert_eq!(
             app.sidebar_mode(),
-            SidebarDisplayMode::CollapsedIconsOnly,
-            "hiding the list leaves the avatar column"
+            SidebarDisplayMode::Hidden,
+            "hiding the list also hides the navigation rail"
         );
         app.apply(Action::ToggleSidebar, &ctx);
         assert_eq!(

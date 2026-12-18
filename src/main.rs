@@ -655,9 +655,10 @@ impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut stalls = std::mem::take(&mut self.stalls);
         fs_whats::macos::chat_search::begin(ui.ctx());
+        fs_whats::macos::header_button::begin(&self.app, ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::header_button::sync(&self.app, ui.ctx(), _frame);
         self.stalls = stalls;
     }
 
@@ -682,10 +683,7 @@ impl Shell {
         app.window_logic(ctx);
         // The chat header is 60 points and zooms; the linking screen keeps
         // AppKit's own 28-point strip.
-        // Over the rail alone the lights have a 32-point strip of their own.
-        let title_bar = if fs_whats::ui::macos_title_strip(app, ctx) {
-            fs_whats::ui::title_strip_height(ctx)
-        } else if app.is_linked() && !app.app_lock.is_locked() {
+        let title_bar = if app.is_linked() && !app.app_lock.is_locked() {
             fs_whats::ui::appkit_bar_height(fs_whats::theme::TOP_BAR_HEIGHT, ctx.zoom_factor())
         } else {
             28.0 / ctx.zoom_factor()

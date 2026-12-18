@@ -1934,7 +1934,7 @@ mod tests {
             "voice recorder",
             "sent voice message",
             "playback speed",
-            "avatar rail",
+            "hidden sidebar",
             "hover reply control",
             "multi-select",
             "forward dialog",
@@ -1994,7 +1994,7 @@ mod tests {
                     app.recording.is_some(),
                     app.conversations[group].message("tour-voice").is_some(),
                     app.player.speed() == 1.75,
-                    app.sidebar_mode() == crate::model::SidebarDisplayMode::CollapsedIconsOnly,
+                    app.sidebar_mode() == crate::model::SidebarDisplayMode::Hidden,
                     hovered && app.selection.is_none(),
                     app.selection
                         .as_ref()

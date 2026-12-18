@@ -279,33 +279,53 @@ enum HeaderButton {
     NewCall,
     NewStatus,
     RefreshCommunities,
-    HideList,
 }
 
 /// The size of the header buttons' icons.
 const HEADER_ICON: f32 = 18.0;
 
-/// The buttons on the right of the chat list header, rightmost first, as
-/// `header_button_row` draws them: New chat, and Hide the chat list unless
-/// the window is narrow. Calls, Starred and Settings are in the rail beside
-/// the list. The title before them measures its room from the same list.
-///
-/// On the Calls tab, as in WhatsApp's Calls pane, New call takes New chat's
-/// place and Hide the chat list leaves: the call history needs the list.
-fn header_buttons(ctx: &egui::Context, calls: bool) -> Vec<HeaderButton> {
-    if calls {
-        return vec![HeaderButton::NewCall];
+/// One fixed slot in window coordinates, independent of both animated panels.
+pub(super) fn sidebar_slot(ctx: &egui::Context) -> egui::Rect {
+    let edge = HEADER_ICON + theme::ICON_BUTTON_PAD;
+    let x = (theme::traffic_light_inset(ctx) + 5.0).max(super::rail::WIDTH + 14.0);
+    egui::Rect::from_min_size(
+        ctx.content_rect().min + vec2(x, (theme::TOP_BAR_HEIGHT - edge) / 2.0),
+        vec2(edge, edge),
+    )
+}
+
+pub(super) fn sidebar_button(app: &mut App, ui: &mut egui::Ui, expanded: bool) {
+    let slot = sidebar_slot(ui.ctx());
+    let mut button = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("sidebar-toggle")
+            .max_rect(slot)
+            .layout(egui::Layout::centered_and_justified(
+                egui::Direction::LeftToRight,
+            )),
+    );
+    let label = if expanded {
+        crate::i18n::gettext(app.locale, "Hide the chat list (⌘B)")
+    } else {
+        crate::i18n::gettext(app.locale, "Show the chat list (Ctrl+B)")
+    };
+    if crate::macos::header_button::Control::Sidebar
+        .button(
+            &mut button,
+            &app.palette,
+            HEADER_ICON,
+            &super::keys::label(&label),
+        )
+        .tab_stop(Stop::Sidebar)
+        .clicked()
+    {
+        app.actions.push(Action::ToggleSidebar);
     }
-    let mut buttons = vec![HeaderButton::NewChat];
-    if !super::narrow(ctx) {
-        buttons.push(HeaderButton::HideList);
-    }
-    buttons
 }
 
 /// The buttons the list header draws for what it shows: none over the
 /// new-call list or the starred messages, whose Back leads out of them.
-fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
+fn list_header_buttons(app: &App) -> Vec<HeaderButton> {
     if app.page == Page::Communities {
         return vec![HeaderButton::RefreshCommunities];
     }
@@ -316,7 +336,11 @@ fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
     if (calls && app.new_call) || (!calls && (app.show_starred || app.show_all_unread)) {
         return Vec::new();
     }
-    header_buttons(ctx, calls)
+    vec![if calls {
+        HeaderButton::NewCall
+    } else {
+        HeaderButton::NewChat
+    }]
 }
 
 /// Draws `buttons` in a right-to-left layout, with the macOS shortcuts in
@@ -335,7 +359,8 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 } else {
                     name.into_owned()
                 };
-                if crate::macos::new_chat::button(ui, &palette, HEADER_ICON, &tooltip)
+                if crate::macos::header_button::Control::NewChat
+                    .button(ui, &palette, HEADER_ICON, &tooltip)
                     .tab_stop(Stop::NewChat)
                     .clicked()
                 {
@@ -385,26 +410,6 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 .clicked()
                 {
                     app.actions.push(Action::RefreshCommunities);
-                }
-            }
-            HeaderButton::HideList => {
-                let tooltip = if macos {
-                    crate::i18n::gettext(app.locale, "Hide the chat list (⌘B)")
-                } else {
-                    crate::i18n::gettext(app.locale, "Hide the chat list (Ctrl+B)")
-                };
-                if theme::icon_button(
-                    ui,
-                    Icon::PanelLeft,
-                    HEADER_ICON,
-                    palette.secondary,
-                    palette.text,
-                    tooltip.as_ref(),
-                )
-                .tab_stop(Stop::Sidebar)
-                .clicked()
-                {
-                    app.actions.push(Action::ToggleSidebar);
                 }
             }
         }
@@ -473,8 +478,14 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             let row = ui.horizontal(|ui| {
                 ui.set_min_height(super::conversation::HEADER_ROW);
                 // The traffic lights reach past the rail over this header.
-                ui.add_space(super::rail::lights_overhang(ui.ctx()));
-                let buttons = list_header_buttons(app, ui.ctx());
+                if app.page == Page::Chats && !super::narrow(ui.ctx()) {
+                    ui.add_space(
+                        (sidebar_slot(ui.ctx()).right() + 8.0 - ui.cursor().left()).max(0.0),
+                    );
+                } else {
+                    ui.add_space(super::rail::lights_overhang(ui.ctx()));
+                }
+                let buttons = list_header_buttons(app);
                 if app.page == Page::Calls && app.new_call {
                     new_call_header(app, ui, 16.0, header_buttons_width(ui, &buttons));
                 } else if app.page != Page::Calls && app.show_all_unread {
@@ -2765,32 +2776,6 @@ mod tests {
         );
     }
 
-    /// The title measures its room from the list the header draws: New chat,
-    /// and Hide the chat list only when the window is wide enough to show the
-    /// list beside a chat. Calls, Starred and Settings are in the rail.
-    #[test]
-    fn header_buttons_follow_the_width() {
-        use HeaderButton::{HideList, NewChat};
-        let buttons = |width: f32| {
-            let ctx = egui::Context::default();
-            let mut buttons = Vec::new();
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(width, 600.0),
-                    )),
-                    ..Default::default()
-                },
-                |ui| buttons = header_buttons(ui.ctx(), false),
-            );
-            output.textures_delta.clear();
-            buttons
-        };
-        assert_eq!(buttons(1000.0), [NewChat, HideList]);
-        assert_eq!(buttons(400.0), [NewChat]);
-    }
-
     /// The Calls tab's header carries New call, as WhatsApp's Calls pane
     /// does; the new-call list's header and the starred messages' have none.
     #[test]
@@ -2801,14 +2786,14 @@ mod tests {
             crate::paths::AppDirs::under(root.path()),
             crate::settings::Settings::default(),
         );
+        assert_eq!(list_header_buttons(&app), [HeaderButton::NewChat]);
         app.page = Page::Calls;
-        let ctx = egui::Context::default();
-        assert_eq!(list_header_buttons(&app, &ctx), [NewCall]);
+        assert_eq!(list_header_buttons(&app), [NewCall]);
         app.new_call = true;
-        assert!(list_header_buttons(&app, &ctx).is_empty());
+        assert!(list_header_buttons(&app).is_empty());
         app.page = Page::Chats;
         app.show_starred = true;
-        assert!(list_header_buttons(&app, &ctx).is_empty());
+        assert!(list_header_buttons(&app).is_empty());
     }
 
     use crate::paths::AppDirs;

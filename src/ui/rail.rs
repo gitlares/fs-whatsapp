@@ -1,10 +1,7 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
 //! clients have it: Chats, Calls, Updates and Communities at the top;
 //! Starred, Archived and Locked chats (while there are any), Settings and our
-//! own avatar (the account switcher) at the bottom. While the chat list is
-//! hidden, the chats'
-//! avatars fill the rail between the two, so every chat is still one click
-//! away. Beside the list they would only repeat it.
+//! own avatar (the account switcher) at the bottom. It slides out with the list.
 
 use egui::{Frame, Margin, Rect, Sense, Vec2, vec2};
 
@@ -73,10 +70,9 @@ pub(crate) fn badge_rect_id(destination: Destination) -> egui::Id {
 /// The height of the window buttons' row over the rail's top. The first
 /// plate starts [`GAP`] under it, as far as every plate sits from the rail's
 /// side. Beside the list the row is the title bar the buttons share with the
-/// headers. With the list hidden, macOS's lights have a strip of their own
-/// above the rail instead.
-pub(crate) fn buttons_row(ctx: &egui::Context, strip: bool) -> f32 {
-    if strip || theme::traffic_light_inset(ctx) <= 0.0 {
+/// headers.
+fn buttons_row(ctx: &egui::Context) -> f32 {
+    if theme::traffic_light_inset(ctx) <= 0.0 {
         0.0
     } else {
         theme::TOP_BAR_HEIGHT
@@ -204,14 +200,19 @@ impl Destination {
     }
 }
 
-/// The rail as a fixed panel on the left, with the chats' avatars between
-/// its two groups. `hidden` says the chat list is hidden: the rail then
-/// offers to show it again and stands beside the conversation.
-pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
+/// The single-pane list always includes the rail.
+pub fn show(app: &mut App, ui: &mut egui::Ui, compact: bool) {
+    draw(app, ui, compact, true);
+}
+
+pub(super) fn show_sidebar(app: &mut App, ui: &mut egui::Ui, expanded: bool) {
+    draw(app, ui, false, expanded);
+}
+
+fn draw(app: &mut App, ui: &mut egui::Ui, hidden: bool, expanded: bool) {
     let palette = app.palette;
-    let strip = super::macos_title_strip(app, ui.ctx());
     // The traffic lights share the header background with the chat list.
-    let title_bar = !hidden && buttons_row(ui.ctx(), strip) > 0.0;
+    let title_bar = !hidden && buttons_row(ui.ctx()) > 0.0;
     // Its own panel id: sharing the list's would hand that resizable panel
     // this narrow width, and it would save it as the list's width.
     let panel = egui::Panel::left("chat-rail")
@@ -227,7 +228,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 })
                 .inner_margin(Margin::ZERO),
         );
-    let response = panel.show(ui, |ui| {
+    let contents = |ui: &mut egui::Ui| {
+        if !expanded {
+            ui.disable();
+        }
         if title_bar {
             // Side by side, never one over the other: a translucent palette
             // would show both.
@@ -240,11 +244,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         let row_gap = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
         let width = ui.available_width();
-        let above = buttons_row(ui.ctx(), strip);
-        if above > 0.0 || strip {
-            // The window's buttons take the rail's top, or the strip above
-            // it: the first plate starts as far under them as it sits from
-            // the rail's side, and the room above it drags the window.
+        let above = buttons_row(ui.ctx());
+        if above > 0.0 {
+            // Match the side gap below the window buttons.
             let (top, _) = ui.allocate_exact_size(vec2(width, above + GAP), Sense::hover());
             super::titlebar_drag(ui, top);
         } else {
@@ -331,7 +333,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
             });
         });
-    });
+    };
+    let response = if super::reduce_motion() {
+        if !expanded {
+            return;
+        }
+        panel.show(ui, contents)
+    } else {
+        let mut open = expanded;
+        let Some(response) = panel
+            .drag_to_open(false)
+            .show_collapsible(ui, &mut open, contents)
+        else {
+            return;
+        };
+        response
+    };
     let rect = response.response.rect;
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
     // No line between the rail and the list, whose shades tell them apart;
@@ -347,19 +364,18 @@ fn show_list_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         vec2(ui.available_width(), CELL),
         egui::Layout::centered_and_justified(egui::Direction::TopDown),
         |ui| {
-            if theme::icon_button(
-                ui,
-                Icon::PanelLeft,
-                18.0,
-                palette.secondary,
-                palette.text,
-                &super::keys::label(&crate::i18n::gettext(
-                    app.locale,
-                    "Show the chat list (Ctrl+B)",
-                )),
-            )
-            .tab_stop(Stop::Sidebar)
-            .clicked()
+            if crate::macos::header_button::Control::Sidebar
+                .button(
+                    ui,
+                    palette,
+                    18.0,
+                    &super::keys::label(&crate::i18n::gettext(
+                        app.locale,
+                        "Show the chat list (Ctrl+B)",
+                    )),
+                )
+                .tab_stop(Stop::Sidebar)
+                .clicked()
             {
                 app.actions.push(Action::ToggleSidebar);
             }

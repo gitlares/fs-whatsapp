@@ -466,13 +466,9 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 // lights itself.
                 if narrow {
                     ui.add_space(super::rail::lights_past(ui.ctx(), 0.0));
-                } else if app.sidebar_mode() == crate::model::SidebarDisplayMode::CollapsedIconsOnly
-                    && app.page == crate::model::Page::Chats
-                    && !super::macos_title_strip(app, ui.ctx())
-                {
-                    // Beside the rail alone, the lights reach over this header,
-                    // unless they have the strip above it.
-                    ui.add_space(super::rail::lights_overhang(ui.ctx()));
+                } else if app.page == crate::model::Page::Chats {
+                    let start = super::chats::sidebar_slot(ui.ctx()).right() + 8.0;
+                    ui.add_space((start - ui.cursor().left()).max(0.0));
                 }
                 let picture = app.avatar(&chat.id);
                 let (mut subtitle, color) = subtitle(app, chat);

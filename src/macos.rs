@@ -4,8 +4,8 @@
 //! translucent sidebar is AppKit's own sidebar material, behind the window.
 
 pub mod chat_search;
+pub mod header_button;
 pub(crate) mod markup;
-pub mod new_chat;
 pub(crate) mod sparkle;
 
 /// Present a single local file. AppKit owns the URL after this call.
