@@ -1,23 +1,15 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 
-// Only the text area sits above Metal. The surrounding pill, magnifier and
-// clear button remain part of the sidebar, including its system material.
-@interface FSChatSearchCell : NSSearchFieldCell
-@end
-@implementation FSChatSearchCell
-- (NSRect)searchTextRectForBounds:(NSRect)bounds { return bounds; }
-- (NSRect)searchButtonRectForBounds:(NSRect)bounds { return NSZeroRect; }
-- (NSRect)cancelButtonRectForBounds:(NSRect)bounds { return NSZeroRect; }
-@end
-
+// The sidebar already reserves space for the magnifier and clear button.
+// A search cell adds its own icon gutter when drawing an unfocused value.
+// Use the same borderless AppKit text cell for display and editing.
 typedef void (*SearchEvent)(const char *, size_t, int);
-@interface FSChatSearch : NSSearchField <NSSearchFieldDelegate>
+@interface FSChatSearch : NSTextField <NSTextFieldDelegate>
 @property(nonatomic) SearchEvent notifyRust;
 @end
 
 @implementation FSChatSearch
-+ (Class)cellClass { return FSChatSearchCell.class; }
 // The first click belongs to the sidebar's existing focus and tab order.
 - (NSView *)hitTest:(NSPoint)point {
     return self.currentEditor ? [super hitTest:point] : nil;
@@ -78,8 +70,9 @@ bool fs_chat_search(void *view, bool conversation, bool focus, const double *geo
         field.drawsBackground = NO;
         field.focusRingType = NSFocusRingTypeNone;
         field.placeholderString = @"";
-        field.recentsAutosaveName = nil;
-        field.maximumRecents = 0;
+        field.editable = YES;
+        field.selectable = YES;
+        [field setAccessibilitySubrole:NSAccessibilitySearchFieldSubrole];
         field.usesSingleLineMode = YES;
         field.delegate = field;
         field.notifyRust = callback;
