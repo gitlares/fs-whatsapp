@@ -105,7 +105,7 @@ pub(super) fn search_active(app: &App, ctx: &egui::Context) -> bool {
     app.chat_search_open && ctx.data(|data| data.get_temp::<egui::Id>(closing_id()).is_none())
 }
 
-fn field_id() -> egui::Id {
+pub(crate) fn field_id() -> egui::Id {
     egui::Id::unique("chat-message-search")
 }
 
@@ -326,7 +326,8 @@ fn search(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
                 }
                 ui.add_space(6.0);
                 let width = ui.available_width();
-                let mut text = app.chat_search.clone();
+                let mut text = crate::macos::chat_search::take_query(app, field_id())
+                    .unwrap_or_else(|| app.chat_search.clone());
                 let response = widgets::search_field(
                     ui,
                     app.locale,

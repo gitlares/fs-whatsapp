@@ -1,6 +1,10 @@
-//! In-place AppKit editor for the chat list. Rust still owns the query,
+//! In-place AppKit editor for the list and conversation searches. Rust still owns the query,
 //! navigation and results. The editor lives only while this field has focus.
-use crate::{app::App, model::AccountId};
+use crate::{
+    app::App,
+    model::{AccountId, ChatId},
+    ui::pane,
+};
 use egui::{Color32, Context, Event, Id, Key, Modifiers, RawInput, Rect, Ui};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::RefCell, ffi::c_void};
@@ -23,6 +27,8 @@ unsafe extern "C" {
 struct Editor {
     ctx: Context,
     owner: AccountId,
+    field: Id,
+    chat: Option<ChatId>,
     pending: Option<String>,
     keys: Vec<Event>,
 }
@@ -31,8 +37,25 @@ thread_local! {
     static EDITOR: RefCell<Option<Editor>> = const { RefCell::new(None) };
 }
 
-fn field() -> Id {
+fn list_field() -> Id {
     Id::unique("chat-search")
+}
+
+fn available(app: &App, id: Id) -> bool {
+    app.accounts.get(app.active).is_some()
+        && !app.app_lock.is_locked()
+        && app.dialog.is_none()
+        && (id == list_field()
+            || (id == pane::field_id() && app.chat_search_visible() && !app.chat_search_calendar))
+}
+
+impl Editor {
+    fn matches(&self, app: &App, id: Id) -> bool {
+        self.field == id
+            && available(app, id)
+            && self.owner == app.id
+            && (id == list_field() || self.chat == app.open_chat)
+    }
 }
 
 extern "C" fn notify(bytes: *const u8, len: usize, command: i32) {
@@ -73,13 +96,7 @@ extern "C" fn notify(bytes: *const u8, len: usize, command: i32) {
 pub fn input(app: &App, input: &mut RawInput) {
     EDITOR.with_borrow_mut(|slot| {
         if let Some(editor) = slot {
-            if app
-                .accounts
-                .get(app.active)
-                .is_some_and(|account| account.id == editor.owner)
-                && !app.app_lock.is_locked()
-                && app.dialog.is_none()
-            {
+            if editor.matches(app, editor.field) {
                 input.events.append(&mut editor.keys);
             } else {
                 editor.pending = None;
@@ -89,10 +106,10 @@ pub fn input(app: &App, input: &mut RawInput) {
     });
 }
 
-pub(crate) fn take_query(app: &App) -> Option<String> {
+pub(crate) fn take_query(app: &App, id: Id) -> Option<String> {
     EDITOR.with_borrow_mut(|slot| {
         let editor = slot.as_mut()?;
-        if editor.owner != app.id || app.dialog.is_some() || app.app_lock.is_locked() {
+        if !editor.matches(app, id) {
             return None;
         }
         editor.pending.take()
@@ -100,10 +117,10 @@ pub(crate) fn take_query(app: &App) -> Option<String> {
 }
 
 #[derive(Clone)]
-struct Placement(Rect, Color32, String);
+struct Placement(Id, Rect, Color32, String);
 
 pub(crate) fn place(ui: &Ui, id: Id, rect: Rect, ink: Color32, hint: &str) -> bool {
-    if id != field()
+    if (id != list_field() && id != pane::field_id())
         || !ui.is_enabled()
         || !ui.clip_rect().contains_rect(rect)
         || !ui.memory(|m| m.has_focus(id))
@@ -112,9 +129,12 @@ pub(crate) fn place(ui: &Ui, id: Id, rect: Rect, ink: Color32, hint: &str) -> bo
         return false;
     }
     ui.ctx().data_mut(|data| {
-        data.insert_temp(id.with("native"), Some(Placement(rect, ink, hint.into())))
+        data.insert_temp(
+            list_field().with("native"),
+            Some(Placement(id, rect, ink, hint.into())),
+        )
     });
-    EDITOR.with_borrow(Option::is_some)
+    EDITOR.with_borrow(|slot| slot.as_ref().is_some_and(|editor| editor.field == id))
 }
 
 /// Release the old window's repaint handle before the shell reopens.
@@ -125,7 +145,7 @@ pub fn close() {
 /// Called after layout so a hidden sidebar or a modal cannot strand the editor.
 pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     let layout = ctx.data_mut(|data| {
-        data.remove_temp::<Option<Placement>>(field().with("native"))
+        data.remove_temp::<Option<Placement>>(list_field().with("native"))
             .flatten()
     });
     let active = EDITOR.with_borrow(Option::is_some);
@@ -142,22 +162,16 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
         return;
     };
     let view = handle.ns_view.as_ptr();
-    let same_owner = EDITOR.with_borrow(|slot| {
-        slot.as_ref().is_none_or(|editor| {
-            app.accounts
-                .get(app.active)
-                .is_some_and(|account| account.id == editor.owner)
-        })
-    });
-    let show = layout.filter(|_| {
-        same_owner
-            && ctx.memory(|m| m.has_focus(field()))
-            && app.dialog.is_none()
-            && !app.app_lock.is_locked()
-            && app.accounts.get(app.active).is_some()
+    // Tear down the shared field editor before switching searches. AppKit
+    // selection, marked text and undo history belong to the old search.
+    let show = layout.filter(|Placement(id, ..)| {
+        available(app, *id)
+            && ctx.memory(|m| m.has_focus(*id))
             && !egui::Popup::is_any_open(ctx)
+            && EDITOR
+                .with_borrow(|slot| slot.as_ref().is_none_or(|editor| editor.matches(app, *id)))
     });
-    let mounted = if let Some(Placement(rect, color, hint)) = show {
+    let mounted = if let Some(Placement(id, rect, color, hint)) = &show {
         let geometry = [
             rect.left(),
             rect.center().y,
@@ -165,7 +179,11 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
             ctx.pixels_per_point(),
         ]
         .map(f64::from);
-        let text = &app.search;
+        let text = if *id == pane::field_id() {
+            &app.chat_search
+        } else {
+            &app.search
+        };
         // SAFETY: eframe owns this main-thread NSView. AppKit copies the slices
         // synchronously and retains only the static callback.
         unsafe {
@@ -198,10 +216,18 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     EDITOR.with_borrow_mut(|slot| {
         if !mounted {
             *slot = None;
-        } else if slot.as_ref().is_none_or(|editor| editor.owner != app.id) {
+        } else if slot.is_none()
+            && let Some(Placement(field, ..)) = show
+        {
             *slot = Some(Editor {
                 ctx: ctx.clone(),
                 owner: app.id.clone(),
+                field,
+                chat: if field == pane::field_id() {
+                    app.open_chat.clone()
+                } else {
+                    None
+                },
                 pending: None,
                 keys: Vec::new(),
             });
@@ -217,11 +243,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_cannot_consume_pending_conversation_search() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        app.open_chat = Some("example".into());
+        app.chat_search_open = true;
+        EDITOR.with_borrow_mut(|slot| {
+            *slot = Some(Editor {
+                ctx: Context::default(),
+                owner: app.id.clone(),
+                field: pane::field_id(),
+                chat: app.open_chat.clone(),
+                pending: Some("café".into()),
+                keys: Vec::new(),
+            });
+        });
+        assert_eq!(take_query(&app, list_field()), None);
+        assert_eq!(take_query(&app, pane::field_id()).as_deref(), Some("café"));
+        assert_eq!(take_query(&app, pane::field_id()), None);
+        notify(b"abc".as_ptr(), 3, 0);
+        app.open_chat = Some("other".into());
+        assert_eq!(take_query(&app, pane::field_id()), None);
+        close();
+    }
+
+    #[test]
     fn chat_search_native_edits_keep_unicode_and_navigation_separate() {
         EDITOR.with_borrow_mut(|slot| {
             *slot = Some(Editor {
                 ctx: Context::default(),
                 owner: AccountId("fixture".into()),
+                field: list_field(),
+                chat: None,
                 pending: None,
                 keys: Vec::new(),
             });
