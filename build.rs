@@ -13,13 +13,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Quartz");
     println!("cargo:rerun-if-changed=src/macos/markup.m");
     println!("cargo:rerun-if-changed=src/macos/video.m");
-    let mut native = cc::Build::new();
-    if std::env::var_os("CARGO_FEATURE_DEMO").is_some() {
-        println!("cargo:rerun-if-changed=src/macos/conversations.m");
-        println!("cargo:rustc-link-lib=framework=AppKit");
-        native.file("src/macos/conversations.m");
-    }
-    native
+    cc::Build::new()
         .file("src/macos/video.m")
         .file("src/macos/thumbnail.m")
         .file("src/macos/preview.m")

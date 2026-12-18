@@ -4,34 +4,6 @@ The `demo` feature builds FS Whats with offline sample chats, for development,
 screenshots, and recorded tours. `AGENTS.md` describes the architecture and
 the rules for changes; `CONTRIBUTING.md` lists the checks.
 
-## Native AppKit preview
-
-Run `scripts/with-build cargo run --locked --features demo -- --demo --demo-appkit --demo-page chat --demo-size 1180x760`.
-Use Command-F to search chats and Control-Command-S to toggle the sidebar.
-The window and reusable rows use AppKit with the same offline Rust fixtures
-as the regular demo. Scroll beneath the floating controls to inspect the
-glass over messages. The composer keeps drafts per chat and Enter adds a
-local bubble. Closing the preview discards both drafts and test messages.
-The preview never connects to an account. It shows photos and text, with
-summaries for other message types. Actions without a demo implementation
-show an offline notice.
-
-On macOS 26 and later, leave the name, actions and composer on the system
-glass material. AppKit supplies its own tint and shadow. The Metal renderer's
-white overlay would obscure the material here. To check the live effect,
-scroll a photo behind the controls and compare the system Liquid Glass
-settings with the same window open. A cached view capture does not reliably
-represent the window compositor. The smoke test checks for untinted native
-views and switches the test window between light and dark appearances.
-It leaves system preferences untouched.
-
-For a smoke test of selection, search, filters, drafts and local sending, run
-`scripts/with-build sh -ec 'FS_WHATS_APPKIT_CHECK=1 cargo run --locked --features demo -- --demo --demo-appkit --demo-shot "$FS_WHATS_WORK/native.png"'`.
-The runner removes the capture on exit. For a list-only memory comparison,
-use `--demo-page empty` with and without `--demo-appkit` at the same size
-and measure physical footprint externally. The AppKit path skips the egui
-render loop and its counters.
-
 ## Memory on Apple Silicon
 
 Run `FS_WHATS_MEMORY=1 scripts/with-build cargo run --locked --features demo -- --demo-page chat`
