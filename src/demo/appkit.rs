@@ -21,6 +21,7 @@ impl From<&str> for Utf8 {
 type Fetch = unsafe extern "C" fn(*const c_void, usize, isize, *mut c_void) -> bool;
 
 unsafe extern "C" {
+    fn fs_browser_thumbnail(row: *mut c_void, bytes: *const u8, len: usize);
     fn fs_browser_run(
         model: *const c_void,
         fetch: Fetch,
@@ -30,6 +31,8 @@ unsafe extern "C" {
         height: f64,
         shot: Utf8,
         delay: u64,
+        tile: *const u8,
+        len: usize,
     ) -> bool;
     fn fs_browser_fill(
         row: *mut c_void,
@@ -54,6 +57,7 @@ const FAVORITE: u32 = 4;
 const GROUP: u32 = 8;
 const OUTGOING: u32 = 16;
 const MUTED: u32 = 32;
+const PRIVATE: u32 = 64;
 
 // SAFETY: only called synchronously on the main thread by fs_browser_run.
 // Its arguments borrow the model and an Objective-C row for this call.
@@ -78,8 +82,24 @@ unsafe extern "C" fn fetch(
         let Some(m) = messages.get(i) else {
             return false;
         };
-        let text =
+        let mut text =
             crate::markup::plain(&m.content.full_summary_in(app.locale), &app.mention_list(m));
+        let mut photo = "";
+        if let crate::model::Content::Image { media, caption, .. } = &m.content {
+            photo = media.path.as_deref().and_then(Path::to_str).unwrap_or("");
+            let thumbnail = match m.id.as_str() {
+                "ada-photo" => Some(super::stock::ENGINE.bytes),
+                "group-photo" => Some(super::stock::VENUE.bytes),
+                _ => m.thumbnail.as_deref(),
+            };
+            if let Some(bytes) = thumbnail {
+                // SAFETY: AppKit copies the fixture bytes during this call.
+                unsafe { fs_browser_thumbnail(row, bytes.as_ptr(), bytes.len()) };
+            }
+            if !photo.is_empty() || thumbnail.is_some() {
+                text = caption.clone().unwrap_or_default();
+            }
+        }
         let time = util::clock(m.timestamp);
         // SAFETY: fs_browser_fill copies the UTF-8 slices before returning.
         unsafe {
@@ -88,7 +108,7 @@ unsafe extern "C" fn fetch(
                 "".into(),
                 text.as_str().into(),
                 time.as_str().into(),
-                "".into(),
+                photo.into(),
                 0,
                 0,
                 if m.from_me { OUTGOING } else { 0 },
@@ -105,6 +125,9 @@ unsafe extern "C" fn fetch(
     }
     if ChatFilter::Favorites.matches(chat) {
         flags |= FAVORITE
+    }
+    if ChatFilter::Private.matches(chat) {
+        flags |= PRIVATE
     }
     if chat.is_group() {
         flags |= GROUP
@@ -163,6 +186,7 @@ pub fn run(app: &App, size: [f32; 2], shot: Option<&Path>, delay: u64) -> std::i
     };
     // SAFETY: this synchronous main-thread loop detaches all callbacks on
     // exit. No borrowed row strings or Rust pointers escape the loop.
+    let tile = include_bytes!("../../assets/wallpaper.png");
     let ok = unsafe {
         fs_browser_run(
             std::ptr::from_ref(&browser).cast(),
@@ -173,6 +197,8 @@ pub fn run(app: &App, size: [f32; 2], shot: Option<&Path>, delay: u64) -> std::i
             size[1].into(),
             path.into(),
             delay,
+            tile.as_ptr(),
+            tile.len(),
         )
     };
     if ok {

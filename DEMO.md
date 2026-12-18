@@ -9,10 +9,14 @@ the rules for changes; `CONTRIBUTING.md` lists the checks.
 Run `scripts/with-build cargo run --locked --features demo -- --demo --demo-appkit --demo-page chat --demo-size 1180x760`.
 Use Command-F to search chats and Control-Command-S to toggle the sidebar.
 The window and reusable rows use AppKit with the same offline Rust fixtures
-as the regular demo. The conversation shows read-only, single-line summaries.
-It does not load a linked account, display full attachments or send messages.
+as the regular demo. Scroll beneath the floating controls to inspect the
+glass over messages. The composer keeps drafts per chat and Enter adds a
+local bubble. Closing the preview discards both drafts and test messages.
+The preview never connects to an account. It shows photos and text, with
+summaries for other message types. Actions without a demo implementation
+show an offline notice.
 
-For a smoke test of selection, search and filters, run
+For a smoke test of selection, search, filters, drafts and local sending, run
 `scripts/with-build sh -ec 'FS_WHATS_APPKIT_CHECK=1 cargo run --locked --features demo -- --demo --demo-appkit --demo-shot "$FS_WHATS_WORK/native.png"'`.
 The runner removes the capture on exit. For a list-only memory comparison,
 use `--demo-page empty` with and without `--demo-appkit` at the same size
