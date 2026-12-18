@@ -611,8 +611,17 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
 /// platform's font (Settings, Appearance, Font).
 static INTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Chooses the interface's typeface and installs it. Call it before
-/// [`install`] with the saved choice, and again when the choice changes.
+/// Set the saved choice before building the fallback chains. Calling
+/// `set_font` here would build them twice when the saved choice is Inter.
+pub(crate) fn install_with_font(ctx: &egui::Context, font: crate::settings::FontChoice) {
+    INTER.store(
+        font == crate::settings::FontChoice::Inter,
+        std::sync::atomic::Ordering::Release,
+    );
+    install(ctx);
+}
+
+/// Change the typeface of an already installed interface.
 pub fn set_font(ctx: &egui::Context, font: crate::settings::FontChoice) {
     let inter = font == crate::settings::FontChoice::Inter;
     if INTER.swap(inter, std::sync::atomic::Ordering::AcqRel) != inter {

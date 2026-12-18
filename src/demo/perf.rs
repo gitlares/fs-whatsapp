@@ -479,8 +479,7 @@ fn perf_startup() {
         let emoji = t.elapsed();
         let ctx = egui::Context::default();
         let t = Instant::now();
-        crate::theme::set_font(&ctx, crate::settings::Settings::default().font);
-        crate::theme::install(&ctx);
+        crate::theme::install_with_font(&ctx, crate::settings::Settings::default().font);
         let theme = t.elapsed();
         let t = Instant::now();
         let _ = ctx.run_ui(
