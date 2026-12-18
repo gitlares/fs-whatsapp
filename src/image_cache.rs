@@ -142,7 +142,7 @@ pub fn sweep(ctx: &egui::Context) {
 
 /// Local diagnostics only. Never schedule a repaint or print a URI. The
 /// counters overlap on unified memory and must not be added together.
-pub(crate) fn report_memory(ctx: &egui::Context, video: &crate::video::Player) {
+pub(crate) fn report_memory(ctx: &egui::Context, app: &crate::app::App) {
     use std::time::{Duration, Instant};
     static ENABLED: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FS_WHATS_MEMORY").is_some_and(|v| v == "1"));
@@ -173,7 +173,7 @@ pub(crate) fn report_memory(ctx: &egui::Context, video: &crate::video::Player) {
             }
         }
     }
-    let (count, bytes) = {
+    let (count, bytes, atlas) = {
         let manager = ctx.tex_manager();
         let textures = manager.read();
         (
@@ -182,6 +182,9 @@ pub(crate) fn report_memory(ctx: &egui::Context, video: &crate::video::Player) {
                 .allocated()
                 .map(|(_, meta)| meta.bytes_used())
                 .sum::<usize>(),
+            textures
+                .meta(egui::TextureId::default())
+                .map_or(0, |meta| meta.bytes_used()),
         )
     };
     unsafe extern "C" {
@@ -190,9 +193,16 @@ pub(crate) fn report_memory(ctx: &egui::Context, video: &crate::video::Player) {
     // SAFETY: reads only the current task's counters, taking no pointers.
     let footprint = unsafe { fs_physical_footprint() };
     let metal = crate::video::metal_bytes(ctx).unwrap_or_default();
+    let mut rows = 0;
+    let mut row_bytes = 0;
+    for chat in app.accounts.iter().flat_map(|a| a.conversations.values()) {
+        rows += chat.messages.len();
+        row_bytes += chat.messages.capacity() * size_of::<crate::model::Message>();
+    }
+    let markup = crate::markup::cached_bytes(ctx);
     eprintln!(
-        "FS_WHATS_MEMORY footprint_bytes={footprint} metal_bytes={metal} textures={count} texture_bytes={bytes} visible_est_bytes={visible} idle_est_bytes={idle} display_frames={}",
-        video.queued_frames()
+        "FS_WHATS_MEMORY footprint_bytes={footprint} metal_bytes={metal} textures={count} texture_bytes={bytes} visible_est_bytes={visible} idle_est_bytes={idle} display_frames={} atlas_bytes={atlas} message_rows={rows} row_capacity_bytes={row_bytes} markup_est_bytes={markup}",
+        app.video.queued_frames()
     );
 }
 

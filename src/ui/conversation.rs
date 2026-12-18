@@ -8938,7 +8938,7 @@ fn copyable_link(url: &str) -> Option<&str> {
 
 /// Returns the link under `pos` inside laid-out message text at `origin`.
 fn link_at_pos(laid: &markup::Text, origin: egui::Pos2, pos: egui::Pos2) -> Option<&str> {
-    if laid.links.is_empty()
+    if laid.links().is_empty()
         || !laid
             .galley
             .rows
@@ -11002,7 +11002,7 @@ fn rich_body(
     let message_number = crate::i18n::gettext(view.locale, "Message");
     let copy_number = crate::i18n::gettext(view.locale, "Copy number");
     let menu_labels = [message_number.as_ref(), copy_number.as_ref()];
-    for (range, url) in &laid.links {
+    for (range, url) in laid.links() {
         let Some(phone) = url.strip_prefix("tel:") else {
             continue;
         };

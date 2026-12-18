@@ -36,23 +36,25 @@ pub struct Style {
 /// Message text prepared for painting.
 pub struct Text {
     pub galley: Arc<Galley>,
-    placements: Vec<String>,
-    /// Character ranges linked to web addresses.
-    pub links: Vec<(Range<usize>, String)>,
+    prepared: Arc<Prepared>,
     /// Whether the message is emoji-only and should use a larger size.
     pub big: bool,
-    accessible_text: String,
 }
 
 impl Text {
     /// Emoji sequences represented by placeholder glyphs.
     pub fn placements(&self) -> &[String] {
-        &self.placements
+        &self.prepared.placements
+    }
+
+    /// Character ranges linked to web addresses.
+    pub fn links(&self) -> &[(Range<usize>, String)] {
+        &self.prepared.links
     }
 
     /// Returns the link at a character index.
     pub fn link_at(&self, character: usize) -> Option<&str> {
-        self.links
+        self.links()
             .iter()
             .find(|(range, _)| range.contains(&character))
             .map(|(_, url)| url.as_str())
@@ -101,10 +103,8 @@ pub(crate) fn layout_rows(
     let galley = bidi::layout_job(ui, job);
     Text {
         galley,
-        placements: prepared.placements.clone(),
-        links: prepared.links.clone(),
         big: prepared.big,
-        accessible_text: prepared.accessible_text.clone(),
+        prepared,
     }
 }
 
@@ -117,16 +117,65 @@ struct Prepared {
     accessible_text: String,
 }
 
+impl Prepared {
+    /// Estimate owned heap allocations once at insertion. Font faces are shared.
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.job.text.capacity()
+            + self.accessible_text.capacity()
+            + self.job.sections.capacity() * size_of::<egui::text::LayoutSection>()
+            + self.links.capacity() * size_of::<(Range<usize>, String)>()
+            + self
+                .links
+                .iter()
+                .map(|(_, url)| url.capacity())
+                .sum::<usize>()
+            + self.placements.capacity() * size_of::<String>()
+            + self.placements.iter().map(String::capacity).sum::<usize>()
+    }
+}
+
 /// Parsed texts kept between frames. Scrolling a chat of long messages spent
 /// a third of each frame parsing markup, links and emoji it had parsed the
 /// frame before.
 #[derive(Default)]
 struct Cache {
     entries: std::collections::HashMap<u64, (Arc<Prepared>, u64)>,
+    bytes: usize,
+    last_trim: Option<u64>,
 }
 
 /// Parsed texts kept before the ones not drawn in the last two frames go.
 const CACHE_ENTRIES: usize = 512;
+const CACHE_BYTES: usize = 512 * 1024;
+
+impl Cache {
+    fn trim(&mut self, frame: u64) {
+        if self.last_trim == Some(frame) {
+            return;
+        }
+        self.last_trim = Some(frame);
+        self.entries.retain(|_, (prepared, used)| {
+            if used.saturating_add(1) >= frame {
+                return true;
+            }
+            self.bytes -= prepared.bytes();
+            false
+        });
+    }
+}
+
+pub(crate) fn cached_bytes(ctx: &egui::Context) -> usize {
+    cache(ctx).lock().unwrap_or_else(|p| p.into_inner()).bytes
+}
+
+pub(crate) fn trim_inactive(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    cache(ctx)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .trim(frame);
+}
 
 fn cache(ctx: &egui::Context) -> Arc<std::sync::Mutex<Cache>> {
     ctx.data_mut(|data| {
@@ -144,11 +193,9 @@ pub fn fonts_changed(ctx: &egui::Context) {
 }
 
 pub(crate) fn clear_cache(ctx: &egui::Context) {
-    cache(ctx)
+    *cache(ctx)
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .entries
-        .clear();
+        .unwrap_or_else(|poison| poison.into_inner()) = Cache::default();
 }
 
 /// What a parse depends on: everything but the width it is wrapped to.
@@ -185,11 +232,15 @@ fn prepared(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> A
     }
     let prepared = Arc::new(prepare(ui, text, mentions, style));
     let mut cache = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-    if cache.entries.len() >= CACHE_ENTRIES {
-        cache
-            .entries
-            .retain(|_, (_, used)| used.saturating_add(1) >= frame);
+    let bytes = prepared.bytes();
+    if cache.entries.len() >= CACHE_ENTRIES || cache.bytes + bytes > CACHE_BYTES {
+        cache.trim(frame);
     }
+    if let Some((existing, used)) = cache.entries.get_mut(&key) {
+        *used = frame;
+        return Arc::clone(existing);
+    }
+    cache.bytes += bytes;
     cache.entries.insert(key, (Arc::clone(&prepared), frame));
     prepared
 }
@@ -225,7 +276,9 @@ fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Pr
     let mut placements = Vec::new();
     let mut links = Vec::new();
     let mut characters = 0;
+    let mut accessible_text = String::with_capacity(text.len());
     for span in parse(text, mentions) {
+        accessible_text.push_str(&span.text);
         let font_id = if span.mono {
             FontId::monospace(size * 0.95)
         } else if span.bold || span.mention {
@@ -281,14 +334,14 @@ fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Pr
         placements,
         links,
         big,
-        accessible_text: plain(text, mentions),
+        accessible_text,
     }
 }
 
 /// Paints laid-out text at `pos`.
 pub fn paint(ui: &egui::Ui, text: &Text, pos: Pos2, fallback: Color32) {
     ui.painter().galley(pos, text.galley.clone(), fallback);
-    emoji::paint(ui, &text.galley, pos, &text.placements);
+    emoji::paint(ui, &text.galley, pos, text.placements());
 }
 
 /// Paints selectable text. The response must sense clicks and drags. Set
@@ -302,7 +355,11 @@ pub fn paint_selectable(
     visible: bool,
 ) {
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &text.accessible_text)
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            ui.is_enabled(),
+            &text.prepared.accessible_text,
+        )
     });
     // egui treats non-overlapping text bounds as separate columns. Incoming
     // and outgoing bubbles are one transcript even when both contain short
@@ -332,7 +389,7 @@ pub fn paint_selectable(
         egui::Stroke::NONE,
     );
     if visible {
-        emoji::paint(ui, &text.galley, pos, &text.placements);
+        emoji::paint(ui, &text.galley, pos, text.placements());
     }
 }
 
@@ -2220,6 +2277,25 @@ mod monospace_tests {
         cache(ctx).lock().unwrap().entries.len()
     }
 
+    #[test]
+    #[ignore = "manual rich text footprint probe"]
+    fn parsed_message_footprint() {
+        let ctx = egui::Context::default();
+        let body = "*headline* _detail_ ~old~ https://example.org/test ".repeat(28);
+        for batch in 0..48 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for i in 0..10 {
+                    let text = format!("{batch} {i} {body}");
+                    std::hint::black_box(prepared(ui, &text, &[], &style()));
+                }
+            });
+            output.textures_delta.clear();
+        }
+        println!("retained {} prepared messages", cached(&ctx));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::hint::black_box(ctx);
+    }
+
     /// A text drawn frame after frame is parsed once, at any width, and lays
     /// out the same as a fresh parse; another text, style or mention list is
     /// a parse of its own.
@@ -2238,9 +2314,9 @@ mod monospace_tests {
                 laid.push((
                     text.galley.text().to_owned(),
                     text.galley.rows.len(),
-                    text.links.clone(),
-                    text.placements.clone(),
-                    text.accessible_text.clone(),
+                    text.links().to_vec(),
+                    text.placements().to_vec(),
+                    text.prepared.accessible_text.clone(),
                 ));
             });
             output.textures_delta.clear();
@@ -2321,6 +2397,32 @@ mod monospace_tests {
             find(&scaled, false).font_id.size,
             "the words around the emoji keep their size"
         );
+    }
+
+    #[test]
+    fn large_parses_evict_old_text_even_below_the_entry_limit() {
+        let ctx = egui::Context::default();
+        let body = "*bold* _detail_ 😀 https://example.org/test ".repeat(24);
+        let mut held = None;
+        for frame in 0..6 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for i in 0..10 {
+                    let text = format!("{frame} {i} {body}");
+                    let p = prepared(ui, &text, &[], &style());
+                    assert_eq!(p.accessible_text, plain(&text, &[]));
+                }
+                let visible = prepared(ui, "visible", &[], &style());
+                if let Some(old) = &held {
+                    assert!(Arc::ptr_eq(old, &visible));
+                }
+                held = Some(visible);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(cached(&ctx) < 61);
+        assert!(cached_bytes(&ctx) > 0);
+        clear_cache(&ctx);
+        assert_eq!(cached_bytes(&ctx), 0);
     }
 
     /// The cache stays bounded: past its size, texts not drawn in the last
