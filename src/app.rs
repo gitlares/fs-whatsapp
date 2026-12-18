@@ -317,23 +317,40 @@ impl Conversation {
             return;
         }
         let old_len = self.messages.len();
-        let mut positions: HashMap<String, usize> = self
-            .messages
-            .iter()
-            .enumerate()
-            .map(|(index, message)| (message.id.clone(), index))
-            .collect();
-        for message in incoming {
-            match positions.get(&message.id) {
-                Some(&index) => Self::refresh(&mut self.messages[index], message),
-                None => {
-                    positions.insert(message.id.clone(), self.messages.len());
-                    self.messages.push(message);
-                }
+        // Index just the incoming page. Borrow its IDs until we have a
+        // destination for every row, including duplicates within the page.
+        let mut positions: HashMap<_, _> = incoming.iter().map(|m| (m.id.as_str(), None)).collect();
+        for (index, existing) in self.messages.iter().enumerate() {
+            if let Some(slot) = positions.get_mut(existing.id.as_str()) {
+                *slot = Some(index);
+            }
+        }
+        let mut added = 0;
+        let mut targets = Vec::with_capacity(incoming.len());
+        for message in &incoming {
+            let slot = positions
+                .get_mut(message.id.as_str())
+                .expect("indexed above");
+            targets.push(*slot.get_or_insert_with(|| {
+                let index = old_len + added;
+                added += 1;
+                index
+            }));
+        }
+        drop(positions);
+        if old_len == 0 {
+            self.messages.reserve_exact(added);
+        } else {
+            self.messages.reserve(added);
+        }
+        for (message, index) in incoming.into_iter().zip(targets) {
+            if index == self.messages.len() {
+                self.messages.push(message);
+            } else {
+                Self::refresh(&mut self.messages[index], message);
             }
         }
         if older {
-            let added = self.messages.len() - old_len;
             self.messages.rotate_right(added);
         }
         self.sort();
@@ -345,7 +362,7 @@ impl Conversation {
         if !self.requested
             || self.loading_older
             || self.fetching_phone
-            || self.messages.len() <= 2 * PAGE
+            || self.messages.len() <= PAGE
         {
             return;
         }
@@ -7798,7 +7815,9 @@ impl App {
     }
 
     fn schedule_history_trim(&mut self) {
-        self.history_trim_due = Some(Instant::now() + Duration::from_secs(15));
+        // Switching through many chats must not keep moving the deadline.
+        self.history_trim_due
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(15));
     }
 
     fn tick_history_trim(&mut self, ctx: &egui::Context, now: Instant) {
@@ -10583,8 +10602,12 @@ impl App {
                 self.search_selected = None;
                 // The names and previews compared for the last text are not
                 // worth remembering for the next one.
-                self.search_keys.borrow_mut().clear();
                 let query = self.search.trim().to_owned();
+                if query.is_empty() {
+                    *self.search_keys.borrow_mut() = Default::default();
+                } else {
+                    self.search_keys.borrow_mut().clear();
+                }
                 // Editing the search away from the secret code hides the
                 // locked folder again, like leaving the phone's home screen.
                 if !self.chat_lock_authenticated() && !self.secret_code_matched() {
@@ -25270,6 +25293,7 @@ mod tests {
         assert!(!app.conversations["first"].rows.is_empty());
         app.open_chat("first".into());
         let next = app.history_trim_due.unwrap();
+        assert_eq!(next, first, "rapid switches share one cleanup deadline");
         app.tick_history_trim(&ctx, next);
         assert!(!app.conversations["first"].rows.is_empty());
         assert!(app.conversations["second"].rows.is_empty());
@@ -25278,6 +25302,73 @@ mod tests {
         let final_due = app.history_trim_due.unwrap();
         app.tick_history_trim(&ctx, final_due);
         assert!(app.conversations["first"].rows.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual inactive conversation footprint probe"]
+    fn inactive_conversation_footprint() {
+        let mut conversations = Vec::new();
+        for n in 0..100 {
+            let mut chat = Conversation {
+                requested: true,
+                complete: true,
+                ..Default::default()
+            };
+            for i in 0..100 {
+                let mut row = message(&format!("fixture-{n}"), &format!("row-{i}"), i);
+                if i % 4 == 0 {
+                    row.thumbnail = Some(vec![42; 4096]);
+                }
+                chat.messages.push(row);
+            }
+            conversations.push(chat);
+        }
+        for chat in &mut conversations {
+            chat.trim_history();
+            chat.messages.shrink_to_fit();
+        }
+        let rows = conversations
+            .iter()
+            .map(|c| c.messages.len())
+            .sum::<usize>();
+        let thumbs = conversations
+            .iter()
+            .flat_map(|c| &c.messages)
+            .filter_map(|m| m.thumbnail.as_ref())
+            .map(Vec::capacity)
+            .sum::<usize>();
+        println!(
+            "retained {rows} rows, {} bytes of rows and thumbnails",
+            rows * size_of::<Message>() + thumbs
+        );
+        std::thread::sleep(Duration::from_secs(2));
+        std::hint::black_box(conversations);
+    }
+
+    #[test]
+    fn an_inactive_second_page_is_reclaimable_once_the_transfer_finishes() {
+        let mut chat = Conversation {
+            requested: true,
+            complete: true,
+            loading_older: true,
+            messages: (0..PAGE + 12)
+                .map(|i| message("c", &i.to_string(), i as i64))
+                .collect(),
+            ..Default::default()
+        };
+        chat.trim_history();
+        assert_eq!(chat.messages.len(), PAGE + 12);
+        chat.loading_older = false;
+        chat.messages[0].status = Delivery::Pending;
+        chat.trim_history();
+        assert_eq!(chat.messages.len(), PAGE + 12);
+        chat.messages[0].status = Delivery::Sent;
+        let original = chat.messages.clone();
+        chat.trim_history();
+        assert_eq!(chat.messages, original[12..]);
+        assert!(!chat.complete);
+        chat.merge(original[..12].to_vec(), true);
+        assert_eq!(chat.messages, original);
     }
 
     #[test]
@@ -25302,6 +25393,28 @@ mod tests {
         assert!(chat.requested);
         chat.merge(original[..2 * PAGE].to_vec(), true);
         assert_eq!(chat.messages, original);
+    }
+
+    #[test]
+    fn duplicate_rows_within_an_older_page_refresh_in_delivery_order() {
+        let mut chat = Conversation::default();
+        chat.merge(vec![message("c", "current", 4)], false);
+        chat.merge(
+            vec![
+                message("c", "first", 2),
+                message("c", "second", 2),
+                message("c", "first", 1),
+                message("c", "current", 3),
+                message("c", "current", 2),
+            ],
+            true,
+        );
+        let rows: Vec<_> = chat
+            .messages
+            .iter()
+            .map(|m| (m.id.as_str(), m.timestamp))
+            .collect();
+        assert_eq!(rows, [("first", 1), ("second", 2), ("current", 2)]);
     }
 
     #[test]

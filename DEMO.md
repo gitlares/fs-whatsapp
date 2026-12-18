@@ -17,7 +17,18 @@ image cache estimates (`visible_est_bytes`, `idle_est_bytes`) overlap.
 Do not sum them. Zero for an unavailable native counter means the reading
 was unavailable or empty. `display_frames` counts queued frames for playback
 and resizing, excluding the decoder channel and AVFoundation's own pool.
+The glyph atlas (`atlas_bytes`) is part of `texture_bytes`. The conversation
+counters aggregate all accounts. `message_rows` counts loaded messages and
+`row_capacity_bytes` measures their vector allocations, excluding separately
+allocated strings and thumbnails. `markup_est_bytes` estimates the retained
+parsed text and formatting. The 512 KiB cleanup threshold protects the two
+most recent frames, so visible messages can exceed it.
 Compare the same build profile, window size, page and time since launch.
+
+The ignored library tests `inactive_conversation_footprint` and
+`parsed_message_footprint` generate their own data. Run each in a separate
+test process. Sample the final two seconds to measure retained memory after
+switching chats or scrolling past long formatted messages.
 
 For isolated measurements use synthetic files in `$FS_WHATS_WORK` and
 run the ignored `thumbnail_footprint` and `playback_footprint` library tests
