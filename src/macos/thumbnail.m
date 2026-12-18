@@ -5,7 +5,11 @@
 bool fs_whats_thumbnail(const uint8_t *bytes, size_t length, uint8_t *rgba,
                         size_t width, size_t height) {
     @autoreleasepool {
-        NSData *data = [NSData dataWithBytes:bytes length:length];
+        // Borrow Rust's immutable slice until this synchronous pool drains.
+        // CFData never writes to the bytes or frees the caller's allocation.
+        if (length > LONG_MAX) return false;
+        CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, (CFIndex)length, kCFAllocatorNull);
+        if (!data) return false;
         NSDictionary *options = @{
             (__bridge NSString *)kCGImageSourceShouldCache: @NO,
             (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
@@ -13,7 +17,8 @@ bool fs_whats_thumbnail(const uint8_t *bytes, size_t length, uint8_t *rgba,
             (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MAX(width, height))
         };
         CFDictionaryRef params = (__bridge CFDictionaryRef)options;
-        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, params);
+        CGImageSourceRef source = CGImageSourceCreateWithData(data, params);
+        CFRelease(data);
         if (!source) return false;
         CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, params);
         CFRelease(source);

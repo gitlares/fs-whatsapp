@@ -602,7 +602,7 @@ fn decode_into(
     if let (Some(cover), Some(channels)) = (cover, channels) {
         let (width, height) = decoder.dimensions();
         // Only after the usual header, allocation and orientation checks.
-        if jpeg && channels == 3 && u64::from(width) * u64::from(height) >= 1_000_000 {
+        if jpeg && channels == 3 && u64::from(width) * u64::from(height) >= 256 * 1024 {
             let (source, size, _) = scaled_size([width, height], cover, orientation);
             if size[0] * size[1] <= (width as usize * height as usize) / 4
                 && size[0].max(size[1]) <= texture_side.min(2048) as usize
@@ -720,7 +720,7 @@ fn jpeg_thumbnail(bytes: &[u8], size: [usize; 2]) -> Option<ColorImage> {
         ) -> bool;
     }
     let mut output = ColorImage::filled(size, egui::Color32::TRANSPARENT);
-    // SAFETY: ImageIO copies the input and draws synchronously into exactly
+    // SAFETY: ImageIO borrows the slice and draws synchronously into exactly
     // width * height premultiplied RGBA pixels. Neither pointer is retained.
     let ok = unsafe {
         fs_whats_thumbnail(
@@ -1444,6 +1444,28 @@ mod tests {
         assert!(!deferred(&tagged), "text inside a PNG does not defer it");
     }
 
+    /// Use only a locally generated JPEG, never a user's attachment.
+    #[test]
+    #[ignore = "manual ImageIO footprint probe"]
+    fn thumbnail_footprint() {
+        let bytes = std::fs::read(std::env::var_os("FS_WHATS_TEST_JPEG").unwrap()).unwrap();
+        let mut scratch = Vec::new();
+        for _ in 0..12 {
+            let photo = decode_into(
+                &bytes,
+                PHOTO,
+                Some(Resize::Cover([128, 128])),
+                LARGE,
+                &mut scratch,
+            )
+            .expect("synthetic JPEG");
+            assert_eq!(photo.resolution().into_iter().min(), Some(128));
+            std::hint::black_box(photo);
+        }
+        println!("scratch bytes {}", scratch.capacity());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
     /// A bubble's photo is decoded only as large as it is drawn: scaled to
     /// cover its box on both sides, never up, and reporting its own size.
     #[test]
@@ -1526,9 +1548,28 @@ mod tests {
         );
     }
 
-    /// Scaling averages each output pixel's area, weighting colour by alpha
-    /// so a transparent neighbour does not darken it, and a turned picture
-    /// covers its box and reports its size as shown.
+    #[test]
+    fn imageio_subsamples_medium_jpeg_for_a_small_thumbnail() {
+        let rgb = image::RgbImage::from_pixel(960, 720, image::Rgb([20, 220, 16]));
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&rgb)
+            .unwrap();
+        let mut scratch = Vec::new();
+        let image = decode_into(
+            &bytes,
+            PHOTO,
+            Some(Resize::Fit([160, 120])),
+            4096,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(image.resolution(), [160, 120]);
+        assert_eq!(image.source_size(), egui::vec2(960.0, 720.0));
+        assert!(image[(20, 20)].g() > 210);
+        assert_eq!(scratch.capacity(), 0);
+    }
+
     #[test]
     fn imageio_decodes_large_jpeg_without_full_size_scratch() {
         let rgb = image::RgbImage::from_fn(1600, 1200, |_, y| {
