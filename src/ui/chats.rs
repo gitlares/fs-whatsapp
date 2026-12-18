@@ -249,7 +249,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
         }
         return;
     }
-    let mut text = app.search.clone();
+    let mut text = crate::macos::chat_search::take_query(app).unwrap_or_else(|| app.search.clone());
     let response = widgets::search_field(
         ui,
         app.locale,

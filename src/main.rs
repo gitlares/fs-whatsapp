@@ -636,6 +636,7 @@ impl eframe::App for Shell {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _input: &mut egui::RawInput) {
         #[cfg(feature = "demo")]
         self.demo_input(_ctx, _input);
+        fs_whats::macos::chat_search::input(&self.app, _input);
     }
 
     /// Does not persist egui interaction state across windows. The zoom and
@@ -654,11 +655,13 @@ impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut stalls = std::mem::take(&mut self.stalls);
         stalls.ui(|| self.window_ui(ui));
+        fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         self.stalls = stalls;
     }
 
     /// Saves essential state before the window closes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        fs_whats::macos::chat_search::close();
         self.app.save_state();
     }
 }

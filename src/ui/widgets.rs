@@ -1189,28 +1189,45 @@ pub fn search_field(
     } else {
         Align::LEFT
     };
-    let output = egui::TextEdit::singleline(text)
-        .id(id)
-        .hint_text(
-            egui::RichText::new(hint)
-                .color(palette.dim)
-                .font(theme::regular(14.0)),
-        )
-        .font(theme::regular(14.0))
-        .text_color(palette.text)
-        .frame(egui::Frame::NONE)
-        .margin(egui::Margin::ZERO)
-        .desired_width(field_rect.width())
-        .align(egui::Align2([align, egui::Align::TOP]))
-        .layouter(&mut layouter)
-        .show(&mut child);
-    ui.ctx().data_mut(|data| {
-        data.insert_temp(
-            search_galley_id(id),
-            Rect::from_min_size(output.galley_pos, output.galley.size()),
-        );
-    });
-    let response = output.response.response;
+    let editor_rect = Rect::from_center_size(
+        pos2(field_rect.center().x, rect.center().y),
+        vec2(field_rect.width(), 20.0),
+    );
+    let response = if crate::macos::chat_search::place(ui, id, editor_rect, palette.text, hint) {
+        if text.is_empty() {
+            child.painter().text(
+                field_rect.min,
+                egui::Align2::LEFT_TOP,
+                hint,
+                theme::regular(14.0),
+                palette.dim,
+            );
+        }
+        child.interact(field_rect, id, Sense::click())
+    } else {
+        let output = egui::TextEdit::singleline(text)
+            .id(id)
+            .hint_text(
+                egui::RichText::new(hint)
+                    .color(palette.dim)
+                    .font(theme::regular(14.0)),
+            )
+            .font(theme::regular(14.0))
+            .text_color(palette.text)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .desired_width(field_rect.width())
+            .align(egui::Align2([align, egui::Align::TOP]))
+            .layouter(&mut layouter)
+            .show(&mut child);
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                search_galley_id(id),
+                Rect::from_min_size(output.galley_pos, output.galley.size()),
+            );
+        });
+        output.response.response
+    };
     theme::focus_outline(ui, response.id, rect, height / 2.0);
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_label(hint));

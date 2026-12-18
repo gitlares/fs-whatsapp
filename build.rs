@@ -13,7 +13,9 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Quartz");
     println!("cargo:rerun-if-changed=src/macos/markup.m");
     println!("cargo:rerun-if-changed=src/macos/video.m");
+    println!("cargo:rerun-if-changed=src/macos/chat_search.m");
     cc::Build::new()
+        .file("src/macos/chat_search.m")
         .file("src/macos/video.m")
         .file("src/macos/thumbnail.m")
         .file("src/macos/preview.m")
