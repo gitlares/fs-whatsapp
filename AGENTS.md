@@ -96,6 +96,23 @@ files behind except explicitly requested deliverables.
   level that ships (see the definition of done); treat existing
   captures of them the same way.
 
+## Native UI migration
+
+- Keep the complete FS Whats interface as the reference. Replace one control
+  at a time in its existing screen, with the same Rust state, actions and
+  events. Do not build a second application shell or simulate missing actions.
+- Before changing a control, record its appearance, interactions and memory
+  footprint with offline fixtures. Compare the same window size, build
+  profile, content and interaction sequence before and after the change.
+  Check focus, shortcuts, resizing, accessibility and adjacent controls.
+  Verify glass in a live window because a cached capture can flatten it.
+- Launch the offline build for Daniel and leave it open for visual review.
+  Report the single change, baseline, memory delta and any unverified states.
+  Wait for his visual approval before replacing another control.
+- Keep each replacement independently reversible. Resolve regressions or
+  keep the original control before starting the next replacement. See
+  [PARIDAD-APPKIT.md](PARIDAD-APPKIT.md) for the comparison checklist.
+
 ## Architecture
 
 - `src/ui/` draws views and pushes `model::Action`s; `src/app.rs` applies
