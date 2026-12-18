@@ -58,6 +58,7 @@ const GROUP: u32 = 8;
 const OUTGOING: u32 = 16;
 const MUTED: u32 = 32;
 const PRIVATE: u32 = 64;
+const STARTS_RUN: u32 = 128;
 
 // SAFETY: only called synchronously on the main thread by fs_browser_run.
 // Its arguments borrow the model and an Objective-C row for this call.
@@ -78,6 +79,28 @@ unsafe extern "C" fn fetch(
         .conversations
         .get(&chat.id)
         .map_or(&[][..], |c| c.messages.as_slice());
+    // A locally typed demo message follows the same day and clock rules.
+    if message == -2 {
+        let now = util::now();
+        let time = util::clock(now);
+        let starts = messages.last().is_none_or(|last| {
+            !last.from_me || util::day_key(last.timestamp) != util::day_key(now)
+        });
+        // SAFETY: the row copies the timestamp during this callback.
+        unsafe {
+            fs_browser_fill(
+                row,
+                "".into(),
+                "".into(),
+                time.as_str().into(),
+                "".into(),
+                0,
+                0,
+                OUTGOING | if starts { STARTS_RUN } else { 0 },
+            )
+        };
+        return true;
+    }
     if let Ok(i) = usize::try_from(message) {
         let Some(m) = messages.get(i) else {
             return false;
@@ -101,6 +124,10 @@ unsafe extern "C" fn fetch(
             }
         }
         let time = util::clock(m.timestamp);
+        let mut flags = if m.from_me { OUTGOING } else { 0 };
+        if i == 0 || crate::ui::conversation::last_of_run(messages, i - 1) {
+            flags |= STARTS_RUN;
+        }
         // SAFETY: fs_browser_fill copies the UTF-8 slices before returning.
         unsafe {
             fs_browser_fill(
@@ -111,7 +138,7 @@ unsafe extern "C" fn fetch(
                 photo.into(),
                 0,
                 0,
-                if m.from_me { OUTGOING } else { 0 },
+                flags,
             )
         };
         return true;

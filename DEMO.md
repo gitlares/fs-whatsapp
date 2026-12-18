@@ -16,6 +16,15 @@ The preview never connects to an account. It shows photos and text, with
 summaries for other message types. Actions without a demo implementation
 show an offline notice.
 
+On macOS 26 and later, leave the name, actions and composer on the system
+glass material. AppKit supplies its own tint and shadow. The Metal renderer's
+white overlay would obscure the material here. To check the live effect,
+scroll a photo behind the controls and compare the system Liquid Glass
+settings with the same window open. A cached view capture does not reliably
+represent the window compositor. The smoke test checks for untinted native
+views and switches the test window between light and dark appearances.
+It leaves system preferences untouched.
+
 For a smoke test of selection, search, filters, drafts and local sending, run
 `scripts/with-build sh -ec 'FS_WHATS_APPKIT_CHECK=1 cargo run --locked --features demo -- --demo --demo-appkit --demo-shot "$FS_WHATS_WORK/native.png"'`.
 The runner removes the capture on exit. For a list-only memory comparison,

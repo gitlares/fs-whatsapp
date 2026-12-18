@@ -4,7 +4,8 @@
 
 typedef struct { const uint8_t *data; size_t len; } FSText;
 typedef bool (*FSFetch)(const void *, size_t, intptr_t, void *);
-enum { FSPinned=1, FSUnread=2, FSFavorite=4, FSGroup=8, FSOutgoing=16, FSMuted=32, FSPrivate=64 };
+enum { FSPinned=1, FSUnread=2, FSFavorite=4, FSGroup=8, FSOutgoing=16, FSMuted=32, FSPrivate=64,
+       FSStartsRun=128 };
 static const NSUInteger filterFlags[] = {0,FSUnread,FSPrivate,FSFavorite,FSGroup};
 
 static NSString *string(FSText s) {
@@ -142,30 +143,83 @@ static NSImageView *avatar(NSView *parent, CGFloat side) {
 }
 @end
 
-// Measure with the same font, wrapping and insets used by the reusable cell.
-static NSRect bubbleRect(FSRow *r, CGFloat width) {
+// Match conversation::text_margin, footer_width and widgets::bubble_shape.
+// AppKit draws in an unflipped cell, so the tail is at NSMaxY.
+typedef struct {
+    NSRect bubble, body, stamp, picture;
+    CGFloat height;
+} FSBubbleLayout;
+
+static FSBubbleLayout layoutBubble(FSRow *r, CGFloat width) {
     BOOL outgoing = r.flags & FSOutgoing;
-    CGFloat limit = MIN(560, floor((width-36)*0.72));
-    CGFloat stamp = ceil([r.time sizeWithAttributes:@{NSFontAttributeName:
-        [NSFont systemFontOfSize:11]}].width)+ (outgoing ? 30 : 10);
+    CGFloat limit = MAX(64,MIN(560,floor((width-36)*0.72)));
+    CGFloat clock = ceil([r.time sizeWithAttributes:@{NSFontAttributeName:
+        [NSFont systemFontOfSize:11]}].width);
+    CGFloat ticks = outgoing ? 19 : 0;
+    CGFloat footer = clock+ticks;
     NSDictionary *font = @{NSFontAttributeName:[NSFont systemFontOfSize:13.5]};
-    CGFloat line = ceil([r.preview sizeWithAttributes:font].width)+6;
+    CGFloat line = ceil([r.preview sizeWithAttributes:font].width);
     BOOL picture = r.thumbnail || r.photo.length;
-    BOOL wrap = line+stamp+24 > limit || [r.preview containsString:@"\n"];
-    CGFloat w = wrap ? limit : MIN(limit,MAX(picture ? 300 : 0,line+stamp+24));
-    CGFloat h = 32;
-    if (wrap) {
-        NSRect bounds = [r.preview boundingRectWithSize:NSMakeSize(MAX(1,w-28),CGFLOAT_MAX)
-            options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading attributes:font];
-        h = ceil(bounds.size.height)+30;
+    CGFloat media = picture ? 178 : 0;
+    CGFloat textHeight = 17, last = line;
+    CGFloat inner = MIN(limit,MAX(picture ? 280 : 0,line+footer+8));
+    if (line > limit || [r.preview containsString:@"\n"]) {
+        // Only wrapped text needs the last line's actual width. Leave room
+        // for the time on that line whenever it fits.
+        NSTextStorage *storage = [[NSTextStorage alloc] initWithString:r.preview attributes:font];
+        NSLayoutManager *manager = [NSLayoutManager new];
+        NSTextContainer *container = [[NSTextContainer alloc] initWithSize:NSMakeSize(limit,CGFLOAT_MAX)];
+        container.lineFragmentPadding = 0;
+        [manager addTextContainer:container];
+        [storage addLayoutManager:manager];
+        [manager ensureLayoutForTextContainer:container];
+        NSRect used = [manager usedRectForTextContainer:container];
+        textHeight = MAX(17,ceil(used.size.height));
+        last = manager.numberOfGlyphs ? ceil([manager lineFragmentUsedRectForGlyphAtIndex:
+            manager.numberOfGlyphs-1 effectiveRange:NULL].size.width) : 0;
+        inner = MIN(limit,MAX(picture ? 280 : 0,MAX(ceil(used.size.width),last+footer+8)));
     }
-    return NSMakeRect(outgoing ? width-w-18 : 18,3,w,h+(picture ? 178 : 0));
+    CGFloat extra = last+footer+8 > inner ? 15 : 0;
+    CGFloat h = MAX(32,textHeight+10+extra)+media;
+    CGFloat w = inner+20;
+    CGFloat x = outgoing ? width-w-18 : 18;
+    FSBubbleLayout result;
+    result.bubble = NSMakeRect(x,2,w,h);
+    result.body = NSMakeRect(x+8,2+floor((h-media-textHeight+extra)/2),inner+4,textHeight+1);
+    result.stamp = NSMakeRect(x+w-10-footer-2,7,clock+4,15);
+    result.picture = NSMakeRect(x+6,h-media+1,w-12,media-6);
+    result.height = h+3+((r.flags & FSStartsRun) ? 5 : 0);
+    return result;
+}
+
+static NSBezierPath *bubblePath(NSRect b, NSUInteger flags) {
+    BOOL first = flags & FSStartsRun, right = flags & FSOutgoing;
+    CGFloat left = NSMinX(b), edge = NSMaxX(b), top = NSMaxY(b), bottom = NSMinY(b);
+    NSBezierPath *path = [NSBezierPath bezierPath];
+    [path moveToPoint:NSMakePoint(NSMidX(b),top)];
+    if (first && right) {
+        [path lineToPoint:NSMakePoint(edge+8,top)];
+        [path lineToPoint:NSMakePoint(edge,top-11)];
+    } else {
+        [path appendBezierPathWithArcFromPoint:NSMakePoint(edge,top) toPoint:NSMakePoint(edge,bottom) radius:10];
+    }
+    [path appendBezierPathWithArcFromPoint:NSMakePoint(edge,bottom) toPoint:NSMakePoint(left,bottom) radius:10];
+    [path appendBezierPathWithArcFromPoint:NSMakePoint(left,bottom) toPoint:NSMakePoint(left,top) radius:10];
+    if (first && !right) {
+        [path lineToPoint:NSMakePoint(left,top-11)];
+        [path lineToPoint:NSMakePoint(left-8,top)];
+    } else {
+        [path appendBezierPathWithArcFromPoint:NSMakePoint(left,top) toPoint:NSMakePoint(edge,top) radius:10];
+    }
+    [path closePath];
+    return path;
 }
 
 @interface FSMessageCell : NSTableCellView
 @property NSTextField *body, *time;
 @property NSImageView *photo;
 @property FSRow *row;
+@property FSBubbleLayout metrics;
 @end
 @implementation FSMessageCell
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -174,7 +228,7 @@ static NSRect bubbleRect(FSRow *r, CGFloat width) {
         _body.maximumNumberOfLines = 0;
         _body.lineBreakMode = NSLineBreakByWordWrapping;
         _body.cell.wraps = YES;
-        _time = label(self,11.5,NSFontWeightRegular,NSColor.secondaryLabelColor);
+        _time = label(self,11,NSFontWeightRegular,NSColor.secondaryLabelColor);
         _time.alignment = NSTextAlignmentRight;
         _photo = [NSImageView new];
         _photo.imageScaling = NSImageScaleProportionallyUpOrDown;
@@ -187,40 +241,58 @@ static NSRect bubbleRect(FSRow *r, CGFloat width) {
 }
 - (void)layout {
     [super layout];
-    NSRect b = bubbleRect(_row,self.bounds.size.width);
-    CGFloat h = b.size.height-(_photo.hidden ? 0 : 178);
-    CGFloat t = ceil(_time.intrinsicContentSize.width)+8;
-    _photo.frame = NSMakeRect(b.origin.x+6,h+4,b.size.width-12,174);
-    _body.frame = NSMakeRect(b.origin.x+10,h>32 ? 24 : 9,
-        MAX(0,b.size.width-20-(h>32 ? 0 : t)),h>32 ? h-26 : 20);
-    _time.frame = NSMakeRect(NSMaxX(b)-t-9,8,t,16);
+    _metrics = layoutBubble(_row,self.bounds.size.width);
+    _photo.frame = _photo.hidden ? NSZeroRect : _metrics.picture;
+    _body.frame = _metrics.body;
+    _time.frame = _metrics.stamp;
+    self.needsDisplay = YES;
 }
 - (void)drawRect:(NSRect)dirty {
     BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:
         @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
     BOOL outgoing = _row.flags & FSOutgoing;
-    NSColor *fill = outgoing ? (dark ? [NSColor colorWithSRGBRed:0 green:0.35 blue:0.28 alpha:1] :
-        rgb(0xd9fdd3)) :
-        (dark ? NSColor.controlBackgroundColor : NSColor.whiteColor);
-    NSRect b = bubbleRect(_row,self.bounds.size.width);
-    NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:b xRadius:12 yRadius:12];
-    CGFloat x = outgoing ? NSMaxX(b) : NSMinX(b), dir = outgoing ? 1 : -1;
-    [shape moveToPoint:NSMakePoint(x-dir*10,3)];
-    [shape lineToPoint:NSMakePoint(x+dir*6,3)];
-    [shape curveToPoint:NSMakePoint(x,14) controlPoint1:NSMakePoint(x,5) controlPoint2:NSMakePoint(x,10)];
-    [shape closePath];
+    NSColor *fill = outgoing ? (dark ? rgb(0x005c4b) : rgb(0xd9fdd3)) :
+        (dark ? rgb(0x202c33) : NSColor.whiteColor);
+    NSRect b = _metrics.bubble;
+    NSBezierPath *shape = bubblePath(b,_row.flags);
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *shadow = [NSShadow new];
+    shadow.shadowOffset = NSMakeSize(0,-2);
+    shadow.shadowBlurRadius = 6;
+    shadow.shadowColor = [NSColor.blackColor colorWithAlphaComponent:52.0/255];
+    [shadow set];
+    [[fill blendedColorWithFraction:dark ? 0.128 : 0.48 ofColor:NSColor.whiteColor] setFill];
+    [bubblePath(NSOffsetRect(b,0,1),_row.flags) fill];
+    [NSGraphicsContext restoreGraphicsState];
     [fill setFill];
     [shape fill];
+    if (outgoing) {
+        CGFloat x = NSMaxX(b)-25, y = NSMidY(_metrics.stamp);
+        NSBezierPath *ticks = [NSBezierPath bezierPath];
+        ticks.lineWidth = 1.25;
+        ticks.lineCapStyle = NSLineCapStyleRound;
+        ticks.lineJoinStyle = NSLineJoinStyleRound;
+        [ticks moveToPoint:NSMakePoint(x+1,y)];
+        [ticks lineToPoint:NSMakePoint(x+4,y-3)];
+        [ticks lineToPoint:NSMakePoint(x+10,y+4)];
+        [ticks moveToPoint:NSMakePoint(x+7,y-1.5)];
+        [ticks lineToPoint:NSMakePoint(x+8.5,y-3)];
+        [ticks lineToPoint:NSMakePoint(x+14.5,y+4)];
+        [rgb(0x027eb5) setStroke];
+        [ticks stroke];
+    }
 }
 @end
 
+// AppKit owns the material, contrast and shadow. The 166/255 white layer
+// in the Metal renderer was for a raw blur. Tinting system glass with it
+// again makes the controls look opaque.
 static NSView *glass(NSView *parent, NSRect frame, CGFloat radius, NSAutoresizingMaskOptions mask) {
     NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0,0,frame.size.width,frame.size.height)];
     NSView *panel;
     if (@available(macOS 26.0,*)) {
         NSGlassEffectView *effect = [[NSGlassEffectView alloc] initWithFrame:frame];
         effect.cornerRadius = radius;
-        effect.tintColor = [NSColor.controlBackgroundColor colorWithAlphaComponent:166.0/255];
         effect.contentView = content;
         panel = effect;
     } else {
@@ -234,13 +306,6 @@ static NSView *glass(NSView *parent, NSRect frame, CGFloat radius, NSAutoresizin
         panel = effect;
     }
     content.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    // conversation::chat_glass_shadow, shared by name, actions and composer.
-    NSShadow *lift = [NSShadow new];
-    lift.shadowOffset = NSMakeSize(0,-2);
-    lift.shadowBlurRadius = 10;
-    lift.shadowColor = [NSColor.blackColor colorWithAlphaComponent:50*0.55/255];
-    panel.wantsLayer = YES;
-    panel.shadow = lift;
     panel.autoresizingMask = mask;
     [parent addSubview:panel];
     return content;
@@ -256,7 +321,7 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     button.bordered = NO;
     button.frame = frame;
     button.toolTip = title;
-    button.contentTintColor = ink(YES);
+    button.contentTintColor = NSColor.labelColor;
     [view addSubview:button];
     return button;
 }
@@ -348,7 +413,7 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
 }
 - (CGFloat)tableView:(NSTableView *)table heightOfRow:(NSInteger)i {
     if (table == _chats) return 68;
-    return bubbleRect([self message:i],table.bounds.size.width).size.height+6;
+    return layoutBubble([self message:i],table.bounds.size.width).height;
 }
 - (void)tableViewColumnDidResize:(NSNotification *)note {
     if (note.object != _messages || !_messageCount) return;
@@ -362,7 +427,7 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     BOOL typed = [_input.stringValue stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
     _send.image = symbol(typed ? @"arrow.up.circle.fill" : @"mic",typed ? @"Send locally" : @"Microphone");
-    _send.contentTintColor = typed ? green() : NSColor.secondaryLabelColor;
+    _send.contentTintColor = typed ? green() : NSColor.labelColor;
     _send.toolTip = typed ? @"Send locally" : @"Microphone";
     CGFloat height = MIN(96,MAX(20,ceil([_input.cell cellSizeForBounds:
         NSMakeRect(0,0,_input.bounds.size.width,CGFLOAT_MAX)].height)));
@@ -380,11 +445,10 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
         if (sender) [self offline:sender];
         return;
     }
-    FSRow *r = [FSRow new];
-    r.flags = FSOutgoing;
+    FSRow *r = [self row:_current message:-2];
+    if (!r) return;
+    if (_sent[@(_current)].count) r.flags &= ~FSStartsRun;
     r.preview = _input.stringValue;
-    r.time = [NSDateFormatter localizedStringFromDate:NSDate.date
-        dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle];
     if (!_sent[@(_current)]) _sent[@(_current)] = [NSMutableArray array];
     [_sent[@(_current)] addObject:r];
     _input.stringValue = @"";
@@ -497,13 +561,6 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     cell.photo.hidden = !cell.photo.image;
     cell.body.stringValue = r.preview;
     cell.time.stringValue = r.time;
-    if (r.flags & FSOutgoing) {
-        NSMutableAttributedString *stamp = [cell.time.attributedStringValue mutableCopy];
-        [stamp appendAttributedString:[[NSAttributedString alloc] initWithString:@" ✓✓"
-            attributes:@{NSForegroundColorAttributeName:rgb(0x027eb5),NSFontAttributeName:cell.time.font,
-                         NSKernAttributeName:@(-2)}]];
-        cell.time.attributedStringValue = stamp;
-    }
     cell.needsLayout = YES;
     cell.needsDisplay = YES;
     return cell;
@@ -571,6 +628,10 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
 }
 - (void)windowWillClose:(NSNotification *)note {
     [NSApp stop:nil];
+    // A timer-driven demo capture may have no pending keyboard or mouse event.
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+        location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+        subtype:0 data1:0 data2:0] atStart:YES];
 }
 
 - (NSTableView *)listIn:(NSView *)parent top:(CGFloat)top height:(CGFloat)height {
@@ -748,9 +809,6 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     [bar addSubview:_input];
     _send = icon(bar,NSMakeRect(main-57,3,36,36),@"mic",@"Microphone",self,@selector(sendLocal:));
     _send.autoresizingMask = NSViewMinXMargin;
-    _send.wantsLayer = YES;
-    _send.layer.cornerRadius = 18;
-    _send.layer.backgroundColor = [NSColor.windowBackgroundColor colorWithAlphaComponent:0.8].CGColor;
     _drafts = [NSMutableDictionary dictionary];
     _sent = [NSMutableDictionary dictionary];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resized:)
@@ -792,6 +850,23 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
 - (BOOL)check {
     if (_count < 2 || _indices.count != _count) return NO;
     if (NSIsEmptyRect(_filters.firstObject.visibleRect)) return NO;
+    if (@available(macOS 26.0,*)) {
+        for (NSView *panel in [_actions arrayByAddingObjectsFromArray:@[_namePlate,_footer]]) {
+            if (![panel isKindOfClass:NSGlassEffectView.class]) return NO;
+            NSGlassEffectView *effect = (NSGlassEffectView *)panel;
+            if (effect.style != NSGlassEffectViewStyleRegular || effect.tintColor || effect.contentView.isOpaque) return NO;
+        }
+    }
+    NSAppearance *inherited = _window.appearance;
+    for (NSAppearanceName name in @[NSAppearanceNameDarkAqua,NSAppearanceNameAqua]) {
+        _window.appearance = [NSAppearance appearanceNamed:name];
+        [_window.contentView layoutSubtreeIfNeeded];
+        for (NSView *v in @[_footer,_namePlate,_actions.firstObject]) {
+            if (![[v.effectiveAppearance bestMatchFromAppearancesWithNames:
+                @[NSAppearanceNameDarkAqua,NSAppearanceNameAqua]] isEqual:name]) return NO;
+        }
+    }
+    _window.appearance = inherited;
     NSUInteger saved = _current;
     [_chats selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
     if (_current != 1 || ![_name.stringValue isEqual:[self row:1 message:-1].title]) return NO;
@@ -803,6 +878,12 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     [self sendLocal:nil];
     if (_messageCount != _baseCount+1 || _input.stringValue.length ||
         ![[self message:_baseCount].preview isEqual:@"Fixture draft"]) return NO;
+    _input.stringValue = @"Second bubble";
+    [self sendLocal:nil];
+    FSRow *second = [self message:_baseCount+1];
+    if (!(second.flags & FSOutgoing) || (second.flags & FSStartsRun)) return NO;
+    FSBubbleLayout layout = layoutBubble(second,_messages.bounds.size.width);
+    if (layout.height-layout.bubble.size.height != 3) return NO;
     [_sent removeAllObjects];
     [self show:1];
     _search.stringValue = @"__no_such_fixture__";

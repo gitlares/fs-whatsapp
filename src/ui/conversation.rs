@@ -6141,7 +6141,7 @@ fn bubbleless(palette: &Palette, message: &Message) -> bool {
 
 /// Whether `messages[index]` ends its run: the next message is from the other
 /// side, another sender, or another day.
-fn last_of_run(messages: &[Message], index: usize) -> bool {
+pub(crate) fn last_of_run(messages: &[Message], index: usize) -> bool {
     let message = &messages[index];
     messages.get(index + 1).is_none_or(|next| {
         !same_run(message, next)
