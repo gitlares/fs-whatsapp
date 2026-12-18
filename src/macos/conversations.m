@@ -73,12 +73,62 @@ static NSImageView *avatar(NSView *parent, CGFloat side) {
     return v;
 }
 
+// Match widgets::search_field without replacing the native field editor,
+// keyboard navigation, search accessibility role or clear action.
+@interface FSFlatSearchCell : NSSearchFieldCell
+@end
+@implementation FSFlatSearchCell
+- (NSRect)searchTextRectForBounds:(NSRect)bounds {
+    return NSMakeRect(NSMinX(bounds)+32,NSMidY(bounds)-10,MAX(0,NSWidth(bounds)-62),20);
+}
+- (NSRect)searchButtonRectForBounds:(NSRect)bounds {
+    return NSMakeRect(NSMinX(bounds)+9,NSMidY(bounds)-9,18,18);
+}
+- (NSRect)cancelButtonRectForBounds:(NSRect)bounds {
+    return NSMakeRect(NSMaxX(bounds)-26,NSMidY(bounds)-9,18,18);
+}
+@end
+
+@interface FSFlatSearch : NSSearchField
+@end
+@implementation FSFlatSearch
++ (Class)cellClass { return FSFlatSearchCell.class; }
+- (void)drawRect:(NSRect)dirty {
+    [[ink(NO) colorWithAlphaComponent:self.currentEditor ? 0.14 : 0.08] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:17 yRadius:17] fill];
+    [super drawRect:dirty];
+}
+- (void)textDidBeginEditing:(NSNotification *)notification {
+    [super textDidBeginEditing:notification];
+    self.needsDisplay = YES;
+}
+- (void)textDidEndEditing:(NSNotification *)notification {
+    [super textDidEndEditing:notification];
+    self.needsDisplay = YES;
+}
+@end
+
+// Let the original theme's translucent rail and panel tints follow AppKit
+// appearance changes. A cached layer background would freeze the light colour.
+@interface FSSidebarTint : NSView
+@property BOOL rail;
+@end
+@implementation FSSidebarTint
+- (void)drawRect:(NSRect)dirty {
+    BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:
+        @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+    NSColor *base = self.rail ? NSColor.blackColor : (dark ? rgb(0x111b21) : NSColor.whiteColor);
+    [[base colorWithAlphaComponent:self.rail ? (dark ? 0.22 : 0.05) : 0.35] setFill];
+    NSRectFillUsingOperation(dirty,NSCompositingOperationSourceOver);
+}
+@end
+
 @interface FSSelection : NSTableRowView
 @end
 @implementation FSSelection
 - (NSBackgroundStyle)interiorBackgroundStyle { return NSBackgroundStyleNormal; }
 - (void)drawSelectionInRect:(NSRect)r {
-    [[NSColor.labelColor colorWithAlphaComponent:0.12] setFill];
+    [[ink(NO) colorWithAlphaComponent:0.12] setFill];
     [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,8,2) xRadius:10 yRadius:10] fill];
 }
 @end
@@ -97,7 +147,7 @@ static NSImageView *avatar(NSView *parent, CGFloat side) {
         _badge = label(self,11,NSFontWeightSemibold,NSColor.whiteColor);
         _badge.alignment = NSTextAlignmentCenter;
         _badge.wantsLayer = YES;
-        _badge.layer.cornerRadius = 9;
+        _badge.layer.cornerRadius = 10;
         _badge.layer.masksToBounds = YES;
         _marker = [[NSImageView alloc] init];
         _marker.contentTintColor = NSColor.secondaryLabelColor;
@@ -113,9 +163,9 @@ static NSImageView *avatar(NSView *parent, CGFloat side) {
     BOOL unread = (r.flags & FSUnread) != 0;
     _name.font = [NSFont systemFontOfSize:13.5 weight:unread ? NSFontWeightSemibold : NSFontWeightRegular];
     _time.textColor = unread ? green() : ink(YES);
-    _preview.textColor = unread && !(r.flags & FSMuted) ? green() : ink(YES);
+    _preview.textColor = ink(YES);
     _badge.hidden = !unread;
-    _badge.stringValue = r.unread ? @(r.unread).stringValue : @"";
+    _badge.stringValue = r.unread > 99 ? @"99+" : r.unread ? @(r.unread).stringValue : @"";
     _badge.layer.backgroundColor = (r.flags & FSMuted ? NSColor.systemGrayColor : green()).CGColor;
     NSString *symbol = r.flags & FSPinned ? @"pin.fill" : r.flags & FSMuted ? @"speaker.slash.fill" : nil;
     _marker.image = symbol ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
@@ -129,9 +179,9 @@ static NSImageView *avatar(NSView *parent, CGFloat side) {
     _time.frame = NSMakeRect(edge-t,37,t,16);
     _name.frame = NSMakeRect(76,35,MAX(0,edge-t-84),19);
     if (!_badge.hidden) {
-        CGFloat w = MAX(18, ceil(_badge.intrinsicContentSize.width)+10);
+        CGFloat w = MAX(20, ceil(_badge.intrinsicContentSize.width)+12);
         edge -= w;
-        _badge.frame = NSMakeRect(edge,13,w,18);
+        _badge.frame = NSMakeRect(edge,11,w,20);
         edge -= 5;
     }
     if (_marker.image) {
@@ -348,6 +398,34 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
 }
 @end
 
+// Frost only the two narrow strips beneath the floating controls. AppKit
+// samples the scrolling transcript in-window. The mask is independent of
+// the window width and never needs a screenshot or a scroll callback.
+@interface FSScrollFrost : NSVisualEffectView
+@end
+@implementation FSScrollFrost
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (instancetype)initWithFrame:(NSRect)frame top:(BOOL)top {
+    if ((self = [super initWithFrame:frame])) {
+        self.material = NSVisualEffectMaterialHeaderView;
+        self.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        self.autoresizingMask = NSViewWidthSizable | (top ? NSViewMinYMargin : 0);
+        // Same 60pt header, 24pt extension and eased edge as header_veil.
+        self.maskImage = [NSImage imageWithSize:NSMakeSize(1,84) flipped:NO
+            drawingHandler:^BOOL(NSRect rect) {
+                for (NSInteger y=0; y<84; y++) {
+                    CGFloat distance = top ? 83-y : y;
+                    CGFloat t = MIN(1,MAX(0,(distance-39)/45.0));
+                    [[NSColor.blackColor colorWithAlphaComponent:1-t*t*(3-2*t)] setFill];
+                    NSRectFill(NSMakeRect(0,y,1,1));
+                }
+                return YES;
+            }];
+    }
+    return self;
+}
+@end
+
 @interface FSBrowser : NSObject <NSTableViewDataSource,NSTableViewDelegate,NSSearchFieldDelegate,NSWindowDelegate>
 @property const void *model;
 @property FSFetch fetch;
@@ -358,7 +436,11 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
 @property NSSearchField *search;
 @property NSMutableArray<NSButton *> *filters;
 @property NSInteger selectedFilter;
+@property NSInteger drawnFilter;
 @property NSView *detail, *namePlate, *footer;
+@property NSView *restorePlate;
+@property NSButton *restoreButton;
+@property FSScrollFrost *bottomFrost;
 @property NSMutableArray<NSView *> *actions;
 @property NSButton *send;
 @property NSTextField *input;
@@ -434,6 +516,7 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     NSRect frame = _footer.frame;
     frame.size.height = height+22;
     _footer.frame = frame;
+    _bottomFrost.frame = NSMakeRect(0,0,_detail.bounds.size.width,NSMaxY(frame)+24);
     _input.frame = NSMakeRect(72,11,frame.size.width-122,height);
     NSScrollView *scroll = _messages.enclosingScrollView;
     scroll.contentInsets = NSEdgeInsetsMake(66,0,frame.size.height+18,0);
@@ -500,7 +583,14 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
 }
 - (void)positionControls {
     CGFloat width = _detail.bounds.size.width;
-    CGFloat start = _split.splitViewItems.firstObject.collapsed && !(_window.styleMask & NSWindowStyleMaskFullScreen) ? 98 : 15;
+    BOOL collapsed = _split.splitViewItems.firstObject.collapsed;
+    CGFloat start = 15;
+    _restorePlate.hidden = !collapsed;
+    if (collapsed) {
+        CGFloat x = (_window.styleMask & NSWindowStyleMaskFullScreen) ? 15 : 90;
+        _restorePlate.frame = NSMakeRect(x,_detail.bounds.size.height-48,36,36);
+        start = x+48;
+    }
     _picture.frame = NSMakeRect(start,_detail.bounds.size.height-50,40,40);
     CGFloat x = width-16;
     for (NSView *panel in _actions.reverseObjectEnumerator) {
@@ -591,15 +681,24 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     if (note.object == _input) [self updateInput];
     else [self filter:nil];
 }
+- (void)updateChips {
+    if (_drawnFilter == _selectedFilter) return;
+    _drawnFilter = _selectedFilter;
+    for (NSButton *b in _filters) {
+        BOOL active = b.tag == _selectedFilter;
+        b.state = active ? NSControlStateValueOn : NSControlStateValueOff;
+        b.layer.backgroundColor = [green() colorWithAlphaComponent:active ? 0.18 : 0].CGColor;
+        b.layer.borderWidth = active ? 0 : 1;
+        NSMutableAttributedString *title = [b.attributedTitle mutableCopy];
+        [title addAttribute:NSForegroundColorAttributeName value:active ? green() : ink(YES)
+                      range:NSMakeRange(0,title.length)];
+        b.attributedTitle = title;
+    }
+}
 - (void)filter:(id)sender {
     NSString *query = [_search.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSUInteger flag = filterFlags[_selectedFilter];
-    for (NSButton *b in _filters) {
-        BOOL active = b.tag == _selectedFilter;
-        b.layer.backgroundColor = [green() colorWithAlphaComponent:active ? 0.19 : 0].CGColor;
-        b.layer.borderWidth = active ? 0 : 1;
-        b.contentTintColor = active ? green() : NSColor.secondaryLabelColor;
-    }
+    [self updateChips];
     _reloading = YES;
     [_indices removeAllObjects];
     NSInteger selection = -1;
@@ -621,8 +720,20 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     _noResults.hidden = _indices.count != 0;
     _reloading = NO;
 }
+- (void)toggleSidebar:(id)sender {
+    NSSplitViewItem *item = _split.splitViewItems.firstObject;
+    BOOL collapse = !item.collapsed;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 0 : 0.2;
+        [item.animator setCollapsed:collapse];
+    } completionHandler:^{
+        [self positionControls];
+    }];
+    [self positionControls];
+}
 - (void)find:(id)sender {
     _split.splitViewItems.firstObject.collapsed = NO;
+    [self positionControls];
     [_window makeFirstResponder:_search];
     [_search selectText:nil];
 }
@@ -668,7 +779,7 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     CGFloat h = size.height, w = 352, main = size.width - w - 1;
     left.view = [[NSView alloc] initWithFrame:NSMakeRect(0,0,w,h)];
     right.view = [[NSView alloc] initWithFrame:NSMakeRect(0,0,main,h)];
-    NSSplitViewItem *sidebar = [NSSplitViewItem sidebarWithViewController:left];
+    NSSplitViewItem *sidebar = [NSSplitViewItem splitViewItemWithViewController:left];
     sidebar.minimumThickness = 332;
     sidebar.maximumThickness = 460;
     sidebar.canCollapse = YES;
@@ -680,6 +791,8 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     _window = [NSWindow windowWithContentViewController:_split];
     _window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
         NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+    _window.opaque = NO;
+    _window.backgroundColor = NSColor.clearColor;
     _window.titlebarAppearsTransparent = YES;
     _window.titleVisibility = NSWindowTitleHidden;
     _window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
@@ -696,18 +809,36 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     main = right.view.bounds.size.width;
     NSAutoresizingMaskOptions top = NSViewMinYMargin | NSViewWidthSizable;
     NSAutoresizingMaskOptions rightTop = NSViewMinXMargin | NSViewMinYMargin;
+    // One material behind the list and navigation rail, as in macos::vibrancy.
+    // A standard sidebar split item would composite a second material over it.
+    NSView *backdrop;
+    if (@available(macOS 26.0,*)) {
+        NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:left.view.bounds];
+        glass.cornerRadius = 0;
+        backdrop = glass;
+    } else {
+        NSVisualEffectView *blur = [[NSVisualEffectView alloc] initWithFrame:left.view.bounds];
+        blur.material = NSVisualEffectMaterialSidebar;
+        blur.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        blur.state = NSVisualEffectStateFollowsWindowActiveState;
+        backdrop = blur;
+    }
+    backdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [left.view addSubview:backdrop];
+    FSSidebarTint *tint = [[FSSidebarTint alloc] initWithFrame:left.view.bounds];
+    tint.autoresizingMask = backdrop.autoresizingMask;
+    [left.view addSubview:tint];
     NSTextField *title = label(left.view,20,NSFontWeightBold,NSColor.labelColor);
     title.frame = NSMakeRect(90,h-44,w-184,28);
     title.stringValue = @"Chats";
     title.autoresizingMask = top;
     icon(left.view,NSMakeRect(w-84,h-46,32,32),@"sidebar.left",@"Toggle sidebar",
-        _split,@selector(toggleSidebar:)).autoresizingMask = rightTop;
+        self,@selector(toggleSidebar:)).autoresizingMask = rightTop;
     icon(left.view,NSMakeRect(w-46,h-46,32,32),@"square.and.pencil",@"New chat",
         self,@selector(find:)).autoresizingMask = rightTop;
-    NSView *rail = [[NSView alloc] initWithFrame:NSMakeRect(0,0,52,h-60)];
+    FSSidebarTint *rail = [[FSSidebarTint alloc] initWithFrame:NSMakeRect(0,0,52,h-60)];
     rail.autoresizingMask = NSViewHeightSizable;
-    rail.wantsLayer = YES;
-    rail.layer.backgroundColor = [NSColor.labelColor colorWithAlphaComponent:0.055].CGColor;
+    rail.rail = YES;
     [left.view addSubview:rail];
     NSArray *symbols = @[@"message",@"phone",@"circle.dashed",@"person.2",@"star",@"archivebox",@"gearshape"];
     NSArray *tips = @[@"Chats",@"Calls",@"Updates",@"Communities",@"Favorites",@"Archive",@"Settings"];
@@ -715,6 +846,9 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
         NSButton *b = icon(rail,NSMakeRect(8,i<4 ? h-104-i*44 : 48+(6-i)*44,36,36),
             symbols[i],tips[i],self,i==0 || i==4 ? @selector(choose:) : @selector(offline:));
         b.tag = i==4 ? 3 : 0;
+        b.contentTintColor = ink(i!=0);
+        b.image = [b.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration
+            configurationWithPointSize:17 weight:NSFontWeightRegular]];
         if (i<4) b.autoresizingMask = NSViewMinYMargin;
         if (!i) {
             b.wantsLayer = YES;
@@ -725,13 +859,20 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     NSImageView *account = avatar(rail,32);
     account.frame = NSMakeRect(10,9,32,32);
     account.image = symbol(@"person.crop.circle.fill",@"Demo account");
-    _search = [[NSSearchField alloc] initWithFrame:NSMakeRect(66,h-98,w-80,34)];
-    _search.placeholderString = @"Search";
-    _search.font = [NSFont systemFontOfSize:14];
+    _search = [[FSFlatSearch alloc] initWithFrame:NSMakeRect(66,h-98,w-80,34)];
     _search.controlSize = NSControlSizeLarge;
+    _search.bordered = NO;
+    _search.bezeled = NO;
+    _search.drawsBackground = NO;
+    _search.focusRingType = NSFocusRingTypeNone;
+    _search.font = [NSFont systemFontOfSize:14];
+    _search.textColor = ink(NO);
+    _search.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Search"
+        attributes:@{NSForegroundColorAttributeName:ink(YES),NSFontAttributeName:_search.font}];
     _search.autoresizingMask = top;
     _search.delegate = self;
     [left.view addSubview:_search];
+    _drawnFilter = -1;
     _filters = [NSMutableArray array];
     NSScrollView *strip = [[NSScrollView alloc] initWithFrame:NSMakeRect(66,h-140,w-80,28)];
     strip.drawsBackground = NO;
@@ -750,12 +891,20 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
         NSButton *b = [NSButton buttonWithTitle:name target:self action:@selector(choose:)];
         b.tag = _filters.count;
         b.bordered = NO;
-        b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-        CGFloat len = ceil([name sizeWithAttributes:@{NSFontAttributeName:b.font}].width)+16;
+        NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:name
+            attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium]}];
+        NSRange space = [name rangeOfString:@" "];
+        if (space.location != NSNotFound) {
+            [text addAttribute:NSKernAttributeName value:@1.5 range:space];
+            [text addAttribute:NSFontAttributeName value:[NSFont systemFontOfSize:11.5]
+                         range:NSMakeRange(NSMaxRange(space),name.length-NSMaxRange(space))];
+        }
+        b.attributedTitle = text;
+        CGFloat len = ceil(text.size.width)+18;
         b.frame = NSMakeRect(pos,0,len,28);
         b.wantsLayer = YES;
         b.layer.cornerRadius = 14;
-        b.layer.borderColor = NSColor.separatorColor.CGColor;
+        b.layer.borderColor = [ink(NO) colorWithAlphaComponent:0.18].CGColor;
         [chips addSubview:b];
         [_filters addObject:b];
         pos += len+4;
@@ -777,10 +926,16 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     _messages = [self listIn:_detail top:0 height:38];
     _messages.enclosingScrollView.automaticallyAdjustsContentInsets = NO;
     _messages.selectionHighlightStyle = NSTableViewSelectionHighlightStyleNone;
+    [_detail addSubview:[[FSScrollFrost alloc] initWithFrame:NSMakeRect(0,h-84,main,84) top:YES]];
+    _bottomFrost = [[FSScrollFrost alloc] initWithFrame:NSMakeRect(0,0,main,74) top:NO];
+    [_detail addSubview:_bottomFrost];
     _empty = label(_detail,15,NSFontWeightMedium,NSColor.secondaryLabelColor);
     _empty.alignment = NSTextAlignmentCenter;
     _empty.frame = NSMakeRect(22,h/2-15,main-44,30);
     _empty.autoresizingMask = _noResults.autoresizingMask;
+    NSView *restore = glass(_detail,NSMakeRect(90,h-48,36,36),18,NSViewMinYMargin);
+    _restorePlate = _detail.subviews.lastObject;
+    _restoreButton = icon(restore,restore.bounds,@"sidebar.left",@"Show sidebar",self,@selector(toggleSidebar:));
     _picture = avatar(_detail,40);
     NSView *plate = glass(_detail,NSMakeRect(63,h-46,180,32),12,NSViewMinYMargin);
     _namePlate = _detail.subviews.lastObject;
@@ -839,7 +994,7 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
     NSMenu *view = main.itemArray[2].submenu;
     NSMenuItem *toggle = [view addItemWithTitle:@"Toggle Sidebar" action:@selector(toggleSidebar:) keyEquivalent:@"s"];
     toggle.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
-    toggle.target = _split;
+    toggle.target = self;
     NSMenu *window = main.itemArray[3].submenu;
     [window addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
     [window addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
@@ -850,6 +1005,11 @@ static NSButton *icon(NSView *view, NSRect frame, NSString *name, NSString *titl
 - (BOOL)check {
     if (_count < 2 || _indices.count != _count) return NO;
     if (NSIsEmptyRect(_filters.firstObject.visibleRect)) return NO;
+    if (_window.opaque || _search.isBezeled || _search.isBordered || _search.drawsBackground ||
+        ![_search.cell isKindOfClass:FSFlatSearchCell.class]) return NO;
+    [self find:nil];
+    if (!_search.currentEditor) return NO;
+    [_window makeFirstResponder:_chats];
     if (@available(macOS 26.0,*)) {
         for (NSView *panel in [_actions arrayByAddingObjectsFromArray:@[_namePlate,_footer]]) {
             if (![panel isKindOfClass:NSGlassEffectView.class]) return NO;
