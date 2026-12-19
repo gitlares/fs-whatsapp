@@ -3,6 +3,7 @@
 //! traffic lights are placed by fastframe-titlebar. The Messages theme's
 //! translucent sidebar is AppKit's own sidebar material, behind the window.
 
+pub mod call_controls;
 pub mod chat_list;
 pub mod chat_search;
 pub mod composer;

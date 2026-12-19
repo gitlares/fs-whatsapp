@@ -257,7 +257,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         hosted,
         native::ready(),
         egui::Popup::is_any_open(ui.ctx()),
-        app.dialog.is_some(),
+        app.dialog.is_some() || app.call_screen_up(),
     );
     let mut items: Vec<native::Item> = Vec::new();
     let mut native_rect = Rect::NOTHING;

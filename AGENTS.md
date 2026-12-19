@@ -355,6 +355,21 @@ files behind except explicitly requested deliverables.
   category bar and the Emoji, GIF and Stickers switch; rows, recents, selection and
   `Action::InsertEmoji` stay in `ui/picker.rs`. The GIF and Sticker tabs and the
   reaction picker stay in egui; `FS_WHATS_EGUI_PICKER=1` draws the egui emoji tab.
+  The panel lists only emoji the system's Apple Color Emoji draws as one picture
+  (`emoji::pickable`, `macos::emoji_panel::system_draws`, cached per emoji):
+  a newer emoji would show as a square with a question mark.
+  The call screens' round controls (mute, camera, speaker, hang up, the arrows
+  of the device menus, back, full screen, decline, accept) are the system's Liquid
+  Glass (`macos/call_controls.rs`, `.m`): `ui::call` still lays the screen out, keeps
+  each control's Tab stop and draws the video, tiles, avatars and words in egui, and
+  describes each control as plain data (`Look`); one `NSGlassEffectContainerView`
+  holds a circle per control, answers the pointer (the smallest circle first, so an
+  arrow wins over its control), tooltips and VoiceOver, and opens the device menus
+  as `NSMenu`s. Hang up, accept, decline and an engaged toggle pass the palette's
+  colour as the glass tint; no opacity is chosen. While the call screen is up
+  (`App::call_screen_up`) every other AppKit view (rail, list, chips, header,
+  composer, pages, info column) steps aside, since a native subview would show
+  through egui's surface. `FS_WHATS_EGUI_CALL=1` draws egui's controls in the demo.
 - `src/archive.rs` is the SQLite store of chats, messages, contacts, and
   privacy-id mappings. The phone sends recent history at link time and can
   supply older history on request, but recovery is not guaranteed. Preserve

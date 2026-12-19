@@ -77,6 +77,7 @@ unsafe extern "C" {
         notify: Notify,
     ) -> bool;
     fn fs_emoji_panel_remove(view: *mut c_void);
+    fn fs_emoji_system_draws(text: *const u8, len: usize) -> bool;
     #[cfg(feature = "demo")]
     fn fs_emoji_panel_snapshot(
         view: *mut c_void,
@@ -254,6 +255,12 @@ fn hash_of(frame: &Frame) -> u64 {
     frame.categories.hash(&mut hasher);
     frame.tabs.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Whether the system's Apple Color Emoji draws `text` as one picture.
+pub(crate) fn system_draws(text: &str) -> bool {
+    // SAFETY: the pointer and length name `text`, which outlives the call.
+    unsafe { fs_emoji_system_draws(text.as_ptr(), text.len()) }
 }
 
 fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
@@ -476,5 +483,42 @@ mod tests {
         };
         assert_eq!(hash_of(&frame("😀")), hash_of(&frame("😀")));
         assert_ne!(hash_of(&frame("😀")), hash_of(&frame("😃")));
+    }
+}
+
+#[cfg(test)]
+mod system_font_tests {
+    use super::system_draws;
+
+    #[test]
+    fn the_system_font_draws_common_emoji_but_not_unassigned_ones() {
+        for emoji in [
+            "\u{1F600}",
+            "\u{2764}\u{FE0F}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{1F1EA}\u{1F1F8}",
+        ] {
+            assert!(system_draws(emoji), "{emoji:?} should be drawn");
+        }
+        // Unassigned code points and a lone ZWJ are never one emoji picture.
+        assert!(!system_draws("\u{10FFFD}"));
+        assert!(!system_draws(""));
+    }
+
+    #[test]
+    fn the_system_font_draws_nearly_every_offered_emoji() {
+        let (mut total, mut missing) = (0, Vec::new());
+        for emoji in emojis::iter().filter(|emoji| crate::emoji::offered(emoji)) {
+            total += 1;
+            if !system_draws(emoji.as_str()) {
+                missing.push(emoji.as_str());
+            }
+        }
+        eprintln!(
+            "not drawn by the system: {} of {total}: {missing:?}",
+            missing.len()
+        );
+        // Only emoji newer than the installed system may be left out.
+        assert!(missing.len() * 20 < total, "too many rejected: {missing:?}");
     }
 }

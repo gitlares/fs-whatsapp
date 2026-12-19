@@ -616,6 +616,7 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     let available = app.accounts.get(app.active).is_some()
         && !app.app_lock.is_locked()
         && app.dialog.is_none()
+        && !app.call_screen_up()
         && !egui::Popup::is_any_open(ctx);
     let pending = with(|state| {
         state.host = view as usize;

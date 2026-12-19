@@ -14,6 +14,7 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, TextureOpt
 use crate::app::{App, CallPerson};
 use crate::calls::{CallOutcome, CallPhase, CallUpdate, DeviceKind, PeerAudio, SilenceReason};
 use crate::i18n::{Locale, gettext};
+use crate::macos::call_controls::{self, Kind, Look, Menu};
 use crate::model::Action;
 use crate::theme::{self, Icon, Palette};
 use crate::ui::widgets;
@@ -42,6 +43,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let palette = app.palette;
+    // Whether AppKit's glass draws this frame's controls, asked once.
+    call_controls::usable(app, ctx);
     let peer = app.call_name();
     let picture = app.call_avatar();
     let people = app.call_people();
@@ -287,13 +290,20 @@ fn corner_buttons(
         (palette.secondary, palette.text)
     };
     let corner = Rect::from_min_size(area.min, vec2(area.width(), 40.0));
+    let ring = palette.accent;
     ui.scope_builder(egui::UiBuilder::new().max_rect(corner), |ui| {
         ui.horizontal(|ui| {
             if call.phase.is_live() {
                 let back = gettext(locale, "Hide the call screen").into_owned();
-                if theme::icon_button(ui, Icon::ArrowLeft, 20.0, corner_tint, corner_hover, &back)
-                    .clicked()
-                {
+                if corner_button(
+                    ui,
+                    Kind::Back,
+                    Icon::ArrowLeft,
+                    20.0,
+                    (corner_tint, corner_hover),
+                    &back,
+                    ring,
+                ) {
                     app.actions.push(Action::LeaveCallSurface);
                 }
             }
@@ -303,12 +313,42 @@ fn corner_buttons(
                 } else {
                     (Icon::Maximize, gettext(locale, "Full screen"))
                 };
-                if theme::icon_button(ui, icon, 18.0, corner_tint, corner_hover, &tip).clicked() {
+                if corner_button(
+                    ui,
+                    Kind::Fullscreen,
+                    icon,
+                    18.0,
+                    (corner_tint, corner_hover),
+                    &tip,
+                    ring,
+                ) {
                     app.actions.push(Action::ToggleCallFullscreen);
                 }
             });
         });
     });
+}
+
+/// How wide the glass under a corner button is, as the chat header's.
+const CORNER_GLASS: f32 = 36.0;
+
+/// One of the two small buttons along the top: the system's glass when
+/// AppKit hosts it, else egui's frameless icon. True when it was clicked.
+fn corner_button(
+    ui: &mut egui::Ui,
+    kind: Kind,
+    icon: Icon,
+    size: f32,
+    (tint, hover): (Color32, Color32),
+    tooltip: &str,
+    ring: Color32,
+) -> bool {
+    let look = Look::new(kind, CORNER_GLASS, size, icon, tint, None, tooltip, true);
+    let slot_size = Vec2::splat(size + theme::ICON_BUTTON_PAD);
+    match call_controls::slot(ui, slot_size, &look, ring) {
+        Some(slot) => slot.clicked(),
+        None => theme::icon_button(ui, icon, size, tint, hover, tooltip).clicked(),
+    }
 }
 
 /// Our own camera, in the top corner at its own shape and mirrored.
@@ -463,25 +503,64 @@ fn elapsed(started: Instant) -> String {
     crate::util::call_duration(started.elapsed().as_secs())
 }
 
+/// One round control, and whether it was pressed.
+struct Control {
+    response: egui::Response,
+    clicked: bool,
+}
+
+impl Control {
+    fn clicked(&self) -> bool {
+        self.clicked
+    }
+}
+
 /// One round control; a control that does not apply yet still reads as one.
+/// With AppKit hosting it is the system's glass: the neutral fill is the glass
+/// itself, and a fill that means something (hang up, accept, an engaged
+/// toggle) is its tint.
+#[allow(clippy::too_many_arguments)]
 fn control(
     ui: &mut egui::Ui,
+    palette: &Palette,
+    kind: Kind,
     icon: Icon,
     fill: Color32,
     tint: Color32,
     tooltip: &str,
     enabled: bool,
-) -> egui::Response {
-    ui.add_enabled_ui(enabled, |ui| {
-        let hover = theme::blend(fill, tint, 0.12);
-        let fill = if enabled {
-            fill
-        } else {
-            fill.gamma_multiply(0.6)
+) -> Control {
+    let neutral = fill == palette.surface_active;
+    let look = Look::new(
+        kind,
+        CONTROL,
+        CONTROL * 0.46,
+        icon,
+        tint,
+        (!neutral).then_some(fill),
+        tooltip,
+        enabled,
+    );
+    if let Some(slot) = call_controls::slot(ui, Vec2::splat(CONTROL), &look, palette.accent) {
+        let clicked = slot.clicked();
+        return Control {
+            response: slot.response,
+            clicked,
         };
-        theme::circle_button(ui, icon, CONTROL, fill, hover, tint, tooltip)
-    })
-    .inner
+    }
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            let hover = theme::blend(fill, tint, 0.12);
+            let fill = if enabled {
+                fill
+            } else {
+                fill.gamma_multiply(0.6)
+            };
+            theme::circle_button(ui, icon, CONTROL, fill, hover, tint, tooltip)
+        })
+        .inner;
+    let clicked = response.clicked();
+    Control { response, clicked }
 }
 
 /// Mute, the camera and the speaker, each with its device menu, and hang up.
@@ -515,11 +594,27 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
                 palette.text,
             )
         };
-        let mute = control(ui, icon, fill, tint, &tip, call.phase.is_connected());
+        let mute = control(
+            ui,
+            palette,
+            Kind::Mute,
+            icon,
+            fill,
+            tint,
+            &tip,
+            call.phase.is_connected(),
+        );
         if mute.clicked() {
             app.actions.push(Action::SetCallMuted(!call.muted));
         }
-        device_menu(ui, app, &mute, DeviceKind::Microphone, call, palette);
+        device_menu(
+            ui,
+            app,
+            &mute.response,
+            DeviceKind::Microphone,
+            call,
+            palette,
+        );
 
         // The camera: starts video on a voice call, and stops or starts
         // sending our picture on a video call.
@@ -546,11 +641,20 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
             )
         };
         if camera {
-            let toggle = control(ui, icon, fill, tint, &tip, call.phase.is_connected());
+            let toggle = control(
+                ui,
+                palette,
+                Kind::Camera,
+                icon,
+                fill,
+                tint,
+                &tip,
+                call.phase.is_connected(),
+            );
             if toggle.clicked() {
                 app.actions.push(Action::SetCallCamera(!call.camera_on));
             }
-            device_menu(ui, app, &toggle, DeviceKind::Camera, call, palette);
+            device_menu(ui, app, &toggle.response, DeviceKind::Camera, call, palette);
         }
 
         // The speaker: silences what this computer plays of the call, or
@@ -571,16 +675,34 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
                 palette.text,
             )
         };
-        let speaker = control(ui, icon, fill, tint, &tip, call.phase.is_connected());
+        let speaker = control(
+            ui,
+            palette,
+            Kind::Speaker,
+            icon,
+            fill,
+            tint,
+            &tip,
+            call.phase.is_connected(),
+        );
         if speaker.clicked() {
             app.actions
                 .push(Action::SetCallSpeakerMuted(!call.speaker_muted));
         }
-        device_menu(ui, app, &speaker, DeviceKind::Speaker, call, palette);
+        device_menu(
+            ui,
+            app,
+            &speaker.response,
+            DeviceKind::Speaker,
+            call,
+            palette,
+        );
 
         let tip = gettext(locale, "Hang up");
         if control(
             ui,
+            palette,
+            Kind::HangUp,
             Icon::PhoneOff,
             palette.danger,
             Color32::WHITE,
@@ -659,6 +781,49 @@ fn device_menu(
             .max_rect(rect)
             .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
     );
+    // AppKit's glass arrow, and its `NSMenu` of the same entries.
+    let look = Look::new(
+        match kind {
+            DeviceKind::Microphone => Kind::MicrophoneMenu,
+            DeviceKind::Speaker => Kind::SpeakerMenu,
+            DeviceKind::Camera => Kind::CameraMenu,
+        },
+        MENU_ARROW,
+        MENU_ARROW * 0.46,
+        Icon::ChevronUp,
+        palette.text,
+        None,
+        &tip,
+        enabled,
+    )
+    .menu(Menu {
+        title: title.to_string(),
+        items: std::iter::once(default_label.to_string())
+            .chain(devices.iter().map(|(_, name)| name.clone()))
+            .collect(),
+        checked: Some(
+            current
+                .as_deref()
+                .and_then(|id| devices.iter().position(|(device, _)| device == id))
+                .map_or(0, |index| index + 1),
+        ),
+    });
+    if let Some(slot) =
+        call_controls::slot(&mut corner, Vec2::splat(MENU_ARROW), &look, palette.accent)
+    {
+        if let Some(pick) = slot.picked() {
+            let device = pick
+                .checked_sub(1)
+                .and_then(|index| devices.get(index))
+                .map(|(id, _)| id.clone());
+            app.actions.push(match kind {
+                DeviceKind::Microphone => Action::SetCallMicrophone(device),
+                DeviceKind::Speaker => Action::SetCallSpeaker(device),
+                DeviceKind::Camera => Action::SetCallCameraDevice(device),
+            });
+        }
+        return;
+    }
     if !enabled {
         corner.disable();
     }
@@ -771,6 +936,7 @@ fn ringing(
         let decline = gettext(locale, "Decline");
         if answer(
             ui,
+            Kind::Decline,
             Icon::PhoneOff,
             palette.danger,
             Color32::WHITE,
@@ -785,6 +951,7 @@ fn ringing(
         let accept = gettext(locale, "Accept");
         if answer(
             ui,
+            Kind::Accept,
             Icon::Phone,
             palette.accent,
             palette.on_accent,
@@ -1229,23 +1396,25 @@ fn person_tile(
 }
 
 /// One of a ringing call's two answers, its word under it.
+#[allow(clippy::too_many_arguments)]
 fn answer(
     ui: &mut egui::Ui,
+    kind: Kind,
     icon: Icon,
     fill: Color32,
     tint: Color32,
     label: &str,
     palette: &Palette,
     enabled: bool,
-) -> egui::Response {
+) -> Control {
     ui.allocate_ui_with_layout(
         vec2(CONTROL, CONTROL + 26.0),
         Layout::top_down(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            let response = control(ui, icon, fill, tint, label, enabled);
+            let pressed = control(ui, palette, kind, icon, fill, tint, label, enabled);
             theme::text(ui, label, theme::medium(13.0), palette.secondary);
-            response
+            pressed
         },
     )
     .inner

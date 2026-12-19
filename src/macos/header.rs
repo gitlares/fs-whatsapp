@@ -337,7 +337,8 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     if enabled.is_none() {
         return;
     }
-    let ready = app.dialog.is_none() && !app.app_lock.is_locked() && !covered(ctx);
+    let ready =
+        app.dialog.is_none() && !app.app_lock.is_locked() && !app.call_screen_up() && !covered(ctx);
     let specs: Vec<Spec> = if ready { specs } else { Vec::new() };
     let ok = if let Some(first) = specs.first() {
         let mut hasher = DefaultHasher::new();

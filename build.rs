@@ -19,6 +19,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/chat_list.h");
     println!("cargo:rerun-if-changed=src/macos/rail.m");
     println!("cargo:rerun-if-changed=src/macos/header.m");
+    println!("cargo:rerun-if-changed=src/macos/call_controls.m");
     println!("cargo:rerun-if-changed=src/macos/labels.m");
     println!("cargo:rerun-if-changed=src/macos/composer.m");
     println!("cargo:rerun-if-changed=src/macos/label_manager.m");
@@ -32,6 +33,7 @@ fn main() {
         .file("src/macos/chat_list.m")
         .file("src/macos/rail.m")
         .file("src/macos/header.m")
+        .file("src/macos/call_controls.m")
         .file("src/macos/labels.m")
         .file("src/macos/composer.m")
         .file("src/macos/label_manager.m")

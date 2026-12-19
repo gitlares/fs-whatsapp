@@ -669,3 +669,39 @@ bool fs_emoji_panel_snapshot(void *view, uint8_t **rgba, int32_t *w, int32_t *h,
 }
 
 void fs_emoji_panel_free(uint8_t *rgba) { free(rgba); }
+
+// Whether Apple Color Emoji lays `text` out as one picture. An emoji newer than
+// the installed system falls back to a missing glyph (or to its parts, for a
+// sequence), which would draw as a square with a question mark.
+bool fs_emoji_system_draws(const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        if (!string.length) return false;
+        CTFontRef font = CTFontCreateWithName(CFSTR("Apple Color Emoji"), 16, NULL);
+        if (!font) return false;
+        NSAttributedString *attributed =
+            [[NSAttributedString alloc] initWithString:string attributes:@{(id)kCTFontAttributeName: (__bridge id)font}];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attributed);
+        bool draws = false;
+        // The couple-with-heart sequences keep a second, empty glyph for their
+        // variation selector; an unsupported one breaks into three or more.
+        unichar heart = 0x2764;
+        CFIndex allowed = [string rangeOfString:[NSString stringWithCharacters:&heart length:1] options:NSLiteralSearch].location != NSNotFound ? 2 : 1;
+        if (line && CTLineGetGlyphCount(line) <= allowed && CTLineGetGlyphCount(line) >= 1) {
+            CFArrayRef runs = CTLineGetGlyphRuns(line);
+            if (CFArrayGetCount(runs) == 1) {
+                CTRunRef run = CFArrayGetValueAtIndex(runs, 0);
+                CGGlyph glyph = 0;
+                CTRunGetGlyphs(run, CFRangeMake(0, 1), &glyph);
+                NSDictionary *attrs = (__bridge NSDictionary *)CTRunGetAttributes(run);
+                CTFontRef used = (__bridge CTFontRef)attrs[(id)kCTFontAttributeName];
+                CFStringRef name = used ? CTFontCopyPostScriptName(used) : NULL;
+                draws = glyph != 0 && name && CFStringHasPrefix(name, CFSTR("AppleColorEmoji"));
+                if (name) CFRelease(name);
+            }
+        }
+        if (line) CFRelease(line);
+        CFRelease(font);
+        return draws;
+    }
+}

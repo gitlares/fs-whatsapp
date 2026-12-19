@@ -86,6 +86,7 @@ pub(crate) fn begin(app: &App, ui: &egui::Ui) -> Option<Host> {
         && rect.height() > 1.0
         && ui.clip_rect().contains_rect(rect)
         && app.dialog.is_none()
+        && !app.call_screen_up()
         && !app.app_lock.is_locked();
     if !usable {
         return None;

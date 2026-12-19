@@ -370,6 +370,7 @@ pub(crate) fn usable(app: &App, ctx: &Context) -> bool {
         && app.accounts.get(app.active).is_some()
         && !app.app_lock.is_locked()
         && app.dialog.is_none()
+        && !app.call_screen_up()
         && app.image_preview.is_none()
         && app.sticker_view.is_none()
         && app.reaction_target.is_none()

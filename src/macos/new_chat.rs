@@ -119,7 +119,10 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
                 .flatten(),
         )
     });
-    let ready = app.dialog.is_none() && !app.app_lock.is_locked() && !egui::Popup::is_any_open(ctx);
+    let ready = app.dialog.is_none()
+        && !app.call_screen_up()
+        && !app.app_lock.is_locked()
+        && !egui::Popup::is_any_open(ctx);
     let ok = if let Some(p) = placement.filter(|_| ready) {
         let layout = [
             p.rect.left(),

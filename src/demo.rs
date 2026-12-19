@@ -3158,6 +3158,14 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     crate::calls::DeviceKind::Camera
                 });
             }
+            // Devices to pick from, with no menu held open: the arrows' own menus.
+            "call-device-list" => {
+                call_sample(app, false, false);
+                app.call_devices = sample_devices();
+                if let Some(call) = app.call.as_mut() {
+                    call.microphone = Some("studio-mic".into());
+                }
+            }
             // The speaker silenced here, its button lit.
             "call-speaker-off" => {
                 call_sample(app, false, false);
@@ -10815,6 +10823,7 @@ mod tests {
             "call-mic-menu",
             "call-camera-menu",
             "call-speaker-off",
+            "call-device-list",
             "call-ended",
             "call-strip",
             "call-group",

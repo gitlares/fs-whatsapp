@@ -98,6 +98,7 @@ pub(super) fn native_live(ctx: &egui::Context, app: &App, row: native::Row) -> b
         && native::ready(row)
         && !egui::Popup::is_any_open(ctx)
         && app.dialog.is_none()
+        && !app.call_screen_up()
 }
 
 /// The colours AppKit's view paints chips with: what `unread_chip` uses.

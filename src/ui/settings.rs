@@ -445,7 +445,8 @@ fn native_card(
     });
     // A dialog or a popup of egui's would be under the card, so it steps aside
     // and the page keeps its height.
-    let covered = app.dialog.is_some() || egui::Popup::is_any_open(ui.ctx());
+    let covered =
+        app.dialog.is_some() || app.call_screen_up() || egui::Popup::is_any_open(ui.ctx());
     if ui.is_rect_visible(rect) {
         native::submit(native::Frame {
             slot,

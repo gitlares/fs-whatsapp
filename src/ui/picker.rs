@@ -438,7 +438,7 @@ fn section_name(locale: crate::i18n::Locale, name: &'static str) -> std::borrow:
 fn usable_recent(recent: &[String]) -> Vec<&'static str> {
     recent
         .iter()
-        .filter_map(|emoji| emoji::lookup(emoji).map(|emoji| emoji.as_str()))
+        .filter_map(|emoji| emoji::lookup_pickable(emoji).map(|emoji| emoji.as_str()))
         .collect()
 }
 
@@ -541,7 +541,7 @@ fn rows_for(
             &mut rows,
             group
                 .emojis()
-                .filter(|emoji| emoji::offered(emoji))
+                .filter(|emoji| emoji::pickable(emoji))
                 .map(|emoji| emoji.as_str())
                 .collect(),
         );

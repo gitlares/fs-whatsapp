@@ -1237,6 +1237,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
         && rect.height() > 1.0
         && ui.clip_rect().contains_rect(rect)
         && app.dialog.is_none()
+        && !app.call_screen_up()
         && !app.app_lock.is_locked();
     if !usable {
         return false;
@@ -1296,7 +1297,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
         }
     }
     let popup = egui::Popup::is_any_open(&ctx);
-    let live = native::ready() && !popup && !menu_asked;
+    let live = native::ready() && !popup && !menu_asked && !app.call_screen_up();
     if popup || menu_asked {
         return false;
     }

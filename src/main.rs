@@ -749,6 +749,9 @@ impl Shell {
                 if let Some((rail, x, y)) = fs_whats::macos::rail::snapshot() {
                     image::imageops::overlay(&mut buffer, &rail, x, y);
                 }
+                if let Some((controls, x, y)) = fs_whats::macos::call_controls::snapshot() {
+                    image::imageops::overlay(&mut buffer, &controls, x, y);
+                }
                 if let Some((composer, x, y)) = fs_whats::macos::composer::snapshot() {
                     image::imageops::overlay(&mut buffer, &composer, x, y);
                 }
@@ -822,6 +825,7 @@ impl eframe::App for Shell {
         fs_whats::macos::rail::begin(ui.ctx());
         fs_whats::macos::labels::begin(ui.ctx());
         fs_whats::macos::header::begin(ui.ctx());
+        fs_whats::macos::call_controls::begin(ui.ctx());
         fs_whats::macos::composer::begin(ui.ctx());
         fs_whats::macos::settings::begin(ui.ctx());
         fs_whats::macos::sheet::begin(ui.ctx());
@@ -834,6 +838,7 @@ impl eframe::App for Shell {
         fs_whats::macos::rail::sync(ui.ctx(), _frame);
         fs_whats::macos::labels::sync(ui.ctx(), _frame);
         fs_whats::macos::header::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::call_controls::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::composer::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::label_manager::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::settings::sync(ui.ctx(), _frame);
@@ -852,6 +857,7 @@ impl eframe::App for Shell {
         fs_whats::macos::rail::close();
         fs_whats::macos::labels::close();
         fs_whats::macos::header::close();
+        fs_whats::macos::call_controls::close();
         fs_whats::macos::composer::close();
         fs_whats::macos::label_manager::close();
         fs_whats::macos::settings::close();

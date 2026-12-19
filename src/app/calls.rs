@@ -47,6 +47,13 @@ impl App {
         self.call.as_ref().is_some_and(|call| call.phase.is_live())
     }
 
+    /// Whether the call screen is drawn over the window (ringing, live or just
+    /// over): AppKit views of the chat behind it step aside, since a native
+    /// subview would show through egui's surface.
+    pub fn call_screen_up(&self) -> bool {
+        self.call.is_some() && !self.call_surface_hidden
+    }
+
     /// Whether the full call screen is what the reader is looking at: a call
     /// the reader has not stepped away from. A ringing call is answered, not
     /// stepped away from, and a finished one is only saying how it ended.
@@ -843,6 +850,22 @@ mod tests {
         let mut update = update(generation, CallPhase::Ended);
         update.outcome = Some(outcome);
         update
+    }
+
+    #[test]
+    fn appkit_views_step_aside_while_the_call_screen_is_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = app(directory.path());
+        assert!(!app.call_screen_up(), "no call, no screen");
+        // Ringing, live and just over all draw the screen over the window.
+        for phase in [CallPhase::Incoming, CallPhase::Active, CallPhase::Ended] {
+            app.call = Some(update(1, phase));
+            app.call_surface_hidden = false;
+            assert!(app.call_screen_up(), "{phase:?} covers the window");
+        }
+        // Stepping back to the chat gives the window back to its AppKit views.
+        app.call_surface_hidden = true;
+        assert!(!app.call_screen_up());
     }
 
     #[test]
