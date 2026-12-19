@@ -806,15 +806,26 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
 // colour, as egui's shader), the chat's colour veils the top (`veil`, with alpha), and both ease to
 // nothing at the band's free edge along a smoothstep. `top` bands keep the top and ease out downward
 // (the header), the others ease in from the top (above the composer).
+static const int kBlurSteps = 4;
+// The widest blur, about what egui's half-resolution 3 x 3 frost spreads.
+static const double kBlurRadius = 3.75;
+
 static NSView *makeBandView(FSHController *c, NSView *host) {
     NSView *band = [[NSView alloc] initWithFrame:NSZeroRect];
     band.wantsLayer = YES;
     CALayer *layer = [CALayer layer];
-    CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
-    [blur setValue:@6 forKey:kCIInputRadiusKey];
-    CIFilter *colour = [CIFilter filterWithName:@"CIColorControls"];
-    [colour setValue:@1.3 forKey:kCIInputSaturationKey];
-    layer.backgroundFilters = @[blur, colour];
+    // A progressive blur: layers of growing radius, each shown only where the band asks for at
+    // least that much, so the text goes from sharp to blurred without a visible step.
+    for (int i = 0; i < kBlurSteps; i++) {
+        CALayer *blurred = [CALayer layer];
+        blurred.name = [NSString stringWithFormat:@"blur%d", i];
+        CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+        [blur setValue:@(kBlurRadius * (i + 1) / kBlurSteps) forKey:kCIInputRadiusKey];
+        CIFilter *colour = [CIFilter filterWithName:@"CIColorControls"];
+        [colour setValue:@1.3 forKey:kCIInputSaturationKey];
+        blurred.backgroundFilters = @[blur, colour];
+        [layer addSublayer:blurred];
+    }
     CAGradientLayer *veil = [CAGradientLayer layer];
     veil.name = @"veil";
     [layer addSublayer:veil];
@@ -829,37 +840,45 @@ static void fillBand(NSView *band, const FSHBand *k, CGFloat scale, NSView *host
     NSRect r = NSMakeRect(k->rect[0] * scale, k->rect[1] * scale, k->rect[2] * scale, k->rect[3] * scale);
     if (!host.isFlipped) r.origin.y = NSHeight(host.bounds) - NSMaxY(r);
     if (!NSEqualRects(band.frame, r)) band.frame = r;
-    CAGradientLayer *veil = (CAGradientLayer *)band.layer.sublayers.firstObject;
+    CAGradientLayer *veil = (CAGradientLayer *)[band.layer.sublayers lastObject];
     veil.frame = band.bounds;
     NSString *sig = [NSString stringWithFormat:@"%.1f,%.1f,%d,%d,%d,%d", NSHeight(r), k->ease * scale, k->veil[0], k->veil[1], k->veil[2], k->veil[3]];
     if ([sig isEqualToString:[objc_getAssociatedObject(band, &historyKey) description]]) return;
     objc_setAssociatedObject(band, &historyKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CGFloat height = NSHeight(r), ease = MIN(k->ease * scale, height), edge = ease / height;
-    NSMutableArray *maskColors = [NSMutableArray new], *veilColors = [NSMutableArray new], *locations = [NSMutableArray new];
-    NSColor *tint = color(k->veil);
-    // Layer space runs up: location 0 is the band's top edge for a start point at y = 1.
+    NSMutableArray *strengths = [NSMutableArray new], *locations = [NSMutableArray new];
+    // Strength along the band (1 = the widest blur and the whole veil), eased with a smoothstep over `ease`.
+    if (top) { [strengths addObject:@1]; [locations addObject:@0]; }
     for (int step = 0; step <= 8; step++) {
         CGFloat t = step / 8.0, smooth = t * t * (3 - 2 * t);
-        CGFloat strength = top ? 1 - smooth : smooth;
-        // Top band: opaque, then easing out over the last `ease`; the others ease in over the first `ease`.
-        CGFloat at = top ? (1 - edge) + edge * t : edge * t;
-        [maskColors addObject:(id)[NSColor.blackColor colorWithAlphaComponent:strength].CGColor];
-        [veilColors addObject:(id)[tint colorWithAlphaComponent:tint.alphaComponent * strength].CGColor];
-        [locations addObject:@(at)];
+        [strengths addObject:@(top ? 1 - smooth : smooth)];
+        [locations addObject:@(top ? (1 - edge) + edge * t : edge * t)];
     }
-    if (top) { [maskColors insertObject:(id)NSColor.blackColor.CGColor atIndex:0]; [veilColors insertObject:(id)tint.CGColor atIndex:0]; [locations insertObject:@0 atIndex:0]; }
-    else { [maskColors addObject:(id)NSColor.blackColor.CGColor]; [veilColors addObject:(id)[tint colorWithAlphaComponent:tint.alphaComponent].CGColor]; [locations addObject:@1]; }
+    if (!top) { [strengths addObject:@1]; [locations addObject:@1]; }
+    NSColor *tint = color(k->veil);
+    NSMutableArray *veilColors = [NSMutableArray new];
+    for (NSNumber *n in strengths) [veilColors addObject:(id)[tint colorWithAlphaComponent:tint.alphaComponent * n.doubleValue].CGColor];
+    // Layer space runs up: a start point at y = 1 is the band's top edge.
     veil.startPoint = CGPointMake(0.5, 1);
     veil.endPoint = CGPointMake(0.5, 0);
     veil.colors = veilColors;
     veil.locations = locations;
-    CAGradientLayer *mask = [CAGradientLayer layer];
-    mask.frame = band.bounds;
-    mask.startPoint = CGPointMake(0.5, 1);
-    mask.endPoint = CGPointMake(0.5, 0);
-    mask.colors = maskColors;
-    mask.locations = locations;
-    band.layer.mask = mask;
+    for (int i = 0; i < kBlurSteps; i++) {
+        CALayer *blurred = band.layer.sublayers[i];
+        blurred.frame = band.bounds;
+        NSMutableArray *colors = [NSMutableArray new];
+        for (NSNumber *n in strengths) {
+            CGFloat alpha = MIN(MAX(n.doubleValue * kBlurSteps - i, 0), 1);
+            [colors addObject:(id)[NSColor.blackColor colorWithAlphaComponent:alpha].CGColor];
+        }
+        CAGradientLayer *mask = [CAGradientLayer layer];
+        mask.frame = band.bounds;
+        mask.startPoint = CGPointMake(0.5, 1);
+        mask.endPoint = CGPointMake(0.5, 0);
+        mask.colors = colors;
+        mask.locations = locations;
+        blurred.mask = mask;
+    }
 }
 
 static void applyBand(FSHController *c, const FSHFrame *f, CGFloat scale, NSView *host) {
@@ -967,6 +986,26 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
     c.notify = notify;
     if (!f || !window) { c.scroll.hidden = YES; report(c, out); return true; }
     CGFloat backing = window.backingScaleFactor, scale = f->ppp / backing;
+    // The history runs down to the bottom of the composer's capsule, wherever the capsule is: AppKit
+    // knows its glass, so this does not depend on what egui measured. The bottom band follows it.
+    FSHFrame local = *f;
+    for (NSView *v in host.subviews) {
+        if (![NSStringFromClass(v.class) isEqualToString:@"FSComposerGlass"] || v.hidden || NSHeight(v.frame) < 1) continue;
+        CGFloat glassTop = host.isFlipped ? NSMinY(v.frame) : NSHeight(host.bounds) - NSMaxY(v.frame);
+        CGFloat glassBottom = glassTop + NSHeight(v.frame);
+        CGFloat messagesEnd = (f->y + f->h - f->inset_bottom) * scale;
+        CGFloat bottom = MAX(glassBottom, messagesEnd);
+        local.h = (bottom / scale) - f->y;
+        local.inset_bottom = (bottom - messagesEnd) / scale;
+        local.bottom_band.shown = 1;
+        local.bottom_band.rect[0] = f->x;
+        local.bottom_band.rect[2] = f->w;
+        local.bottom_band.rect[1] = glassTop / scale - 24;
+        local.bottom_band.rect[3] = (glassBottom - glassTop) / scale + 24;
+        local.bottom_band.ease = 24;
+        break;
+    }
+    f = &local;
     NSRect rect = NSMakeRect(f->x * scale, f->y * scale, f->w * scale, f->h * scale);
     if (!host.isFlipped) rect.origin.y = NSHeight(host.bounds) - NSMaxY(rect);
     c.scroll.hidden = f->hidden;
