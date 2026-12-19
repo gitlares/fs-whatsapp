@@ -1,5 +1,6 @@
 src/mentions.rs
 src/macos.rs
+src/macos/history_rows.rs
 src/macos/label_manager.rs
 src/new_group.rs
 src/model.rs
