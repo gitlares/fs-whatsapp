@@ -251,6 +251,31 @@ files behind except explicitly requested deliverables.
   chats, the locked folder and Communities still draw in egui. Avatars decode
   in AppKit at the size drawn into a cache bounded to 96 images. In the demo,
   `FS_WHATS_EGUI_LIST=1` draws the egui rows for a comparison.
+- The message composer in a live window on macOS 26 is an AppKit `NSTextView`
+  inside the system's own Liquid Glass capsule (`src/macos/composer.rs`,
+  `composer.m`): no alpha or tint is set, and the glass lets the pointer through
+  everywhere but the text. Rust stays the source of truth. `App::composer` is
+  the draft; egui's `TextEdit` state for `composer_id()` keeps the caret and
+  selection (the native view writes it, and a caret an action moves is pushed
+  back), so every action that reads the caret works unchanged. `conversation.rs`
+  lays the capsule out as before (`native_field` allocates the text's slot and
+  keeps the focus id, the Tab stop and the plus, emoji, view once and send
+  buttons' hover and clicks; AppKit only draws their pictures, ring and
+  tooltips). The view reports each edit, selection and key through `notify`: an
+  edit is applied by `native_edit` before the suggestion lists, then `after_edit`
+  runs the same triggers as typing in egui (presence, typed faces, `:joy:`, `:`
+  and `@`), and a draft Rust changed meanwhile (a send, another chat) wins over a
+  late edit. Enter, Tab, Escape and, with a suggestion list or an empty draft,
+  the arrows cross as egui key events, so the send, the lists and Arrow Up to
+  edit stay egui's; Shift or Option+Return and the draft's own keys stay
+  AppKit's, and shortcuts the text does not own (Command+K, Option+Up) go to
+  the window view. Formatting marks stay in the text and are styled by
+  `markup::draft_runs` (spans in UTF-16 units, asked synchronously by
+  `restyle`), emoji at `EMOJI_SCALE`. A picture or file paste reaches
+  `take_drops_and_pastes` as a paste event; the text accepts only text drags so
+  files still drop on the window. While a popup, a dialog, a viewer, the app
+  lock or the recorder may draw over it, and in headless fixtures, the egui
+  editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
 - `src/archive.rs` is the SQLite store of chats, messages, contacts, and
   privacy-id mappings. The phone sends recent history at link time and can
   supply older history on request, but recovery is not guaranteed. Preserve

@@ -24425,6 +24425,47 @@ mod tests {
     }
 
     #[test]
+    fn the_native_composer_keeps_egui_s_slot_and_describes_what_appkit_draws() {
+        let pill = |native: bool| {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            if native {
+                crate::macos::composer::begin(&ctx);
+            }
+            app.attach(&ctx);
+            render(&mut app, &ctx);
+            render(&mut app, &ctx);
+            let rect = ctx
+                .data(|data| {
+                    data.get_temp::<egui::Rect>(crate::ui::conversation::composer_pill_id())
+                })
+                .expect("the composer's field");
+            (rect, crate::macos::composer::fixture::described(&ctx))
+        };
+        let (original, none) = pill(false);
+        assert!(none.is_none(), "headless fixtures draw egui's editor");
+        let (rect, described) = pill(true);
+        // The same field in the same place, so the page lays out as before.
+        assert_eq!(rect, original);
+        let (placement, buttons) = described.expect("a native placement");
+        assert_eq!(placement.pill, original);
+        assert!(placement.pill.contains_rect(placement.text));
+        assert!(placement.text.width() > 100.0);
+        // Plus, emoji and the record button: AppKit draws their pictures.
+        // (The fixture never syncs, so the frames' lists pile up: the last is this frame's.)
+        assert!(buttons.len() >= 3 && buttons.len() % 3 == 0);
+        let buttons = &buttons[buttons.len() - 3..];
+        assert_eq!(
+            buttons.iter().map(|b| b.circle).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert!(buttons.iter().all(|b| placement.pill.contains_rect(b.rect)));
+        assert!(buttons.iter().filter(|b| b.circle).count() == 1);
+        assert!(buttons.iter().all(|b| !b.tooltip.is_empty()));
+        crate::macos::composer::close();
+    }
+
+    #[test]
     fn editing_puts_the_text_back_and_escape_stops() {
         let mut app = app();
         let ctx = egui::Context::default();

@@ -1434,6 +1434,7 @@ fn emoji_suggestions(app: &mut App, ui: &mut egui::Ui, field: egui::Id) {
     if candidates.is_empty() {
         return;
     }
+    crate::macos::composer::suggest();
 
     let down = take_plain_key(ui, Key::ArrowDown);
     let up = take_plain_key(ui, Key::ArrowUp);
@@ -1572,6 +1573,7 @@ fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id
     if candidates.is_empty() {
         return;
     }
+    crate::macos::composer::suggest();
     let down = take_plain_key(ui, Key::ArrowDown);
     let up = take_plain_key(ui, Key::ArrowUp);
     if down {
@@ -1734,6 +1736,59 @@ fn attachment_review(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Option<bo
     reviewing_attachments(app, chat).then(|| super::attachment_preview::bar(app, ui))
 }
 
+/// What the last keystroke typed, for the suggestion triggers.
+#[derive(Clone, Copy, Default)]
+struct EditKeys {
+    typed_colon: bool,
+    typed_at: bool,
+    face_key: bool,
+}
+
+/// What follows an edit of the composer, whichever editor made it: the
+/// typing presence, the suggestion triggers (a typed face, a closed
+/// shortcode, `:` and `@`) and dropping a trigger the caret has left.
+fn after_edit(app: &mut App, chat: &Chat, changed: bool, cursor: usize, keys: EditKeys) {
+    let EditKeys {
+        typed_colon,
+        typed_at,
+        face_key,
+    } = keys;
+    if changed {
+        app.actions.push(Action::Composing {
+            chat: chat.id.clone(),
+            composing: true,
+        });
+        if face_key && let Some(face) = typed_face(&app.composer, cursor) {
+            app.actions.push(face);
+        } else if typed_colon && let Some(closed) = closed_shortcode(&app.composer, cursor) {
+            app.actions.push(closed);
+        } else if typed_colon && let Some(at) = standalone_trigger(&app.composer, cursor, ':') {
+            app.picker = None;
+            app.emoji_start = Some(at);
+            app.emoji_selected = 0;
+            app.mention_start = None;
+        } else if typed_at
+            && chat.is_group()
+            && !chat.participants.is_empty()
+            && let Some(at) = standalone_trigger(&app.composer, cursor, '@')
+        {
+            app.emoji_start = None;
+            app.mention_start = Some(at);
+            app.mention_selected = 0;
+        } else if app.emoji_start.is_some() {
+            app.emoji_selected = 0;
+        }
+    }
+    if app.emoji_start.is_some() && active_emoji(&app.composer, app.emoji_start, cursor).is_none() {
+        app.emoji_start = None;
+    }
+    if app.mention_start.is_some()
+        && active_mention(&app.composer, app.mention_start, cursor).is_none()
+    {
+        app.mention_start = None;
+    }
+}
+
 /// Draws the composer and queues sends with the originating account and selected mentions.
 fn composer(
     app: &mut App,
@@ -1767,7 +1822,7 @@ fn composer(
             }
             if app.blocklist.contains(&chat.id) {
                 if app.recording.is_some() {
-                    composer_field(ui, &palette, |ui| recording_strip(app, ui));
+                    composer_field(ui, &palette, false, |ui| recording_strip(app, ui));
                 }
                 ui.vertical_centered(|ui| {
                     theme::text(ui, crate::i18n::gettext(app.locale, "You blocked this contact"), theme::regular(13.5), palette.secondary);
@@ -1899,6 +1954,10 @@ fn composer(
             }
             app.prepare_composer_undo(ui.ctx());
             let id = composer_id();
+            // AppKit's text view in a glass capsule, in a live window with
+            // nothing over the composer. egui's editor stays the fallback.
+            let native = app.recording.is_none() && crate::macos::composer::usable(app, ui.ctx());
+            let native_edit = if native { native_edit(app, ui.ctx(), id) } else { None };
             let has_focus = ui.memory(|memory| memory.has_focus(id));
             let enter_sends = app.settings.enter_sends;
             let (typed_colon, typed_at, face_key) = ui.input(|input| {
@@ -1912,8 +1971,12 @@ fn composer(
                     has_focus && input.events.iter().any(|e| matches!(e, egui::Event::Text(t)
                         if t.ends_with(['D', ')', '(', 'P', 'O', '*']))))
             });
+            let (typed_colon, typed_at, face_key) = native_edit
+                .map_or((typed_colon, typed_at, face_key), |(_, keys, _)| {
+                    (keys.typed_colon, keys.typed_at, keys.face_key)
+                });
             if app.recording.is_some() {
-                composer_field(ui, &palette, |ui| {
+                composer_field(ui, &palette, false, |ui| {
                     recording_strip(app, ui)
                 });
                 return;
@@ -1961,6 +2024,9 @@ fn composer(
                 .layout_no_wrap("x".to_owned(), theme::regular(COMPOSER_SIZE), palette.text)
                 .size()
                 .y;
+            // The native text's own line, once it has laid out.
+            let native_metrics = native.then(crate::macos::composer::metrics).flatten();
+            let line_height = native_metrics.map_or(line_height, |(_, line)| line);
             // Every control sits in a band as tall as a one-line field at the
             // bottom of the row, centred on it. The field grows to six lines
             // above that band, so the buttons stay beside its last line.
@@ -1983,8 +2049,10 @@ fn composer(
             // field and the panel holding it grow on the keystroke that wraps
             // a line rather than a frame later, which made them jump.
             let wrap_id = id.with("wrap");
-            let text_height = ui
-                .ctx()
+            let text_height = if native {
+                native_metrics.map_or(line_height, |(used, line)| used.clamp(line, line * 6.0))
+            } else {
+                ui.ctx()
                 .data(|data| data.get_temp::<f32>(wrap_id))
                 .map(|wrap| {
                     let format =
@@ -2001,9 +2069,10 @@ fn composer(
                         .map(|painted| painted.height())
                 })
                 .unwrap_or(line_height)
-                .clamp(min_text_height, min_text_height * 6.0);
+                .clamp(min_text_height, min_text_height * 6.0)
+            };
             let row_height = (text_height + 2.0 * field_margin).max(line);
-            let pill = composer_field(ui, &palette, |ui| {
+            let pill = composer_field(ui, &palette, native, |ui| {
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), row_height),
                 Layout::left_to_right(Align::Max),
@@ -2012,8 +2081,9 @@ fn composer(
                 // the send button is in the right one.
                 ui.add_space((line / 2.0 - PLUS_EDGE / 2.0).max(0.0));
                 if app.editing.is_none() {
-                    let tools = last_line(ui, line, |ui| theme::icon_button(
+                    let tools = last_line(ui, line, |ui| composer_icon(
                         ui,
+                        native,
                         Icon::Plus,
                         22.0,
                         if app.composer_tools_open {
@@ -2028,8 +2098,9 @@ fn composer(
                     composer_tools_menu(app, chat, &tools);
                     // Plus and emoji sit close together, as a pair.
                     ui.add_space(COMPOSER_PAIR_GAP - ui.spacing().item_spacing.x);
-                    let smile = last_line(ui, line, |ui| theme::icon_button(
+                    let smile = last_line(ui, line, |ui| composer_icon(
                         ui,
+                        native,
                         Icon::Smile,
                         22.0,
                         if app.picker.is_some() {
@@ -2079,6 +2150,12 @@ fn composer(
                         ui.set_width((field_width - 16.0).max(0.0));
                         ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        if native {
+                            native_field(app, ui, chat, id, row_height, native_edit, EditKeys {
+                                typed_colon, typed_at, face_key,
+                            });
+                            return;
+                        }
                         // The scroll area clips the text. One as tall as the
                         // lines cut off the Arabic fallback, which is enlarged
                         // to read as large as Latin text and draws beyond its
@@ -2320,63 +2397,17 @@ fn composer(
                                         response.request_focus();
                                     }
                                 }
-                                if response.changed() {
-                                    app.actions.push(Action::Composing {
-                                        chat: chat.id.clone(),
-                                        composing: true,
-                                    });
-                                    let cursor = output
-                                        .cursor_range
-                                        .map(|range| range.primary.index.0)
-                                        .unwrap_or_else(|| app.composer.chars().count());
-                                    if face_key && let Some(face) = typed_face(&app.composer, cursor) {
-                                        app.actions.push(face);
-                                    } else if typed_colon
-                                        && let Some(closed) = closed_shortcode(&app.composer, cursor)
-                                    {
-                                        app.actions.push(closed);
-                                    } else if typed_colon
-                                        && let Some(at) = standalone_trigger(
-                                            &app.composer,
-                                            cursor,
-                                            ':',
-                                        )
-                                    {
-                                        app.picker = None;
-                                        app.emoji_start = Some(at);
-                                        app.emoji_selected = 0;
-                                        app.mention_start = None;
-                                    } else if typed_at
-                                        && chat.is_group()
-                                        && !chat.participants.is_empty()
-                                        && let Some(at) = standalone_trigger(
-                                            &app.composer,
-                                            cursor,
-                                            '@',
-                                        )
-                                    {
-                                        app.emoji_start = None;
-                                        app.mention_start = Some(at);
-                                        app.mention_selected = 0;
-                                    } else if app.emoji_start.is_some() {
-                                        app.emoji_selected = 0;
-                                    }
-                                }
                                 let cursor = output
                                     .cursor_range
                                     .map(|range| range.primary.index.0)
                                     .unwrap_or_else(|| app.composer.chars().count());
-                                if app.emoji_start.is_some()
-                                    && active_emoji(&app.composer, app.emoji_start, cursor).is_none()
-                                {
-                                    app.emoji_start = None;
-                                }
-                                if app.mention_start.is_some()
-                                    && active_mention(&app.composer, app.mention_start, cursor)
-                                        .is_none()
-                                {
-                                    app.mention_start = None;
-                                }
+                                after_edit(
+                                    app,
+                                    chat,
+                                    response.changed(),
+                                    cursor,
+                                    EditKeys { typed_colon, typed_at, face_key },
+                                );
                                 // The composer waits for the image preview to
                                 // close before taking focus back.
                                 if app.focus_composer
@@ -2391,7 +2422,7 @@ fn composer(
                         });
                     });
                 if view_once
-                    && last_line(ui, line, |ui| view_once_button(app, ui))
+                    && last_line(ui, line, |ui| view_once_button(app, ui, native))
                         .tab_stop(Stop::ViewOnce)
                         .clicked()
                 {
@@ -2408,8 +2439,9 @@ fn composer(
                 if review_send.is_none() {
                 last_line(ui, line, |ui| if !ready && app.editing.is_none() {
                     // An empty composer changes the send button to record.
-                    if theme::circle_button(
+                    if composer_circle(
                         ui,
+                        native,
                         Icon::Mic,
                         button_width,
                         fill,
@@ -2428,8 +2460,9 @@ fn composer(
                     } else {
                         Icon::Send
                     };
-                    if theme::circle_button(
+                    if composer_circle(
                         ui,
+                        native,
                         icon_kind,
                         button_width,
                         fill,
@@ -2450,6 +2483,45 @@ fn composer(
             field = Some(pill.response.rect);
             ui.ctx()
                 .data_mut(|data| data.insert_temp(composer_pill_id(), pill.response.rect));
+            if native
+                && let Some(text) = ui
+                    .ctx()
+                    .data_mut(|data| {
+                        let text = data.get_temp::<Rect>(native_text_id());
+                        data.remove::<Rect>(native_text_id());
+                        text
+                    })
+            {
+                let hint = if app.pending.is_empty() {
+                    crate::i18n::gettext(app.locale, "Type a message")
+                } else {
+                    crate::i18n::gettext(app.locale, "Add a caption")
+                };
+                crate::macos::composer::place(
+                    ui.ctx(),
+                    crate::macos::composer::Placement {
+                        pill: pill.response.rect,
+                        text,
+                        inset: field_margin,
+                        radius: f32::from(COMPOSER_RADIUS),
+                        font: COMPOSER_SIZE,
+                        hint: hint.into_owned(),
+                        label: crate::i18n::gettext(app.locale, "Message").into_owned(),
+                        menu: [
+                            crate::i18n::gettext(app.locale, "Bold").into_owned(),
+                            crate::i18n::gettext(app.locale, "Italic").into_owned(),
+                            crate::i18n::gettext(app.locale, "Strikethrough").into_owned(),
+                            crate::i18n::gettext(app.locale, "Monospace").into_owned(),
+                        ],
+                        ink: palette.text,
+                        dim: palette.dim,
+                        accent: palette.accent,
+                        enter_sends,
+                        generation: app.composer_owner_key(),
+                        ring_width: theme::FOCUS_STROKE_WIDTH,
+                    },
+                );
+            }
             if (send_key || send_click)
                 && (!app.composer.trim().is_empty() || !app.pending.is_empty())
             {
@@ -2609,8 +2681,15 @@ fn last_line<R>(ui: &mut egui::Ui, line: f32, add: impl FnOnce(&mut egui::Ui) ->
 fn composer_field<R>(
     ui: &mut egui::Ui,
     palette: &Palette,
+    native: bool,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
+    // AppKit's capsule is the system's glass: nothing of ours under it.
+    if native {
+        return composer_pill(palette)
+            .fill(Color32::TRANSPARENT)
+            .show(ui, add);
+    }
     let frame = composer_pill(palette);
     if !super::glass::enabled(ui.ctx()) {
         return frame.show(ui, add);
@@ -2634,6 +2713,206 @@ fn composer_field<R>(
         pill
     })
     .inner
+}
+
+/// Where AppKit's text sits in the capsule this frame, for `place`.
+fn native_text_id() -> egui::Id {
+    egui::Id::unique("composer-native-text")
+}
+
+/// The slot of AppKit's text. egui keeps the focus id, the Tab stop and the
+/// click that moves focus; the text, its caret and its keys are AppKit's.
+fn native_field(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    chat: &Chat,
+    id: egui::Id,
+    row_height: f32,
+    edit: Option<(bool, EditKeys, usize)>,
+    keys: EditKeys,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .tab_stop(Stop::Composer);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(native_text_id(), rect));
+    // A press anywhere else in egui lets the text go, as egui's editor does.
+    if response.clicked_elsewhere() && response.has_focus() {
+        response.surrender_focus();
+    }
+    let ctx = ui.ctx().clone();
+    // The context menu's Bold, Italic, Strikethrough and Monospace.
+    let range = egui::TextEdit::load_state(&ctx, id)
+        .and_then(|state| state.cursor.char_range())
+        .map(|range| range.as_sorted_char_range());
+    for kind in crate::macos::composer::take_formats() {
+        use crate::model::ComposerFormat;
+        let format = [
+            ComposerFormat::Bold,
+            ComposerFormat::Italic,
+            ComposerFormat::Strikethrough,
+            ComposerFormat::Monospace,
+        ][usize::from(kind.min(3))];
+        if let Some(range) = &range
+            && !range.is_empty()
+        {
+            app.actions.push(Action::FormatComposer {
+                format,
+                start: range.start.0,
+                end: range.end.0,
+            });
+        }
+    }
+    let cursor = edit.map_or_else(
+        || {
+            egui::TextEdit::load_state(&ctx, id)
+                .and_then(|state| state.cursor.char_range())
+                .map(|range| range.primary.index.0)
+                .unwrap_or_else(|| app.composer.chars().count())
+        },
+        |(_, _, caret)| caret,
+    );
+    after_edit(
+        app,
+        chat,
+        edit.is_some_and(|(changed, ..)| changed),
+        cursor,
+        keys,
+    );
+    // The composer waits for the image preview to close before taking focus.
+    if app.focus_composer && app.image_preview.is_none() && app.sticker_view.is_none() {
+        app.focus_composer = false;
+        response.request_focus();
+    }
+}
+
+/// Whether the keyboard, not the pointer, put focus on this button.
+fn composer_ring(ctx: &egui::Context, response: &egui::Response) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<bool>(theme::keyboard_focus_id())
+            .unwrap_or(false)
+    }) && response.has_focus()
+}
+
+/// An icon button of the composer. In AppKit's capsule only its slot is
+/// allocated here, with the Tab stop, hover and click; the capsule draws the
+/// picture, the ring and the tooltip.
+#[allow(clippy::too_many_arguments)]
+fn composer_icon(
+    ui: &mut egui::Ui,
+    native: bool,
+    icon: Icon,
+    size: f32,
+    color: Color32,
+    hover: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    if !native {
+        return theme::icon_button(ui, icon, size, color, hover, tooltip);
+    }
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(size + theme::ICON_BUTTON_PAD), Sense::click());
+    theme::reveal_focus(&response);
+    theme::focus_outline(ui, response.id, Rect::NOTHING, 0.0);
+    #[cfg(any(test, feature = "demo"))]
+    crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
+    crate::macos::composer::describe_button(
+        ui.ctx(),
+        crate::macos::composer::ButtonSpec {
+            rect,
+            ink: if response.hovered() || response.has_focus() {
+                hover
+            } else {
+                color
+            },
+            fill: Color32::TRANSPARENT,
+            circle: false,
+            ring: composer_ring(ui.ctx(), &response),
+            size,
+            tooltip: tooltip.to_owned(),
+            icon: icon.bytes(),
+        },
+    );
+    response
+}
+
+/// The round filled button at the end of the composer (send, record).
+#[allow(clippy::too_many_arguments)]
+fn composer_circle(
+    ui: &mut egui::Ui,
+    native: bool,
+    icon: Icon,
+    diameter: f32,
+    fill: Color32,
+    fill_hover: Color32,
+    icon_color: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    if !native {
+        return theme::circle_button(ui, icon, diameter, fill, fill_hover, icon_color, tooltip);
+    }
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+    theme::reveal_focus(&response);
+    theme::focus_outline(ui, response.id, Rect::NOTHING, 0.0);
+    #[cfg(any(test, feature = "demo"))]
+    crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
+    crate::macos::composer::describe_button(
+        ui.ctx(),
+        crate::macos::composer::ButtonSpec {
+            rect,
+            ink: icon_color,
+            fill: if response.hovered() || response.has_focus() {
+                fill_hover
+            } else {
+                fill
+            },
+            circle: true,
+            ring: composer_ring(ui.ctx(), &response),
+            size: diameter * 0.46,
+            tooltip: tooltip.to_owned(),
+            icon: icon.bytes(),
+        },
+    );
+    response
+}
+
+/// Takes what AppKit's text reported since the last frame: the draft it
+/// holds, the caret into egui's text state (what every action that reads the
+/// caret uses) and what the keystroke typed. `None` when nothing changed,
+/// else `(edited, typed keys, caret)`.
+fn native_edit(
+    app: &mut App,
+    ctx: &egui::Context,
+    id: egui::Id,
+) -> Option<(bool, EditKeys, usize)> {
+    let (gained, lost) = crate::macos::composer::take_focus();
+    if lost && ctx.memory(|memory| memory.has_focus(id)) {
+        ctx.memory_mut(|memory| memory.surrender_focus(id));
+    }
+    if gained {
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+    let edit = crate::macos::composer::take_edit(app)?;
+    let from = crate::macos::composer::chars_before(&edit.text, edit.start);
+    let to = crate::macos::composer::chars_before(&edit.text, edit.start + edit.len);
+    let mut keys = EditKeys::default();
+    if edit.changed {
+        let typed = crate::macos::composer::inserted(&app.composer, &edit.text);
+        keys = EditKeys {
+            typed_colon: typed == ":",
+            typed_at: typed == "@",
+            face_key: typed.ends_with(['D', ')', '(', 'P', 'O', '*']),
+        };
+        app.composer = edit.text;
+    }
+    // The caret is the end the selection grew toward, which a caret is.
+    crate::macos::composer::store_selection(ctx, id, from, to);
+    Some((edit.changed, keys, to))
 }
 
 /// The rounded field that holds the composer's controls, or the recorder.
@@ -15376,6 +15655,156 @@ END:VCARD"
         assert_eq!(active_emoji("hello gri", Some(6), 9), None);
     }
 
+    /// A group chat with a member, for the triggers that need one.
+    fn group_with_a_member() -> Chat {
+        let mut chat = Chat::new("1234@g.us".into(), "Team".into());
+        chat.kind = crate::model::ChatKind::Group;
+        chat.participants = vec!["2@s.whatsapp.net".into()];
+        chat
+    }
+
+    /// Runs what the composer does with an edit AppKit reported: the draft,
+    /// the caret in egui's state, and the suggestion triggers.
+    fn native_typing(
+        app: &mut App,
+        chat: &Chat,
+        text: &str,
+        caret: usize,
+    ) -> (egui::Context, Option<(bool, EditKeys, usize)>) {
+        let ctx = egui::Context::default();
+        crate::macos::composer::fixture::typed(text, caret);
+        let edit = native_edit(app, &ctx, composer_id());
+        if let Some((changed, keys, cursor)) = edit {
+            after_edit(app, chat, changed, cursor, keys);
+        }
+        (ctx, edit)
+    }
+
+    fn headless() -> (tempfile::TempDir, App) {
+        let directory = tempfile::tempdir().unwrap();
+        let (app, _events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        (directory, app)
+    }
+
+    #[test]
+    fn native_typing_reaches_the_draft_the_caret_and_the_presence() {
+        let (_dir, mut app) = headless();
+        let chat = Chat::new("1@s.whatsapp.net".into(), "Ada".into());
+        crate::macos::composer::fixture::live("");
+        let (ctx, edit) = native_typing(&mut app, &chat, "hola 😀 ñ", 8);
+        assert_eq!(app.composer, "hola 😀 ñ");
+        assert_eq!(
+            edit.map(|(changed, _, caret)| (changed, caret)),
+            Some((true, 8))
+        );
+        // The caret every action reads is egui's state for the field.
+        let state = egui::TextEdit::load_state(&ctx, composer_id()).unwrap();
+        assert_eq!(state.cursor.char_range().unwrap().primary.index.0, 8);
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::Composing {
+                composing: true,
+                ..
+            }
+        )));
+        crate::macos::composer::close();
+    }
+
+    #[test]
+    fn native_typing_opens_the_emoji_list_closes_shortcodes_and_turns_faces() {
+        let (_dir, mut app) = headless();
+        let chat = Chat::new("1@s.whatsapp.net".into(), "Ada".into());
+        crate::macos::composer::fixture::live("hola ");
+        app.composer = "hola ".into();
+        native_typing(&mut app, &chat, "hola :", 6);
+        assert_eq!(app.emoji_start, Some(5));
+        // A colon closing a real shortcode becomes the emoji at once.
+        crate::macos::composer::fixture::live("hola :joy");
+        app.composer = "hola :joy".into();
+        app.actions.clear();
+        native_typing(&mut app, &chat, "hola :joy:", 10);
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::InsertEmojiCompletion { emoji, .. } if emoji == "😂"
+        )));
+        // A typed face too.
+        crate::macos::composer::fixture::live("hola :");
+        app.composer = "hola :".into();
+        app.actions.clear();
+        native_typing(&mut app, &chat, "hola :D", 7);
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::InsertEmojiCompletion { emoji, .. } if emoji == "😀"
+        )));
+        crate::macos::composer::close();
+    }
+
+    #[test]
+    fn native_typing_opens_the_mention_list_in_a_group_only() {
+        let (_dir, mut app) = headless();
+        crate::macos::composer::fixture::live("hola ");
+        app.composer = "hola ".into();
+        native_typing(&mut app, &group_with_a_member(), "hola @", 6);
+        assert_eq!(app.mention_start, Some(5));
+        app.mention_start = None;
+        crate::macos::composer::fixture::live("hola ");
+        app.composer = "hola ".into();
+        let plain = Chat::new("1@s.whatsapp.net".into(), "Ada".into());
+        native_typing(&mut app, &plain, "hola @", 6);
+        assert_eq!(app.mention_start, None);
+        crate::macos::composer::close();
+    }
+
+    #[test]
+    fn a_caret_move_is_not_an_edit_and_a_send_in_between_wins_over_a_late_edit() {
+        let (_dir, mut app) = headless();
+        let chat = Chat::new("1@s.whatsapp.net".into(), "Ada".into());
+        crate::macos::composer::fixture::live("abc");
+        app.composer = "abc".into();
+        let ctx = egui::Context::default();
+        crate::macos::composer::fixture::moved("abc", 1);
+        let (changed, _, caret) = native_edit(&mut app, &ctx, composer_id()).unwrap();
+        assert!(!changed);
+        assert_eq!(caret, 1);
+        after_edit(&mut app, &chat, changed, caret, EditKeys::default());
+        assert!(app.actions.is_empty(), "no presence for a caret move");
+        // The draft was sent (cleared) before the late keystroke arrived.
+        app.composer.clear();
+        crate::macos::composer::fixture::typed("abcd", 4);
+        assert!(native_edit(&mut app, &ctx, composer_id()).is_none());
+        assert_eq!(app.composer, "");
+        crate::macos::composer::close();
+    }
+
+    #[test]
+    fn a_click_into_the_native_text_takes_egui_focus() {
+        let (_dir, mut app) = headless();
+        crate::macos::composer::fixture::live("");
+        crate::macos::composer::fixture::focus_gained();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            native_edit(&mut app, ui.ctx(), composer_id());
+            assert!(ui.memory(|memory| memory.has_focus(composer_id())));
+        });
+        output.textures_delta.clear();
+        crate::macos::composer::close();
+    }
+
+    #[test]
+    fn each_draft_has_its_own_owner_key_for_the_native_undo() {
+        let (_dir, mut app) = headless();
+        let first = app.composer_owner_key();
+        assert_eq!(first, app.composer_owner_key());
+        app.open_chat = Some("2@s.whatsapp.net".into());
+        let second = app.composer_owner_key();
+        assert_ne!(first, second);
+        app.editing = Some("message".into());
+        assert_ne!(second, app.composer_owner_key());
+    }
+
     #[test]
     fn a_shortcode_closed_by_its_colon_becomes_its_emoji() {
         let joy = closed_shortcode("hola :joy:", 10).expect("a real shortcode");
@@ -15887,12 +16316,18 @@ mod reaction_tests {
 /// A photo's view-once choice stays beside its caption and Send, with the
 /// same dashed-circle mark as on the phone. Its state is exposed to readers
 /// and keyboard users as a checkbox, even though it is drawn as an icon.
-fn view_once_button(app: &App, ui: &mut egui::Ui) -> egui::Response {
+fn view_once_button(app: &App, ui: &mut egui::Ui, native: bool) -> egui::Response {
     let palette = app.palette;
     let selected = app.pending_view_once;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(COMPOSER_CONTROL), Sense::click());
     theme::reveal_focus(&response);
-    theme::focus_outline(ui, response.id, rect, COMPOSER_CONTROL / 2.0);
+    // In AppKit's capsule the ring is the capsule's, not egui's.
+    theme::focus_outline(
+        ui,
+        response.id,
+        if native { Rect::NOTHING } else { rect },
+        COMPOSER_CONTROL / 2.0,
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::CheckBox,
@@ -15914,13 +16349,33 @@ fn view_once_button(app: &App, ui: &mut egui::Ui) -> egui::Response {
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter()
-            .circle_filled(rect.center(), COMPOSER_CONTROL / 2.0, fill);
         let color = if selected {
             palette.on_accent
         } else {
             palette.secondary
         };
+        let tip = crate::i18n::gettext(
+            app.locale,
+            "The recipient can open this photo only once, on their phone.",
+        );
+        if native {
+            crate::macos::composer::describe_button(
+                ui.ctx(),
+                crate::macos::composer::ButtonSpec {
+                    rect,
+                    ink: color,
+                    fill,
+                    circle: true,
+                    ring: composer_ring(ui.ctx(), &response),
+                    size: 24.0,
+                    tooltip: tip.into_owned(),
+                    icon: Icon::ViewOnce.bytes(),
+                },
+            );
+            return response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        ui.painter()
+            .circle_filled(rect.center(), COMPOSER_CONTROL / 2.0, fill);
         theme::paint_icon(ui, Icon::ViewOnce, rect, 24.0, color);
     }
     response

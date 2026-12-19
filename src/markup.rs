@@ -625,6 +625,53 @@ impl Inline {
     }
 }
 
+/// Style bits of a draft run: the native composer styles its text with them.
+pub(crate) mod draft_flags {
+    pub const BOLD: u8 = 1;
+    pub const ITALIC: u8 = 2;
+    pub const STRIKE: u8 = 4;
+    pub const MONO: u8 = 8;
+    /// A formatting mark: drawn dimmed, still part of the text.
+    pub const MARKER: u8 = 16;
+}
+
+/// The styled UTF-8 byte ranges of a draft, in order and disjoint, from the
+/// same rules `style_draft` gives the egui editor. Marks stay in the text.
+pub(crate) fn draft_runs(text: &str) -> Vec<(Range<usize>, u8)> {
+    use draft_flags::*;
+    const MARKERS: [char; 4] = ['*', '_', '~', '`'];
+    let mut runs = Vec::new();
+    if !text.contains(MARKERS) {
+        return runs;
+    }
+    let mut offset = 0;
+    let mut block = false;
+    for line in text.split('\n') {
+        let mut push = |range: Range<usize>, kind: Inline| {
+            let flags = match kind {
+                Inline::Marker => MARKER,
+                Inline::Code => MONO,
+                Inline::Text([bold, italic, strike]) => {
+                    u8::from(bold) * BOLD + u8::from(italic) * ITALIC + u8::from(strike) * STRIKE
+                }
+            };
+            if flags != 0 {
+                runs.push((offset + range.start..offset + range.end, flags));
+            }
+        };
+        if line.trim() == "```" {
+            block = !block;
+            push(0..line.len(), Inline::Marker);
+        } else if block {
+            push(0..line.len(), Inline::Code);
+        } else if line.contains(MARKERS) {
+            inline_runs(line, &mut push);
+        }
+        offset += line.len() + 1;
+    }
+    runs
+}
+
 /// Walk the draft and its emoji sections together. Only split a section
 /// when formatting changes within it. Cursor positions remain logical.
 pub(crate) fn style_draft(job: &mut LayoutJob) {

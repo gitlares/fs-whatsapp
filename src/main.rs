@@ -440,6 +440,8 @@ fn run() -> eframe::Result<()> {
                         #[cfg(feature = "demo")]
                         hover: demo_hover,
                         #[cfg(feature = "demo")]
+                        probed: 0,
+                        #[cfg(feature = "demo")]
                         open_popup: demo_popup,
                         #[cfg(feature = "demo")]
                         tour,
@@ -561,6 +563,9 @@ struct Shell {
     tour: Option<fs_whats::demo::tour::Tour>,
     #[cfg(feature = "demo")]
     hover: Option<egui::Pos2>,
+    /// The composer probe's last step, so each runs once.
+    #[cfg(feature = "demo")]
+    probed: i32,
     #[cfg(feature = "demo")]
     open_popup: Option<egui::Id>,
 }
@@ -597,6 +602,40 @@ impl Shell {
             return;
         };
         ctx.request_repaint();
+        // The composer's checks drive the live capsule with real events at
+        // fixed distances before the picture, and log what AppKit reports.
+        if std::env::var_os("FS_WHATS_COMPOSER_PROBE").is_some() {
+            let left = shot
+                .due
+                .saturating_duration_since(std::time::Instant::now());
+            let step = match left.as_millis() {
+                5000..5500 => 5,
+                4000..4500 => 1,
+                3000..3500 => 2,
+                2000..2500
+                    if std::env::var("FS_WHATS_COMPOSER_PROBE").is_ok_and(|v| v == "send") =>
+                {
+                    3
+                }
+                1000..1500 => 4,
+                _ => 0,
+            };
+            if step != 0 && self.probed != step {
+                self.probed = step;
+                if step == 4 {
+                    log::info!(
+                        "composer probe: draft after the keys is {:?} ({} chars)",
+                        self.app.composer,
+                        self.app.composer.chars().count()
+                    );
+                } else {
+                    log::info!(
+                        "composer probe {step}: {}",
+                        fs_whats::macos::composer::probe(step)
+                    );
+                }
+            }
+        }
         if !shot.asked && std::time::Instant::now() >= shot.due {
             let taken = std::sync::Arc::clone(&shot.image);
             ctx.request_screenshot(move |image| {
@@ -622,6 +661,9 @@ impl Shell {
                 }
                 if let Some((rail, x, y)) = fs_whats::macos::rail::snapshot() {
                     image::imageops::overlay(&mut buffer, &rail, x, y);
+                }
+                if let Some((composer, x, y)) = fs_whats::macos::composer::snapshot() {
+                    image::imageops::overlay(&mut buffer, &composer, x, y);
                 }
                 for (chips, x, y) in fs_whats::macos::labels::snapshot() {
                     image::imageops::overlay(&mut buffer, &chips, x, y);
@@ -654,6 +696,7 @@ impl eframe::App for Shell {
         self.demo_input(_ctx, _input);
         fs_whats::macos::chat_search::input(&self.app, _input);
         fs_whats::macos::chat_list::input(&self.app, _input);
+        fs_whats::macos::composer::input(_ctx, _input);
     }
 
     /// Does not persist egui interaction state across windows. The zoom and
@@ -677,6 +720,7 @@ impl eframe::App for Shell {
         fs_whats::macos::rail::begin(ui.ctx());
         fs_whats::macos::labels::begin(ui.ctx());
         fs_whats::macos::header::begin(ui.ctx());
+        fs_whats::macos::composer::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
@@ -684,6 +728,7 @@ impl eframe::App for Shell {
         fs_whats::macos::rail::sync(ui.ctx(), _frame);
         fs_whats::macos::labels::sync(ui.ctx(), _frame);
         fs_whats::macos::header::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::composer::sync(&self.app, ui.ctx(), _frame);
         self.stalls = stalls;
     }
 
@@ -694,6 +739,7 @@ impl eframe::App for Shell {
         fs_whats::macos::rail::close();
         fs_whats::macos::labels::close();
         fs_whats::macos::header::close();
+        fs_whats::macos::composer::close();
         self.app.save_state();
     }
 }

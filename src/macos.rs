@@ -5,6 +5,7 @@
 
 pub mod chat_list;
 pub mod chat_search;
+pub mod composer;
 pub mod header;
 pub mod labels;
 pub(crate) mod markup;

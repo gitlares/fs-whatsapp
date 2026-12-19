@@ -12872,6 +12872,18 @@ impl App {
         }
     }
 
+    /// Which draft the composer holds, for the native text: its undo history
+    /// belongs to one owner and ends with it (another chat, an edit, a reset).
+    pub(crate) fn composer_owner_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.account().id.hash(&mut hasher);
+        self.open_chat.hash(&mut hasher);
+        self.editing.hash(&mut hasher);
+        self.composer_undo_epoch.hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn set_composer_cursor(&self, ctx: &egui::Context, at: usize) {
         let id = egui::Id::unique("composer-text");
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
