@@ -548,6 +548,12 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 // Treat the avatar, name, and subtitle as one info button.
                 let block = ui
                     .scope(|ui| {
+                        // The native history draws the title chip itself (glass over
+                        // the messages): egui only lays it out.
+                        #[cfg(feature = "demo")]
+                        if palette.vibrant() && crate::macos::history::covering() {
+                            ui.set_invisible();
+                        }
                         // Fix the child height before centering its contents.
                         ui.allocate_ui_with_layout(
                             vec2(
@@ -681,8 +687,29 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         pos2(text.center().x, avatar.center().y),
                         text.size() + 2.0 * padding,
                     );
-                    ui.painter()
-                        .set(name_pill, glass(&palette, glass_rect, NAME_GLASS_RADIUS));
+                    #[cfg(feature = "demo")]
+                    let native = crate::macos::history::covering();
+                    #[cfg(not(feature = "demo"))]
+                    let native = false;
+                    if native {
+                        #[cfg(feature = "demo")]
+                        crate::macos::history::chip(crate::macos::history::Chip {
+                            glass: glass_rect,
+                            avatar,
+                            title: title.clone(),
+                            subtitle: subtitle.clone(),
+                            picture: picture.as_ref().map(|path| path.display().to_string()),
+                            initials: title.chars().next().map(String::from).unwrap_or_default(),
+                            fill: palette.avatar(crate::util::hue(&chat.id)),
+                            text: palette.text,
+                            sub: color,
+                            radius: NAME_GLASS_RADIUS,
+                            two_lines: second_line,
+                        });
+                    } else {
+                        ui.painter()
+                            .set(name_pill, glass(&palette, glass_rect, NAME_GLASS_RADIUS));
+                    }
                 }
                 let block = ui
                     .interact(
@@ -2555,6 +2582,8 @@ fn composer(
                 };
                 let hint = super::keys::label(hint_text.as_ref());
                 ui.add_space(2.0);
+                #[cfg(feature = "demo")]
+                let hint_top = ui.cursor().top();
                 ui.horizontal(|ui| {
                     if theme::icon_button(
                         ui,
@@ -2586,6 +2615,15 @@ fn composer(
                         }
                     });
                 });
+                // The hint row stays egui's: the native history leaves it uncovered.
+                #[cfg(feature = "demo")]
+                crate::macos::history::hole(
+                    egui::Rect::from_min_max(
+                        pos2(ui.max_rect().left(), hint_top),
+                        pos2(ui.max_rect().right(), ui.min_rect().bottom() + 4.0),
+                    ),
+                    0.0,
+                );
             }
         });
     // A bottom panel is placed from last frame's height. When the composer

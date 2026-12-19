@@ -27,7 +27,7 @@ pub(super) struct FfiStr {
 }
 
 impl FfiStr {
-    const EMPTY: Self = Self {
+    pub(super) const EMPTY: Self = Self {
         ptr: std::ptr::null(),
         len: 0,
     };

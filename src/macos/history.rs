@@ -124,6 +124,9 @@ mod native {
         inset_bottom: f64,
         hidden: u8,
         reset: u8,
+        chip: FfiChip,
+        holes: *const FfiHole,
+        hole_count: usize,
         append: *const FfiItem,
         append_count: usize,
         prepend: *const FfiItem,
@@ -135,6 +138,31 @@ mod native {
         dim: [u8; 4],
         pill: [u8; 4],
         pill_text: [u8; 4],
+    }
+
+    #[repr(C)]
+    struct FfiChip {
+        shown: u8,
+        glass: [f64; 4],
+        avatar: [f64; 4],
+        radius: f64,
+        title: FfiStr,
+        subtitle: FfiStr,
+        picture: FfiStr,
+        initials: FfiStr,
+        fill: [u8; 4],
+        text: [u8; 4],
+        sub: [u8; 4],
+        on_avatar: [u8; 4],
+    }
+
+    #[repr(C)]
+    struct FfiHole {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        radius: f64,
     }
 
     #[repr(C)]
@@ -170,6 +198,8 @@ mod native {
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State::default());
+        static HOLES: RefCell<Vec<(egui::Rect, f32)>> = const { RefCell::new(Vec::new()) };
+        static CHIP: RefCell<Option<super::Chip>> = const { RefCell::new(None) };
         static UNDER: Cell<f32> = const { Cell::new(0.0) };
         static COVERING: Cell<bool> = const { Cell::new(false) };
         static WANTS_OLDER: Cell<bool> = const { Cell::new(false) };
@@ -181,6 +211,21 @@ mod native {
             if let Some(ctx) = STATE.with_borrow(|state| state.ctx.clone()) {
                 ctx.request_repaint();
             }
+        }
+    }
+
+    /// The header's title chip, which the native history draws as system glass
+    /// over the messages. Registered each frame, taken by `sync`.
+    pub fn chip(chip: super::Chip) {
+        CHIP.with_borrow_mut(|slot| *slot = Some(chip));
+    }
+
+    /// A rectangle egui draws itself (the header's title, the hint under the
+    /// composer): the native history leaves it uncovered, and the wallpaper and
+    /// egui's own drawing show there. Registered each frame, taken by `sync`.
+    pub fn hole(rect: egui::Rect, radius: f32) {
+        if COVERING.get() {
+            HOLES.with_borrow_mut(|holes| holes.push((rect, radius)));
         }
     }
 
@@ -272,6 +317,56 @@ mod native {
             let from = lowest.unwrap_or(0).saturating_sub(CHUNK);
             STATE.with_borrow_mut(|state| state.lowest = Some(from));
         }
+        let holes: Vec<FfiHole> = HOLES
+            .with_borrow_mut(std::mem::take)
+            .iter()
+            .map(|(rect, radius)| FfiHole {
+                x: f64::from(rect.min.x),
+                y: f64::from(rect.min.y),
+                w: f64::from(rect.width()),
+                h: f64::from(rect.height()),
+                radius: f64::from(*radius),
+            })
+            .collect();
+        let chip_data = CHIP.with_borrow_mut(Option::take);
+        let rect4 = |rect: egui::Rect| {
+            [
+                f64::from(rect.min.x),
+                f64::from(rect.min.y),
+                f64::from(rect.width()),
+                f64::from(rect.height()),
+            ]
+        };
+        let chip = match &chip_data {
+            Some(data) => FfiChip {
+                shown: 1,
+                glass: rect4(data.glass),
+                avatar: rect4(data.avatar),
+                radius: f64::from(data.radius),
+                title: FfiStr::of(&data.title),
+                subtitle: FfiStr::of(&data.subtitle),
+                picture: data.picture.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+                initials: FfiStr::of(&data.initials),
+                fill: rgba(data.fill),
+                text: rgba(data.text),
+                sub: rgba(data.sub),
+                on_avatar: [255, 255, 255, 255],
+            },
+            None => FfiChip {
+                shown: 0,
+                glass: [0.0; 4],
+                avatar: [0.0; 4],
+                radius: 0.0,
+                title: FfiStr::EMPTY,
+                subtitle: FfiStr::EMPTY,
+                picture: FfiStr::EMPTY,
+                initials: FfiStr::EMPTY,
+                fill: [0; 4],
+                text: [0; 4],
+                sub: [0; 4],
+                on_avatar: [0; 4],
+            },
+        };
         let palette = &app.palette;
         let (append_items, prepend_items) = (ffi(&append), ffi(&prepend));
         // Out under the header above and the composer below.
@@ -287,6 +382,9 @@ mod native {
             ppp: f64::from(ctx.pixels_per_point()),
             hidden: u8::from(!available),
             reset: u8::from(reset),
+            chip,
+            holes: holes.as_ptr(),
+            hole_count: holes.len(),
             append: append_items.as_ptr(),
             append_count: append_items.len(),
             prepend: prepend_items.as_ptr(),
@@ -316,7 +414,23 @@ mod native {
 }
 
 #[cfg(feature = "demo")]
-pub use native::{close, covering, note_under, sync};
+pub use native::{chip, close, covering, hole, note_under, sync};
+
+/// What the native title chip shows (plain data, egui points).
+#[cfg(feature = "demo")]
+pub struct Chip {
+    pub glass: egui::Rect,
+    pub avatar: egui::Rect,
+    pub title: String,
+    pub subtitle: String,
+    pub picture: Option<String>,
+    pub initials: String,
+    pub fill: egui::Color32,
+    pub text: egui::Color32,
+    pub sub: egui::Color32,
+    pub radius: f32,
+    pub two_lines: bool,
+}
 
 /// Without the demo feature there is no spike.
 #[cfg(not(feature = "demo"))]

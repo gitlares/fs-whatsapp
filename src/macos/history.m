@@ -8,15 +8,25 @@
 // viewport. The paragraph indents shrink-wrap each bubble: Rust hands over
 // plain items, the width is measured here with TextKit.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <stdint.h>
 #include <string.h>
 
 typedef struct { const uint8_t *ptr; size_t len; } FSHStr;
 typedef struct { FSHStr text; int64_t ts; uint8_t from_me; } FSHItem;
+typedef struct { double x, y, w, h, radius; } FSHHole;
+typedef struct {
+    uint8_t shown;
+    double glass[4], avatar[4], radius;
+    FSHStr title, subtitle, picture, initials;
+    uint8_t fill[4], text[4], sub[4], on_avatar[4];
+} FSHChip;
 typedef struct {
     double x, y, w, h, ppp, inset_top, inset_bottom;
     uint8_t hidden, reset;
+    FSHChip chip;
+    const FSHHole *holes; size_t hole_count;
     const FSHItem *append; size_t append_count;
     const FSHItem *prepend; size_t prepend_count;
     uint8_t background[4], bubble_in[4], bubble_out[4], text[4], dim[4], pill[4], pill_text[4];
@@ -63,6 +73,14 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 @property NSCalendar *calendar;
 @property NSDateFormatter *timeFormat, *dayFormat;
 @property double lastDrift, lastHeight;
+@property(copy) NSString *holeSignature;
+@property NSView *chipLayer;
+@property NSGlassEffectView *chipGlass API_AVAILABLE(macos(26.0));
+@property NSTextField *chipName, *chipSub, *avatarLabel;
+@property NSImageView *avatarImage;
+@property NSView *avatarView;
+@property BOOL chipLogged;
+@property(copy) NSString *picturePath;
 @end
 
 @implementation FSHText
@@ -439,6 +457,10 @@ static void selfTest(FSHController *c) {
     for (NSString *key in [heights.allKeys sortedArrayUsingSelector:@selector(compare:)])
         [desc appendFormat:@"[%@ x%@ -> %.1f pt] ", key, heights[key][0], [heights[key][1] doubleValue]];
     hlog([NSString stringWithFormat:@"heights, last 200 messages: %@", desc]);
+    NSMutableString *order = [NSMutableString new];
+    NSArray *subs = c.host.subviews;
+    for (NSUInteger i = 0; i < subs.count; i++) [order appendFormat:@"%lu:%@%@ ", (unsigned long)i, NSStringFromClass([subs[i] class]), subs[i] == c.scroll ? @"(history)" : @""];
+    hlog([NSString stringWithFormat:@"host subviews bottom to top: %@; history is a direct child: %d, lowest: %d", order, c.scroll.superview == c.host, subs.firstObject == c.scroll]);
     hlog([NSString stringWithFormat:@"start: offset=%.1f max=%.1f at_bottom=%d doc=%.0f pt viewport=%.0f pt", [c offset], [c maxOffset], c.atBottom, NSHeight(c.text.frame), NSHeight(c.scroll.contentView.bounds)]);
     // Continuous selection across rows, copied through a private pasteboard.
     NSUInteger a = s.length - 1, hops = 0, b = 0;
@@ -486,6 +508,120 @@ static void selfTest(FSHController *c) {
         [clip scrollToPoint:NSMakePoint(0, 300)];
         [c.scroll reflectScrolledClipView:clip];
     });
+}
+
+// Cuts the rectangles egui draws itself (title, hint) out of the history, so that what is
+// painted there shows, and the history still runs under the glass beside them.
+static void applyHoles(FSHController *c, const FSHFrame *f, CGFloat scale, NSPoint topLeft) {
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%.1f,%.1f;", NSWidth(c.scroll.bounds), NSHeight(c.scroll.bounds)];
+    for (size_t i = 0; i < f->hole_count; i++)
+        [sig appendFormat:@"%.1f,%.1f,%.1f,%.1f,%.1f;", f->holes[i].x, f->holes[i].y, f->holes[i].w, f->holes[i].h, f->holes[i].radius];
+    if ([sig isEqualToString:c.holeSignature]) return;
+    c.holeSignature = sig;
+    c.scroll.wantsLayer = YES;
+    if (!f->hole_count) { c.scroll.layer.mask = nil; return; }
+    NSRect bounds = c.scroll.bounds;
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddRect(path, NULL, bounds);
+    for (size_t i = 0; i < f->hole_count; i++) {
+        const FSHHole *h = &f->holes[i];
+        CGFloat lx = h->x * scale - topLeft.x, ly = h->y * scale - topLeft.y;
+        CGRect r = CGRectMake(lx, NSHeight(bounds) - ly - h->h * scale, h->w * scale, h->h * scale);
+        CGFloat radius = MIN(h->radius * scale, MIN(r.size.width, r.size.height) / 2);
+        CGPathAddRoundedRect(path, NULL, r, radius, radius);
+    }
+    CAShapeLayer *mask = [CAShapeLayer layer];
+    mask.frame = bounds;
+    mask.path = path;
+    mask.fillRule = kCAFillRuleEvenOdd;
+    CGPathRelease(path);
+    c.scroll.layer.mask = mask;
+}
+
+@interface FSHPass : NSView
+@end
+@implementation FSHPass
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (BOOL)isFlipped { return YES; }
+@end
+
+static NSTextField *label(NSFont *font) {
+    NSTextField *t = [NSTextField labelWithString:@""];
+    t.font = font;
+    t.lineBreakMode = NSLineBreakByTruncatingTail;
+    t.drawsBackground = NO;
+    return t;
+}
+
+// The header's title chip: system glass over the history, so the messages show blurred through it,
+// with the avatar beside it. Clicks go through to egui's (invisible) info button.
+static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView *host) {
+    if (@available(macOS 26.0, *)) {} else return;
+    const FSHChip *k = &f->chip;
+    if (!c.chipLayer) {
+        FSHPass *layer = [[FSHPass alloc] initWithFrame:NSZeroRect];
+        NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:NSZeroRect];
+        NSView *body = [[NSView alloc] initWithFrame:NSZeroRect];
+        c.chipName = label([NSFont systemFontOfSize:14 weight:NSFontWeightSemibold]);
+        c.chipSub = label([NSFont systemFontOfSize:11.5]);
+        [body addSubview:c.chipName];
+        [body addSubview:c.chipSub];
+        glass.contentView = body;
+        [layer addSubview:glass];
+        NSView *avatar = [[NSView alloc] initWithFrame:NSZeroRect];
+        avatar.wantsLayer = YES;
+        avatar.layer.masksToBounds = YES;
+        c.avatarImage = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        c.avatarImage.imageScaling = NSImageScaleProportionallyUpOrDown;
+        c.avatarLabel = label([NSFont systemFontOfSize:16 weight:NSFontWeightSemibold]);
+        c.avatarLabel.alignment = NSTextAlignmentCenter;
+        [avatar addSubview:c.avatarLabel];
+        [avatar addSubview:c.avatarImage];
+        [layer addSubview:avatar];
+        c.avatarView = avatar;
+        c.chipGlass = glass;
+        c.chipLayer = layer;
+        [host addSubview:layer positioned:NSWindowAbove relativeTo:c.scroll];
+    }
+    c.chipLayer.hidden = !k->shown || f->hidden;
+    if (!k->shown) return;
+    NSRect bounds = host.bounds;
+    c.chipLayer.frame = bounds;
+    // The layer is flipped, so egui's top-left rectangles go in as they are.
+    NSRect g = NSMakeRect(k->glass[0] * scale, k->glass[1] * scale, k->glass[2] * scale, k->glass[3] * scale);
+    NSRect a = NSMakeRect(k->avatar[0] * scale, k->avatar[1] * scale, k->avatar[2] * scale, k->avatar[3] * scale);
+    c.chipGlass.frame = g;
+    c.chipGlass.cornerRadius = k->radius * scale;
+    NSView *body = c.chipGlass.contentView;
+    body.frame = NSMakeRect(0, 0, NSWidth(g), NSHeight(g));
+    c.chipName.stringValue = str(k->title);
+    c.chipSub.stringValue = str(k->subtitle);
+    c.chipName.textColor = color(k->text);
+    c.chipSub.textColor = color(k->sub);
+    BOOL two = k->subtitle.len > 0;
+    CGFloat padX = 14 * scale, w = NSWidth(g) - 2 * padX;
+    CGFloat nameH = ceil(c.chipName.intrinsicContentSize.height), subH = two ? ceil(c.chipSub.intrinsicContentSize.height) : 0;
+    CGFloat top = (NSHeight(g) - nameH - subH) / 2;
+    c.chipName.frame = NSMakeRect(padX, top, w, nameH);
+    c.chipSub.hidden = !two;
+    c.chipSub.frame = NSMakeRect(padX, top + nameH, w, subH);
+    c.avatarView.frame = a;
+    c.avatarView.layer.cornerRadius = NSWidth(a) / 2;
+    c.avatarView.layer.backgroundColor = color(k->fill).CGColor;
+    c.avatarImage.frame = c.avatarView.bounds;
+    c.avatarLabel.stringValue = str(k->initials).uppercaseString;
+    c.avatarLabel.textColor = color(k->on_avatar);
+    c.avatarLabel.frame = NSMakeRect(0, (NSHeight(a) - 20) / 2, NSWidth(a), 20);
+    NSString *path = str(k->picture);
+    if (![path isEqualToString:c.picturePath ?: @""]) {
+        c.picturePath = path;
+        c.avatarImage.image = path.length ? [[NSImage alloc] initWithContentsOfFile:path] : nil;
+    }
+    c.avatarLabel.hidden = c.avatarImage.image != nil;
+    if (c.test && !c.chipLogged) {
+        c.chipLogged = YES;
+        hlog([NSString stringWithFormat:@"title chip: glass %@ avatar %@ name '%@' (%.0f x %.0f)", NSStringFromRect(g), NSStringFromRect(a), c.chipName.stringValue.length ? @"set" : @"empty", NSWidth(c.chipName.frame), NSHeight(c.chipName.frame)]);
+    }
 }
 
 bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) {
@@ -568,6 +704,8 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
                   f->prepend_count, (CFAbsoluteTimeGetCurrent() - t0) * 1000, c.lastDrift]);
         if (c.test) hlog([NSString stringWithFormat:@"prepend anchor row before %@ after %@ (same row: %d)", [textBefore stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [[c preview:[c anchorChar:&y]] stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [textBefore isEqualToString:[c preview:[c anchorChar:&y]]]]);
     }
+    applyChip(c, f, scale, host);
+    applyHoles(c, f, scale, NSMakePoint(f->x * scale, (f->y) * scale));
     report(c, out);
     return true;
 }
