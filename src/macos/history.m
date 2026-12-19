@@ -9,9 +9,11 @@
 // plain items, the width is measured here with TextKit.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreImage/CoreImage.h>
 #import <objc/runtime.h>
 #include <stdint.h>
 #include <string.h>
+#include <dlfcn.h>
 
 typedef struct { const uint8_t *ptr; size_t len; } FSHStr;
 typedef struct { FSHStr text; int64_t ts; uint8_t from_me; } FSHItem;
@@ -31,7 +33,7 @@ typedef struct {
     double x, y, w, h, ppp, inset_top, inset_bottom;
     uint8_t hidden, reset;
     FSHChip chip;
-    FSHBand band;
+    FSHBand band, bottom_band;
     FSHHint hint;
     const FSHToast *toasts; size_t toast_count; double toast_bottom;
     const FSHItem *append; size_t append_count;
@@ -83,7 +85,7 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 - (void)hoverAt:(NSPoint)point;
 @property double lastDrift, lastHeight;
 @property(copy) NSString *toastSignature;
-@property NSView *hintView, *toastView, *bandView;
+@property NSView *hintView, *toastView, *bandView, *bottomBandView;
 @property NSVisualEffectView *bandFrost;
 @property CAGradientLayer *bandVeil;
 @property(copy) NSString *bandSignature;
@@ -529,6 +531,29 @@ static void fullLayout(FSHController *c) {
 }
 
 // Checks of the spike, run once the content is up (FS_WHATS_NATIVE_HISTORY_SPIKE_TEST=1).
+// The whole window as the compositor draws it (the system's own image of this process's window),
+// written as a PNG. CGWindowListCreateImage is looked up at run time: the SDK marks it obsolete.
+static void windowShot(FSHController *c, const char *path) {
+    typedef CGImageRef (*Capture)(CGRect, uint32_t, uint32_t, uint32_t);
+    Capture capture = (Capture)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    if (!capture) { hlog(@"window shot: CGWindowListCreateImage is missing"); return; }
+    // kCGWindowListOptionIncludingWindow = 1 << 3, kCGWindowImageBoundsIgnoreFraming = 1 << 0
+    CGImageRef image = capture(CGRectNull, 1 << 3, (uint32_t)c.host.window.windowNumber, 1);
+    if (!image) { hlog(@"window shot: the system returned no image"); return; }
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(path) atomically:YES];
+    hlog([NSString stringWithFormat:@"window shot written: %zu x %zu", CGImageGetWidth(image), CGImageGetHeight(image)]);
+    CGImageRelease(image);
+}
+
+void fs_history_window_shot(void *view, const char *path) {
+    NSView *host = (__bridge NSView *)view;
+    FSHController *c = objc_getAssociatedObject(host, &historyKey);
+    if (!c) c = [FSHController new];
+    c.host = host;
+    windowShot(c, path);
+}
+
 static void selfTest(FSHController *c) {
     NSLayoutManager *lm = c.layout;
     NSString *s = c.storage.string;
@@ -598,6 +623,8 @@ static void selfTest(FSHController *c) {
           NSStringFromRect(c.bandView.frame), c.bandView.hidden, NSStringFromRect(c.chipGlass.frame), NSStringFromRect(c.hintView.frame),
           [c.host.subviews indexOfObject:c.bandView] < [c.host.subviews indexOfObject:c.chipLayer],
           [c.host.subviews indexOfObject:c.scroll] < [c.host.subviews indexOfObject:c.bandView]]);
+    const char *wshot = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_WINDOW_SHOT");
+    if (wshot) windowShot(c, wshot);
     hlog([NSString stringWithFormat:@"hint row shown=%d toasts view=%d", c.hintView && !c.hintView.hidden, c.toastView != nil]);
     // Hover: the buttons appear beside the bubble under the pointer.
     if (@available(macOS 26.0, *)) {
@@ -625,6 +652,12 @@ static void selfTest(FSHController *c) {
         [c.scroll reflectScrolledClipView:clip];
     });
 }
+
+@interface FSHBody : NSView
+@end
+@implementation FSHBody
+- (BOOL)isFlipped { return YES; }
+@end
 
 @interface FSHPass : NSView
 @end
@@ -655,7 +688,7 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
         // FS_WHATS_NATIVE_HISTORY_SPIKE_GLASS=clear tries the clearer glass for comparison.
         const char *style = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_GLASS");
         if (style && !strcmp(style, "clear")) glass.style = NSGlassEffectViewStyleClear;
-        NSView *body = [[NSView alloc] initWithFrame:NSZeroRect];
+        NSView *body = [[FSHBody alloc] initWithFrame:NSZeroRect];
         c.chipName = label([NSFont systemFontOfSize:14 weight:NSFontWeightSemibold]);
         c.chipSub = label([NSFont systemFontOfSize:11.5]);
         [body addSubview:c.chipName];
@@ -699,7 +732,7 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
     BOOL two = k->subtitle.len > 0;
     CGFloat padX = 14 * scale;
     // egui measured the text with its own font; the pill grows to what AppKit sets, never clips it.
-    CGFloat nameW = ceil(c.chipName.attributedStringValue.size.width), subTextW = ceil(c.chipSub.attributedStringValue.size.width);
+    CGFloat nameW = ceil([c.chipName.stringValue sizeWithAttributes:@{NSFontAttributeName: c.chipName.font}].width) + 10, subTextW = ceil([c.chipSub.stringValue sizeWithAttributes:@{NSFontAttributeName: c.chipSub.font}].width) + 10;
     CGFloat dotsW = k->dot_count ? 6 + k->dot_count * (7 * scale + 3) : 0;
     CGFloat want = MAX(nameW, (k->subtitle.len ? subTextW : 0) + dotsW) + 2 * padX;
     if (want > NSWidth(g)) {
@@ -752,7 +785,7 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
         [c.chipLayer addSubview:dot];
         [c.dotViews addObject:dot];
     }
-    CGFloat subW = two ? ceil(c.chipSub.attributedStringValue.size.width) : 0;
+    CGFloat subW = two ? subTextW : 0;
     for (NSUInteger i = 0; i < 3; i++) {
         NSView *dot = c.dotViews[i];
         dot.hidden = i >= k->dot_count;
@@ -769,69 +802,72 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
 }
 
 
-// The header's frost and veil, as egui draws them: the messages under the bar (and a tail below it)
-// blurred by the system, then the chat's colour over them, both easing to nothing at the bottom
-// along a smoothstep. Above the history, under the chip, the buttons and the composer.
-static void applyBand(FSHController *c, const FSHFrame *f, CGFloat scale, NSView *host) {
-    if (!c.chipLayer) return;
-    const FSHBand *k = &f->band;
-    if (!c.bandView) {
-        NSView *band = [[NSView alloc] initWithFrame:NSZeroRect];
-        band.wantsLayer = YES;
-        NSVisualEffectView *frost = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
-        frost.material = NSVisualEffectMaterialHeaderView;
-        frost.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-        frost.state = NSVisualEffectStateActive;
-        frost.wantsLayer = YES;
-        frost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        NSView *veilHost = [[NSView alloc] initWithFrame:NSZeroRect];
-        veilHost.wantsLayer = YES;
-        veilHost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        CAGradientLayer *veil = [CAGradientLayer layer];
-        veilHost.layer = veil;
-        [band addSubview:frost];
-        [band addSubview:veilHost];
-        c.bandView = band;
-        c.bandFrost = frost;
-        c.bandVeil = veil;
-        [host addSubview:band positioned:NSWindowBelow relativeTo:c.chipLayer];
-    }
-    c.bandView.hidden = !k->shown || f->hidden;
+// A frost band over the history: the system blurs what is behind it (a light blur and a little more
+// colour, as egui's shader), the chat's colour veils the top (`veil`, with alpha), and both ease to
+// nothing at the band's free edge along a smoothstep. `top` bands keep the top and ease out downward
+// (the header), the others ease in from the top (above the composer).
+static NSView *makeBandView(FSHController *c, NSView *host) {
+    NSView *band = [[NSView alloc] initWithFrame:NSZeroRect];
+    band.wantsLayer = YES;
+    CALayer *layer = [CALayer layer];
+    CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+    [blur setValue:@6 forKey:kCIInputRadiusKey];
+    CIFilter *colour = [CIFilter filterWithName:@"CIColorControls"];
+    [colour setValue:@1.3 forKey:kCIInputSaturationKey];
+    layer.backgroundFilters = @[blur, colour];
+    CAGradientLayer *veil = [CAGradientLayer layer];
+    veil.name = @"veil";
+    [layer addSublayer:veil];
+    band.layer = layer;
+    [host addSubview:band positioned:NSWindowBelow relativeTo:c.chipLayer];
+    return band;
+}
+
+static void fillBand(NSView *band, const FSHBand *k, CGFloat scale, NSView *host, BOOL top) {
+    band.hidden = !k->shown;
     if (!k->shown) return;
     NSRect r = NSMakeRect(k->rect[0] * scale, k->rect[1] * scale, k->rect[2] * scale, k->rect[3] * scale);
     if (!host.isFlipped) r.origin.y = NSHeight(host.bounds) - NSMaxY(r);
-    if (!NSEqualRects(c.bandView.frame, r)) c.bandView.frame = r;
-    c.bandFrost.frame = c.bandView.bounds;
-    c.bandVeil.frame = c.bandView.bounds;
+    if (!NSEqualRects(band.frame, r)) band.frame = r;
+    CAGradientLayer *veil = (CAGradientLayer *)band.layer.sublayers.firstObject;
+    veil.frame = band.bounds;
     NSString *sig = [NSString stringWithFormat:@"%.1f,%.1f,%d,%d,%d,%d", NSHeight(r), k->ease * scale, k->veil[0], k->veil[1], k->veil[2], k->veil[3]];
-    if ([sig isEqualToString:c.bandSignature]) return;
-    c.bandSignature = sig;
-    // Strength along the band, from the top (1) to the bottom: opaque until `ease` points from
-    // the bottom, then 1 - smoothstep, as egui's frost and veil ease.
-    CGFloat height = NSHeight(r), ease = MIN(k->ease * scale, height), start = (height - ease) / height;
-    NSMutableArray *frostColors = [NSMutableArray new], *veilColors = [NSMutableArray new], *locations = [NSMutableArray new];
-    NSColor *veil = color(k->veil);
-    [frostColors addObject:(id)NSColor.blackColor.CGColor];
-    [veilColors addObject:(id)veil.CGColor];
-    [locations addObject:@0];
+    if ([sig isEqualToString:[objc_getAssociatedObject(band, &historyKey) description]]) return;
+    objc_setAssociatedObject(band, &historyKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGFloat height = NSHeight(r), ease = MIN(k->ease * scale, height), edge = ease / height;
+    NSMutableArray *maskColors = [NSMutableArray new], *veilColors = [NSMutableArray new], *locations = [NSMutableArray new];
+    NSColor *tint = color(k->veil);
+    // Layer space runs up: location 0 is the band's top edge for a start point at y = 1.
     for (int step = 0; step <= 8; step++) {
-        CGFloat t = step / 8.0, strength = 1 - t * t * (3 - 2 * t);
-        [frostColors addObject:(id)[NSColor.blackColor colorWithAlphaComponent:strength].CGColor];
-        [veilColors addObject:(id)[veil colorWithAlphaComponent:veil.alphaComponent * strength].CGColor];
-        [locations addObject:@(start + (1 - start) * t)];
+        CGFloat t = step / 8.0, smooth = t * t * (3 - 2 * t);
+        CGFloat strength = top ? 1 - smooth : smooth;
+        // Top band: opaque, then easing out over the last `ease`; the others ease in over the first `ease`.
+        CGFloat at = top ? (1 - edge) + edge * t : edge * t;
+        [maskColors addObject:(id)[NSColor.blackColor colorWithAlphaComponent:strength].CGColor];
+        [veilColors addObject:(id)[tint colorWithAlphaComponent:tint.alphaComponent * strength].CGColor];
+        [locations addObject:@(at)];
     }
-    // The layer's y runs up: the band's top is the gradient's start at y = 1.
-    c.bandVeil.startPoint = CGPointMake(0.5, 1);
-    c.bandVeil.endPoint = CGPointMake(0.5, 0);
-    c.bandVeil.colors = veilColors;
-    c.bandVeil.locations = locations;
+    if (top) { [maskColors insertObject:(id)NSColor.blackColor.CGColor atIndex:0]; [veilColors insertObject:(id)tint.CGColor atIndex:0]; [locations insertObject:@0 atIndex:0]; }
+    else { [maskColors addObject:(id)NSColor.blackColor.CGColor]; [veilColors addObject:(id)[tint colorWithAlphaComponent:tint.alphaComponent].CGColor]; [locations addObject:@1]; }
+    veil.startPoint = CGPointMake(0.5, 1);
+    veil.endPoint = CGPointMake(0.5, 0);
+    veil.colors = veilColors;
+    veil.locations = locations;
     CAGradientLayer *mask = [CAGradientLayer layer];
-    mask.frame = c.bandView.bounds;
+    mask.frame = band.bounds;
     mask.startPoint = CGPointMake(0.5, 1);
     mask.endPoint = CGPointMake(0.5, 0);
-    mask.colors = frostColors;
+    mask.colors = maskColors;
     mask.locations = locations;
-    c.bandFrost.layer.mask = mask;
+    band.layer.mask = mask;
+}
+
+static void applyBand(FSHController *c, const FSHFrame *f, CGFloat scale, NSView *host) {
+    if (!c.chipLayer) return;
+    if (!c.bandView) { c.bandView = makeBandView(c, host); c.bottomBandView = makeBandView(c, host); }
+    fillBand(c.bandView, &f->band, scale, host, YES);
+    fillBand(c.bottomBandView, &f->bottom_band, scale, host, NO);
+    if (f->hidden) { c.bandView.hidden = YES; c.bottomBandView.hidden = YES; }
 }
 
 static NSButton *symbolButton(NSString *symbol, NSString *tip, id target, SEL action, NSInteger tag) {
@@ -979,6 +1015,9 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
         c.atBottom = YES;
         t0 = CFAbsoluteTimeGetCurrent();
         [c scrollToBottom];
+        // FS_WHATS_NATIVE_HISTORY_SPIKE_SCROLL=<points>: start that far above the bottom, to see messages pass under the bands.
+        const char *up = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_SCROLL");
+        if (up) { [c scrollTo:[c maxOffset] - atof(up)]; c.atBottom = NO; }
         if (c.test) {
             hlog([NSString stringWithFormat:@"%zu messages: build %.1f ms, layout at bottom %.1f ms, %lu chars", f->append_count, buildMs, (CFAbsoluteTimeGetCurrent() - t0) * 1000, (unsigned long)c.storage.length]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ selfTest(c); });

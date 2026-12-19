@@ -126,6 +126,7 @@ mod native {
         reset: u8,
         chip: FfiChip,
         band: FfiBand,
+        bottom_band: FfiBand,
         hint: FfiHint,
         toasts: *const FfiToast,
         toast_count: usize,
@@ -206,6 +207,7 @@ mod native {
             notify: Notify,
         ) -> bool;
         fn fs_history_remove(view: *mut c_void);
+        fn fs_history_window_shot(view: *mut c_void, path: *const std::ffi::c_char);
     }
 
     #[derive(Default)]
@@ -280,6 +282,32 @@ mod native {
         COVERING.get()
     }
 
+    /// `FS_WHATS_WINDOW_SHOT_ONLY=<png>`: the system's image of this window a few seconds
+    /// after the first frame, with the spike off or on, for comparing the two.
+    fn window_shot(view: *mut c_void, ctx: &Context) {
+        thread_local! {
+            static START: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+            static DONE: Cell<bool> = const { Cell::new(false) };
+        }
+        let Some(path) = std::env::var_os("FS_WHATS_WINDOW_SHOT_ONLY") else {
+            return;
+        };
+        if !DONE.get() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        let started = START.get().unwrap_or_else(|| {
+            START.set(Some(std::time::Instant::now()));
+            std::time::Instant::now()
+        });
+        if !DONE.get() && started.elapsed().as_secs() >= 8 {
+            DONE.set(true);
+            if let Ok(path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+                // SAFETY: the view is the live window's content view; the path outlives the call.
+                unsafe { fs_history_window_shot(view, path.as_ptr()) };
+            }
+        }
+    }
+
     fn enabled() -> bool {
         std::env::var_os("FS_WHATS_NATIVE_HISTORY_SPIKE").is_some_and(|value| value == "1")
     }
@@ -305,7 +333,7 @@ mod native {
     /// Called after layout: hosts, moves or hides the history over the
     /// transcript's rectangle.
     pub fn sync(app: &mut App, ctx: &Context, frame: &eframe::Frame) {
-        if !enabled() || objc2::MainThreadMarker::new().is_none() {
+        if objc2::MainThreadMarker::new().is_none() {
             return;
         }
         let Ok(handle) = frame.window_handle() else {
@@ -315,6 +343,10 @@ mod native {
             return;
         };
         let view = handle.ns_view.as_ptr();
+        window_shot(view, ctx);
+        if !enabled() {
+            return;
+        }
         let rect = *app
             .selection_view
             .lock()
@@ -415,6 +447,30 @@ mod native {
                 dot_count: 0,
             },
         };
+        // Above and across the composer: the messages that pass under it are frosted too,
+        // easing in over the same tail the header's eases out over.
+        let composer_top = ctx
+            .data(|data| data.get_temp::<egui::Rect>(crate::ui::composer_rect_id()))
+            .map(|panel| panel.top());
+        let bottom_band = match (composer_top, FIELD_BOTTOM.get()) {
+            (Some(top), Some(end)) if end > top => FfiBand {
+                shown: 1,
+                rect: [
+                    f64::from(rect.min.x),
+                    f64::from(top - 24.0),
+                    f64::from(rect.width()),
+                    f64::from(end - top + 24.0),
+                ],
+                ease: 24.0,
+                veil: [0; 4],
+            },
+            _ => FfiBand {
+                shown: 0,
+                rect: [0.0; 4],
+                ease: 0.0,
+                veil: [0; 4],
+            },
+        };
         let band = match BAND.with_borrow_mut(Option::take) {
             Some((rect, ease, veil)) => FfiBand {
                 shown: 1,
@@ -475,6 +531,7 @@ mod native {
             reset: u8::from(reset),
             chip,
             band,
+            bottom_band,
             hint,
             toasts: toast_items.as_ptr(),
             toast_count: toast_items.len(),
