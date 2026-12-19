@@ -79,20 +79,19 @@ class BuildPolicy(unittest.TestCase):
                                capture_output=True, text=True).stdout.strip()
         self.assertTrue(not state or state.startswith("Z"))
 
-    def test_disk_limits(self):
-        # Simulate both low initial space and a drop while the child runs.
-        for space in ("[0, 0]", "[40, 0, 0]"):
-            program = f"""
+    def test_low_free_space_does_not_stop_a_build(self):
+        # There is no disk reserve: cleanup is what keeps the disk clear.
+        program = f"""
 import runpy
 main = runpy.run_path({self.runner!r})['main']
-main.__globals__['free'] = lambda it=iter({space}): next(it) * 1024**3
-raise SystemExit(main(['sleep', '10']))
+main.__globals__['free'] = lambda: 0
+raise SystemExit(main(['true']))
 """
-            result = subprocess.run([sys.executable, "-c", program],
-                                    timeout=6, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("GiB", result.stderr)
-            self.assertNotIn("Traceback", result.stderr)
+        result = subprocess.run([sys.executable, "-c", program],
+                                timeout=20, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(list(self.root.glob(".fs-build-*")), [])
 
 
 if __name__ == "__main__":

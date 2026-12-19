@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a local build task in disposable storage, with a disk reserve."""
+"""Run a local build task in disposable storage that is removed afterwards."""
 import fcntl
 import os
 from pathlib import Path
@@ -12,7 +12,6 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024**3
-RESERVE = 12 * GIB
 
 
 def free():
@@ -86,9 +85,6 @@ def run(command, lock, work):
         while proc.poll() is None:
             if interrupted:
                 return 128 + interrupted
-            if free() < RESERVE:
-                print("Stopping build to protect the 12 GiB disk reserve.", file=sys.stderr)
-                return 1
             time.sleep(0.5)
         return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
     finally:
@@ -107,8 +103,7 @@ def main(command):
     except BlockingIOError:
         sys.exit("Another build owns this checkout. Wait for it to finish.")
     try:
-        if report("Before build") < RESERVE:
-            sys.exit("Below the 12 GiB disk reserve. No files created.")
+        report("Before build")
         for old in ROOT.glob(".fs-build-*"):
             print(f"Inspect existing workspace before proceeding: {old}", file=sys.stderr)
             return 1

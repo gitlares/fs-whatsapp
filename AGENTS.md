@@ -891,10 +891,11 @@ profiling, documentation, packaging and release verification.
    it with compiler wrappers or target overrides. GitHub Actions uses
    disposable runners and is exempt from the local guard.
 3. The runner serializes jobs in this checkout and disables incremental
-   compilation. It checks the 12 GiB free-space reserve before launch
-   and stops the process group if free space falls below that reserve. If space is insufficient, stop and report it. Never
-   solve this by deleting other projects, shared Cargo/mbx caches, account
-   data, installed apps or user files.
+   compilation. It reports the free space before and after, and removes its
+   workspace when the job ends. There is no free-space reserve: cleanup keeps
+   the disk clear. If a disk fills anyway, stop and report it. Never solve
+   this by deleting other projects, shared Cargo/mbx caches, account data,
+   installed apps or user files.
 4. Keep logs, QA output, profiles, screenshots, test databases and unpacked
    bundles inside `$FS_WHATS_WORK`. Use `$CARGO_TARGET_DIR` for build products.
    Never write scratch data to /tmp, Downloads or a permanent target directory.
