@@ -217,6 +217,9 @@ mod native {
         enabled: u8,
     }
 
+    /// A menu's entries: the words (empty for a separator) and what choosing one does.
+    type MenuEntries = Vec<(String, Option<crate::model::Action>)>;
+
     type Notify = extern "C" fn(i32, i64);
 
     unsafe extern "C" {
@@ -266,7 +269,7 @@ mod native {
         static COVERING: Cell<bool> = const { Cell::new(false) };
         static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
         static CACHE: RefCell<(u64, Option<Rc<Vec<Row>>>)> = const { RefCell::new((0, None)) };
-        static MENU: RefCell<Option<Vec<(String, Option<crate::model::Action>)>>> = const { RefCell::new(None) };
+        static MENU: RefCell<Option<MenuEntries>> = const { RefCell::new(None) };
         static EDGES: Cell<(Option<u64>, Option<u64>)> = const { Cell::new((None, None)) };
         static REQUESTS: RefCell<Requests> = RefCell::new(Requests::default());
     }
@@ -494,7 +497,7 @@ mod native {
                 kind: match row.kind {
                     Kind::Message => 0,
                     Kind::Separator => 1,
-                    Kind::Divider => 2,
+                    Kind::Divider | Kind::Notice => 2,
                 },
                 own: u8::from(row.own),
                 tick: match row.tick {
@@ -865,11 +868,7 @@ mod native {
 
     /// The subset of egui's message menu the native history offers: an empty label is a separator,
     /// and an entry without an action is shown unavailable.
-    fn message_menu(
-        app: &App,
-        chat: &str,
-        id: &str,
-    ) -> Option<Vec<(String, Option<crate::model::Action>)>> {
+    fn message_menu(app: &App, chat: &str, id: &str) -> Option<MenuEntries> {
         use crate::i18n::gettext;
         use crate::model::{Action, Content};
         let message = app
