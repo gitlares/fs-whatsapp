@@ -10,6 +10,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreImage/CoreImage.h>
+#import <Accelerate/Accelerate.h>
 #import <objc/runtime.h>
 #include <stdint.h>
 #include <string.h>
@@ -86,6 +87,11 @@ static void frostRefresh(FSHController *c);
 - (void)hoverAt:(NSPoint)point;
 - (void)scheduleFrost;
 @property BOOL frostScheduled, topShown, bottomShown;
+@property NSInteger contentVersion;
+@property(copy) NSString *maskSignature;
+@property NSMutableArray *frostKeys, *frostReps, *frostRects, *frostOffsets;
+@property double frostTotal, frostMax;
+@property NSInteger frostCount;
 @property NSRect topTL, bottomTL;
 @property NSPoint scrollTL;
 @property(strong) NSArray *topStrengths, *topLocations, *bottomStrengths, *bottomLocations;
@@ -184,6 +190,10 @@ static void frostRefresh(FSHController *c);
         _atBottom = YES;
         _lastDay = _firstDay = NSIntegerMin;
         _test = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_TEST") != NULL;
+        _frostKeys = [@[@"", @""] mutableCopy];
+        _frostReps = [@[NSNull.null, NSNull.null] mutableCopy];
+        _frostRects = [@[[NSValue valueWithRect:NSZeroRect], [NSValue valueWithRect:NSZeroRect]] mutableCopy];
+        _frostOffsets = [@[@0, @0] mutableCopy];
     }
     return self;
 }
@@ -311,6 +321,7 @@ static void frostRefresh(FSHController *c);
     BOOL bottom = self.atBottom;
     NSUInteger anchor = bottom ? 0 : [self anchorChar:&y];
     [self.styles removeAllObjects];
+    self.contentVersion++;
     NSString *s = self.storage.string;
     [self.storage beginEditing];
     NSUInteger at = 0;
@@ -374,6 +385,11 @@ static void frostRefresh(FSHController *c);
     self.atBottom = wasBottom;
 }
 
+- (void)selectionChanged:(NSNotification *)n {
+    self.contentVersion++;
+    [self scheduleFrost];
+}
+
 - (void)scheduleFrost {
     if (self.frostScheduled) return;
     self.frostScheduled = YES;
@@ -384,7 +400,7 @@ static void frostRefresh(FSHController *c);
 }
 
 - (void)scrolled:(NSNotification *)n {
-    [self scheduleFrost];
+    frostRefresh(self);
     if (self.programmatic || !self.built) return;
     // The document grew or shrank as layout replaced estimates: not the reader's doing.
     if (fabs(NSHeight(self.text.frame) - self.lastHeight) > 0.5) {
@@ -404,7 +420,7 @@ static void frostRefresh(FSHController *c);
 
 // Estimated heights settle as layout reaches new text; a view pinned to the bottom stays there.
 - (void)framed:(NSNotification *)n {
-    [self scheduleFrost];
+    frostRefresh(self);
     self.lastHeight = NSHeight(self.text.frame);
     if (self.atBottom && !self.programmatic) [self scrollTo:[self maxOffset]];
 }
@@ -515,6 +531,7 @@ static FSHController *controllerFor(NSView *host, BOOL make, FSHNotify notify) {
     scroll.contentView.postsBoundsChangedNotifications = YES;
     text.postsFrameChangedNotifications = YES;
     [NSNotificationCenter.defaultCenter addObserver:c selector:@selector(scrolled:) name:NSViewBoundsDidChangeNotification object:scroll.contentView];
+    [NSNotificationCenter.defaultCenter addObserver:c selector:@selector(selectionChanged:) name:NSTextViewDidChangeSelectionNotification object:text];
     [NSNotificationCenter.defaultCenter addObserver:c selector:@selector(framed:) name:NSViewFrameDidChangeNotification object:text];
     [scroll setAccessibilityElement:YES];
     [scroll setAccessibilityLabel:@"Mensajes"];
@@ -633,6 +650,24 @@ static void selfTest(FSHController *c) {
         hlog(@"shot written");
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ fullLayout(c); });
+    // Rapid consecutive scrolls: after each one the frost must already match the offset, in the same pass.
+    {
+        int mismatches = 0, steps = 0;
+        c.frostCount = 0; c.frostTotal = 0; c.frostMax = 0;
+        CGFloat start = [c offset];
+        for (int i = 0; i < 60; i++) {
+            NSClipView *clip = c.scroll.contentView;
+            [clip scrollToPoint:NSMakePoint(0, MIN(MAX(start - 37.0 * (i + 1), [c minOffset]), [c maxOffset]))];
+            [c.scroll reflectScrolledClipView:clip];
+            steps++;
+            for (int b = 0; b < 2; b++) {
+                BOOL shown = b == 0 ? c.topShown : c.bottomShown;
+                if (shown && fabs([c.frostOffsets[b] doubleValue] - [c offset]) > 0.01) mismatches++;
+            }
+        }
+        hlog([NSString stringWithFormat:@"rapid scroll: %d steps, %d band/offset mismatches; %ld refreshes, mean %.2f ms, max %.2f ms (debug build, two bands each)", steps, mismatches, (long)c.frostCount, c.frostCount ? c.frostTotal / c.frostCount : 0, c.frostMax]);
+        c.atBottom = NO;
+    }
     // Layer order: the composer's glass must stay above the history, and shown.
     for (NSUInteger i = 0; i < c.host.subviews.count; i++) {
         NSView *v = c.host.subviews[i];
@@ -832,44 +867,44 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
 // (src/ui/glass.wgsl: nine bilinear taps 0.85 texels apart, weights (2 - |x|)(2 - |y|) / 16, colour
 // pushed 1.3 away from its luma), and shown as the band's contents. The history itself fades out under
 // the band along the inverse of the same smoothstep, so sharp text gives way to blurred text.
-static CGImageRef frostImage(NSBitmapImageRep *rep) {
+typedef struct { uint8_t *a, *b; size_t w, h; } FSHFrostBuf;
+static FSHFrostBuf frostBuf[2];
+
+// egui's frost on one strip, with vImage and buffers kept between calls. The kernel's nine bilinear
+// taps 0.85 texels apart are separable: per axis (1, 2, 1) / 4 sampled at -0.85, 0 and +0.85, that is the
+// weights (0.2125, 0.575, 0.2125) on the three texels, so one 3 x 3 convolution is the same filter
+// (edges replicate, as the shader clamps its taps). Then colour goes 1.3 away from the luma.
+static CGImageRef frostImage(NSBitmapImageRep *rep, int slot) {
     CGImageRef source = rep.CGImage;
     if (!source) return NULL;
     size_t w = MAX(CGImageGetWidth(source) / 2, 2), h = MAX(CGImageGetHeight(source) / 2, 2);
+    FSHFrostBuf *fb = &frostBuf[slot];
+    if (fb->w != w || fb->h != h) {
+        free(fb->a);
+        free(fb->b);
+        fb->a = malloc(w * h * 4);
+        fb->b = malloc(w * h * 4);
+        fb->w = w;
+        fb->h = h;
+    }
+    memset(fb->a, 0, w * h * 4);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef in = CGBitmapContextCreate(NULL, w, h, 8, w * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGContextRef in = CGBitmapContextCreate(fb->a, w, h, 8, w * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGContextSetInterpolationQuality(in, kCGInterpolationHigh);
     CGContextDrawImage(in, CGRectMake(0, 0, w, h), source);
-    const uint8_t *src = CGBitmapContextGetData(in);
-    CGContextRef out = CGBitmapContextCreate(NULL, w, h, 8, w * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    uint8_t *dst = CGBitmapContextGetData(out);
-    size_t stride = CGBitmapContextGetBytesPerRow(in), outStride = CGBitmapContextGetBytesPerRow(out);
-    for (size_t y = 0; y < h; y++) {
-        for (size_t x = 0; x < w; x++) {
-            float acc[4] = {0, 0, 0, 0};
-            for (int ty = -1; ty <= 1; ty++) {
-                for (int tx = -1; tx <= 1; tx++) {
-                    float weight = (float)((2 - abs(tx)) * (2 - abs(ty))) / 16.0f;
-                    float px = fminf(fmaxf(x + 0.5f + tx * 0.85f, 0.5f), w - 0.5f) - 0.5f;
-                    float py = fminf(fmaxf(y + 0.5f + ty * 0.85f, 0.5f), h - 0.5f) - 0.5f;
-                    size_t x0 = (size_t)px, y0 = (size_t)py, x1 = MIN(x0 + 1, w - 1), y1 = MIN(y0 + 1, h - 1);
-                    float fx = px - x0, fy = py - y0;
-                    for (int ch = 0; ch < 4; ch++) {
-                        float top = src[y0 * stride + x0 * 4 + ch] * (1 - fx) + src[y0 * stride + x1 * 4 + ch] * fx;
-                        float bottom = src[y1 * stride + x0 * 4 + ch] * (1 - fx) + src[y1 * stride + x1 * 4 + ch] * fx;
-                        acc[ch] += weight * (top * (1 - fy) + bottom * fy);
-                    }
-                }
-            }
-            float alpha = acc[3];
-            float luma = 0.2126f * acc[0] + 0.7152f * acc[1] + 0.0722f * acc[2];
-            for (int ch = 0; ch < 3; ch++) acc[ch] = fminf(fmaxf(luma + (acc[ch] - luma) * 1.3f, 0), alpha);
-            for (int ch = 0; ch < 3; ch++) dst[y * outStride + x * 4 + ch] = (uint8_t)lrintf(acc[ch]);
-            dst[y * outStride + x * 4 + 3] = (uint8_t)lrintf(alpha);
-        }
-    }
-    CGImageRef image = CGBitmapContextCreateImage(out);
     CGContextRelease(in);
+    vImage_Buffer from = {fb->a, h, w, w * 4}, to = {fb->b, h, w, w * 4};
+    static const int16_t kernel[9] = {441, 1218, 441, 1218, 3364, 1218, 441, 1218, 441};
+    vImageConvolve_ARGB8888(&from, &to, NULL, 0, 0, kernel, 3, 3, 10000, NULL, kvImageEdgeExtend);
+    // dest[j] = sum over i of src[i] * matrix[i * 4 + j]; channels are R, G, B, A.
+    static const int16_t saturate[16] = {
+        1236, -64, -64, 0,
+        -215, 1086, -215, 0,
+        -22, -22, 1278, 0,
+        0, 0, 0, 1000};
+    vImageMatrixMultiply_ARGB8888(&to, &from, saturate, 1000, NULL, NULL, kvImageNoFlags);
+    CGContextRef out = CGBitmapContextCreate(fb->a, w, h, 8, w * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGImageRef image = CGBitmapContextCreateImage(out);
     CGContextRelease(out);
     CGColorSpaceRelease(space);
     return image;
@@ -942,32 +977,15 @@ static void fillBand(FSHController *c, NSView *band, const FSHBand *k, CGFloat s
     [c scheduleFrost];
 }
 
-// Re-blurs the strips under the bands and fades the history out beneath them.
-static void frostRefresh(FSHController *c) {
-    if (!c.built || !c.bandView) return;
-    NSClipView *clip = c.scroll.contentView;
-    NSPoint origin = c.scroll.frame.origin;
-    (void)origin;
-    struct { NSView *view; BOOL shown; NSRect tl; } bands[2] = {
-        {c.bandView, c.topShown, c.topTL}, {c.bottomBandView, c.bottomShown, c.bottomTL}};
-    for (int i = 0; i < 2; i++) {
-        if (!bands[i].shown || NSHeight(bands[i].tl) < 2) continue;
-        NSRect tl = bands[i].tl;
-        NSRect text = NSMakeRect(tl.origin.x - c.scrollTL.x + clip.bounds.origin.x, [c offset] + (tl.origin.y - c.scrollTL.y), tl.size.width, tl.size.height);
-        NSBitmapImageRep *rep = [c.text bitmapImageRepForCachingDisplayInRect:text];
-        if (!rep) continue;
-        [c.text cacheDisplayInRect:text toBitmapImageRep:rep];
-        CGImageRef image = frostImage(rep);
-        CALayer *blurred = bands[i].view.layer.sublayers.firstObject;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        blurred.contents = (__bridge id)image;
-        [CATransaction commit];
-        if (image) CGImageRelease(image);
-    }
-    // The history fades out where the frost fades in: alpha 1 - strength inside each band.
+// The history fades out where the frost fades in: alpha 1 - strength inside each band. It depends on the
+// bands' geometry only, never on the scroll position, so it is set when that changes.
+static void updateHistoryMask(FSHController *c) {
     CGFloat height = NSHeight(c.scroll.bounds);
     if (height < 2) return;
+    NSString *sig = [NSString stringWithFormat:@"%.1f|%d%@|%d%@|%.1f,%.1f|%.1f,%.1f|%.1f", height, c.topShown, c.topStrengths, c.bottomShown, c.bottomStrengths,
+                     c.topTL.origin.y, NSHeight(c.topTL), c.bottomTL.origin.y, NSHeight(c.bottomTL), c.scrollTL.y];
+    if ([sig isEqualToString:c.maskSignature]) return;
+    c.maskSignature = sig;
     NSMutableArray *colors = [NSMutableArray new], *locations = [NSMutableArray new];
     void (^stop)(CGFloat, CGFloat) = ^(CGFloat y, CGFloat alpha) {
         CGFloat at = MIN(MAX(y / height, 0), 1);
@@ -976,25 +994,71 @@ static void frostRefresh(FSHController *c) {
         [colors addObject:(id)[NSColor.blackColor colorWithAlphaComponent:alpha].CGColor];
     };
     stop(0, 1);
+    BOOL shown[2] = {c.topShown, c.bottomShown};
+    NSRect tls[2] = {c.topTL, c.bottomTL};
     for (int i = 0; i < 2; i++) {
         NSArray *strengths = i == 0 ? c.topStrengths : c.bottomStrengths, *locs = i == 0 ? c.topLocations : c.bottomLocations;
-        if (!bands[i].shown || !strengths) continue;
-        NSRect tl = bands[i].tl;
-        CGFloat y0 = tl.origin.y - c.scrollTL.y;
+        if (!shown[i] || !strengths) continue;
+        CGFloat y0 = tls[i].origin.y - c.scrollTL.y;
         if (i == 1) stop(y0, 1);
-        for (NSUInteger j = 0; j < strengths.count; j++) stop(y0 + [locs[j] doubleValue] * tl.size.height, 1 - [strengths[j] doubleValue]);
-        if (i == 0) stop(y0 + tl.size.height, 1);
+        for (NSUInteger j = 0; j < strengths.count; j++) stop(y0 + [locs[j] doubleValue] * tls[i].size.height, 1 - [strengths[j] doubleValue]);
+        if (i == 0) stop(y0 + tls[i].size.height, 1);
     }
     stop(height, 1);
-    // The scroll view's layer runs up: location 0 is its top.
     c.scroll.wantsLayer = YES;
-    CAGradientLayer *mask = [CAGradientLayer layer];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CAGradientLayer *mask = (CAGradientLayer *)c.scroll.layer.mask;
+    if (![mask isKindOfClass:CAGradientLayer.class]) { mask = [CAGradientLayer layer]; mask.startPoint = CGPointMake(0.5, 1); mask.endPoint = CGPointMake(0.5, 0); c.scroll.layer.mask = mask; }
     mask.frame = c.scroll.bounds;
-    mask.startPoint = CGPointMake(0.5, 1);
-    mask.endPoint = CGPointMake(0.5, 0);
     mask.colors = colors;
     mask.locations = locations;
-    c.scroll.layer.mask = mask;
+    [CATransaction commit];
+}
+
+// Re-blurs the strips under the bands for the current scroll position, in the same pass as the scroll
+// itself (the clip view's bounds notification), with no animation, only for strips whose content or place
+// changed, into buffers that are kept.
+static void frostRefresh(FSHController *c) {
+    if (!c.built || !c.bandView) return;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    NSClipView *clip = c.scroll.contentView;
+    struct { NSView *view; BOOL shown; NSRect tl; } bands[2] = {
+        {c.bandView, c.topShown, c.topTL}, {c.bottomBandView, c.bottomShown, c.bottomTL}};
+    int refreshed = 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (int i = 0; i < 2; i++) {
+        if (!bands[i].shown || NSHeight(bands[i].tl) < 2) continue;
+        NSRect tl = bands[i].tl;
+        CGFloat offset = [c offset];
+        NSString *key = [NSString stringWithFormat:@"%.2f|%ld|%@", offset, (long)c.contentVersion, NSStringFromRect(tl)];
+        if ([key isEqualToString:c.frostKeys[i]]) continue;
+        NSRect text = NSMakeRect(tl.origin.x - c.scrollTL.x + clip.bounds.origin.x, offset + (tl.origin.y - c.scrollTL.y), tl.size.width, tl.size.height);
+        NSBitmapImageRep *rep = c.frostReps[i];
+        if (![rep isKindOfClass:NSBitmapImageRep.class] || NSWidth([c.frostRects[i] rectValue]) != NSWidth(text) || NSHeight([c.frostRects[i] rectValue]) != NSHeight(text)) {
+            rep = [c.text bitmapImageRepForCachingDisplayInRect:text];
+            c.frostReps[i] = rep;
+            c.frostRects[i] = [NSValue valueWithRect:text];
+        }
+        if (![rep isKindOfClass:NSBitmapImageRep.class]) continue;
+        memset(rep.bitmapData, 0, rep.bytesPerRow * rep.pixelsHigh);
+        [c.text cacheDisplayInRect:text toBitmapImageRep:rep];
+        CGImageRef image = frostImage(rep, i);
+        CALayer *blurred = bands[i].view.layer.sublayers.firstObject;
+        blurred.contents = (__bridge id)image;
+        if (image) CGImageRelease(image);
+        c.frostKeys[i] = key;
+        c.frostOffsets[i] = @(offset);
+        refreshed++;
+    }
+    [CATransaction commit];
+    if (refreshed && c.test) {
+        double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000;
+        c.frostCount++;
+        c.frostTotal += ms;
+        c.frostMax = MAX(c.frostMax, ms);
+    }
 }
 
 static void applyBand(FSHController *c, const FSHFrame *f, CGFloat scale, NSView *host) {
@@ -1002,6 +1066,7 @@ static void applyBand(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
     if (!c.bandView) { c.bandView = makeBandView(c, host); c.bottomBandView = makeBandView(c, host); }
     fillBand(c, c.bandView, &f->band, scale, host, YES);
     fillBand(c, c.bottomBandView, &f->bottom_band, scale, host, NO);
+    updateHistoryMask(c);
     if (f->hidden) { c.bandView.hidden = YES; c.bottomBandView.hidden = YES; }
 }
 
@@ -1197,7 +1262,7 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
                   f->prepend_count, (CFAbsoluteTimeGetCurrent() - t0) * 1000, c.lastDrift]);
         if (c.test) hlog([NSString stringWithFormat:@"prepend anchor row before %@ after %@ (same row: %d)", [textBefore stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [[c preview:[c anchorChar:&y]] stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [textBefore isEqualToString:[c preview:[c anchorChar:&y]]]]);
     }
-    if (f->append_count || f->prepend_count || f->reset) [c scheduleFrost];
+    if (f->append_count || f->prepend_count || f->reset) { c.contentVersion++; [c scheduleFrost]; }
     applyChip(c, f, scale, host);
     applyBand(c, f, scale, host);
     applyHint(c, f, scale);
