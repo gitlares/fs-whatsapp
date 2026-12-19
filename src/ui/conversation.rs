@@ -1267,6 +1267,38 @@ fn emoji_match_score(emoji: &emojis::Emoji, query: &str) -> Option<u8> {
     let shortcodes = emoji.shortcodes();
     if shortcodes.clone().any(|code| code == query) {
         Some(0)
+/// A whole shortcode closed by its second colon, such as `:joy:`, becomes its
+/// emoji at once, as in the phone's keyboard, without picking it from the
+/// suggestions. Times and URLs keep their colons: the name must be a real
+/// shortcode and must not follow a letter or digit.
+fn closed_shortcode(text: &str, cursor: usize) -> Option<Action> {
+    let end = text
+        .char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(at, _)| at);
+    let before = text[..end].strip_suffix(':')?;
+    let start = before.rfind(':')?;
+    let query = &before[start + 1..];
+    if query.is_empty()
+        || !query
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+        || before[..start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    {
+        return None;
+    }
+    let emoji =
+        crate::emoji::catalogue().find(|emoji| emoji.shortcodes().any(|code| code == query))?;
+    Some(Action::InsertEmojiCompletion {
+        emoji: emoji.as_str().to_owned(),
+        start,
+        end,
+    })
+}
+
     } else if shortcodes.clone().any(|code| code.starts_with(query)) {
         Some(1)
     } else if name == query {
@@ -2299,6 +2331,10 @@ fn composer(
                                     .cursor_range
                                     .map(|range| range.primary.index.0)
                                     .unwrap_or_else(|| app.composer.chars().count());
+                                    } else if typed_colon
+                                        && let Some(closed) = closed_shortcode(&app.composer, cursor)
+                                    {
+                                        app.actions.push(closed);
                                 if app.emoji_start.is_some()
                                     && active_emoji(&app.composer, app.emoji_start, cursor).is_none()
                                 {
@@ -15339,6 +15375,22 @@ END:VCARD"
 mod reaction_tests {
     use super::*;
     use crate::model::{Delivery, Reaction};
+
+    #[test]
+    fn a_shortcode_closed_by_its_colon_becomes_its_emoji() {
+        let joy = closed_shortcode("hola :joy:", 10).expect("a real shortcode");
+        match joy {
+            Action::InsertEmojiCompletion { emoji, start, end } => {
+                assert_eq!(emoji, "😂");
+                assert_eq!((start, end), (5, 10));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(closed_shortcode(":notarealemojiname:", 19).is_none());
+        assert!(closed_shortcode("la hora es 12:30:", 17).is_none());
+        assert!(closed_shortcode("http://a:joy:", 13).is_none());
+        assert!(closed_shortcode("::", 2).is_none());
+    }
 
     fn with_reactions(reactions: Vec<Reaction>) -> Message {
         Message {
