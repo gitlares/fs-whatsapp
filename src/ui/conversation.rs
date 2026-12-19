@@ -82,9 +82,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // a little below it, so where they start never shows.
                 let frosted = bar.with_max_y(bar.bottom() + HEADER_TAIL);
                 let ease = HEADER_TAIL + bar.height() * HEADER_EASE;
-                ui.painter().set(glass, super::glass::shape(frosted, ease));
-                ui.painter()
-                    .set(veil, header_veil(&app.palette, frosted, ease));
+                // The native history frosts and veils the messages under the
+                // header itself, with the same band and ease.
+                #[cfg(feature = "demo")]
+                let native_band = crate::macos::history::covering();
+                #[cfg(not(feature = "demo"))]
+                let native_band = false;
+                if native_band {
+                    #[cfg(feature = "demo")]
+                    crate::macos::history::band(
+                        frosted,
+                        ease,
+                        app.palette.vibrant_header(app.palette.chat),
+                    );
+                } else {
+                    ui.painter().set(glass, super::glass::shape(frosted, ease));
+                    ui.painter()
+                        .set(veil, header_veil(&app.palette, frosted, ease));
+                }
                 bar
             })
             .inner;
@@ -3742,6 +3757,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
     #[cfg(feature = "demo")]
     if crate::macos::history::covering() {
         crate::macos::history::note_under(under);
+        crate::macos::history::note_field_bottom(field_bottom);
         ui.set_invisible();
     }
     let palette = app.palette;

@@ -125,6 +125,7 @@ mod native {
         hidden: u8,
         reset: u8,
         chip: FfiChip,
+        band: FfiBand,
         hint: FfiHint,
         toasts: *const FfiToast,
         toast_count: usize,
@@ -159,6 +160,14 @@ mod native {
         badge: u8,
         dots: [[u8; 4]; 3],
         dot_count: usize,
+    }
+
+    #[repr(C)]
+    struct FfiBand {
+        shown: u8,
+        rect: [f64; 4],
+        ease: f64,
+        veil: [u8; 4],
     }
 
     #[repr(C)]
@@ -214,6 +223,8 @@ mod native {
         static TOASTS: RefCell<(Vec<(String, bool)>, f32)> = const { RefCell::new((Vec::new(), 0.0)) };
         static EVENTS: RefCell<Vec<(i32, i64)>> = const { RefCell::new(Vec::new()) };
         static CHIP: RefCell<Option<super::Chip>> = const { RefCell::new(None) };
+        static BAND: RefCell<Option<(egui::Rect, f32, Color32)>> = const { RefCell::new(None) };
+        static FIELD_BOTTOM: Cell<Option<f32>> = const { Cell::new(None) };
         static UNDER: Cell<f32> = const { Cell::new(0.0) };
         static COVERING: Cell<bool> = const { Cell::new(false) };
         static WANTS_OLDER: Cell<bool> = const { Cell::new(false) };
@@ -234,6 +245,18 @@ mod native {
     /// over the messages. Registered each frame, taken by `sync`.
     pub fn chip(chip: super::Chip) {
         CHIP.with_borrow_mut(|slot| *slot = Some(chip));
+    }
+
+    /// The header's frost band (its rectangle, how far the frost eases off at
+    /// the bottom, and the veil's colour), drawn natively over the messages.
+    pub fn band(rect: egui::Rect, ease: f32, veil: Color32) {
+        BAND.with_borrow_mut(|slot| *slot = Some((rect, ease, veil)));
+    }
+
+    /// Where the composer's pill ends: the messages scroll down to there, as
+    /// they do in egui, and the hint row below stays clear of them.
+    pub fn note_field_bottom(bottom: Option<f32>) {
+        FIELD_BOTTOM.set(bottom);
     }
 
     /// The hint row under the composer, drawn natively over the history.
@@ -392,6 +415,20 @@ mod native {
                 dot_count: 0,
             },
         };
+        let band = match BAND.with_borrow_mut(Option::take) {
+            Some((rect, ease, veil)) => FfiBand {
+                shown: 1,
+                rect: rect4(rect),
+                ease: f64::from(ease),
+                veil: rgba(veil),
+            },
+            None => FfiBand {
+                shown: 0,
+                rect: [0.0; 4],
+                ease: 0.0,
+                veil: [0; 4],
+            },
+        };
         let hint_data = HINT.with_borrow_mut(Option::take);
         let hint = match &hint_data {
             Some(data) => FfiHint {
@@ -423,7 +460,9 @@ mod native {
         let (append_items, prepend_items) = (ffi(&append), ffi(&prepend));
         // Out under the header above and the composer below.
         let under = UNDER.get().max(0.0);
-        let bottom = (ctx.content_rect().bottom() - rect.max.y).max(0.0);
+        let bottom = FIELD_BOTTOM
+            .get()
+            .map_or(0.0, |end| (end - rect.max.y).max(0.0));
         let frame = FfiFrame {
             x: f64::from(rect.min.x),
             y: f64::from(rect.min.y - under),
@@ -435,6 +474,7 @@ mod native {
             hidden: u8::from(!available),
             reset: u8::from(reset),
             chip,
+            band,
             hint,
             toasts: toast_items.as_ptr(),
             toast_count: toast_items.len(),
@@ -490,7 +530,7 @@ mod native {
 }
 
 #[cfg(feature = "demo")]
-pub use native::{chip, close, covering, hint, note_under, sync, toasts};
+pub use native::{band, chip, close, covering, hint, note_field_bottom, note_under, sync, toasts};
 
 /// What the native title chip shows (plain data, egui points).
 #[cfg(feature = "demo")]

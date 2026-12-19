@@ -24,12 +24,14 @@ typedef struct {
     uint8_t dots[3][4];
     size_t dot_count;
 } FSHChip;
+typedef struct { uint8_t shown; double rect[4], ease; uint8_t veil[4]; } FSHBand;
 typedef struct { uint8_t shown; double row[4], close[4], keys[4]; FSHStr text; uint8_t color[4]; } FSHHint;
 typedef struct { FSHStr text; uint8_t error; } FSHToast;
 typedef struct {
     double x, y, w, h, ppp, inset_top, inset_bottom;
     uint8_t hidden, reset;
     FSHChip chip;
+    FSHBand band;
     FSHHint hint;
     const FSHToast *toasts; size_t toast_count; double toast_bottom;
     const FSHItem *append; size_t append_count;
@@ -81,7 +83,10 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 - (void)hoverAt:(NSPoint)point;
 @property double lastDrift, lastHeight;
 @property(copy) NSString *toastSignature;
-@property NSView *hintView, *toastView;
+@property NSView *hintView, *toastView, *bandView;
+@property NSVisualEffectView *bandFrost;
+@property CAGradientLayer *bandVeil;
+@property(copy) NSString *bandSignature;
 @property NSTextField *hintLabel;
 @property NSButton *hintClose, *hintKeys;
 @property NSView *badgeView;
@@ -588,6 +593,11 @@ static void selfTest(FSHController *c) {
         if ([NSStringFromClass(v.class) isEqualToString:@"FSComposerGlass"])
             hlog([NSString stringWithFormat:@"composer glass at index %lu (history at %lu), hidden=%d, frame %@", (unsigned long)i, (unsigned long)[c.host.subviews indexOfObject:c.scroll], v.hidden, NSStringFromRect(v.frame)]);
     }
+    hlog([NSString stringWithFormat:@"rects (host %@): history %@ insets top %.0f bottom %.0f; band %@ hidden=%d; chip glass %@; hint %@; order band<chip: %d, history<band: %d",
+          NSStringFromSize(c.host.bounds.size), NSStringFromRect(c.scroll.frame), c.scroll.contentInsets.top, c.scroll.contentInsets.bottom,
+          NSStringFromRect(c.bandView.frame), c.bandView.hidden, NSStringFromRect(c.chipGlass.frame), NSStringFromRect(c.hintView.frame),
+          [c.host.subviews indexOfObject:c.bandView] < [c.host.subviews indexOfObject:c.chipLayer],
+          [c.host.subviews indexOfObject:c.scroll] < [c.host.subviews indexOfObject:c.bandView]]);
     hlog([NSString stringWithFormat:@"hint row shown=%d toasts view=%d", c.hintView && !c.hintView.hidden, c.toastView != nil]);
     // Hover: the buttons appear beside the bubble under the pointer.
     if (@available(macOS 26.0, *)) {
@@ -687,7 +697,17 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
     c.chipName.textColor = color(k->text);
     c.chipSub.textColor = color(k->sub);
     BOOL two = k->subtitle.len > 0;
-    CGFloat padX = 14 * scale, w = NSWidth(g) - 2 * padX;
+    CGFloat padX = 14 * scale;
+    // egui measured the text with its own font; the pill grows to what AppKit sets, never clips it.
+    CGFloat nameW = ceil(c.chipName.attributedStringValue.size.width), subTextW = ceil(c.chipSub.attributedStringValue.size.width);
+    CGFloat dotsW = k->dot_count ? 6 + k->dot_count * (7 * scale + 3) : 0;
+    CGFloat want = MAX(nameW, (k->subtitle.len ? subTextW : 0) + dotsW) + 2 * padX;
+    if (want > NSWidth(g)) {
+        g.size.width = want;
+        c.chipGlass.frame = g;
+        body.frame = NSMakeRect(0, 0, NSWidth(g), NSHeight(g));
+    }
+    CGFloat w = NSWidth(g) - 2 * padX;
     CGFloat nameH = ceil(c.chipName.intrinsicContentSize.height), subH = two ? ceil(c.chipSub.intrinsicContentSize.height) : 0;
     CGFloat top = (NSHeight(g) - nameH - subH) / 2;
     c.chipName.frame = NSMakeRect(padX, top, w, nameH);
@@ -748,6 +768,71 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
     }
 }
 
+
+// The header's frost and veil, as egui draws them: the messages under the bar (and a tail below it)
+// blurred by the system, then the chat's colour over them, both easing to nothing at the bottom
+// along a smoothstep. Above the history, under the chip, the buttons and the composer.
+static void applyBand(FSHController *c, const FSHFrame *f, CGFloat scale, NSView *host) {
+    if (!c.chipLayer) return;
+    const FSHBand *k = &f->band;
+    if (!c.bandView) {
+        NSView *band = [[NSView alloc] initWithFrame:NSZeroRect];
+        band.wantsLayer = YES;
+        NSVisualEffectView *frost = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+        frost.material = NSVisualEffectMaterialHeaderView;
+        frost.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        frost.state = NSVisualEffectStateActive;
+        frost.wantsLayer = YES;
+        frost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        NSView *veilHost = [[NSView alloc] initWithFrame:NSZeroRect];
+        veilHost.wantsLayer = YES;
+        veilHost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        CAGradientLayer *veil = [CAGradientLayer layer];
+        veilHost.layer = veil;
+        [band addSubview:frost];
+        [band addSubview:veilHost];
+        c.bandView = band;
+        c.bandFrost = frost;
+        c.bandVeil = veil;
+        [host addSubview:band positioned:NSWindowBelow relativeTo:c.chipLayer];
+    }
+    c.bandView.hidden = !k->shown || f->hidden;
+    if (!k->shown) return;
+    NSRect r = NSMakeRect(k->rect[0] * scale, k->rect[1] * scale, k->rect[2] * scale, k->rect[3] * scale);
+    if (!host.isFlipped) r.origin.y = NSHeight(host.bounds) - NSMaxY(r);
+    if (!NSEqualRects(c.bandView.frame, r)) c.bandView.frame = r;
+    c.bandFrost.frame = c.bandView.bounds;
+    c.bandVeil.frame = c.bandView.bounds;
+    NSString *sig = [NSString stringWithFormat:@"%.1f,%.1f,%d,%d,%d,%d", NSHeight(r), k->ease * scale, k->veil[0], k->veil[1], k->veil[2], k->veil[3]];
+    if ([sig isEqualToString:c.bandSignature]) return;
+    c.bandSignature = sig;
+    // Strength along the band, from the top (1) to the bottom: opaque until `ease` points from
+    // the bottom, then 1 - smoothstep, as egui's frost and veil ease.
+    CGFloat height = NSHeight(r), ease = MIN(k->ease * scale, height), start = (height - ease) / height;
+    NSMutableArray *frostColors = [NSMutableArray new], *veilColors = [NSMutableArray new], *locations = [NSMutableArray new];
+    NSColor *veil = color(k->veil);
+    [frostColors addObject:(id)NSColor.blackColor.CGColor];
+    [veilColors addObject:(id)veil.CGColor];
+    [locations addObject:@0];
+    for (int step = 0; step <= 8; step++) {
+        CGFloat t = step / 8.0, strength = 1 - t * t * (3 - 2 * t);
+        [frostColors addObject:(id)[NSColor.blackColor colorWithAlphaComponent:strength].CGColor];
+        [veilColors addObject:(id)[veil colorWithAlphaComponent:veil.alphaComponent * strength].CGColor];
+        [locations addObject:@(start + (1 - start) * t)];
+    }
+    // The layer's y runs up: the band's top is the gradient's start at y = 1.
+    c.bandVeil.startPoint = CGPointMake(0.5, 1);
+    c.bandVeil.endPoint = CGPointMake(0.5, 0);
+    c.bandVeil.colors = veilColors;
+    c.bandVeil.locations = locations;
+    CAGradientLayer *mask = [CAGradientLayer layer];
+    mask.frame = c.bandView.bounds;
+    mask.startPoint = CGPointMake(0.5, 1);
+    mask.endPoint = CGPointMake(0.5, 0);
+    mask.colors = frostColors;
+    mask.locations = locations;
+    c.bandFrost.layer.mask = mask;
+}
 
 static NSButton *symbolButton(NSString *symbol, NSString *tip, id target, SEL action, NSInteger tag) {
     NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip] target:target action:action];
@@ -918,6 +1003,7 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
         if (c.test) hlog([NSString stringWithFormat:@"prepend anchor row before %@ after %@ (same row: %d)", [textBefore stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [[c preview:[c anchorChar:&y]] stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [textBefore isEqualToString:[c preview:[c anchorChar:&y]]]]);
     }
     applyChip(c, f, scale, host);
+    applyBand(c, f, scale, host);
     applyHint(c, f, scale);
     applyToasts(c, f, scale, host);
     report(c, out);
