@@ -1,0 +1,475 @@
+//! What the native history draws, as plain rows built from a chat's real
+//! messages, and the decision whether it may draw a chat at all.
+//!
+//! The native history supports a small part of the content: plain text
+//! (no links, mentions, markup or link preview), deleted messages, simple
+//! text quotes, reactions, and the footer with the time, ticks, "edited" and
+//! the star. A chat shows it only while every message it has loaded is
+//! supported; one image, link or poll sends the whole chat back to egui. The
+//! functions here are pure, so tests need no window.
+use crate::model::{Content, Delivery, Message};
+use std::collections::HashSet;
+
+/// What kind of row this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Message,
+    /// A day's pill.
+    Separator,
+    /// The "N unread messages" pill.
+    Divider,
+}
+
+/// The state of an outgoing message's ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    None,
+    Pending,
+    Sent,
+    Delivered,
+    Read,
+    Failed,
+}
+
+/// One row of the native history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    /// Stable id of the row: a hash of the message id, or of the day.
+    pub key: u64,
+    pub kind: Kind,
+    /// The message id, for actions; empty for pills.
+    pub id: String,
+    pub own: bool,
+    pub timestamp: i64,
+    /// The body, or the pill's words.
+    pub text: String,
+    /// The sender's name above an incoming group message.
+    pub name: Option<String>,
+    pub name_hue: f32,
+    /// "Name: summary" of a quoted text.
+    pub quote: Option<String>,
+    /// "❤️ 2  😂 1".
+    pub reactions: String,
+    pub edited: bool,
+    pub starred: bool,
+    /// "edited 10:42 PM": the footer's words before the ticks.
+    pub footer: String,
+    pub tick: Tick,
+    /// The `[22:41, 8/18/2026] Ada: ` header a copy of several messages adds.
+    pub copy_header: String,
+}
+
+/// What the rows need from the app.
+pub struct Context<'a> {
+    pub group: bool,
+    pub locale: crate::i18n::Locale,
+    pub name_of: &'a dyn Fn(&str, Option<&str>) -> String,
+    pub my_name: &'a str,
+    pub starred: Option<&'a HashSet<String>>,
+    /// The first unread message's id and how many are unread.
+    pub divider: Option<(&'a str, u32)>,
+}
+
+/// FNV-1a, the key of a row.
+pub fn key_of(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash | 1
+}
+
+/// Whether `text` is plain: nothing egui would draw as a link, a mention or
+/// formatting.
+fn plain(text: &str) -> bool {
+    crate::markup::links(text).is_empty()
+        && !text.chars().any(|c| matches!(c, '*' | '_' | '~' | '`'))
+}
+
+/// Whether the native history can draw `message`.
+pub fn supported(message: &Message) -> bool {
+    if message.forwarded || message.thumbnail.is_some() || !message.mentions.is_empty() {
+        return false;
+    }
+    let quote_ok = message.quoted.as_ref().is_none_or(|quoted| {
+        quoted.chat.is_none()
+            && quoted.labelled == Some(false)
+            && quoted.mentions.is_empty()
+            && plain(&quoted.summary)
+    });
+    quote_ok
+        && match &message.content {
+            Content::Text { text, preview } => preview.is_none() && plain(text),
+            Content::Revoked => true,
+            _ => false,
+        }
+}
+
+/// Whether the native history may draw a chat with these messages.
+pub fn chat_supported(messages: &[Message]) -> bool {
+    !messages.is_empty() && messages.iter().all(supported)
+}
+
+fn tick_of(message: &Message) -> Tick {
+    if !message.from_me {
+        return Tick::None;
+    }
+    match message.status {
+        Delivery::None => Tick::None,
+        Delivery::Pending => Tick::Pending,
+        Delivery::Sent => Tick::Sent,
+        Delivery::Delivered => Tick::Delivered,
+        Delivery::Read | Delivery::Played => Tick::Read,
+        Delivery::Failed => Tick::Failed,
+    }
+}
+
+/// Reactions grouped by emoji, in the order they first appear.
+fn reaction_line(message: &Message) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for reaction in &message.reactions {
+        match counts
+            .iter_mut()
+            .find(|(emoji, _)| *emoji == reaction.emoji)
+        {
+            Some((_, count)) => *count += 1,
+            None => counts.push((&reaction.emoji, 1)),
+        }
+    }
+    counts
+        .iter()
+        .map(|(emoji, count)| {
+            if *count > 1 {
+                format!("{emoji} {count}")
+            } else {
+                (*emoji).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// The rows of a chat, with its day pills and unread divider, or `None` when
+/// any message is not supported.
+pub fn build(messages: &[Message], context: &Context<'_>) -> Option<Vec<Row>> {
+    if !chat_supported(messages) {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(messages.len() + 8);
+    let mut day = None;
+    for message in messages {
+        let label = crate::util::day_label(context.locale, message.timestamp);
+        if day.as_ref() != Some(&label) {
+            rows.push(Row {
+                key: key_of(&format!("day:{label}:{}", message.id)),
+                kind: Kind::Separator,
+                id: String::new(),
+                own: false,
+                timestamp: message.timestamp,
+                text: label.clone(),
+                name: None,
+                name_hue: 0.0,
+                quote: None,
+                reactions: String::new(),
+                edited: false,
+                starred: false,
+                footer: String::new(),
+                tick: Tick::None,
+                copy_header: String::new(),
+            });
+            day = Some(label);
+        }
+        if let Some((id, count)) = context.divider
+            && id == message.id
+        {
+            rows.push(Row {
+                key: key_of(&format!("divider:{id}")),
+                kind: Kind::Divider,
+                id: String::new(),
+                own: false,
+                timestamp: message.timestamp,
+                text: crate::i18n::ngettext(
+                    context.locale,
+                    "{} unread message",
+                    "{} unread messages",
+                    count,
+                )
+                .replace("{}", &count.to_string()),
+                name: None,
+                name_hue: 0.0,
+                quote: None,
+                reactions: String::new(),
+                edited: false,
+                starred: false,
+                footer: String::new(),
+                tick: Tick::None,
+                copy_header: String::new(),
+            });
+        }
+        let who = if message.from_me {
+            context.my_name.to_owned()
+        } else {
+            (context.name_of)(&message.sender, message.sender_name.as_deref())
+        };
+        let text = match &message.content {
+            Content::Text { text, .. } => text.clone(),
+            _ => crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
+        };
+        let quote = message.quoted.as_ref().map(|quoted| {
+            let name = quoted
+                .sender_name
+                .clone()
+                .unwrap_or_else(|| (context.name_of)(&quoted.sender, None));
+            let summary: String = quoted.summary.chars().take(120).collect();
+            format!("{name}: {summary}")
+        });
+        rows.push(Row {
+            key: key_of(&message.id),
+            kind: Kind::Message,
+            id: message.id.clone(),
+            own: message.from_me,
+            timestamp: message.timestamp,
+            text,
+            name: (context.group && !message.from_me).then(|| who.clone()),
+            name_hue: crate::util::hue(&message.sender),
+            quote,
+            reactions: reaction_line(message),
+            edited: message.edited,
+            footer: if message.edited {
+                format!(
+                    "{} {}",
+                    crate::i18n::gettext(context.locale, "edited"),
+                    crate::util::clock(message.timestamp)
+                )
+            } else {
+                crate::util::clock(message.timestamp)
+            },
+            starred: context
+                .starred
+                .is_some_and(|starred| starred.contains(&message.id)),
+            tick: tick_of(message),
+            copy_header: format!("[{}] {}: ", crate::util::copy_stamp(message.timestamp), who),
+        });
+    }
+    Some(rows)
+}
+
+/// How two row lists differ, for the cheapest update of the native view.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    Same,
+    /// New rows at the end only.
+    Append(usize),
+    /// New rows at the start only.
+    Prepend(usize),
+    /// Anything else: the view rebuilds, keeping its place by row key.
+    Reset,
+}
+
+/// Compares the rows the view has with the rows now.
+pub fn diff(old: &[Row], new: &[Row]) -> Change {
+    if old == new {
+        return Change::Same;
+    }
+    if new.len() > old.len() && new[..old.len()] == *old {
+        return Change::Append(new.len() - old.len());
+    }
+    if new.len() > old.len() && new[new.len() - old.len()..] == *old {
+        return Change::Prepend(new.len() - old.len());
+    }
+    Change::Reset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Quoted, Reaction};
+
+    fn message(id: &str, from_me: bool, timestamp: i64, content: Content) -> Message {
+        Message {
+            id: id.to_owned(),
+            chat: "chat".to_owned(),
+            sender: if from_me { "me" } else { "them" }.to_owned(),
+            sender_name: None,
+            from_me,
+            timestamp,
+            history_order: None,
+            content,
+            status: if from_me {
+                Delivery::Read
+            } else {
+                Delivery::None
+            },
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        }
+    }
+
+    fn text(id: &str, from_me: bool, timestamp: i64, body: &str) -> Message {
+        message(id, from_me, timestamp, Content::text(body.to_owned()))
+    }
+
+    fn context<'a>(
+        name_of: &'a dyn Fn(&str, Option<&str>) -> String,
+        divider: Option<(&'a str, u32)>,
+    ) -> Context<'a> {
+        Context {
+            group: false,
+            locale: crate::i18n::Locale::English,
+            name_of,
+            my_name: "Me",
+            starred: None,
+            divider,
+        }
+    }
+
+    #[test]
+    fn plain_text_and_deleted_messages_are_supported() {
+        assert!(supported(&text("1", false, 1, "hello there")));
+        assert!(supported(&message("2", true, 2, Content::Revoked)));
+    }
+
+    #[test]
+    fn links_markup_mentions_forwards_and_media_are_not() {
+        assert!(!supported(&text("1", false, 1, "see https://example.com")));
+        assert!(!supported(&text("2", false, 1, "this is *bold*")));
+        let mut forwarded = text("3", false, 1, "hi");
+        forwarded.forwarded = true;
+        assert!(!supported(&forwarded));
+        let mut mentioned = text("4", false, 1, "hi @1234");
+        mentioned.mentions.push(crate::model::MentionRef {
+            user: "1234".into(),
+            id: "1234@s.whatsapp.net".into(),
+        });
+        assert!(!supported(&mentioned));
+        let other = message("5", false, 1, Content::Unsupported { what: "x".into() });
+        assert!(!supported(&other));
+    }
+
+    #[test]
+    fn one_unsupported_message_sends_the_whole_chat_to_egui() {
+        let name = |id: &str, _: Option<&str>| id.to_owned();
+        let mut rows = vec![text("1", false, 1, "a"), text("2", true, 2, "b")];
+        assert!(build(&rows, &context(&name, None)).is_some());
+        rows.push(text("3", false, 3, "https://example.com"));
+        assert!(build(&rows, &context(&name, None)).is_none());
+        assert!(!chat_supported(&[]), "an empty chat has nothing to draw");
+    }
+
+    #[test]
+    fn only_simple_text_quotes_are_supported() {
+        let mut quoted = text("1", false, 1, "yes");
+        quoted.quoted = Some(Quoted {
+            chat: None,
+            id: "0".into(),
+            sender: "them".into(),
+            sender_name: Some("Ada".into()),
+            summary: "are you coming".into(),
+            labelled: Some(false),
+            mentions: Vec::new(),
+        });
+        assert!(supported(&quoted));
+        quoted.quoted.as_mut().unwrap().labelled = Some(true);
+        assert!(!supported(&quoted), "a quote of a photo is not text");
+        quoted.quoted.as_mut().unwrap().labelled = None;
+        assert!(!supported(&quoted), "an old quote may hide a label");
+    }
+
+    #[test]
+    fn rows_carry_days_the_divider_reactions_ticks_and_copy_headers() {
+        let name = |id: &str, hint: Option<&str>| hint.unwrap_or(id).to_owned();
+        let day = 86_400;
+        let mut with_reaction = text("2", false, day * 3 + 10, "second");
+        with_reaction.reactions = vec![
+            Reaction {
+                sender: "a".into(),
+                from_me: false,
+                emoji: "❤️".into(),
+            },
+            Reaction {
+                sender: "b".into(),
+                from_me: false,
+                emoji: "❤️".into(),
+            },
+            Reaction {
+                sender: "c".into(),
+                from_me: true,
+                emoji: "😂".into(),
+            },
+        ];
+        let messages = [
+            text("1", true, day * 3, "first"),
+            with_reaction,
+            text("3", true, day * 5, "third"),
+        ];
+        let rows = build(&messages, &context(&name, Some(("2", 2)))).unwrap();
+        let kinds: Vec<Kind> = rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Separator,
+                Kind::Message,
+                Kind::Divider,
+                Kind::Message,
+                Kind::Separator,
+                Kind::Message
+            ]
+        );
+        assert_eq!(rows[2].text, "2 unread messages");
+        assert_eq!(rows[3].reactions, "❤️ 2  😂");
+        assert_eq!(rows[1].tick, Tick::Read);
+        assert_eq!(rows[3].tick, Tick::None);
+        assert!(
+            rows[1].copy_header.ends_with("] Me: "),
+            "{}",
+            rows[1].copy_header
+        );
+        assert!(rows[1].key != rows[3].key);
+        assert_eq!(rows[1].key, key_of("1"));
+    }
+
+    #[test]
+    fn a_group_names_the_senders_of_incoming_messages_only() {
+        let name = |id: &str, hint: Option<&str>| hint.unwrap_or(id).to_owned();
+        let mut incoming = text("1", false, 1, "hi");
+        incoming.sender_name = Some("Ada".into());
+        let outgoing = text("2", true, 2, "hello");
+        let mut context = context(&name, None);
+        context.group = true;
+        let rows = build(&[incoming, outgoing], &context).unwrap();
+        assert_eq!(rows[1].name.as_deref(), Some("Ada"));
+        assert_eq!(rows[2].name, None);
+    }
+
+    #[test]
+    fn the_update_is_the_cheapest_that_fits() {
+        let name = |id: &str, _: Option<&str>| id.to_owned();
+        let all: Vec<Message> = (0..6)
+            .map(|i| text(&i.to_string(), i % 2 == 0, i, "x"))
+            .collect();
+        let build_of =
+            |range: std::ops::Range<usize>| build(&all[range], &context(&name, None)).unwrap();
+        let old = build_of(2..4);
+        assert_eq!(diff(&old, &old), Change::Same);
+        assert!(matches!(diff(&old, &build_of(2..6)), Change::Append(_)));
+        assert!(matches!(
+            diff(&old, &build_of(0..4)),
+            Change::Prepend(_) | Change::Reset
+        ));
+        assert_eq!(diff(&old, &build_of(3..5)), Change::Reset);
+    }
+
+    #[test]
+    fn row_keys_are_stable_and_never_zero() {
+        assert_eq!(key_of("abc"), key_of("abc"));
+        assert_ne!(key_of("abc"), key_of("abd"));
+        assert_ne!(key_of(""), 0);
+    }
+}

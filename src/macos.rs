@@ -10,6 +10,7 @@ pub mod composer;
 pub mod emoji_panel;
 pub mod header;
 pub mod history;
+pub mod history_rows;
 pub mod info_column;
 pub mod label_manager;
 pub mod labels;
