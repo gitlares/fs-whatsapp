@@ -10,6 +10,7 @@ use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 
 use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext, pgettext};
+use crate::macos::label_manager;
 use crate::macos::labels as native;
 use crate::model::{Action, Chat, Dialog, Label};
 use crate::theme::{self, Icon, Palette};
@@ -68,7 +69,7 @@ pub fn color_of(palette: &Palette, hex: &str) -> Color32 {
 }
 
 /// The spoken name of a preset colour, for screen readers.
-fn color_name(locale: Locale, hex: &str) -> Cow<'static, str> {
+pub(crate) fn color_name(locale: Locale, hex: &str) -> Cow<'static, str> {
     match hex {
         "#ff3b30" => pgettext(locale, "label colour", "Red"),
         "#ff9500" => pgettext(locale, "label colour", "Orange"),
@@ -291,6 +292,32 @@ pub fn apply_native(app: &mut App) {
             }
             native::Choice::New | native::Choice::Manage => {
                 app.actions.push(Action::ShowDialog(Dialog::Labels));
+            }
+        }
+    }
+    for event in label_manager::take_events() {
+        match event {
+            label_manager::Event::Create { name, hex } => {
+                app.label_color = format!("#{hex}");
+                app.actions.push(Action::CreateLabel {
+                    name,
+                    color_hex: format!("#{hex}"),
+                });
+            }
+            label_manager::Event::Update { id, name, hex } => {
+                if app.labels.iter().any(|label| label.id == id) {
+                    app.actions.push(Action::UpdateLabel {
+                        id,
+                        name,
+                        color_hex: format!("#{hex}"),
+                    });
+                }
+            }
+            label_manager::Event::Delete(id) => app.actions.push(Action::DeleteLabel(id)),
+            label_manager::Event::Close => {
+                if matches!(app.dialog, Some(Dialog::Labels)) {
+                    app.actions.push(Action::CloseDialog);
+                }
             }
         }
     }
@@ -1020,6 +1047,62 @@ mod tests {
             drawn(&ctx, chip_id("label-1")),
             "each label gets its own chip"
         );
+    }
+
+    #[test]
+    fn what_the_native_sheet_sends_becomes_the_dialog_actions() {
+        use crate::macos::label_manager::{Event, inject};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        app.labels = vec![label("label-1", "Work")];
+        app.dialog = Some(Dialog::Labels);
+        inject(Event::Create {
+            name: "Home".into(),
+            hex: "ff3b30".into(),
+        });
+        inject(Event::Update {
+            id: "label-1".into(),
+            name: "Office".into(),
+            hex: "007aff".into(),
+        });
+        inject(Event::Update {
+            id: "gone".into(),
+            name: "Ghost".into(),
+            hex: "007aff".into(),
+        });
+        inject(Event::Delete("label-1".into()));
+        inject(Event::Close);
+        apply_native(&mut app);
+        assert_eq!(
+            app.actions,
+            vec![
+                Action::CreateLabel {
+                    name: "Home".into(),
+                    color_hex: "#ff3b30".into()
+                },
+                Action::UpdateLabel {
+                    id: "label-1".into(),
+                    name: "Office".into(),
+                    color_hex: "#007aff".into()
+                },
+                Action::DeleteLabel("label-1".into()),
+                Action::CloseDialog
+            ],
+            "a label that is gone is not updated"
+        );
+        // Closing a sheet whose dialog already went does nothing.
+        app.actions.clear();
+        app.dialog = None;
+        inject(Event::Close);
+        apply_native(&mut app);
+        assert!(app.actions.is_empty());
+    }
+
+    #[test]
+    fn the_manager_stays_in_egui_without_a_window_to_host_it() {
+        // Headless fixtures never raise the sheet, so the egui dialog is the one drawn.
+        assert!(!crate::macos::label_manager::live());
     }
 
     #[test]

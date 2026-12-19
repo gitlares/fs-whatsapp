@@ -15,6 +15,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
+    // The label manager is a native sheet once it is up.
+    if matches!(dialog, Dialog::Labels) && crate::macos::label_manager::live() {
+        return;
+    }
     let palette = app.palette;
     let frame = Frame::new()
         .fill(palette.overlay)

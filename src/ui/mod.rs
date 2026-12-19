@@ -127,6 +127,7 @@ fn announce(app: &mut App, ctx: &egui::Context) {
 /// The open chat or page with the rail and the chat list beside it.
 fn main_view(app: &mut App, ui: &mut egui::Ui) {
     labels::apply_native(app);
+    settings::apply_native(app);
     rail::show(app, ui);
     chats::show(app, ui);
     let search_overlay = pane::show(app, ui);

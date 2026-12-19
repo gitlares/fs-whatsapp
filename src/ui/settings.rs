@@ -7,9 +7,10 @@ use egui::{Align, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, Vec2
 use crate::app::App;
 use crate::calls::DeviceKind;
 use crate::i18n::Locale;
+use crate::macos::settings as native;
 use crate::model::{Action, Dialog, Page};
 use crate::privacy::{PrivacyChoice, PrivacyKind};
-use crate::settings::{Settings, ThemeChoice, WallpaperColor};
+use crate::settings::{FontChoice, Settings, ThemeChoice, WallpaperColor};
 use crate::theme::{self, Icon, Palette};
 use crate::wallpaper;
 
@@ -59,6 +60,94 @@ struct Row {
     title: Text,
     description: Text,
     keywords: Vec<Text>,
+    /// The row as AppKit's form draws it, where it has one.
+    native: Option<NativeRow>,
+}
+
+/// What a native control does with a change the person made to it.
+type Handler = Box<dyn Fn(&mut App, native::Change)>;
+
+/// One control of a native row, with what its change does.
+struct NativeCtl {
+    ctl: native::Ctl,
+    handler: Option<Handler>,
+}
+
+/// A row's controls in AppKit's form: the same state and the same actions as
+/// the egui control beside it, described as plain data.
+#[derive(Default)]
+struct NativeRow {
+    vertical: bool,
+    note: bool,
+    ctls: Vec<NativeCtl>,
+}
+
+impl std::fmt::Debug for NativeRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeRow")
+            .field("controls", &self.ctls.len())
+            .finish()
+    }
+}
+
+fn switch_ctl(on: bool, handler: impl Fn(&mut App, bool) + 'static) -> NativeCtl {
+    NativeCtl {
+        ctl: native::Ctl::new(native::Kind::Switch { on }),
+        handler: Some(Box::new(move |app, change| {
+            if let native::Change::Switch(on) = change {
+                handler(app, on);
+            }
+        })),
+    }
+}
+
+fn popup_ctl(
+    items: Vec<String>,
+    selected: i32,
+    handler: impl Fn(&mut App, usize) + 'static,
+) -> NativeCtl {
+    NativeCtl {
+        ctl: native::Ctl::new(native::Kind::Popup { items, selected }),
+        handler: Some(Box::new(move |app, change| {
+            if let native::Change::Index(index) = change {
+                handler(app, index);
+            }
+        })),
+    }
+}
+
+fn button_ctl(title: impl Into<String>, handler: impl Fn(&mut App) + 'static) -> NativeCtl {
+    NativeCtl {
+        ctl: native::Ctl::new(native::Kind::Button {
+            title: title.into(),
+        }),
+        handler: Some(Box::new(move |app, change| {
+            if let native::Change::Index(_) = change {
+                handler(app);
+            }
+        })),
+    }
+}
+
+/// A text field. The handler hears each edit, and whether it is the last one.
+fn text_ctl(
+    value: String,
+    hint: String,
+    secure: bool,
+    handler: impl Fn(&mut App, String, bool) + 'static,
+) -> NativeCtl {
+    NativeCtl {
+        ctl: native::Ctl::new(native::Kind::Text {
+            value,
+            hint,
+            secure,
+        }),
+        handler: Some(Box::new(move |app, change| {
+            if let native::Change::Text { value, finished } = change {
+                handler(app, value, finished);
+            }
+        })),
+    }
 }
 
 /// The settings search, folded like chat search so case and accents do not
@@ -130,7 +219,7 @@ impl Section {
         let row = Row {
             title: title.into(),
             description: description.into(),
-            keywords: Vec::new(),
+            ..Row::default()
         };
         self.entries.push((row, Control::Row(Box::new(control))));
     }
@@ -144,7 +233,7 @@ impl Section {
         let row = Row {
             title: title.into(),
             description: description.into(),
-            keywords: Vec::new(),
+            ..Row::default()
         };
         self.entries.push((row, Control::Toggle(field)));
     }
@@ -158,9 +247,44 @@ impl Section {
         let row = Row {
             title: title.into(),
             description: description.into(),
-            keywords: Vec::new(),
+            ..Row::default()
         };
         self.entries.push((row, Control::AccountToggle(field)));
+    }
+
+    /// Gives the row just added its form in AppKit.
+    fn native(&mut self, ctls: Vec<NativeCtl>) {
+        if let Some((row, _)) = self.entries.last_mut() {
+            row.native = Some(NativeRow {
+                ctls,
+                ..NativeRow::default()
+            });
+        }
+    }
+
+    /// The same, with the controls stacked under each other.
+    fn native_stacked(&mut self, ctls: Vec<NativeCtl>) {
+        self.native(ctls);
+        if let Some((
+            Row {
+                native: Some(row), ..
+            },
+            _,
+        )) = self.entries.last_mut()
+        {
+            row.vertical = true;
+        }
+    }
+
+    /// Gives the block just added a note in AppKit's form.
+    fn native_note(&mut self, note: &str) {
+        if let Some((row, _)) = self.entries.last_mut() {
+            row.native = Some(NativeRow {
+                note: true,
+                ..NativeRow::default()
+            });
+            row.description = note.to_owned().into();
+        }
     }
 
     fn block(&mut self, keywords: Vec<Text>, draw: impl FnOnce(&mut egui::Ui, &mut App) + 'static) {
@@ -181,13 +305,22 @@ impl Section {
         (self.title, entries)
     }
 
-    /// Draws the section, returning whether anything in it matched.
-    fn show(self, ui: &mut egui::Ui, app: &mut App, filter: &Filter) -> bool {
-        let (title, entries) = self.visible(filter);
+    /// Draws the section, returning whether anything in it matched. A section
+    /// whose every row has a form in AppKit draws as one native card in a live
+    /// window, and in egui otherwise.
+    fn show(self, ui: &mut egui::Ui, app: &mut App, filter: &Filter, slot: usize) -> bool {
+        let (title, mut entries) = self.visible(filter);
         if entries.is_empty() {
             return false;
         }
         let palette = app.palette;
+        if native::hosted(ui.ctx())
+            && slot < native::SLOTS
+            && let Some((rows, handlers)) = native_rows(app, &mut entries)
+        {
+            native_card(ui, app, &title.shown, slot, rows, handlers);
+            return true;
+        }
         section(ui, &palette, &title.shown, |ui| {
             for (row, control) in entries {
                 match control {
@@ -209,6 +342,130 @@ impl Section {
             }
         });
         true
+    }
+}
+
+type Handlers = Vec<Vec<Option<Handler>>>;
+
+/// Describes every entry for AppKit's form, or nothing when one of them has no
+/// native form: such a section stays in egui as a whole.
+fn native_rows(
+    app: &mut App,
+    entries: &mut [(Row, Control)],
+) -> Option<(Vec<native::Row>, Handlers)> {
+    let formed = entries.iter().all(|(row, control)| {
+        row.native.is_some() || matches!(control, Control::Toggle(_) | Control::AccountToggle(_))
+    });
+    if !formed {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut handlers: Handlers = Vec::new();
+    for (row, control) in entries.iter_mut() {
+        let title = row.title.shown.to_string();
+        let desc = row.description.shown.to_string();
+        let ctls = match control {
+            Control::Toggle(field) => {
+                let field = *field;
+                let on = *field(&mut app.settings);
+                vec![switch_ctl(on, move |app, on| {
+                    *field(&mut app.settings) = on;
+                    app.actions.push(Action::SettingsChanged);
+                })]
+            }
+            Control::AccountToggle(field) => {
+                let field = *field;
+                let on = *field(&mut app.account_mut().settings);
+                vec![switch_ctl(on, move |app, on| {
+                    *field(&mut app.account_mut().settings) = on;
+                    app.account_mut().mark_settings_dirty();
+                })]
+            }
+            _ => Vec::new(),
+        };
+        let (ctls, vertical, note) = match row.native.take() {
+            Some(native) => (native.ctls, native.vertical, native.note),
+            None => (ctls, false, false),
+        };
+        let mut described = Vec::new();
+        let mut hooks = Vec::new();
+        for NativeCtl { mut ctl, handler } in ctls {
+            // A screen reader hears the row's title unless the control has a name.
+            if ctl.access.is_empty() {
+                ctl.access = title.clone();
+            }
+            described.push(ctl);
+            hooks.push(handler);
+        }
+        rows.push(native::Row {
+            title: if note { desc.clone() } else { title },
+            desc: if note { String::new() } else { desc },
+            vertical,
+            note,
+            ctls: described,
+        });
+        handlers.push(hooks);
+    }
+    Some((rows, handlers))
+}
+
+thread_local! {
+    /// What each native control of the cards last shown does, by card, row and
+    /// control, for the changes AppKit sends on the next frame.
+    static HANDLERS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), Handler>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Draws a section's title in egui and reserves the card, which AppKit draws.
+fn native_card(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    title: &str,
+    slot: usize,
+    rows: Vec<native::Row>,
+    handlers: Handlers,
+) {
+    let palette = app.palette;
+    ui.add_space(12.0);
+    theme::text(ui, title, theme::bold(18.0), palette.text);
+    ui.add_space(8.0);
+    let width = ui.available_width();
+    let height = native::measure(ui.ctx(), &rows, width);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    ui.add_space(8.0);
+    HANDLERS.with_borrow_mut(|map| {
+        map.retain(|(card, _, _), _| *card != slot);
+        for (row, hooks) in handlers.into_iter().enumerate() {
+            for (ctl, handler) in hooks.into_iter().enumerate() {
+                if let Some(handler) = handler {
+                    map.insert((slot, row, ctl), handler);
+                }
+            }
+        }
+    });
+    // A dialog or a popup of egui's would be under the card, so it steps aside
+    // and the page keeps its height.
+    let covered = app.dialog.is_some() || egui::Popup::is_any_open(ui.ctx());
+    if ui.is_rect_visible(rect) {
+        native::submit(native::Frame {
+            slot,
+            rect,
+            clip: ui.clip_rect(),
+            hidden: covered,
+            rows,
+        });
+    }
+}
+
+/// What AppKit's forms sent since the last frame, applied as the egui
+/// controls applied their own changes.
+pub fn apply_native(app: &mut App) {
+    for event in native::take_events() {
+        HANDLERS.with_borrow(|map| {
+            if let Some(handler) = map.get(&(event.slot, event.row, event.ctl)) {
+                handler(app, event.change);
+            }
+        });
     }
 }
 
@@ -261,8 +518,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ui.add_space(6.0);
                     let filter = Filter::new(&app.settings_search);
                     let mut found = false;
-                    for section in sections(app) {
-                        found |= section.show(ui, app, &filter);
+                    for (slot, section) in sections(app).into_iter().enumerate() {
+                        found |= section.show(ui, app, &filter, slot);
                     }
                     if !found {
                         ui.add_space(24.0);
@@ -361,6 +618,7 @@ fn sections(app: &App) -> Vec<Section> {
         Text::default()
     };
     appearance.row(translated(locale, "Theme"), detail, theme_picker);
+    appearance.native_stacked(theme_native(app));
     appearance.row(
         translated(locale, "Font"),
         translated(
@@ -369,6 +627,21 @@ fn sections(app: &App) -> Vec<Section> {
         ),
         font_picker,
     );
+    appearance.native(vec![popup_of(
+        FontChoice::ALL
+            .iter()
+            .map(|&choice| font_name(locale, choice))
+            .collect(),
+        FontChoice::ALL
+            .iter()
+            .position(|&choice| choice == app.settings.font)
+            .map_or(-1, |at| at as i32),
+        |app, at| {
+            if let Some(&choice) = FontChoice::ALL.get(at) {
+                app.actions.push(Action::SetFont(choice));
+            }
+        },
+    )]);
     appearance.row(
         translated(locale, "Wallpaper"),
         Text::default(),
@@ -383,6 +656,14 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
+    appearance.native(vec![button_ctl(
+        if app.account().settings.wallpaper_image.is_some() {
+            crate::i18n::gettext(locale, "Image").into_owned()
+        } else {
+            wallpaper_label(locale, app.settings.wallpaper_color_for(palette.dark))
+        },
+        |app| app.actions.push(Action::Open(Page::Wallpaper)),
+    )]);
     appearance.row(
         translated(locale, "Zoom"),
         keyed(translated(
@@ -422,7 +703,20 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
+    appearance.native(vec![NativeCtl {
+        ctl: native::Ctl::new(native::Kind::Stepper {
+            text: format!("{:.0}%", app.settings.zoom * 100.0),
+        })
+        .access(crate::i18n::gettext(locale, "Zoom").into_owned()),
+        handler: Some(Box::new(|app, change| {
+            if let native::Change::Index(up) = change {
+                app.actions
+                    .push(Action::ZoomBy(if up == 1 { 0.1 } else { -0.1 }));
+            }
+        })),
+    }]);
     appearance.row(translated(locale, "Language"), "", language_picker);
+    appearance.native(language_native(app));
 
     let mut chats = Section::new(translated(locale, "Chats"));
     chats.toggle(
@@ -470,6 +764,10 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
+    chats.native(vec![switch_ctl(
+        app.settings.keep_chats_archived,
+        |app, keep| app.actions.push(Action::SetKeepChatsArchived(keep)),
+    )]);
     chats.row(
         translated(locale, "Locked chats code"),
         translated(
@@ -505,6 +803,7 @@ fn sections(app: &App) -> Vec<Section> {
         },
     );
 
+    chats.native(lock_code_native(app));
     let mut notifications = Section::new(translated(locale, "Notifications"));
     notifications.account_toggle(
         translated(locale, "Desktop notifications"),
@@ -522,6 +821,7 @@ fn sections(app: &App) -> Vec<Section> {
             |settings| &mut settings.notification_content,
         );
         notifications.row(title, description, |ui, app| sound_control(ui, app, false));
+        notifications.native(sound_native(app, false));
         notifications.row(
             translated(locale, "Limit repeat notifications"),
             translated(
@@ -551,6 +851,22 @@ fn sections(app: &App) -> Vec<Section> {
                 theme::reveal_focus(&response.response);
             },
         );
+        notifications.native(vec![popup_of(
+            crate::settings::NotificationLimit::ALL
+                .iter()
+                .map(|limit| limit.label(locale).into_owned())
+                .collect(),
+            crate::settings::NotificationLimit::ALL
+                .iter()
+                .position(|&limit| limit == app.account().settings.limit_notifications)
+                .map_or(-1, |at| at as i32),
+            |app, at| {
+                if let Some(&limit) = crate::settings::NotificationLimit::ALL.get(at) {
+                    app.account_mut().settings.limit_notifications = limit;
+                    app.account_mut().mark_settings_dirty();
+                }
+            },
+        )]);
         notifications.toggle(
             translated(locale, "Play sounds for group messages"),
             translated(
@@ -561,6 +877,7 @@ fn sections(app: &App) -> Vec<Section> {
         );
         let (title, description) = sound_text(locale, true);
         notifications.row(title, description, |ui, app| sound_control(ui, app, true));
+        notifications.native(sound_native(app, true));
     }
 
     let mut devices = Section::new(translated(locale, "Audio and video"));
@@ -569,6 +886,7 @@ fn sections(app: &App) -> Vec<Section> {
         translated(locale, "For voice messages and calls."),
         |ui, app| device_picker(ui, app, DeviceKind::Microphone),
     );
+    devices.native(vec![device_native(app, DeviceKind::Microphone)]);
     devices.row(
         translated(locale, "Speaker"),
         translated(
@@ -577,12 +895,14 @@ fn sections(app: &App) -> Vec<Section> {
         ),
         |ui, app| device_picker(ui, app, DeviceKind::Speaker),
     );
+    devices.native(vec![device_native(app, DeviceKind::Speaker)]);
     devices.row(
         translated(locale, "Camera"),
         translated(locale, "For video calls."),
         |ui, app| device_picker(ui, app, DeviceKind::Camera),
     );
 
+    devices.native(vec![device_native(app, DeviceKind::Camera)]);
     let mut privacy = Section::new(translated(locale, "Privacy"));
     let receipts_note = if app.account_receipts_off {
         translated(locale, "Off for your account, so only groups get them.")
@@ -617,6 +937,13 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
+    privacy.native(vec![button_ctl(
+        crate::i18n::gettext(locale, "Manage").into_owned(),
+        |app| {
+            app.actions
+                .push(Action::ShowDialog(Dialog::BlockedContacts));
+        },
+    )]);
     // The account values live on the phone: they are shown once fetched and
     // edited only while connected with a fresh snapshot.
     let editable = app.is_connected() && app.account_privacy.editable();
@@ -639,10 +966,12 @@ fn sections(app: &App) -> Vec<Section> {
         None
     };
     if let Some(note) = note {
+        let spoken = note.to_string();
         privacy.block(Vec::new(), move |ui, _app| {
             widgets::rich_text(ui, &note, theme::regular(12.5), palette.secondary);
             ui.add_space(10.0);
         });
+        privacy.native_note(&spoken);
     }
     for kind in PrivacyKind::ALL {
         let Some(current) = app.account_privacy.get(kind) else {
@@ -674,6 +1003,7 @@ fn sections(app: &App) -> Vec<Section> {
         privacy.row(title, description, move |ui, app| {
             ui.add_enabled_ui(editable, |ui| privacy_control(ui, app, kind));
         });
+        privacy.native(vec![privacy_native(app, kind, editable)]);
     }
 
     let mut system = Section::new(translated(locale, "System"));
@@ -711,6 +1041,10 @@ fn sections(app: &App) -> Vec<Section> {
                 }
             },
         );
+        system.native(vec![switch_ctl(
+            app.start_with_system.unwrap_or(false),
+            |app, on| app.actions.push(Action::SetStartWithSystem(on)),
+        )]);
     }
     system.toggle(
         translated(locale, "Check for updates"),
@@ -769,6 +1103,16 @@ fn sections(app: &App) -> Vec<Section> {
             ui.data_mut(|data| data.insert_temp(id, draft));
         }
     });
+    system.native(vec![text_ctl(
+        app.settings.proxy.clone(),
+        "socks5h://127.0.0.1:9050".into(),
+        false,
+        |app, value, finished| {
+            if finished {
+                app.actions.push(Action::SetProxy(value));
+            }
+        },
+    )]);
     system.row(
         translated(locale, "GIPHY API key"),
         if crate::settings::BUILT_IN_GIPHY_KEY.is_some() {
@@ -794,6 +1138,18 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
+
+    system.native(vec![text_ctl(
+        app.settings.giphy_key.clone(),
+        String::new(),
+        false,
+        |app, value, finished| {
+            if !finished {
+                app.settings.giphy_key = value;
+                app.actions.push(Action::SettingsChanged);
+            }
+        },
+    )]);
 
     let mut account_section = Section::new(translated(locale, "Account"));
     account_section.block(
@@ -953,6 +1309,28 @@ fn app_lock_rows(app: &App, privacy: &mut Section) {
             }
         },
     );
+    privacy.native({
+        // The row's controls sit left to right here.
+        let modes = if enabled {
+            vec![
+                (FormMode::Change, "Change password…"),
+                (FormMode::TurnOff, "Turn off…"),
+            ]
+        } else {
+            vec![(FormMode::Set, "Set password…")]
+        };
+        modes
+            .into_iter()
+            .map(|(mode, label)| {
+                button_ctl(
+                    crate::i18n::gettext(locale, label).into_owned(),
+                    move |app| {
+                        app.actions.push(Action::AppLockForm(Some(mode)));
+                    },
+                )
+            })
+            .collect()
+    });
     if app.app_lock.form.is_some() {
         // Found by the same words as its row, so a search keeps them together.
         privacy.block(
@@ -990,6 +1368,21 @@ fn app_lock_rows(app: &App, privacy: &mut Section) {
                 theme::reveal_focus(&response.response);
             },
         );
+        privacy.native(vec![popup_of(
+            crate::settings::AutoLock::ALL
+                .iter()
+                .map(|after| after.label(locale).into_owned())
+                .collect(),
+            crate::settings::AutoLock::ALL
+                .iter()
+                .position(|&after| after == app.settings.app_lock_after)
+                .map_or(-1, |at| at as i32),
+            |app, at| {
+                if let Some(&after) = crate::settings::AutoLock::ALL.get(at) {
+                    app.actions.push(Action::SetAutoLock(after));
+                }
+            },
+        )]);
     }
 }
 
@@ -1192,7 +1585,6 @@ const THEMES_GUIDE: &str =
 
 /// The interface language menu.
 fn font_picker(ui: &mut egui::Ui, app: &mut App) {
-    use crate::settings::FontChoice;
     let palette = app.palette;
     let selected = app.settings.font;
     // "Inter" is a name; "System" is a word.
@@ -2186,6 +2578,248 @@ fn default_device_label(locale: Locale, kind: DeviceKind) -> String {
     }
 }
 
+/// A pop-up button with its items, the one chosen (-1 for none) and what a
+/// pick does.
+fn popup_of(
+    items: Vec<String>,
+    selected: i32,
+    handler: impl Fn(&mut App, usize) + 'static,
+) -> NativeCtl {
+    popup_ctl(items, selected, handler)
+}
+
+/// "Inter" is a name; "System" is a word.
+fn font_name(locale: Locale, choice: FontChoice) -> String {
+    match choice {
+        FontChoice::System => crate::i18n::gettext(locale, "System").into_owned(),
+        FontChoice::Inter => choice.label().to_owned(),
+    }
+}
+
+/// The theme menu with the two buttons beneath it, as AppKit draws them.
+fn theme_native(app: &App) -> Vec<NativeCtl> {
+    let locale = app.locale;
+    let choices: Vec<ThemeChoice> = ThemeChoice::ALL.to_vec();
+    let customs: Vec<String> = app
+        .custom_themes
+        .picker_themes()
+        .map(|theme| theme.filename.clone())
+        .collect();
+    let mut items: Vec<String> = choices
+        .iter()
+        .map(|choice| choice.said(locale).into_owned())
+        .collect();
+    items.extend(
+        customs
+            .iter()
+            .map(|name| fastframe_theme::display_name(name).to_owned()),
+    );
+    let selected = match app.settings.custom_theme.as_deref() {
+        Some(name) => customs
+            .iter()
+            .position(|custom| custom == name)
+            .map(|at| at + choices.len()),
+        None => choices
+            .iter()
+            .position(|&choice| choice == app.settings.theme),
+    }
+    .map_or(-1, |at| at as i32);
+    vec![
+        popup_ctl(items, selected, move |app, at| {
+            if let Some(&choice) = choices.get(at) {
+                app.actions.push(Action::SetTheme(choice));
+            } else if let Some(custom) = customs.get(at - choices.len()) {
+                app.actions.push(Action::SetCustomTheme(custom.clone()));
+            }
+        }),
+        button_ctl(
+            crate::i18n::gettext(locale, "Open themes folder").into_owned(),
+            |app| app.actions.push(Action::OpenThemesFolder),
+        ),
+        button_ctl(
+            crate::i18n::gettext(locale, "How to make a theme").into_owned(),
+            |app| app.actions.push(Action::OpenUrl(THEMES_GUIDE.to_owned())),
+        ),
+    ]
+}
+
+/// The interface language menu.
+fn language_native(app: &App) -> Vec<NativeCtl> {
+    let locale = app.locale;
+    let mut items = vec![crate::i18n::gettext(locale, "Auto").into_owned()];
+    items.extend(Locale::ALL.iter().map(|each| each.label().to_owned()));
+    let selected = match app.settings.interface_language {
+        None => 0,
+        Some(chosen) => Locale::ALL
+            .iter()
+            .position(|&each| each == chosen)
+            .map_or(-1, |at| at as i32 + 1),
+    };
+    vec![popup_ctl(items, selected, |app, at| {
+        let language = at
+            .checked_sub(1)
+            .and_then(|at| Locale::ALL.get(at))
+            .copied();
+        app.actions.push(Action::SetInterfaceLanguage(language));
+    })]
+}
+
+/// How many times the locked chats code was cleared: the field is secure, so
+/// Rust cannot read it back and tells AppKit to empty it by this number.
+fn lock_code_epoch() -> &'static std::sync::atomic::AtomicU32 {
+    static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    &EPOCH
+}
+
+/// The locked chats code field and the button that clears the code. The
+/// typed code is kept only in AppKit's field and as the hash in the settings.
+fn lock_code_native(app: &App) -> Vec<NativeCtl> {
+    use std::sync::atomic::Ordering;
+    let locale = app.locale;
+    let mut field = text_ctl(
+        String::new(),
+        crate::i18n::gettext(locale, "Secret code").into_owned(),
+        true,
+        |app, value, finished| {
+            if !finished {
+                app.actions
+                    .push(Action::SetChatLockCode(Some(value.trim().to_owned())));
+            }
+        },
+    );
+    field.ctl = field.ctl.epoch(lock_code_epoch().load(Ordering::Relaxed));
+    let mut ctls = vec![field];
+    if app.settings.chat_lock_code_hash.is_some() {
+        ctls.push(button_ctl(
+            crate::i18n::gettext(locale, "Clear").into_owned(),
+            |app| {
+                lock_code_epoch().fetch_add(1, Ordering::Relaxed);
+                app.actions.push(Action::SetChatLockCode(None));
+            },
+        ));
+    }
+    ctls
+}
+
+/// The sound menu, with a button that plays the current choice.
+fn sound_native(app: &App, mention: bool) -> Vec<NativeCtl> {
+    use crate::i18n::{gettext, pgettext};
+    use crate::settings::NotificationSound;
+    let locale = app.locale;
+    let current = if mention {
+        app.settings.mention_sound.clone()
+    } else {
+        app.settings.message_sound.clone()
+    };
+    let mut sounds: Vec<(NotificationSound, String)> = vec![
+        (NotificationSound::Receive, "Pidgin".into()),
+        (
+            NotificationSound::Alert,
+            gettext(locale, "Pidgin alert").into_owned(),
+        ),
+        (
+            NotificationSound::System,
+            gettext(locale, "System default").into_owned(),
+        ),
+        (
+            NotificationSound::None,
+            pgettext(locale, "sound", "None").into_owned(),
+        ),
+    ];
+    // A file chosen earlier is listed first, so the menu can show it.
+    if let NotificationSound::Custom(path) = &current {
+        let name = path.file_name().map_or_else(
+            || gettext(locale, "Custom").into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        sounds.insert(0, (current.clone(), name));
+    }
+    let selected = sounds
+        .iter()
+        .position(|(sound, _)| *sound == current)
+        .map_or(-1, |at| at as i32);
+    let mut items: Vec<String> = sounds.iter().map(|(_, name)| name.clone()).collect();
+    items.push(gettext(locale, "Choose a file…").into_owned());
+    let mut ctls = Vec::new();
+    if !matches!(current, NotificationSound::System | NotificationSound::None) {
+        let playing = current.clone();
+        ctls.push(button_ctl(
+            gettext(locale, "Play").into_owned(),
+            move |app| app.actions.push(Action::PreviewSound(playing.clone())),
+        ));
+    }
+    ctls.push(popup_ctl(items, selected, move |app, at| {
+        if let Some((sound, _)) = sounds.get(at) {
+            app.actions.push(Action::SetNotificationSound {
+                mention,
+                sound: sound.clone(),
+            });
+        } else {
+            app.actions.push(Action::PickNotificationSound { mention });
+        }
+    }));
+    if let Some(last) = ctls.last_mut() {
+        last.ctl.width = 170;
+    }
+    ctls
+}
+
+/// A microphone, speaker or camera picker from the devices the machine reports.
+fn device_native(app: &App, kind: DeviceKind) -> NativeCtl {
+    let locale = app.locale;
+    let listed = listed_devices(app, kind);
+    let current = app.settings.devices.get(kind).map(str::to_owned);
+    let mut items = vec![default_device_label(locale, kind)];
+    items.extend(listed.iter().map(|(_, name)| name.clone()));
+    let at = current
+        .as_deref()
+        .map(|id| listed.iter().position(|(known, _)| known == id));
+    let selected = match at {
+        None => 0,
+        Some(Some(at)) => at as i32 + 1,
+        Some(None) => {
+            // A device that is not plugged in is shown, and picking it again
+            // changes nothing.
+            items.push(device_label(locale, &app.settings.devices, kind, &listed));
+            items.len() as i32 - 1
+        }
+    };
+    let ids: Vec<String> = listed.into_iter().map(|(id, _)| id).collect();
+    let mut ctl = popup_ctl(items, selected, move |app, at| {
+        if at == 0 {
+            app.actions.push(Action::SetPreferredDevice(kind, None));
+        } else if let Some(id) = ids.get(at - 1) {
+            app.actions
+                .push(Action::SetPreferredDevice(kind, Some(id.clone())));
+        }
+    });
+    ctl.ctl.width = 240;
+    ctl
+}
+
+/// One account privacy category's picker. Disabled while the phone's values
+/// are not editable or a write is in flight.
+fn privacy_native(app: &App, kind: PrivacyKind, editable: bool) -> NativeCtl {
+    let locale = app.locale;
+    let current = app.account_privacy.get(kind);
+    let choices: Vec<PrivacyChoice> = kind.choices().to_vec();
+    let items: Vec<String> = choices
+        .iter()
+        .map(|choice| choice.label(locale).into_owned())
+        .collect();
+    let selected = current
+        .and_then(|current| choices.iter().position(|&choice| choice == current))
+        .map_or(-1, |at| at as i32);
+    let pending = app.account_privacy.pending(kind);
+    let mut ctl = popup_ctl(items, selected, move |app, at| {
+        if let Some(&choice) = choices.get(at) {
+            app.actions.push(Action::SetAccountPrivacy { kind, choice });
+        }
+    });
+    ctl.ctl = ctl.ctl.width(220).disabled(!editable || pending);
+    ctl
+}
+
 /// A picker for the microphone, speaker or camera every recording, sound and
 /// call uses, from the devices the machine reports.
 fn device_picker(ui: &mut egui::Ui, app: &mut App, kind: DeviceKind) {
@@ -2282,6 +2916,293 @@ mod tests {
         assert_eq!(
             device_label(locale, &devices, DeviceKind::Camera, &listed),
             "Integrated Camera"
+        );
+    }
+
+    fn headless() -> (tempfile::TempDir, App) {
+        let directory = tempfile::tempdir().unwrap();
+        let (app, _events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        (directory, app)
+    }
+
+    /// Describes the section called `title` for AppKit, with what each control does.
+    fn described(app: &mut App, title: &str) -> Option<(Vec<native::Row>, Handlers)> {
+        let (_, mut entries) = sections(app)
+            .into_iter()
+            .find(|section| section.title.source == title)
+            .expect("the section exists")
+            .visible(&Filter::new(""));
+        native_rows(app, &mut entries)
+    }
+
+    fn hear(app: &mut App, handlers: &Handlers, row: usize, ctl: usize, change: native::Change) {
+        (handlers[row][ctl].as_ref().expect("a control that acts"))(app, change);
+    }
+
+    #[test]
+    fn the_sections_with_a_native_form_are_exactly_those_without_a_drawn_block() {
+        let (_directory, mut app) = headless();
+        for title in [
+            "Appearance",
+            "Chats",
+            "Notifications",
+            "Audio and video",
+            "Privacy",
+            "System",
+        ] {
+            assert!(described(&mut app, title).is_some(), "{title}");
+        }
+        // These hold a card, a bar chart or a link list that only egui draws.
+        for title in ["Account", "Files", "About"] {
+            assert!(described(&mut app, title).is_none(), "{title}");
+        }
+    }
+
+    #[test]
+    fn an_open_app_lock_form_keeps_privacy_in_egui() {
+        let (_directory, mut app) = headless();
+        app.app_lock.form = Some(crate::app_lock::Form::new(crate::app_lock::FormMode::Set));
+        assert!(described(&mut app, "Privacy").is_none());
+    }
+
+    #[test]
+    fn a_native_switch_changes_the_same_setting_the_egui_one_did() {
+        let (_directory, mut app) = headless();
+        let was = app.settings.enter_sends;
+        let (rows, handlers) = described(&mut app, "Chats").unwrap();
+        assert_eq!(rows[0].title, "Enter sends");
+        assert_eq!(
+            rows[0].ctls[0].kind,
+            native::Kind::Switch { on: was },
+            "the switch starts at the setting"
+        );
+        hear(&mut app, &handlers, 0, 0, native::Change::Switch(!was));
+        assert_eq!(app.settings.enter_sends, !was);
+        assert!(app.actions.contains(&Action::SettingsChanged));
+        // An account switch lands in the account's own settings.
+        let auto = rows
+            .iter()
+            .position(|row| row.title == "Download files automatically")
+            .unwrap();
+        let before = app.account().settings.auto_download;
+        hear(
+            &mut app,
+            &handlers,
+            auto,
+            0,
+            native::Change::Switch(!before),
+        );
+        assert_eq!(app.account().settings.auto_download, !before);
+        // Keep chats archived has an action of its own.
+        let keep = rows
+            .iter()
+            .position(|row| row.title == "Keep chats archived")
+            .unwrap();
+        hear(&mut app, &handlers, keep, 0, native::Change::Switch(true));
+        assert!(app.actions.contains(&Action::SetKeepChatsArchived(true)));
+    }
+
+    #[test]
+    fn the_language_and_font_menus_pick_what_the_egui_ones_did() {
+        let (_directory, mut app) = headless();
+        let (rows, handlers) = described(&mut app, "Appearance").unwrap();
+        let language = rows.iter().position(|row| row.title == "Language").unwrap();
+        let native::Kind::Popup { items, selected } = &rows[language].ctls[0].kind else {
+            panic!("a menu");
+        };
+        assert_eq!((items[0].as_str(), *selected), ("Auto", 0));
+        assert_eq!(items.len(), Locale::ALL.len() + 1);
+        hear(&mut app, &handlers, language, 0, native::Change::Index(0));
+        hear(&mut app, &handlers, language, 0, native::Change::Index(2));
+        assert!(app.actions.contains(&Action::SetInterfaceLanguage(None)));
+        assert!(
+            app.actions
+                .contains(&Action::SetInterfaceLanguage(Some(Locale::ALL[1])))
+        );
+        let font = rows.iter().position(|row| row.title == "Font").unwrap();
+        hear(&mut app, &handlers, font, 0, native::Change::Index(1));
+        assert!(app.actions.contains(&Action::SetFont(FontChoice::Inter)));
+    }
+
+    #[test]
+    fn the_zoom_arrows_step_the_zoom_by_a_tenth() {
+        let (_directory, mut app) = headless();
+        let (rows, handlers) = described(&mut app, "Appearance").unwrap();
+        let zoom = rows.iter().position(|row| row.title == "Zoom").unwrap();
+        assert!(matches!(
+            &rows[zoom].ctls[0].kind,
+            native::Kind::Stepper { text } if text == "100%"
+        ));
+        hear(&mut app, &handlers, zoom, 0, native::Change::Index(1));
+        hear(&mut app, &handlers, zoom, 0, native::Change::Index(0));
+        assert!(app.actions.contains(&Action::ZoomBy(0.1)));
+        assert!(app.actions.contains(&Action::ZoomBy(-0.1)));
+    }
+
+    #[test]
+    fn the_theme_row_stacks_its_menu_and_two_buttons() {
+        let (_directory, mut app) = headless();
+        let (rows, handlers) = described(&mut app, "Appearance").unwrap();
+        let theme = &rows[0];
+        assert!(theme.vertical);
+        assert_eq!(theme.ctls.len(), 3);
+        hear(&mut app, &handlers, 0, 0, native::Change::Index(0));
+        hear(&mut app, &handlers, 0, 1, native::Change::Index(0));
+        assert!(app.actions.contains(&Action::SetTheme(ThemeChoice::ALL[0])));
+        assert!(app.actions.contains(&Action::OpenThemesFolder));
+    }
+
+    #[test]
+    fn the_sound_menu_offers_a_file_and_plays_a_chosen_sound() {
+        let (_directory, mut app) = headless();
+        app.account_mut().settings.notifications = true;
+        let (rows, handlers) = described(&mut app, "Notifications").unwrap();
+        let sound = rows
+            .iter()
+            .position(|row| row.title == "Message sound")
+            .unwrap();
+        // A Play button, then the menu, which ends with "Choose a file…".
+        assert_eq!(rows[sound].ctls.len(), 2);
+        let native::Kind::Popup { items, .. } = &rows[sound].ctls[1].kind else {
+            panic!("a menu");
+        };
+        assert_eq!(items.last().map(String::as_str), Some("Choose a file…"));
+        hear(
+            &mut app,
+            &handlers,
+            sound,
+            1,
+            native::Change::Index(items.len() - 1),
+        );
+        assert!(
+            app.actions
+                .contains(&Action::PickNotificationSound { mention: false })
+        );
+        hear(&mut app, &handlers, sound, 0, native::Change::Index(0));
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::PreviewSound(_)))
+        );
+    }
+
+    #[test]
+    fn a_device_menu_lists_the_default_first_and_picks_by_id() {
+        let (_directory, mut app) = headless();
+        app.call_devices.microphones = vec![crate::calls::AudioDevice {
+            id: "studio".into(),
+            label: "Studio".into(),
+        }];
+        let (rows, handlers) = described(&mut app, "Audio and video").unwrap();
+        let native::Kind::Popup { items, selected } = &rows[0].ctls[0].kind else {
+            panic!("a menu");
+        };
+        assert_eq!(items, &["System default", "Studio"]);
+        assert_eq!(*selected, 0);
+        assert_eq!(rows[0].ctls[0].width, 240);
+        hear(&mut app, &handlers, 0, 0, native::Change::Index(1));
+        hear(&mut app, &handlers, 0, 0, native::Change::Index(0));
+        assert!(app.actions.contains(&Action::SetPreferredDevice(
+            DeviceKind::Microphone,
+            Some("studio".into())
+        )));
+        assert!(
+            app.actions
+                .contains(&Action::SetPreferredDevice(DeviceKind::Microphone, None))
+        );
+    }
+
+    #[test]
+    fn the_text_fields_commit_as_the_egui_ones_did() {
+        let (_directory, mut app) = headless();
+        let (rows, handlers) = described(&mut app, "System").unwrap();
+        let proxy = rows.iter().position(|row| row.title == "Proxy").unwrap();
+        let key = rows
+            .iter()
+            .position(|row| row.title == "GIPHY API key")
+            .unwrap();
+        let text = |value: &str, finished| native::Change::Text {
+            value: value.into(),
+            finished,
+        };
+        // The proxy waits for the end of the edit; the key follows each one.
+        hear(&mut app, &handlers, proxy, 0, text("socks5h://x", false));
+        assert!(app.actions.is_empty());
+        hear(&mut app, &handlers, proxy, 0, text("socks5h://x", true));
+        assert!(
+            app.actions
+                .contains(&Action::SetProxy("socks5h://x".into()))
+        );
+        hear(&mut app, &handlers, key, 0, text("abc", false));
+        assert_eq!(app.settings.giphy_key, "abc");
+        assert!(app.actions.contains(&Action::SettingsChanged));
+    }
+
+    #[test]
+    fn the_locked_chats_code_is_typed_in_a_secure_field_and_cleared_by_a_button() {
+        let (_directory, mut app) = headless();
+        let (rows, handlers) = described(&mut app, "Chats").unwrap();
+        let lock = rows
+            .iter()
+            .position(|row| row.title == "Locked chats code")
+            .unwrap();
+        assert_eq!(rows[lock].ctls.len(), 1, "no Clear without a code");
+        let native::Kind::Text { value, secure, .. } = &rows[lock].ctls[0].kind else {
+            panic!("a field");
+        };
+        assert!(*secure && value.is_empty(), "the code is never read back");
+        hear(
+            &mut app,
+            &handlers,
+            lock,
+            0,
+            native::Change::Text {
+                value: " 1234 ".into(),
+                finished: false,
+            },
+        );
+        assert!(
+            app.actions
+                .contains(&Action::SetChatLockCode(Some("1234".into())))
+        );
+        app.settings.chat_lock_code_hash = Some("hash".into());
+        let (rows, handlers) = described(&mut app, "Chats").unwrap();
+        let before = rows[lock].ctls[0].epoch;
+        assert_eq!(rows[lock].ctls.len(), 2);
+        hear(&mut app, &handlers, lock, 1, native::Change::Index(0));
+        assert!(app.actions.contains(&Action::SetChatLockCode(None)));
+        let (rows, _) = described(&mut app, "Chats").unwrap();
+        assert_ne!(rows[lock].ctls[0].epoch, before, "the field is emptied");
+    }
+
+    #[test]
+    fn account_privacy_menus_wait_for_the_phone() {
+        let (_directory, mut app) = headless();
+        let (rows, _) = described(&mut app, "Privacy").unwrap();
+        for row in rows.iter().filter(|row| {
+            matches!(
+                row.ctls.first().map(|c| &c.kind),
+                Some(native::Kind::Popup { .. })
+            )
+        }) {
+            assert!(
+                !row.ctls[0].enabled,
+                "{} is disabled while the phone has not answered",
+                row.title
+            );
+        }
+    }
+
+    #[test]
+    fn a_native_control_is_named_for_a_screen_reader() {
+        let (_directory, mut app) = headless();
+        let (rows, _) = described(&mut app, "Chats").unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| { row.ctls.iter().all(|ctl| !ctl.access.is_empty()) })
         );
     }
 

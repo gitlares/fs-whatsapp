@@ -636,6 +636,54 @@ impl Shell {
                 }
             }
         }
+        if std::env::var_os("FS_WHATS_SETTINGS_PROBE").is_some() {
+            let left = shot
+                .due
+                .saturating_duration_since(std::time::Instant::now());
+            let step = match left.as_millis() {
+                5000..5500 => 1,
+                4500..5000 => 5,
+                4000..4500 => 2,
+                3500..4000 => 3,
+                3000..3500 => 4,
+                _ => 0,
+            };
+            if step != 0 && self.probed != 200 + step {
+                self.probed = 200 + step;
+                log::info!(
+                    "settings probe {step}: {}",
+                    fs_whats::macos::settings::probe(step)
+                );
+            }
+        }
+        // The label manager's checks drive the live sheet with its own
+        // controls at fixed distances before the picture.
+        if std::env::var_os("FS_WHATS_MANAGER_PROBE").is_some() {
+            let left = shot
+                .due
+                .saturating_duration_since(std::time::Instant::now());
+            let step = match left.as_millis() {
+                6000..6500 => 6,
+                5000..5500 => 1,
+                4500..5000 => 2,
+                4000..4500 => 3,
+                3500..4000 => 4,
+                3000..3500 => 7,
+                2500..3000
+                    if std::env::var("FS_WHATS_MANAGER_PROBE").is_ok_and(|v| v == "close") =>
+                {
+                    5
+                }
+                _ => 0,
+            };
+            if step != 0 && self.probed != 100 + step {
+                self.probed = 100 + step;
+                log::info!(
+                    "label manager probe {step}: {}",
+                    fs_whats::macos::label_manager::probe(step)
+                );
+            }
+        }
         if !shot.asked && std::time::Instant::now() >= shot.due {
             let taken = std::sync::Arc::clone(&shot.image);
             ctx.request_screenshot(move |image| {
@@ -664,6 +712,12 @@ impl Shell {
                 }
                 if let Some((composer, x, y)) = fs_whats::macos::composer::snapshot() {
                     image::imageops::overlay(&mut buffer, &composer, x, y);
+                }
+                for (card, x, y) in fs_whats::macos::settings::snapshot() {
+                    image::imageops::overlay(&mut buffer, &card, x, y);
+                }
+                if let Some((sheet, x, y)) = fs_whats::macos::label_manager::snapshot() {
+                    image::imageops::overlay(&mut buffer, &sheet, x, y);
                 }
                 for (chips, x, y) in fs_whats::macos::labels::snapshot() {
                     image::imageops::overlay(&mut buffer, &chips, x, y);
@@ -721,6 +775,7 @@ impl eframe::App for Shell {
         fs_whats::macos::labels::begin(ui.ctx());
         fs_whats::macos::header::begin(ui.ctx());
         fs_whats::macos::composer::begin(ui.ctx());
+        fs_whats::macos::settings::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
@@ -729,6 +784,8 @@ impl eframe::App for Shell {
         fs_whats::macos::labels::sync(ui.ctx(), _frame);
         fs_whats::macos::header::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::composer::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::label_manager::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::settings::sync(ui.ctx(), _frame);
         self.stalls = stalls;
     }
 
@@ -740,6 +797,8 @@ impl eframe::App for Shell {
         fs_whats::macos::labels::close();
         fs_whats::macos::header::close();
         fs_whats::macos::composer::close();
+        fs_whats::macos::label_manager::close();
+        fs_whats::macos::settings::close();
         self.app.save_state();
     }
 }

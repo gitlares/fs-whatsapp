@@ -276,6 +276,36 @@ files behind except explicitly requested deliverables.
   files still drop on the window. While a popup, a dialog, a viewer, the app
   lock or the recorder may draw over it, and in headless fixtures, the egui
   editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
+- The label manager (`Dialog::Labels`) is a native sheet over the window
+  (`src/macos/label_manager.rs`, `label_manager.m`): an `NSPanel` shown with
+  `beginSheet`, its backdrop the system's own glass (`NSGlassEffectView` on
+  macOS 26, an `NSVisualEffectView` sheet material before it), so no alpha or
+  tint is set. Rust sends a snapshot of the labels each frame (redrawn only when
+  its signature changes) and the sheet owns the name fields, the seven Finder
+  colours plus the system colour panel for "Other…", the 20 label and 32
+  character limits, Tab, Return (create or save), Escape (leave the row, then
+  the sheet) and VoiceOver; what it does returns as `label_manager::Event`
+  (create, update, delete, close) and `labels::apply_native` turns it into the
+  same `CreateLabel`, `UpdateLabel`, `DeleteLabel` and `CloseDialog`. While the
+  sheet is up (`label_manager::live`) `dialogs::show` skips the egui modal; the
+  first frame, headless fixtures and `FS_WHATS_EGUI_LABELS=1` keep the egui
+  dialog.
+- Settings sections whose every row has a native form are one AppKit card each
+  (`src/macos/settings.rs`, `settings.m`): an inset grouped list of rows (title
+  and description left, `NSSwitch`, `NSPopUpButton`, `NSTextField`,
+  `NSSecureTextField`, `NSButton` or `NSStepper` right) on the system's dynamic
+  fill and separator colours, clipped to what egui's scroll area shows. egui
+  still draws the page, the title of each section and the search, and reserves
+  each card's height, which AppKit measures for the width
+  (`settings::measure`, cached by rows and width). `ui::settings` describes every row
+  twice: the egui control, and `NativeRow` data (`Section::native*`), with the
+  handler that applies a `native::Change` through the same state and `Action`
+  as the egui control; `settings::apply_native` runs the handlers of the last
+  frame. A section with one row that has no native form (Account, Files and
+  About, which draw a profile card, a storage chart and links; Privacy while the
+  app lock form is open) stays in egui as a whole. The card sizes follow AppKit's
+  points, not the egui zoom. A dialog over the page hides the cards and keeps
+  their height. `FS_WHATS_EGUI_SETTINGS=1` and headless fixtures draw egui's rows.
 - `src/archive.rs` is the SQLite store of chats, messages, contacts, and
   privacy-id mappings. The phone sends recent history at link time and can
   supply older history on request, but recovery is not guaranteed. Preserve

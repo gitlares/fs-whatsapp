@@ -7,10 +7,12 @@ pub mod chat_list;
 pub mod chat_search;
 pub mod composer;
 pub mod header;
+pub mod label_manager;
 pub mod labels;
 pub(crate) mod markup;
 pub mod new_chat;
 pub mod rail;
+pub mod settings;
 pub(crate) mod sparkle;
 
 /// Present a single local file. AppKit owns the URL after this call.
