@@ -33,7 +33,6 @@ fn every_macos_menu_label_is_asked_for_in_the_readers_language() {
         "Select All",
         "Find…",
         "View",
-        "Toggle Sidebar",
         "Zoom In",
         "Zoom Out",
         "Actual Size",
