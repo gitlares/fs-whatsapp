@@ -8465,8 +8465,6 @@ impl App {
                 }
             }
             Action::CloseChat => {
-                // A narrow window's Back from a picked call returns to the
-                // call history.
                 self.picked_call = None;
                 self.close_open_chat();
             }
@@ -10524,10 +10522,9 @@ impl App {
             Action::FocusMessages => {
                 if self.current_chat().is_some() {
                     // The Calls tab keeps its history beside the chat, as
-                    // when a chat opens there, unless a narrow window shows
-                    // only the history; every other page gives way to the
-                    // chats.
-                    if self.page != Page::Calls || (crate::ui::narrow(ctx) && !self.call_picked()) {
+                    // when a chat opens there; every other page gives way to
+                    // the chats.
+                    if self.page != Page::Calls {
                         self.page = Page::Chats;
                     }
                     self.focus_search = false;

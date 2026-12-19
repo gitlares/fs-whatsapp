@@ -753,9 +753,7 @@ The **New call** button in the list's header (or **Start call**) opens a list
 of the people you call most often and all your contacts, searchable by name or
 number, each with a voice and a video button. Click **Chats** in the rail,
 press `Ctrl+Shift+1`, or press Escape to go back to the chats. Switching
-numbers keeps the Calls tab open on the other number's calls. In a narrow
-window the list takes the whole window beside the rail, and a picked call's
-chat opens over both, with a Back button. Group calls show up in the history
+numbers keeps the Calls tab open on the other number's calls. Group calls show up in the history
 under their group, named by who called; they are started on the phone.
 
 ## Updates
@@ -826,8 +824,7 @@ its chat. The list is only as tall as its matches, up to the space the window
 leaves.
 
 Connection and history-sync notices appear below the open chat’s header,
-leaving the chat list in place. In a narrow window showing only the list,
-the notice appears below the list header. Retry and update actions stay
+leaving the chat list in place. Retry and update actions stay
 available in the notice.
 
 To message someone without saving their number, open **New chat**, choose
@@ -1031,7 +1028,7 @@ the link only while the details are open, never on disk.
 
 Right-click a message in the conversation and choose **Add private note**.
 Write your note and click **Save**. The folded-page button beside Media
-opens the notes for that chat. In a narrow window use **More → Private notes**.
+opens the notes for that chat.
 Search the note, sender or saved message text. The pencil edits your own
 note only. The trash button asks for confirmation.
 

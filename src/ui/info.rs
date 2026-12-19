@@ -1,9 +1,8 @@
 //! The info panel beside the open chat: a contact's, group's or channel's
 //! picture, name and actions, its members, and the pictures, videos,
 //! documents and links shared in it. It takes a column at the right, and
-//! the conversation narrows beside it; when the chat list leaves too little
-//! room, the list steps aside. In the narrow window mode it is a page of its
-//! own over the chat, with Back.
+//! the conversation narrows beside it; when there is too little room for a
+//! column, it lies over the conversation instead.
 
 pub(crate) mod notes;
 
@@ -98,9 +97,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
         return None;
     }
     // Keep the list visible when three columns would squeeze the conversation.
-    if super::narrow(ui.ctx())
-        || ui.available_width() < pane::INFO_MIN + pane::INFO_CONVERSATION_MIN
-    {
+    if ui.available_width() < pane::INFO_MIN + pane::INFO_CONVERSATION_MIN {
         return Some(ui.available_rect_before_wrap());
     }
     // Otherwise it takes a column beside the conversation, which narrows.
@@ -128,7 +125,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
     }
 }
 
-/// The panel as a page over the whole conversation in a narrow window.
+/// The panel over the conversation, when it has no room for a column.
 pub fn show_overlay(app: &mut App, ctx: &egui::Context, region: Rect) {
     let width = region.width();
     pane::overlay(app, ctx, "chat-info-overlay", width, region, |app, ui| {

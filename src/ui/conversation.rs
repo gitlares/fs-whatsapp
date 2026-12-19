@@ -122,16 +122,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     );
     // The chat list, or its rail of avatars, stands at the header's level
     // beside the conversation: it casts the same shadow across it, from
-    // under the header down. A narrow window has no list beside it.
-    if !super::narrow(ui.ctx()) {
-        widgets::paint_shadow_beside(
-            ui,
-            &app.palette,
-            header.left(),
-            header.bottom(),
-            ui.max_rect().bottom(),
-        );
-    }
+    // under the header down.
+    widgets::paint_shadow_beside(
+        ui,
+        &app.palette,
+        header.left(),
+        header.bottom(),
+        ui.max_rect().bottom(),
+    );
 }
 
 /// Height of the pinned-message line under the header. It is one line
@@ -439,6 +437,31 @@ fn toggle_chat_media(app: &mut App, chat: &Chat, active: bool) {
     }
 }
 
+use crate::macos::header::{Button as HeaderButton, Kind};
+
+/// One of the header's icon buttons: AppKit's glass on a vibrant window that
+/// can host it, egui's button otherwise.
+fn header_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    kind: Kind,
+    icon: Icon,
+    color: Color32,
+    tooltip: &str,
+) -> HeaderButton {
+    crate::macos::header::button(
+        ui,
+        palette,
+        kind,
+        icon,
+        18.0,
+        color,
+        palette.text,
+        tooltip,
+        palette.vibrant(),
+    )
+}
+
 fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
     let palette = app.palette;
     let title = app.chat_title(chat);
@@ -458,22 +481,16 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
         .show(ui, |ui| {
             // The chat list clears the traffic lights.
             super::titlebar_drag(ui, ui.max_rect());
-            let narrow = super::narrow(ui.ctx());
             let row = ui.horizontal(|ui| {
                 // Give both rows a fixed height so their contents align.
                 ui.set_min_height(HEADER_ROW);
-                // With no chat list beside it, the header clears the traffic
-                // lights itself.
-                if narrow {
-                    ui.add_space(super::rail::lights_past(ui.ctx(), 0.0));
-                }
                 let picture = app.avatar(&chat.id);
                 let (mut subtitle, color) = subtitle(app, chat);
                 if subtitle == title {
                     subtitle.clear();
                 }
                 let call_here = app.call_live_here(&chat.id);
-                // More and Search, and Back in a narrow window, and the call
+                // More and Search, and the call
                 // buttons in a person's or a group's chat, each on its own
                 // glass with room around it on a vibrant window.
                 let call_buttons = if callable(chat, app.me.as_deref())
@@ -485,7 +502,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 };
                 let community = app.community_of_chat(chat).cloned();
                 let community_button = if community.is_some() { 1.0 } else { 0.0 };
-                let buttons = if narrow { 3.0 } else { 2.0 } + call_buttons + community_button;
+                let buttons = 2.0 + call_buttons + community_button;
                 // In a narrow pane, or on vibrant glass, which takes more room,
                 // Search and the call buttons go into More rather than push
                 // the name under them.
@@ -689,18 +706,21 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         ui.add_space(BUTTON_GAP / 2.0);
                     }
                     let more_glass = ui.painter().add(egui::Shape::Noop);
-                    let more = theme::icon_button(
+                    let more_button = header_button(
                         ui,
+                        &palette,
+                        Kind::More,
                         Icon::Ellipsis,
-                        18.0,
                         palette.secondary,
-                        palette.text,
                         &crate::i18n::gettext(app.locale, "More"),
                     );
-                    if palette.vibrant() {
+                    if palette.vibrant() && !more_button.native {
                         ui.painter()
-                            .set(more_glass, glass_button(&palette, more.rect));
+                            .set(more_glass, glass_button(&palette, more_button.rect));
                     }
+                    // AppKit's click is not egui's: open the menu from it.
+                    more_button.toggle_menu();
+                    let more = more_button.response;
                     let notes_label = crate::i18n::gettext(app.locale, "Private notes");
                     let media_label = crate::i18n::gettext(app.locale, "Media, links and docs");
                     let info_label = crate::i18n::gettext(app.locale, "Info");
@@ -871,15 +891,15 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             ui.add_space(BUTTON_GAP);
                         }
                         let call_glass = ui.painter().add(egui::Shape::Noop);
-                        let call_button = theme::icon_button(
+                        let call_button = header_button(
                             ui,
+                            &palette,
+                            Kind::Call,
                             call_icon,
-                            18.0,
                             call_fill,
-                            palette.text,
                             &call_tooltip,
                         );
-                        if palette.vibrant() {
+                        if palette.vibrant() && !call_button.native {
                             ui.painter()
                                 .set(call_glass, glass_button(&palette, call_button.rect));
                         }
@@ -892,15 +912,15 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 ui.add_space(BUTTON_GAP);
                             }
                             let video_glass = ui.painter().add(egui::Shape::Noop);
-                            let video = theme::icon_button(
+                            let video = header_button(
                                 ui,
+                                &palette,
+                                Kind::Video,
                                 Icon::Video,
-                                18.0,
                                 palette.secondary,
-                                palette.text,
                                 &tip,
                             );
-                            if palette.vibrant() {
+                            if palette.vibrant() && !video.native {
                                 ui.painter()
                                     .set(video_glass, glass_button(&palette, video.rect));
                             }
@@ -920,20 +940,20 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             ui.add_space(BUTTON_GAP);
                         }
                         let search_glass = ui.painter().add(egui::Shape::Noop);
-                        let search = theme::icon_button(
+                        let search = header_button(
                             ui,
+                            &palette,
+                            Kind::Search,
                             Icon::Search,
-                            18.0,
                             if searching {
                                 palette.accent
                             } else {
                                 palette.secondary
                             },
-                            palette.text,
                             &tip,
-                        )
-                        .tab_stop(Stop::ChatSearch);
-                        if palette.vibrant() {
+                        );
+                        search.response.clone().tab_stop(Stop::ChatSearch);
+                        if palette.vibrant() && !search.native {
                             ui.painter()
                                 .set(search_glass, glass_button(&palette, search.rect));
                         }
@@ -951,18 +971,20 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             let comm_glass = ui.painter().add(egui::Shape::Noop);
                             let comm_tip = crate::i18n::gettext(app.locale, "Community: {name}")
                                 .replace("{name}", &comm.name);
-                            let comm_btn = theme::icon_button(
+                            let comm_button = header_button(
                                 ui,
+                                &palette,
+                                Kind::Community,
                                 Icon::Users,
-                                18.0,
                                 palette.secondary,
-                                palette.text,
                                 &comm_tip,
                             );
-                            if palette.vibrant() {
+                            if palette.vibrant() && !comm_button.native {
                                 ui.painter()
-                                    .set(comm_glass, glass_button(&palette, comm_btn.rect));
+                                    .set(comm_glass, glass_button(&palette, comm_button.rect));
                             }
+                            comm_button.toggle_menu();
+                            let comm_btn = comm_button.response;
                             egui::Popup::menu(&comm_btn)
                                 .width(290.0)
                                 .frame(widgets::menu_frame(&palette))
@@ -976,20 +998,20 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             ui.add_space(BUTTON_GAP);
                         }
                         let backdrop = ui.painter().add(egui::Shape::Noop);
-                        let media = theme::icon_button(
+                        let media = header_button(
                             ui,
+                            &palette,
+                            Kind::Media,
                             Icon::Image,
-                            18.0,
                             if media_active {
                                 palette.accent
                             } else {
                                 palette.secondary
                             },
-                            palette.text,
                             &media_label,
-                        )
-                        .tab_stop(Stop::ChatMedia);
-                        if palette.vibrant() {
+                        );
+                        media.response.clone().tab_stop(Stop::ChatMedia);
+                        if palette.vibrant() && !media.native {
                             ui.painter()
                                 .set(backdrop, glass_button(&palette, media.rect));
                         }
@@ -1002,58 +1024,25 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             ui.add_space(BUTTON_GAP);
                         }
                         let backdrop = ui.painter().add(egui::Shape::Noop);
-                        let notes = theme::icon_button(
+                        let notes = header_button(
                             ui,
+                            &palette,
+                            Kind::Notes,
                             Icon::StickyNote,
-                            18.0,
                             if notes_active {
                                 palette.accent
                             } else {
                                 palette.secondary
                             },
-                            palette.text,
                             &notes_label,
-                        )
-                        .tab_stop(Stop::ChatNotes);
-                        if palette.vibrant() {
+                        );
+                        notes.response.clone().tab_stop(Stop::ChatNotes);
+                        if palette.vibrant() && !notes.native {
                             ui.painter()
                                 .set(backdrop, glass_button(&palette, notes.rect));
                         }
                         if notes.clicked() {
                             app.actions.push(notes_action());
-                        }
-                    }
-                    // A narrow window shows the list or the chat, not both;
-                    // this is the way back to the list.
-                    if narrow {
-                        if palette.vibrant() {
-                            ui.add_space(BUTTON_GAP);
-                        }
-                        let back_glass = ui.painter().add(egui::Shape::Noop);
-                        // On the Calls tab the list underneath is the call
-                        // history.
-                        let back_label = if app.page == crate::model::Page::Calls {
-                            crate::i18n::gettext(app.locale, "Back to the calls").into_owned()
-                        } else {
-                            crate::i18n::gettext(app.locale, "Back to chats").into_owned()
-                        };
-                        let back = theme::icon_button(
-                            ui,
-                            Icon::ArrowLeft,
-                            18.0,
-                            palette.secondary,
-                            palette.text,
-                            &back_label,
-                        )
-                        .tab_stop(Stop::Back);
-                        if palette.vibrant() {
-                            ui.painter()
-                                .set(back_glass, glass_button(&palette, back.rect));
-                        }
-                        ui.ctx()
-                            .data_mut(|data| data.insert_temp(back_button_id(), back.rect));
-                        if back.clicked() {
-                            app.actions.push(Action::CloseChat);
                         }
                     }
                 });
@@ -1072,11 +1061,6 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
 /// Where the chat header was last laid out, for the panes beside it.
 pub(crate) fn header_rect_id() -> egui::Id {
     egui::Id::unique("conversation-header")
-}
-
-/// Where a narrow window's Back was laid out, for interaction tests.
-pub(crate) fn back_button_id() -> egui::Id {
-    egui::Id::unique("conversation-back")
 }
 
 /// Where the conversation header's row was laid out, for layout tests.

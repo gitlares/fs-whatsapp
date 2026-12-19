@@ -24,9 +24,8 @@ const MAX_WIDTH: f32 = 520.0;
 /// The narrowest conversation a docked pane leaves beside it. Below this the
 /// pane lies over the conversation instead of squeezing it.
 const CONVERSATION_MIN: f32 = 360.0;
-/// The info panel always takes a column of its own outside the narrow
-/// window mode, so it may be narrower than the search pane, and the
-/// conversation beside it too.
+/// The info panel takes a column of its own whenever it fits, so it may be
+/// narrower than the search pane, and the conversation beside it too.
 pub(super) const INFO_MIN: f32 = 260.0;
 pub(super) const INFO_CONVERSATION_MIN: f32 = 280.0;
 const ROW_HEIGHT: f32 = 60.0;

@@ -505,7 +505,7 @@ fn native_options(
         geometry.apply(viewport)
     };
     let viewport = viewport
-        .with_min_inner_size([if demo { 400.0 } else { 720.0 }, 300.0])
+        .with_min_inner_size([720.0, 300.0])
         .with_icon(app_icon())
         // macOS uses a full-size content view under the traffic lights.
         .with_fullsize_content_view(true)
@@ -668,11 +668,13 @@ impl eframe::App for Shell {
         fs_whats::macos::new_chat::begin(ui.ctx());
         fs_whats::macos::chat_list::begin(ui.ctx());
         fs_whats::macos::rail::begin(ui.ctx());
+        fs_whats::macos::header::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::chat_list::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::rail::sync(ui.ctx(), _frame);
+        fs_whats::macos::header::sync(&self.app, ui.ctx(), _frame);
         self.stalls = stalls;
     }
 
@@ -681,6 +683,7 @@ impl eframe::App for Shell {
         fs_whats::macos::chat_search::close();
         fs_whats::macos::chat_list::close();
         fs_whats::macos::rail::close();
+        fs_whats::macos::header::close();
         self.app.save_state();
     }
 }

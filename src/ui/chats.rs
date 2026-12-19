@@ -42,24 +42,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     widgets::paint_edge_beside(ui, &palette, response.response.rect);
 }
 
-/// The chat list across the whole window, when the window is too narrow to
-/// hold it beside a conversation. Opening a chat replaces it.
-pub fn full_show(app: &mut App, ui: &mut egui::Ui) {
-    search_keyboard(app, ui);
-    let palette = app.palette;
-    super::rail::show(app, ui);
-    egui::CentralPanel::default()
-        .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO))
-        .show(ui, |ui| {
-            egui::Panel::top("narrow-chat-header")
-                .show_separator_line(false)
-                .frame(Frame::NONE)
-                .show(ui, |ui| header(app, ui));
-            super::banner(app, ui);
-            body(app, ui);
-        });
-}
-
 /// What the list pane holds under its header: the chats, or on the Calls
 /// tab the call history or the new-call list.
 fn body(app: &mut App, ui: &mut egui::Ui) {
@@ -76,8 +58,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
 
 /// Walks matching chats while the global search field keeps keyboard focus.
 /// Enter leaves search and opens the reached chat ready for typing. A
-/// disabled list (beneath a narrow window's sliding chat) leaves the keys
-/// to the view coming in.
+/// disabled list leaves the keys to the view in front.
 fn search_keyboard(app: &mut App, ui: &egui::Ui) {
     let field = egui::Id::unique("chat-search");
     if !ui.is_enabled()
@@ -376,8 +357,7 @@ fn row_width(count: usize, edge: f32, spacing: f32) -> f32 {
 
 /// Draws the chat list header's title when it fits before the buttons that
 /// follow it on the right, `buttons` points wide, and leaves it out
-/// otherwise: in a narrow list it ran under them. The avatar or Back before
-/// it says where you are.
+/// otherwise: in a narrow list it ran under them.
 fn header_title(
     ui: &mut egui::Ui,
     text: &str,
@@ -1114,19 +1094,6 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
             .iter()
             .position(|&index| app.chats[index].id == *target)
     });
-    // The copies a narrow window's slide draws have widget ids of their own:
-    // they show the real list's offset instead of keeping one.
-    let copy = ui
-        .ctx()
-        .data(|data| data.get_temp::<bool>(slide_copy_id()))
-        .is_some();
-    if copy
-        && let Some(offset) = ui
-            .ctx()
-            .data(|data| data.get_temp::<f32>(shared_offset_id()))
-    {
-        scroll_area = scroll_area.vertical_scroll_offset(offset);
-    }
     // A disabled list leaves the request and any carried scroll to the list
     // drawn for real.
     if let Some(target_row) = target_row.filter(|_| ui.is_enabled()) {
@@ -1175,11 +1142,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
-    if !copy {
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(shared_offset_id(), output.state.clamped_offset().y));
-        crate::macos::chat_list::remember_egui_offset(output.state.clamped_offset().y);
-    }
+    crate::macos::chat_list::remember_egui_offset(output.state.clamped_offset().y);
     app.scroll_route
         .place(crate::app::ScrollPane::Chats, output.inner_rect);
     #[cfg(test)]
@@ -1205,11 +1168,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
         ctx.memory_mut(|memory| memory.request_focus(list_id));
     }
     let rect = ui.available_rect_before_wrap();
-    let copy = ctx
-        .data(|data| data.get_temp::<bool>(slide_copy_id()))
-        .is_some();
     let usable = ui.is_enabled()
-        && !copy
         && rect.width() > 1.0
         && rect.height() > 1.0
         && ui.clip_rect().contains_rect(rect)
@@ -1528,16 +1487,6 @@ fn near_top(ui: &egui::Ui, salt: &str, row_height: f32) -> bool {
         .clamped_offset()
         .y;
     offset <= row_height
-}
-
-/// Set while a narrow window's slide draws copies of the list.
-pub(crate) fn slide_copy_id() -> egui::Id {
-    egui::Id::unique("chat-list-slide-copy")
-}
-
-/// The real list's scroll offset, for the copies a slide draws.
-fn shared_offset_id() -> egui::Id {
-    egui::Id::unique("chat-list-real-offset")
 }
 
 /// Where the chat list's scroll offset is kept for tests.

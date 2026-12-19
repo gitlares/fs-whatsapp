@@ -138,16 +138,15 @@ files behind except explicitly requested deliverables.
   (Calls, Updates, Communities and Starred are left through Chats or Escape,
   never toggled); Starred, Archived and
   Locked (while there are such chats; they open in the list column),
-  Settings and our own avatar at the bottom. While the list is hidden the
-  chats' avatars fill it between the two (`chats::compact_list`); beside the
-  list they would only repeat it. On macOS the traffic lights reach
+  Settings and our own avatar at the bottom. On macOS the traffic lights reach
   past it over the header beside it, which leaves `rail::lights_overhang`
   free (their footprint already ends AppKit's gap after them, so headers do
   not add their own margin again); beside the list, where the traffic
   lights sit over the rail, the rail's top 60 points take the list's colour,
   one title bar with the headers. The first plate sits as far under whatever
   is above it (the lights' strip or the window's top) as from the
-  rail's side (`rail::buttons_row`); a narrow window hides the rail with the list. The Calls tab keeps
+  rail's side (`rail::buttons_row`). The window's minimum width is 720 points,
+  demo included, so there is no narrow mode. The Calls tab keeps
   the open chat beside its history (`App::chat_view`), and a picked call row
   opens its chat there. Our avatar opens the account switcher
   (`src/ui/accounts.rs`): only the accounts (picture, name or number, unread
@@ -184,6 +183,24 @@ files behind except explicitly requested deliverables.
   set by hand. While a popup or dialog is open, or before the view exists,
   egui draws the plates itself (`native_live`). The demo's
   `FS_WHATS_EGUI_RAIL=1` keeps egui's rail, to compare it with AppKit's.
+- The open chat's header buttons (call, video, search, community, media,
+  notes, More) are the system's Liquid Glass on a vibrant window
+  (`src/macos/header.rs`, `header.m`): one `NSGlassEffectView` per button
+  inside one `NSGlassEffectContainerView` (spacing 0, so the circles never
+  merge), each holding a borderless `NSButton` with the same SVG. No alpha or
+  tint is set; the system decides the glass and, on macOS 27, its response to
+  the pointer (`effectIsInteractive`). `conversation::header` still lays the
+  row out: `header::button` allocates the same slot, keeps the Tab stop and
+  the Enter or Space click as an invisible egui widget, and describes the
+  button as plain data (kind, rect, colours, tooltip, SVG). A pointer click
+  returns as the button's `Kind` and counts as `Button::clicked`, so the same
+  `Action` is pushed; the More and Community menus stay egui's and are opened
+  from that click (`Button::toggle_menu`). The ring for keyboard focus is
+  AppKit's, since egui's would sit under the glass. Before macOS 26, off a
+  vibrant theme, in headless fixtures, under a dialog, the app lock or a popup
+  that is not the header's own menu, and for a slot a sliding panel clips,
+  egui draws the buttons and their glass as before. The demo's
+  `FS_WHATS_EGUI_HEADER=1` keeps egui's buttons, to compare them.
 - The main chat list (the rows `list()` draws for All, Unread, Private,
   Favorites and the archive) is an AppKit table in a live window
   (`src/macos/chat_list.rs`, `chat_list.m`): egui reserves the rectangle,
@@ -196,7 +213,7 @@ files behind except explicitly requested deliverables.
   (`type_later`). Tab and Escape cross as egui key events, and `Stop::ChatList`
   is the list's Tab stop. A right click asks egui for the same context menu at
   the pointer (`request_menu`, read by `row`). Anything that must draw over the
-  list (a popup, a dialog, the app lock, the narrow window's slide) hides the
+  list (a popup, a dialog, the app lock) hides the
   table and lets egui's own rows draw from the table's scroll offset
   (`offset_for_egui`). Headless fixtures never host it, so the egui rows remain
   the reference. Search results, starred messages, every account's unread

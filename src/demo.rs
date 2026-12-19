@@ -8291,8 +8291,7 @@ mod tests {
     /// The Calls tab keeps the open chat beside its history. Alt+2 moves to
     /// that chat's list there and leaves the history on screen, the list's
     /// keys walk it as on the chats' page, and Escape returns to the chats
-    /// with the list still focused. A narrow window showing only the history
-    /// goes to the chat itself.
+    /// with the list still focused.
     #[test]
     fn the_message_list_works_beside_the_call_history() {
         let mut app = app();
@@ -8312,34 +8311,6 @@ mod tests {
         press_key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
         assert_eq!(app.page, crate::model::Page::Chats);
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(list));
-
-        // Narrow, the Calls tab shows only its history beside a chat that
-        // was not picked from it.
-        app.page = crate::model::Page::Calls;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(500.0, 780.0),
-                )),
-                events: vec![egui::Event::Key {
-                    key: egui::Key::Num2,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: messages_shortcut(),
-                }],
-                ..Default::default()
-            },
-            |ui| {
-                let ctx = ui.ctx().clone();
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-            },
-        );
-        output.textures_delta.clear();
-        assert_eq!(app.page, crate::model::Page::Chats, "the chat itself");
-        assert!(app.focus_messages || ctx.memory(|memory| memory.has_focus(list)));
     }
 
     /// A quote jump moves the current message with the view, and reveals it
@@ -9839,9 +9810,7 @@ mod tests {
     }
 
     /// The Calls tab keeps the open chat beside its history, and the list's
-    /// current message takes its keys there as on the chats' page. A narrow
-    /// window that shows only the history has no list on screen: there the
-    /// keys act on no message.
+    /// current message takes its keys there as on the chats' page.
     #[test]
     fn the_message_keys_work_beside_the_call_history() {
         let mut app = app();
@@ -9861,43 +9830,6 @@ mod tests {
                 messages: vec!["key-fixture".into()],
             })
         );
-
-        // Narrow, the Calls tab shows only its history beside a chat that
-        // was not picked from it.
-        app.dialog = None;
-        let narrow = |app: &mut App, events: Vec<egui::Event>| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(500.0, 780.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    let ctx = ui.ctx().clone();
-                    app.background_frame(&ctx);
-                    app.frame_ui(ui);
-                },
-            );
-            output.textures_delta.clear();
-        };
-        for _ in 0..2 {
-            narrow(&mut app, Vec::new());
-        }
-        narrow(
-            &mut app,
-            vec![egui::Event::Key {
-                key: egui::Key::F,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-        );
-        assert_eq!(app.page, crate::model::Page::Calls);
-        assert_eq!(app.dialog, None, "no message on screen to forward");
     }
 
     /// Delete asks first, and only to delete the message for me: Shift+Delete
@@ -13862,73 +13794,6 @@ mod tests {
         }
     }
 
-    /// A row wider than the message view does not carry the rows after it
-    /// out of the view, on either side: a round video keeps its side in a
-    /// chat squeezed by a wide chat list, and the message under it still
-    /// lands inside (#1368).
-    #[test]
-    fn a_row_wider_than_the_view_keeps_the_rows_after_it_inside() {
-        for own in [false, true] {
-            let mut app = app();
-            app.settings.sidebar_width = 400.0;
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            let chat = sample_ids()[0].to_owned();
-            app.conversations.get_mut(&chat).unwrap().messages = vec![
-                // A round video keeps its side whatever the bubble's width,
-                // so a squeezed view makes this row wider than itself.
-                message(
-                    &chat,
-                    "round-video",
-                    own,
-                    100,
-                    Content::Video {
-                        media: media("video/mp4", 900_000, Some(300), Some(300)),
-                        caption: None,
-                        seconds: Some(3),
-                        gif: false,
-                        note: true,
-                    },
-                ),
-                // On the other side, so a widened left edge shows as a
-                // widened right one does.
-                message(
-                    &chat,
-                    "after-the-wide-row",
-                    !own,
-                    200,
-                    Content::Text {
-                        text: "After the wide row".into(),
-                        preview: None,
-                    },
-                ),
-            ];
-            render_sized(&mut app, &ctx, egui::vec2(660.0, 800.0));
-            let viewport = app
-                .selection_view
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .expect("the message viewport is on screen");
-            assert!(
-                viewport.width() < crate::ui::conversation::NOTE_SIDE,
-                "own={own}: the view is {} wide, not narrower than the round video",
-                viewport.width()
-            );
-            let after = ctx
-                .data(|data| {
-                    data.get_temp::<egui::Rect>(
-                        crate::ui::conversation::bubble_id(&chat, "after-the-wide-row")
-                            .with("rect"),
-                    )
-                })
-                .expect("the row after the wide one is on screen");
-            assert!(
-                after.left() >= viewport.left() - 1.0 && after.right() <= viewport.right() + 1.0,
-                "own={own}: the row after a wide one spans {after:?}, outside the view {viewport:?}"
-            );
-        }
-    }
-
     /// A video's poster fills its bubble without being stretched: a wide
     /// poster on a tall video shows its middle at its own shape (#1191).
     #[test]
@@ -15086,7 +14951,7 @@ mod tests {
     fn view_once_photo_control_fits_the_caption_in_both_themes_and_narrow_windows() {
         use crate::ui::focus::{Stop, control};
         for page in ["view-once", "view-once,light"] {
-            for width in [380.0, 640.0, 1180.0] {
+            for width in [720.0, 1180.0] {
                 let mut app = app();
                 apply_flags(&mut app, Some(page));
                 let ctx = egui::Context::default();
@@ -16978,34 +16843,6 @@ mod tests {
         let banner = text_rect(&shapes, "Loading chat history");
         assert!(banner.left() >= chat_header.left());
         assert!(banner.top() >= chat_header.bottom());
-        // The list-only layout retains the notice and its actions too.
-        let narrow_frame = |app: &mut App| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(480.0, 780.0),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    let ctx = ui.ctx().clone();
-                    app.background_frame(&ctx);
-                    app.frame_ui(ui);
-                },
-            );
-            output.textures_delta.clear();
-            output.shapes
-        };
-        app.open_chat = None;
-        for _ in 0..3 {
-            narrow_frame(&mut app);
-        }
-        let shapes = narrow_frame(&mut app);
-        let header = ctx
-            .data(|data| data.get_temp::<egui::Rect>(header_id))
-            .unwrap();
-        assert!(text_rect(&shapes, "Loading chat history").top() >= header.bottom());
     }
 
     #[test]
@@ -24273,7 +24110,7 @@ mod tests {
         let name = "Maria Eduarda dos Santos Oliveira Pereira";
         for locale in crate::i18n::Locale::ALL {
             // Down to the narrowest window FS Whats allows.
-            for width in [1180.0, 900.0, 720.0, 400.0] {
+            for width in [1180.0, 900.0, 720.0] {
                 let mut app = app();
                 app.locale = locale;
                 app.me_name = Some(name.to_owned());
@@ -24929,7 +24766,7 @@ mod tests {
     #[test]
     fn an_unavailable_private_quote_keeps_cancel_inside_a_narrow_composer() {
         for locale in [crate::i18n::Locale::English, crate::i18n::Locale::German] {
-            for width in [260.0, 360.0] {
+            for width in [720.0] {
                 let ctx = egui::Context::default();
                 ctx.enable_accesskit();
                 let mut app = app();
@@ -29643,7 +29480,7 @@ mod call_preview_tests {
 mod rail_tests {
     use super::tests::app;
     use super::*;
-    use crate::model::{Action, Page};
+    use crate::model::Page;
     use crate::ui::focus::{self, Stop};
     use crate::ui::rail::{self, Destination};
 
@@ -29905,29 +29742,6 @@ mod rail_tests {
             );
             assert!(Destination::Chats.lit(&app));
         }
-    }
-
-    /// A narrow window's conversation header has the lights over its own
-    /// start, and its avatar follows them by the gap their footprint already
-    /// holds, as the list header's title does beside the rail.
-    #[test]
-    fn a_narrow_macos_header_follows_the_lights_without_a_second_margin() {
-        let mut app = app();
-        apply_flags(&mut app, Some("chat"));
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let size = egui::vec2(crate::ui::NARROW_WIDTH - 40.0, 780.0);
-        for _ in 0..3 {
-            frame_at(&mut app, &ctx, size, Vec::new());
-        }
-        let header = conversation_header(&ctx).expect("the open chat's header");
-        let lights = crate::theme::traffic_light_inset(&ctx);
-        assert!(lights > 0.0);
-        let start = header.left() + crate::ui::rail::lights_past(&ctx, 0.0);
-        assert!(
-            (start - lights).abs() < 0.5,
-            "the header's content starts at {start}, the lights' footprint ends at {lights}"
-        );
     }
 
     /// Beside the list, the rail's top is the title bar's: the list's colour
@@ -30433,36 +30247,5 @@ mod rail_tests {
         let chats = destination_rect(&ctx, Destination::Chats);
         click(&mut app, &ctx, 1180.0, chats.center());
         assert!(!app.show_starred && app.page == Page::Chats);
-    }
-
-    /// A narrow window keeps the rail beside the list, and the rail goes
-    /// with the list when a picked call's chat slides over it; Escape
-    /// brings the history back.
-    #[test]
-    fn a_narrow_window_hides_the_rail_with_the_list() {
-        let (mut app, ctx) = open("calls");
-        for _ in 0..30 {
-            frame(&mut app, &ctx, 480.0, Vec::new());
-        }
-        let rail = rail_rect(&ctx).expect("the rail stands beside the history");
-        let header = list_header(&ctx).expect("the history fills the window");
-        assert!(rail.right() <= header.left());
-        let call = app.call_log[0].clone();
-        app.actions.push(Action::PickCall {
-            chat: call.chat.clone(),
-            message: call.id.clone(),
-        });
-        for _ in 0..30 {
-            frame(&mut app, &ctx, 480.0, Vec::new());
-        }
-        assert!(conversation_header(&ctx).is_some(), "the chat slides over");
-        assert!(rail_rect(&ctx).is_none() && list_header(&ctx).is_none());
-        frame(&mut app, &ctx, 480.0, vec![escape()]);
-        for _ in 0..30 {
-            frame(&mut app, &ctx, 480.0, Vec::new());
-        }
-        assert_eq!(app.page, Page::Calls);
-        assert!(app.open_chat.is_none());
-        assert!(rail_rect(&ctx).is_some() && list_header(&ctx).is_some());
     }
 }

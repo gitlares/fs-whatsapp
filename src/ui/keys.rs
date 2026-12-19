@@ -345,10 +345,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::ComposeStatus);
         } else if app.page == Page::Updates && app.status_viewer.is_some() {
             actions.push(Action::CloseStatusViewer);
-        } else if app.page == Page::Calls && super::narrow(ctx) && app.call_picked() {
-            // A narrow window shows the picked call's chat over the history:
-            // Escape goes back to it, as the chat's Back does.
-            actions.push(Action::CloseChat);
         } else if app.page == Page::Communities && app.open_chat.is_some() {
             actions.push(Action::CloseChat);
         } else if app.page == Page::Communities && app.selected_community.is_some() {
@@ -519,8 +515,7 @@ fn is_copy_event(event: &egui::Event) -> bool {
 /// focus: the message the cursor names, or the newest when it names none
 /// loaded, as the list itself resolves it. An album is one row, named by
 /// its first item. The Calls tab shows the open chat beside its history, so
-/// its list counts there too; a narrow window showing only the history has
-/// no list on screen, and so none with focus.
+/// its list counts there too.
 pub fn focused_message(app: &App, ctx: &egui::Context) -> Option<(ChatId, String)> {
     use crate::ui::conversation::{row_of, row_starts};
     if !app.chat_view() {
