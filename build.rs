@@ -7,6 +7,9 @@ fn main() {
         "FS Whats requires macOS on Apple Silicon"
     );
     fastframe_i18n::build::compile_catalogs("assets/i18n");
+    if std::env::var_os("CARGO_FEATURE_SWIFT").is_some() {
+        swift();
+    }
 
     println!("cargo:rerun-if-changed=src/macos/thumbnail.m");
     println!("cargo:rerun-if-changed=src/macos/preview.m");
@@ -62,5 +65,82 @@ fn main() {
         "Metal",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
+    }
+}
+
+/// Compiles the views written in Swift (`swift/`, with the UniFFI bindings in
+/// `swift/Generated/`) into one static library and links it. The module cache
+/// and the library live in `OUT_DIR`, inside the build cache, so nothing else
+/// is written. The Swift runtime is the system's (`/usr/lib/swift`).
+/// `FS_WHATS_SKIP_SWIFT=1` skips it, for `scripts/swift-bindings`, which needs
+/// the Rust library before the bindings exist.
+fn swift() {
+    use std::{path::PathBuf, process::Command};
+    println!("cargo:rerun-if-changed=swift");
+    println!("cargo:rerun-if-env-changed=FS_WHATS_SKIP_SWIFT");
+    if std::env::var_os("FS_WHATS_SKIP_SWIFT").is_some() {
+        return;
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let generated = PathBuf::from("swift/Generated");
+    let mut sources: Vec<PathBuf> = ["swift", "swift/Generated"]
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(dir).expect("swift sources").flatten())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "swift"))
+        .collect();
+    sources.sort();
+    let debug = std::env::var("PROFILE").is_ok_and(|profile| profile == "debug");
+    let target = "arm64-apple-macos14.0";
+    let library = out.join("libfs_whats_swift.a");
+    let status = Command::new("swiftc")
+        .args(["-emit-library", "-static", "-parse-as-library"])
+        .args(["-module-name", "FsWhatsSwift", "-swift-version", "5"])
+        .args(["-target", target])
+        .arg(if debug { "-Onone" } else { "-O" })
+        .args(if debug { vec!["-g"] } else { vec![] })
+        .arg("-module-cache-path")
+        .arg(out.join("swift-modules"))
+        .arg("-Xcc")
+        .arg(format!(
+            "-fmodule-map-file={}",
+            generated.join("fs_whatsFFI.modulemap").display()
+        ))
+        .arg("-I")
+        .arg(&generated)
+        .arg("-o")
+        .arg(&library)
+        .args(&sources)
+        .status()
+        .expect("swiftc is part of Xcode's command line tools");
+    assert!(status.success(), "swiftc failed");
+
+    let swiftc = Command::new("xcrun")
+        .args(["--find", "swiftc"])
+        .output()
+        .expect("xcrun");
+    let swiftc = PathBuf::from(String::from_utf8_lossy(&swiftc.stdout).trim());
+    let toolchain = swiftc.parent().and_then(|bin| bin.parent());
+    let sdk = Command::new("xcrun")
+        .args(["--show-sdk-path"])
+        .output()
+        .expect("xcrun");
+    let sdk = PathBuf::from(String::from_utf8_lossy(&sdk.stdout).trim());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=fs_whats_swift");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        sdk.join("usr/lib/swift").display()
+    );
+    if let Some(toolchain) = toolchain {
+        // Swift's small static back-deployment libraries, when the toolchain has any.
+        println!(
+            "cargo:rustc-link-search=native={}",
+            toolchain.join("lib/swift/macosx").display()
+        );
+    }
+    println!("cargo:rustc-link-arg=-mmacosx-version-min=14.0");
+    for crate_type in ["bins", "tests", "examples"] {
+        println!("cargo:rustc-link-arg-{crate_type}=-Wl,-rpath,/usr/lib/swift");
     }
 }

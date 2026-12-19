@@ -1,0 +1,18 @@
+#!/bin/bash
+# Regenerates swift/Generated from the bridge's proc-macros (src/swift_bridge.rs).
+# Run it after changing that file, and commit the result.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ -z "${FS_WHATS_WORK:-}" ]]; then
+    exec scripts/with-build bash scripts/swift-bindings
+fi
+# The Rust library is built without linking Swift, which does not exist yet.
+FS_WHATS_SKIP_SWIFT=1 cargo build --locked --lib --features swift
+cargo build --locked --manifest-path tools/uniffi-bindgen/Cargo.toml
+out="$FS_WHATS_WORK/bindings"
+mkdir -p "$out"
+"$CARGO_TARGET_DIR/debug/uniffi-bindgen" generate --language swift --no-format \
+    --library "$CARGO_TARGET_DIR/debug/libfs_whats.rlib" --out-dir "$out"
+mkdir -p swift/Generated
+cp "$out"/fs_whats.swift "$out"/fs_whatsFFI.h swift/Generated/
+cp "$out"/fs_whatsFFI.modulemap swift/Generated/

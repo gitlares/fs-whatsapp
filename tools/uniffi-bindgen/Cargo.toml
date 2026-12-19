@@ -1,0 +1,12 @@
+# Generates the Swift side of the bridge (`scripts/swift-bindings`). Not part
+# of the app's build: it has its own lock file and is only run by hand.
+[package]
+name = "uniffi-bindgen"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+uniffi = { version = "0.33", features = ["cli"] }
+
+[workspace]

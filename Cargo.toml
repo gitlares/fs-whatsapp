@@ -290,6 +290,9 @@ raw-window-handle = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSData", "NSDateFormatter", "NSFormatter", "NSLocale", "NSString"] }
 # The camera for video calls, through AVFoundation.
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-avfoundation"] }
+# The Rust side of the Swift bridge (feature `swift`): flat records and
+# callbacks, with the Swift bindings generated from proc-macros.
+uniffi = { version = "0.33", optional = true, default-features = false, features = ["macro-scaffolding"] }
 
 [dev-dependencies]
 # Checks the default log filter the way fastframe-log's logger reads it.
@@ -310,6 +313,10 @@ harness = false
 [features]
 # Sample data, layout tests, and screenshots. Not used in release builds.
 demo = []
+# Swift views built with swiftc and linked in (`swift/`), reached through UniFFI.
+# Off by default while the bridge is a spike; `FS_WHATS_SWIFT_LABELS=1` then
+# picks the Swift label manager.
+swift = ["dep:uniffi"]
 
 [profile.release]
 lto = "thin"

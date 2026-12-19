@@ -119,6 +119,36 @@ pub(crate) fn inject(event: Event) {
     with(|state| state.events.push(event));
 }
 
+/// Queues an event from the Swift sheet (`swift_bridge`), on the main thread.
+#[cfg(feature = "swift")]
+pub(crate) fn push(event: Event) {
+    with(|state| {
+        state.events.push(event);
+        if let Some(ctx) = &state.ctx {
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Whether the sheet is the one written in Swift: built with the `swift`
+/// feature and asked for with `FS_WHATS_SWIFT_LABELS=1`. Otherwise `label_manager.m`.
+#[cfg(feature = "swift")]
+fn swift_sheet() -> bool {
+    static SWIFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SWIFT.get_or_init(|| std::env::var_os("FS_WHATS_SWIFT_LABELS").is_some())
+}
+
+/// Takes the sheet down, whichever one is up.
+fn hide() {
+    #[cfg(feature = "swift")]
+    if swift_sheet() {
+        crate::swift_bridge::label_manager_host().dismiss();
+        return;
+    }
+    // SAFETY: closes the sheet this module opened, on the main thread.
+    unsafe { fs_label_manager_hide() };
+}
+
 pub(crate) fn take_events() -> Vec<Event> {
     with(|state| std::mem::take(&mut state.events))
 }
@@ -204,8 +234,7 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     };
     if !wanted {
         if live() {
-            // SAFETY: closes the sheet this module opened, on the main thread.
-            unsafe { fs_label_manager_hide() };
+            hide();
             with(|state| state.live = false);
         }
         return;
@@ -272,6 +301,12 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     for (slot, string) in strings.iter_mut().zip(&texts) {
         *slot = FfiStr::of(string);
     }
+    #[cfg(feature = "swift")]
+    if swift_sheet() {
+        let up = present_in_swift(view, &rows, &texts, full, app, hasher.finish());
+        finish_sync(up, ctx);
+        return;
+    }
     let state = FfiState {
         full: u8::from(full),
         new_rgb: rgb_of(&app.label_color),
@@ -284,6 +319,10 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
     // during the call and retains only the static callback.
     let up = unsafe { fs_label_manager(view, &raw const state, notify) };
+    finish_sync(up, ctx);
+}
+
+fn finish_sync(up: bool, ctx: &Context) {
     let created = with(|state| {
         let created = up && !state.live;
         state.live = up;
@@ -295,11 +334,54 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     }
 }
 
+/// The same snapshot for the Swift sheet, as the UniFFI contract's records.
+#[cfg(feature = "swift")]
+fn present_in_swift(
+    view: *mut c_void,
+    rows: &[(String, String, String, [u8; 3])],
+    texts: &[String],
+    full: bool,
+    app: &App,
+    signature: u64,
+) -> bool {
+    use crate::swift_bridge::{LabelManagerSnapshot, LabelManagerTexts, LabelRow};
+    let hex = |rgb: [u8; 3]| format!("{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+    let words = |at: usize| texts[at].clone();
+    let snapshot = LabelManagerSnapshot {
+        full,
+        new_hex: hex(rgb_of(&app.label_color)),
+        name_limit: crate::archive::NAME_LIMIT as u32,
+        labels: rows
+            .iter()
+            .map(|(id, name, count, rgb)| LabelRow {
+                id: id.clone(),
+                name: name.clone(),
+                count: count.clone(),
+                hex: hex(*rgb),
+            })
+            .collect(),
+        signature,
+        texts: LabelManagerTexts {
+            title: words(0),
+            note: words(1),
+            full: words(2),
+            placeholder: words(3),
+            create: words(4),
+            empty: words(5),
+            rename: words(6),
+            delete: words(7),
+            custom: words(8),
+            close: words(9),
+            colours: texts[10..].to_vec(),
+        },
+    };
+    crate::swift_bridge::label_manager_host().present(view as u64, snapshot)
+}
+
 /// Removes the sheet before the window goes.
 pub fn close() {
     if live() && objc2::MainThreadMarker::new().is_some() {
-        // SAFETY: closes the sheet this module opened, on the main thread.
-        unsafe { fs_label_manager_hide() };
+        hide();
     }
     STATE.take();
 }
