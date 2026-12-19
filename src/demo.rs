@@ -2470,6 +2470,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
     for part in page.split(',').map(str::trim) {
         match part {
             "history-date" => history_date_sample(app),
+            "history-spike" => history_spike_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {
                 app.blocklist.ids = Some(if part == "block-confirm" {
@@ -4880,6 +4881,30 @@ fn unlink(app: &mut App) {
 }
 
 /// Builds synthetic history rows spanning multiple dates for the scrolling-date demo.
+/// The egui baseline of the native history spike: the same 5,000 synthetic
+/// messages, loaded in the open chat (`macos::history::synthetic`).
+fn history_spike_sample(app: &mut App) {
+    use crate::macos::history::synthetic;
+    let chat = SAMPLES[0].id;
+    let now = crate::util::now();
+    let conversation = app.conversations.entry(chat.into()).or_default();
+    conversation.messages = (0..synthetic::TOTAL)
+        .map(|index| {
+            let (own, timestamp, text) = synthetic::message(index, now);
+            message(
+                chat,
+                &format!("history-spike-{index}"),
+                own,
+                timestamp,
+                Content::text(text),
+            )
+        })
+        .collect();
+    conversation.complete = true;
+    app.open_chat = Some(chat.into());
+    app.scroll_to_bottom = true;
+}
+
 fn history_date_sample(app: &mut App) {
     let chat = SAMPLES[0].id;
     let base = crate::util::now() - 3 * 86_400;

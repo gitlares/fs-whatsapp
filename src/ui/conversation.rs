@@ -3680,6 +3680,13 @@ struct TextSelectionRows {
 /// The conversation's messages. `under` is how much of the list's top lies
 /// beneath the header, which a vibrant window lays over it.
 fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bottom: Option<f32>) {
+    // The native history spike draws the bubbles over this rectangle: lay the
+    // list out (its rectangle is the spike's) but paint nothing, so the
+    // wallpaper shows through.
+    #[cfg(feature = "demo")]
+    if crate::macos::history::covering() {
+        ui.set_invisible();
+    }
     let palette = app.palette;
     // Taken up front: `names_or` below borrows the rest of `app` for the
     // whole function, so a pending scroll must come out before that.
