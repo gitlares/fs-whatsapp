@@ -36,6 +36,7 @@ typedef struct {
 typedef struct { uint8_t shown; double rect[4], ease; uint8_t veil[4]; } FSHBand;
 typedef struct { uint8_t shown; double row[4], close[4], keys[4]; FSHStr text; uint8_t color[4]; } FSHHint;
 typedef struct { FSHStr text; uint8_t error; } FSHToast;
+typedef struct { FSHStr label; uint8_t separator, enabled; } FSHMenuItem;
 typedef struct {
     double x, y, w, h, ppp, inset_top, inset_bottom;
     uint8_t hidden;
@@ -52,6 +53,7 @@ typedef struct {
     double offset, max_offset;
     int64_t messages;
     uint8_t at_bottom, exists;
+    uint64_t top_key, bottom_key;
 } FSHState;
 typedef void (*FSHNotify)(int32_t kind, int64_t value);
 
@@ -89,6 +91,7 @@ static void frostRefresh(FSHController *c);
 @property CGFloat width;
 @property BOOL atBottom, programmatic, askedOlder, built, test;
 @property NSInteger messages;
+@property BOOL edgeTop, edgeBottom, driving, resizing;
 @property NSColor *bubbleIn, *bubbleOut, *pill, *textColor, *dimColor, *pillText;
 @property NSFont *bodyFont, *timeFont, *separatorFont;
 @property NSMutableDictionary<NSNumber *, NSParagraphStyle *> *styles;
@@ -96,6 +99,9 @@ static void frostRefresh(FSHController *c);
 @property NSDateFormatter *timeFormat, *dayFormat;
 - (void)hoverAt:(NSPoint)point;
 - (NSNumber *)rowKeyBesideBubbleAt:(NSPoint)point;
+- (NSNumber *)rowKeyAt:(NSPoint)point;
+@property NSPoint menuPoint;
+@property NSInteger chosen;
 - (void)rowKeyAction:(int)kind key:(NSNumber *)key;
 - (void)scheduleFrost;
 @property BOOL frostScheduled, topShown, bottomShown;
@@ -177,6 +183,15 @@ static void frostRefresh(FSHController *c);
     NSString *out = bodies.count == 1 ? bodies[0] : [lines componentsJoinedByString:@"\n"];
     [pb declareTypes:@[NSPasteboardTypeString] owner:nil];
     return [pb setString:out forType:NSPasteboardTypeString];
+}
+
+// A right click asks Rust for the message's menu; the menu itself is AppKit's and pops after the frame.
+- (void)rightMouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSNumber *key = [self.owner rowKeyAt:p];
+    if (!key) { [super rightMouseDown:event]; return; }
+    self.owner.menuPoint = p;
+    [self.owner rowKeyAction:9 key:key];
 }
 
 - (void)mouseExited:(NSEvent *)event {
@@ -480,6 +495,8 @@ static NSString *const kLineBreak = @" ";
     }
     self.programmatic = NO;
     self.askedOlder = NO;
+    self.edgeTop = NO;
+    self.edgeBottom = NO;
 }
 
 - (void)selectionChanged:(NSNotification *)n {
@@ -509,11 +526,23 @@ static NSString *const kLineBreak = @" ";
     self.atBottom = [self offset] >= [self maxOffset] - 4;
     if (was != self.atBottom && self.notify) self.notify(self.atBottom ? 12 : 11, 0);
     if (self.test && was != self.atBottom) hlog([NSString stringWithFormat:@"at_bottom %d -> %d (offset %.1f max %.1f height %.1f)", was, self.atBottom, [self offset], [self maxOffset], NSHeight(self.text.frame)]);
-    if (!self.askedOlder && self.notify && [self offset] < 600 + [self minOffset]) {
-        self.askedOlder = YES;
-        if (self.test) hlog([NSString stringWithFormat:@"near the top (offset %.0f): asking for older messages", [self offset]]);
-        self.notify(1, 0);
+    // Near an edge of the rows held: the window around the reader is asked to move (once per approach).
+    CGFloat nearTop = [self offset] - [self minOffset], nearBottom = [self maxOffset] - [self offset];
+    CGFloat y;
+    // The edge events carry the row at the top (or at the bottom) now, since the reader may move on before the next frame.
+    if (nearTop < 3000 && !self.edgeTop && self.notify) {
+        self.edgeTop = YES;
+        self.notify(13, (int64_t)[[self keyAtChar:[self anchorChar:&y]] unsignedLongLongValue]);
     }
+    if (nearTop > 4500) self.edgeTop = NO;
+    if (nearBottom < 3000 && !self.edgeBottom && self.notify) {
+        self.edgeBottom = YES;
+        CGFloat bottom = [self offset] + NSHeight(self.scroll.contentView.bounds) - self.scroll.contentInsets.bottom - self.text.textContainerOrigin.y - 1;
+        NSUInteger glyph = [self.layout glyphIndexForPoint:NSMakePoint(self.width / 2, MAX(bottom, 0)) inTextContainer:self.text.textContainer fractionOfDistanceThroughGlyph:NULL];
+        NSUInteger ch = [self.layout characterIndexForGlyphAtIndex:MIN(glyph, MAX(self.layout.numberOfGlyphs, 1) - 1)];
+        self.notify(14, (int64_t)[[self keyAtChar:MIN(ch, self.storage.length - 1)] unsignedLongLongValue]);
+    }
+    if (nearBottom > 4500) self.edgeBottom = NO;
 }
 
 // Estimated heights settle as layout reaches new text; a view pinned to the bottom stays there.
@@ -544,6 +573,28 @@ static NSString *const kLineBreak = @" ";
     if (point.y < NSMinY(bubble) || point.y > NSMaxY(bubble) || NSPointInRect(point, bubble)) return nil;
     return [self.storage attribute:kKey atIndex:start effectiveRange:NULL];
 }
+
+// The message whose bubble is under the point.
+- (NSNumber *)rowKeyAt:(NSPoint)point {
+    if (!self.storage.length) return nil;
+    NSPoint origin = self.text.textContainerOrigin;
+    CGFloat fraction;
+    NSUInteger glyph = [self.layout glyphIndexForPoint:NSMakePoint(point.x - origin.x, point.y - origin.y) inTextContainer:self.text.textContainer fractionOfDistanceThroughGlyph:&fraction];
+    NSUInteger ch = [self.layout characterIndexForGlyphAtIndex:MIN(glyph, MAX(self.layout.numberOfGlyphs, 1) - 1)];
+    NSUInteger start, contents;
+    [self.storage.string getParagraphStart:&start end:NULL contentsEnd:&contents forRange:NSMakeRange(MIN(ch, self.storage.length - 1), 0)];
+    NSNumber *kind = [self.storage attribute:kKind atIndex:start effectiveRange:NULL];
+    if (!kind || kind.intValue == kSeparator || contents <= start) return nil;
+    NSRange g = [self.layout glyphRangeForCharacterRange:NSMakeRange(start, contents - start) actualCharacterRange:NULL];
+    __block NSRect used = NSZeroRect; __block BOOL any = NO;
+    [self.layout enumerateLineFragmentsForGlyphRange:g usingBlock:^(NSRect r __unused, NSRect u, NSTextContainer *t __unused, NSRange rr __unused, BOOL *stop __unused) {
+        used = any ? NSUnionRect(used, u) : u; any = YES;
+    }];
+    if (!any || !NSPointInRect(point, NSInsetRect(NSOffsetRect(used, origin.x, origin.y), -kPadH, -kPadV))) return nil;
+    return [self.storage attribute:kKey atIndex:start effectiveRange:NULL];
+}
+
+- (void)menuChosen:(NSMenuItem *)item { self.chosen = item.tag; }
 
 - (void)rowKeyAction:(int)kind key:(NSNumber *)key {
     if (self.notify) self.notify(kind, (int64_t)key.unsignedLongLongValue);
@@ -673,6 +724,15 @@ static void report(FSHController *c, FSHState *out) {
     out->max_offset = [c maxOffset];
     out->messages = c.messages;
     out->at_bottom = c.atBottom;
+    if (c.storage.length && c.built) {
+        CGFloat y;
+        out->top_key = [[c keyAtChar:[c anchorChar:&y]] unsignedLongLongValue];
+        // The row at the bottom edge of what the reader sees (above the composer's inset).
+        CGFloat bottom = [c offset] + NSHeight(c.scroll.contentView.bounds) - c.scroll.contentInsets.bottom - c.text.textContainerOrigin.y - 1;
+        NSUInteger glyph = [c.layout glyphIndexForPoint:NSMakePoint(c.width / 2, MAX(bottom, 0)) inTextContainer:c.text.textContainer fractionOfDistanceThroughGlyph:NULL];
+        NSUInteger ch = [c.layout characterIndexForGlyphAtIndex:MIN(glyph, MAX(c.layout.numberOfGlyphs, 1) - 1)];
+        out->bottom_key = [[c keyAtChar:MIN(ch, c.storage.length - 1)] unsignedLongLongValue];
+    }
 }
 
 // The whole window as the compositor draws it (the system's own image of this process's window),
@@ -1013,7 +1073,7 @@ static void updateHistoryMask(FSHController *c) {
 // itself (the clip view's bounds notification), with no animation, only for strips whose content or place
 // changed, into buffers that are kept.
 static void frostRefresh(FSHController *c) {
-    if (!c.built || !c.bandView) return;
+    if (!c.built || !c.bandView || c.resizing) return;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     NSClipView *clip = c.scroll.contentView;
     struct { NSView *view; BOOL shown; NSRect tl; } bands[2] = {
@@ -1210,16 +1270,23 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     if (!NSEqualRects(c.scroll.frame, rect)) {
         BOOL bottom = c.atBottom;
+        // The frost is redrawn once the rows are re-wrapped, not for the stale layout in between.
+        c.resizing = YES;
         c.scroll.frame = rect;
         [c.scroll tile];
+        CFAbsoluteTime framed = CFAbsoluteTimeGetCurrent();
         CGFloat w = c.scroll.contentSize.width;
         BOOL changed = c.built && fabs(w - c.width) >= 1;
         c.width = c.built ? c.width : w;
         if (changed) {
             c.width = w;
             [c rewrap];
-            if (c.test) hlog([NSString stringWithFormat:@"rewrap for width %.0f: %.1f ms", w, (CFAbsoluteTimeGetCurrent() - t0) * 1000]);
+            c.resizing = NO;
+            if (c.test) hlog([NSString stringWithFormat:@"rewrap for width %.0f: frame %.1f ms, re-wrap %.1f ms", w, (framed - t0) * 1000, (CFAbsoluteTimeGetCurrent() - framed) * 1000]);
         }
+        c.resizing = NO;
+        c.contentVersion++;
+        [c scheduleFrost];
         if (bottom && c.built) [c scrollToBottom];
     }
     // The rows: nothing new, an addition at an end, or a rebuild that keeps the reader's place.
@@ -1230,10 +1297,12 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
         c.contentVersion++;
     } else if (f->mode == 2 && f->item_count) {
         BOOL bottom = c.atBottom;
+        // A message of ours always brings the view to the end.
+        for (size_t i = 0; i < f->item_count; i++) if (f->items[i].own && f->items[i].kind == 0) bottom = YES;
         [c.storage appendAttributedString:[c build:f->items count:f->item_count]];
         c.messages += f->item_count;
         c.contentVersion++;
-        if (bottom) [c scrollToBottom];
+        if (bottom) { [c scrollToBottom]; c.atBottom = YES; }
     } else if (f->mode == 3 && f->item_count) {
         [c prepend:f->items count:f->item_count];
         c.contentVersion++;
@@ -1259,12 +1328,81 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
         c.atBottom = [c offset] >= [c maxOffset] - 4;
     }
     if (f->mode || f->scroll_bottom || f->scroll_key || f->page) [c scheduleFrost];
+    // FS_WHATS_NATIVE_HISTORY_TEST=scroll: the reader scrolls up through the history, 1,200 points every 60 ms.
+    const char *drive = getenv("FS_WHATS_NATIVE_HISTORY_TEST");
+    // FS_WHATS_NATIVE_HISTORY_TEST=menu: a right click on a bubble, to see the menu's entries (cancelled by itself).
+    if (drive && !strcmp(drive, "menu") && c.built && !c.driving) {
+        c.driving = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSRect vis = c.text.visibleRect;
+            for (CGFloat y = NSMaxY(vis) - 40; y > NSMinY(vis); y -= 8) {
+                NSPoint p = NSMakePoint(120, y);
+                NSNumber *key = [c rowKeyAt:p];
+                if (!key) { p.x = NSWidth(vis) - 120; key = [c rowKeyAt:p]; }
+                if (key) { c.menuPoint = p; hlog([NSString stringWithFormat:@"right click at %@ on row %@", NSStringFromPoint(p), key]); [c rowKeyAction:9 key:key]; break; }
+            }
+        });
+    }
+    // FS_WHATS_NATIVE_HISTORY_TEST=resize: the window gets 140 points narrower, then wider again, to time the re-wrap.
+    if (drive && !strcmp(drive, "resize") && c.built && !c.driving) {
+        c.driving = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSWindow *w = c.host.window;
+            NSSize size = w.contentView.frame.size;
+            hlog([NSString stringWithFormat:@"resize test from %.0f x %.0f", size.width, size.height]);
+            [w setContentSize:NSMakeSize(size.width > 1000 ? size.width - 140 : size.width + 140, size.height)];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [w setContentSize:size];
+            });
+        });
+    }
+    if (drive && !strcmp(drive, "scroll") && c.built && !c.driving) {
+        c.driving = YES;
+        __block int step = 0;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC, 0);
+            dispatch_source_set_event_handler(timer, ^{
+                NSClipView *clip = c.scroll.contentView;
+                [clip scrollToPoint:NSMakePoint(0, MAX([c minOffset], [c offset] - 1200))];
+                [c.scroll reflectScrolledClipView:clip];
+                if (++step % 20 == 0) hlog([NSString stringWithFormat:@"scroll step %d: offset %.0f, %lu chars held, %ld rows", step, [c offset], (unsigned long)c.storage.length, (long)c.messages]);
+                if (step >= 140) dispatch_source_cancel(timer);
+            });
+            dispatch_resume(timer);
+            objc_setAssociatedObject(c, "timer", timer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        });
+    }
     applyChip(c, f, scale, host);
     applyBand(c, f, scale, host);
     applyHint(c, f, scale);
     applyToasts(c, f, scale, host);
     report(c, out);
     return true;
+}
+
+// Pops the message menu at the right click's place and returns the chosen item's index, or -1.
+int32_t fs_history_menu(void *view, const FSHMenuItem *items, size_t count) {
+    NSView *host = (__bridge NSView *)view;
+    FSHController *c = objc_getAssociatedObject(host, &historyKey);
+    if (!c || !count) return -1;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].separator) { [menu addItem:NSMenuItem.separatorItem]; continue; }
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:str(items[i].label) action:@selector(menuChosen:) keyEquivalent:@""];
+        item.target = c;
+        item.tag = (NSInteger)i;
+        item.enabled = items[i].enabled;
+        [menu addItem:item];
+    }
+    c.chosen = -1;
+    if (c.test) {
+        hlog([NSString stringWithFormat:@"menu: %ld entries at %@", (long)menu.numberOfItems, NSStringFromPoint(c.menuPoint)]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [menu cancelTracking]; });
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:c.menuPoint inView:c.text];
+    return (int32_t)c.chosen;
 }
 
 void fs_history_remove(void *view) {

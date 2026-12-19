@@ -98,11 +98,12 @@ const DEFAULT_ON: bool = false;
 mod native {
     use crate::app::App;
     use crate::macos::chat_list::FfiStr;
-    use crate::macos::history_rows::{self, Change, Kind, Row, Tick};
+    use crate::macos::history_rows::{self, Change, Held, Kind, Look, Row, Tick};
     use crate::model::Page;
     use egui::{Color32, Context};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::collections::HashSet;
+    use std::rc::Rc;
     use std::{cell::Cell, cell::RefCell, ffi::c_void};
 
     #[repr(C)]
@@ -205,6 +206,15 @@ mod native {
         messages: i64,
         at_bottom: u8,
         exists: u8,
+        top_key: u64,
+        bottom_key: u64,
+    }
+
+    #[repr(C)]
+    struct FfiMenuItem {
+        label: FfiStr,
+        separator: u8,
+        enabled: u8,
     }
 
     type Notify = extern "C" fn(i32, i64);
@@ -217,6 +227,7 @@ mod native {
             notify: Notify,
         ) -> bool;
         fn fs_history_remove(view: *mut c_void);
+        fn fs_history_menu(view: *mut c_void, items: *const FfiMenuItem, count: usize) -> i32;
         fn fs_history_window_shot_after(
             view: *mut c_void,
             path: *const std::ffi::c_char,
@@ -228,15 +239,19 @@ mod native {
     struct State {
         host: usize,
         ctx: Option<Context>,
-        /// The chat and rows the native view holds now.
+        /// The chat and the rows (only the window's) the native view holds now.
         chat: String,
         sent: Vec<Row>,
+        held: Option<Held>,
+        /// What the view reported last: the rows at its top and bottom, and whether it is at the end.
+        top: Option<u64>,
+        bottom: Option<u64>,
     }
 
     /// The rows for the open chat this frame, decided before the screen is laid out.
     struct Plan {
         chat: String,
-        rows: Vec<Row>,
+        rows: Rc<Vec<Row>>,
     }
 
     thread_local! {
@@ -250,7 +265,9 @@ mod native {
         static UNDER: Cell<f32> = const { Cell::new(0.0) };
         static COVERING: Cell<bool> = const { Cell::new(false) };
         static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
-        static CACHE: RefCell<(u64, Option<Vec<Row>>)> = const { RefCell::new((0, None)) };
+        static CACHE: RefCell<(u64, Option<Rc<Vec<Row>>>)> = const { RefCell::new((0, None)) };
+        static MENU: RefCell<Option<Vec<(String, Option<crate::model::Action>)>>> = const { RefCell::new(None) };
+        static EDGES: Cell<(Option<u64>, Option<u64>)> = const { Cell::new((None, None)) };
         static REQUESTS: RefCell<Requests> = RefCell::new(Requests::default());
     }
 
@@ -266,7 +283,10 @@ mod native {
     /// native list honours the same ones.
     pub fn observe(app: &App) {
         REQUESTS.with_borrow_mut(|requests| {
-            requests.bottom |= app.scroll_to_bottom || app.scroll_to_bottom_forced;
+            // Only an explicit jump to the end: egui's own `scroll_to_bottom` is set again each
+            // frame by its (invisible) list, which never scrolls. Opening a chat starts at the
+            // end, and a message of ours at the end brings the view down.
+            requests.bottom |= app.scroll_to_bottom_forced;
             if let Some(id) = app.scroll_anchor.as_deref() {
                 requests.key = history_rows::key_of(id);
             }
@@ -390,16 +410,46 @@ mod native {
             });
         }
         drain_events(app);
-        // What the native view must do to show these rows: nothing, add at an
-        // end, or rebuild keeping its place.
-        let (mode, send_from, send_to) = match &plan {
+        // The native view holds only a window of rows around what is on screen: the
+        // slice below, recentred when the reader nears its edge or jumps.
+        let mut requests = REQUESTS.with_borrow_mut(std::mem::take);
+        // A chat opened with unread messages starts at the divider, as egui's list does.
+        if let Some(plan) = &plan
+            && STATE.with_borrow(|state| state.chat != plan.chat)
+            && let Some(divider) = plan.rows.iter().find(|row| row.kind == Kind::Divider)
+        {
+            requests.key = divider.key;
+            requests.bottom = false;
+        }
+        let (up_key, down_key) = EDGES.replace((None, None));
+        let (edge_up, edge_down) = (up_key.is_some(), down_key.is_some());
+        let (mode, send_from, send_to, first, ask_older) = match &plan {
             Some(plan) => STATE.with_borrow_mut(|state| {
-                let change = if state.chat == plan.chat {
-                    history_rows::diff(&state.sent, &plan.rows)
-                } else {
-                    Change::Reset
+                let new_chat = state.chat != plan.chat;
+                let look = Look {
+                    top: up_key.or(state.top),
+                    bottom: down_key.or(state.bottom),
+                    edge_up,
+                    edge_down,
+                    target: (requests.key != 0).then_some(requests.key),
+                    want_tail: requests.bottom || (new_chat && requests.key == 0),
                 };
-                let total = plan.rows.len();
+                let (first, last, held) = history_rows::window(
+                    &plan.rows,
+                    if new_chat { None } else { state.held },
+                    look,
+                );
+                state.held = Some(held);
+                if std::env::var_os("FS_WHATS_NATIVE_HISTORY_TEST").is_some() {
+                    eprintln!("history: window {first}..{last} of {}, edges {edge_up} {edge_down}, top {:?}", plan.rows.len(), look.top.and_then(|key| plan.rows.iter().position(|row| row.key == key)));
+                }
+                let slice = &plan.rows[first..last];
+                let change = if new_chat {
+                    Change::Reset
+                } else {
+                    history_rows::diff(&state.sent, slice)
+                };
+                let total = slice.len();
                 let result = match change {
                     Change::Same => (0, 0, 0),
                     Change::Append(n) => (2, total - n, total),
@@ -408,15 +458,29 @@ mod native {
                 };
                 if !matches!(change, Change::Same) {
                     state.chat.clone_from(&plan.chat);
-                    state.sent.clone_from(&plan.rows);
+                    state.sent.clear();
+                    state.sent.extend_from_slice(slice);
                 }
-                result
+                (result.0, result.1, result.2, first, edge_up && first == 0)
             }),
-            None => (0, 0, 0),
+            None => (0, 0, 0, 0, false),
         };
-        let rows: &[Row] = plan
-            .as_ref()
-            .map_or(&[], |plan| &plan.rows[send_from..send_to]);
+        // The reader reached the first row of the whole chat: ask for older ones.
+        if ask_older
+            && let Some(chat) = app.open_chat.clone()
+            && app
+                .conversations
+                .get(&chat)
+                .is_some_and(|conversation| !conversation.complete)
+        {
+            app.actions.push(crate::model::Action::LoadOlder {
+                chat,
+                explicit: true,
+            });
+        }
+        let rows: &[Row] = plan.as_ref().map_or(&[][..], |plan| {
+            &plan.rows[first + send_from..first + send_to]
+        });
         let palette = &app.palette;
         let hues: Vec<[u8; 4]> = rows
             .iter()
@@ -452,7 +516,6 @@ mod native {
                 name_rgba: *hue,
             })
             .collect();
-        let requests = REQUESTS.with_borrow_mut(std::mem::take);
         let chip_data = CHIP.with_borrow_mut(Option::take);
         let rect4 = |rect: egui::Rect| {
             [
@@ -602,6 +665,11 @@ mod native {
         // SAFETY: the pointers name locals that outlive the call, and the view
         // is the live window's content view.
         unsafe { fs_history(view, &raw const frame, &raw mut state, notify) };
+        STATE.with_borrow_mut(|held| {
+            held.top = (state.top_key != 0).then_some(state.top_key);
+            held.bottom = (state.bottom_key != 0).then_some(state.bottom_key);
+        });
+        pop_menu(app, view);
     }
 
     /// Hides the view without touching what it holds.
@@ -671,7 +739,7 @@ mod native {
                         divider,
                     },
                 );
-                *cache = (key, built);
+                *cache = (key, built.map(Rc::new));
             }
             cache.1.clone()
         });
@@ -750,18 +818,10 @@ mod native {
         };
         for (kind, value) in EVENTS.with_borrow_mut(std::mem::take) {
             match kind {
-                1 => {
-                    let complete = app
-                        .conversations
-                        .get(&chat)
-                        .is_some_and(|conversation| conversation.complete);
-                    if !complete {
-                        app.actions.push(Action::LoadOlder {
-                            chat: chat.clone(),
-                            explicit: true,
-                        });
-                    }
-                }
+                // The reader scrolled away from the end: egui's list would have stopped following it too.
+                11 => app.scroll_to_bottom = false,
+                13 => EDGES.set((Some(value as u64), EDGES.get().1)),
+                14 => EDGES.set((EDGES.get().0, Some(value as u64))),
                 2 => app.actions.push(Action::DismissToast(value as usize)),
                 3 => {
                     if let Some(toast) = app.toasts.get(value as usize) {
@@ -771,6 +831,14 @@ mod native {
                 4 => app.actions.push(Action::SetShortcutHints(false)),
                 5 => app.actions.push(Action::ShowDialog(Dialog::Shortcuts)),
                 // Reaction, reply and forward: the hover controls' actions.
+                // A right click: the message's menu, popped after the frame.
+                9 => {
+                    if let Some(id) = id_of(value)
+                        && let Some(entries) = message_menu(app, &chat, &id)
+                    {
+                        MENU.with_borrow_mut(|menu| *menu = Some(entries));
+                    }
+                }
                 6 => {
                     if let Some(id) = id_of(value) {
                         app.actions
@@ -792,6 +860,110 @@ mod native {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The subset of egui's message menu the native history offers: an empty label is a separator,
+    /// and an entry without an action is shown unavailable.
+    fn message_menu(
+        app: &App,
+        chat: &str,
+        id: &str,
+    ) -> Option<Vec<(String, Option<crate::model::Action>)>> {
+        use crate::i18n::gettext;
+        use crate::model::{Action, Content};
+        let message = app
+            .conversations
+            .get(chat)?
+            .messages
+            .iter()
+            .find(|message| message.id == id)?;
+        let locale = app.locale;
+        let label = |text: &'static str| gettext(locale, text).into_owned();
+        let starred = app.stars.get(chat).is_some_and(|ids| ids.contains(id));
+        let pinned = app.pins.get(chat).is_some_and(|ids| ids.contains(id));
+        let revoked = matches!(message.content, Content::Revoked);
+        let mut entries = Vec::new();
+        if crate::ui::conversation::can_reply(&message.content) {
+            entries.push((label("Reply"), Some(Action::Reply(id.to_owned()))));
+        }
+        if let Content::Text { text, .. } = &message.content {
+            entries.push((label("Copy text"), Some(Action::CopyText(text.clone()))));
+        }
+        if !revoked {
+            entries.push((
+                label(if starred { "Unstar" } else { "Star" }),
+                Some(Action::SetStar {
+                    chat: chat.to_owned(),
+                    message: id.to_owned(),
+                    starred: !starred,
+                }),
+            ));
+            entries.push((
+                label(if pinned {
+                    "Unpin message"
+                } else {
+                    "Pin message"
+                }),
+                Some(Action::SetMessagePinned {
+                    chat: chat.to_owned(),
+                    message: id.to_owned(),
+                    pinned: !pinned,
+                }),
+            ));
+            entries.push((
+                label("Forward"),
+                Some(crate::ui::conversation::forward_action(chat, id)),
+            ));
+            entries.push((label("Select"), Some(Action::SelectMessage(id.to_owned()))));
+        }
+        entries.push((String::new(), None));
+        if message.from_me && !revoked {
+            entries.push((
+                label("Delete for everyone"),
+                Some(Action::ShowDialog(
+                    crate::model::Dialog::ConfirmDeleteMessage {
+                        chat: chat.to_owned(),
+                        message: id.to_owned(),
+                        for_everyone: true,
+                    },
+                )),
+            ));
+        }
+        entries.push((
+            label("Delete for me"),
+            Some(Action::ShowDialog(
+                crate::model::Dialog::ConfirmDeleteMessage {
+                    chat: chat.to_owned(),
+                    message: id.to_owned(),
+                    for_everyone: false,
+                },
+            )),
+        ));
+        Some(entries)
+    }
+
+    /// Pops the menu a right click asked for and applies its choice. Runs after the frame.
+    fn pop_menu(app: &mut App, view: *mut c_void) {
+        let Some(entries) = MENU.with_borrow_mut(Option::take) else {
+            return;
+        };
+        let items: Vec<FfiMenuItem> = entries
+            .iter()
+            .map(|(label, action)| FfiMenuItem {
+                label: FfiStr::of(label),
+                separator: u8::from(label.is_empty()),
+                enabled: u8::from(action.is_some() || label.is_empty()),
+            })
+            .collect();
+        // SAFETY: the pointers name locals that outlive the call; AppKit runs the menu
+        // to its end before returning.
+        let chosen = unsafe { fs_history_menu(view, items.as_ptr(), items.len()) };
+        if let Some((_, Some(action))) = usize::try_from(chosen)
+            .ok()
+            .and_then(|index| entries.into_iter().nth(index))
+        {
+            app.actions.push(action);
         }
     }
 
