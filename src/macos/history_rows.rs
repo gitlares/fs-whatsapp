@@ -18,6 +18,8 @@ pub enum Kind {
     Separator,
     /// The "N unread messages" pill.
     Divider,
+    /// A system notice drawn as a pill, such as a disappearing-messages timer change.
+    Notice,
 }
 
 /// The state of an outgoing message's ticks.
@@ -101,7 +103,7 @@ pub fn supported(message: &Message) -> bool {
     quote_ok
         && match &message.content {
             Content::Text { text, preview } => preview.is_none() && plain(text),
-            Content::Revoked => true,
+            Content::Revoked | Content::DisappearingTimer { .. } => true,
             _ => false,
         }
 }
@@ -212,6 +214,32 @@ pub fn build(messages: &[Message], context: &Context<'_>) -> Option<Vec<Row>> {
         } else {
             (context.name_of)(&message.sender, message.sender_name.as_deref())
         };
+        if let Content::DisappearingTimer { seconds } = &message.content {
+            // The notice names who changed the timer, as egui's chip does.
+            let name = if message.from_me {
+                crate::i18n::gettext(context.locale, "You").into_owned()
+            } else {
+                who.clone()
+            };
+            rows.push(Row {
+                key: key_of(&message.id),
+                kind: Kind::Notice,
+                id: String::new(),
+                own: false,
+                timestamp: message.timestamp,
+                text: crate::util::disappearing_change(context.locale, &name, *seconds),
+                name: None,
+                name_hue: 0.0,
+                quote: None,
+                reactions: String::new(),
+                edited: false,
+                starred: false,
+                footer: String::new(),
+                tick: Tick::None,
+                copy_header: String::new(),
+            });
+            continue;
+        }
         let text = match &message.content {
             Content::Text { text, .. } => text.clone(),
             _ => crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
@@ -424,6 +452,22 @@ mod tests {
     fn plain_text_and_deleted_messages_are_supported() {
         assert!(supported(&text("1", false, 1, "hello there")));
         assert!(supported(&message("2", true, 2, Content::Revoked)));
+    }
+
+    #[test]
+    fn a_timer_change_is_a_notice_row_naming_who_changed_it() {
+        let name = |_: &str, hint: Option<&str>| hint.unwrap_or("Ada").to_owned();
+        let timer = message(
+            "t",
+            false,
+            5,
+            Content::DisappearingTimer { seconds: 86_400 },
+        );
+        assert!(supported(&timer));
+        let rows = build(&[text("1", true, 1, "hi"), timer], &context(&name, None)).unwrap();
+        let notice = rows.iter().find(|row| row.kind == Kind::Notice).unwrap();
+        assert!(notice.text.contains("Ada"), "{}", notice.text);
+        assert!(notice.id.is_empty(), "a notice has no message actions");
     }
 
     #[test]
