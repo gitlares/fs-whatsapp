@@ -207,7 +207,11 @@ mod native {
             notify: Notify,
         ) -> bool;
         fn fs_history_remove(view: *mut c_void);
-        fn fs_history_window_shot(view: *mut c_void, path: *const std::ffi::c_char);
+        fn fs_history_window_shot_after(
+            view: *mut c_void,
+            path: *const std::ffi::c_char,
+            seconds: f64,
+        );
     }
 
     #[derive(Default)]
@@ -284,26 +288,18 @@ mod native {
 
     /// `FS_WHATS_WINDOW_SHOT_ONLY=<png>`: the system's image of this window a few seconds
     /// after the first frame, with the spike off or on, for comparing the two.
-    fn window_shot(view: *mut c_void, ctx: &Context) {
+    fn window_shot(view: *mut c_void) {
         thread_local! {
-            static START: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
             static DONE: Cell<bool> = const { Cell::new(false) };
         }
         let Some(path) = std::env::var_os("FS_WHATS_WINDOW_SHOT_ONLY") else {
             return;
         };
         if !DONE.get() {
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        }
-        let started = START.get().unwrap_or_else(|| {
-            START.set(Some(std::time::Instant::now()));
-            std::time::Instant::now()
-        });
-        if !DONE.get() && started.elapsed().as_secs() >= 8 {
             DONE.set(true);
             if let Ok(path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
-                // SAFETY: the view is the live window's content view; the path outlives the call.
-                unsafe { fs_history_window_shot(view, path.as_ptr()) };
+                // SAFETY: the view is the live window's content view; AppKit copies the path.
+                unsafe { fs_history_window_shot_after(view, path.as_ptr(), 9.0) };
             }
         }
     }
@@ -343,7 +339,7 @@ mod native {
             return;
         };
         let view = handle.ns_view.as_ptr();
-        window_shot(view, ctx);
+        window_shot(view);
         if !enabled() {
             return;
         }
