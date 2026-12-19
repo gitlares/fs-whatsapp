@@ -10,19 +10,24 @@ use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 
 use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext, pgettext};
+use crate::macos::labels as native;
 use crate::model::{Action, Chat, Dialog, Label};
 use crate::theme::{self, Icon, Palette};
 
 use super::focus::{Stop, TabStop};
 use super::widgets;
 
-/// Colours offered when a label is made or edited.
-pub const PRESET_COLORS: [&str; 10] = [
-    "#3b82f6", "#22c55e", "#eab308", "#f97316", "#ef4444", "#ec4899", "#a855f7", "#14b8a6",
-    "#64748b", "#0ea5e9",
+/// Colours offered when a label is made or edited: the ones Finder offers its
+/// tags, as the system draws them in the light appearance. Anything else comes
+/// from the system colour panel, and labels made before keep their colours.
+pub const PRESET_COLORS: [&str; 7] = [
+    "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#007aff", "#af52de", "#8e8e93",
 ];
 
 const ROW_HEIGHT: f32 = 34.0;
+
+/// A chip's height and the row spacing under it: the native view's height.
+const CHIP_ROW_HEIGHT: f32 = 34.0;
 
 /// Stable label-chip id used by interaction tests.
 pub fn chip_id(label: &str) -> egui::Id {
@@ -65,16 +70,13 @@ pub fn color_of(palette: &Palette, hex: &str) -> Color32 {
 /// The spoken name of a preset colour, for screen readers.
 fn color_name(locale: Locale, hex: &str) -> Cow<'static, str> {
     match hex {
-        "#3b82f6" => pgettext(locale, "label colour", "Blue"),
-        "#22c55e" => pgettext(locale, "label colour", "Green"),
-        "#eab308" => pgettext(locale, "label colour", "Yellow"),
-        "#f97316" => pgettext(locale, "label colour", "Orange"),
-        "#ef4444" => pgettext(locale, "label colour", "Red"),
-        "#ec4899" => pgettext(locale, "label colour", "Pink"),
-        "#a855f7" => pgettext(locale, "label colour", "Purple"),
-        "#14b8a6" => pgettext(locale, "label colour", "Teal"),
-        "#64748b" => pgettext(locale, "label colour", "Grey"),
-        "#0ea5e9" => pgettext(locale, "label colour", "Sky blue"),
+        "#ff3b30" => pgettext(locale, "label colour", "Red"),
+        "#ff9500" => pgettext(locale, "label colour", "Orange"),
+        "#ffcc00" => pgettext(locale, "label colour", "Yellow"),
+        "#34c759" => pgettext(locale, "label colour", "Green"),
+        "#007aff" => pgettext(locale, "label colour", "Blue"),
+        "#af52de" => pgettext(locale, "label colour", "Purple"),
+        "#8e8e93" => pgettext(locale, "label colour", "Grey"),
         _ => pgettext(locale, "label colour", "Colour"),
     }
 }
@@ -88,6 +90,33 @@ fn active_label(app: &App) -> Option<String> {
     app.label_filter.clone()
 }
 
+/// Whether AppKit's view draws the chips now, not egui: it exists, and no
+/// popup or dialog of egui's would be covered by it.
+fn native_live(ctx: &egui::Context, app: &App) -> bool {
+    native::hosted(ctx) && native::ready() && !egui::Popup::is_any_open(ctx) && app.dialog.is_none()
+}
+
+/// The colours AppKit's view paints chips with: what `unread_chip` uses.
+fn native_style(palette: &Palette) -> native::Style {
+    let rgba = |color: Color32| color.to_srgba_unmultiplied();
+    let (hover, edge) = if palette.vibrant() {
+        (
+            palette.tint(theme::TINT_HOVER),
+            palette.tint(theme::TINT_SELECTED + theme::TINT_HOVER),
+        )
+    } else {
+        (palette.surface, palette.surface_active)
+    };
+    native::Style {
+        text: rgba(palette.text),
+        secondary: rgba(palette.secondary),
+        accent: rgba(palette.accent),
+        selected_fill: rgba(palette.accent.gamma_multiply(0.18)),
+        hover_fill: rgba(hover),
+        edge: rgba(edge),
+    }
+}
+
 /// A row of label chips under the built-in ones, once there is a label.
 ///
 /// The row has no All chip of its own: a label is one more choice beside the
@@ -98,23 +127,48 @@ pub fn chip_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     if app.labels.is_empty() {
         return;
     }
+    let hosted = native::hosted(ui.ctx());
+    let live = native_live(ui.ctx(), app);
+    let mut items: Vec<native::Item> = Vec::new();
     ui.add_space(2.0);
     let row = widgets::chip_scroll_row(ui, "label-chips", |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-            label_chips(app, ui, palette);
+            label_chips(app, ui, palette, live, &mut items);
             ui.add_space(4.0);
         });
     });
     let hidden = row.content_size.x - row.state.clamped_offset().x - row.inner_rect.width();
-    if hidden > 0.5 {
+    let scrolls_on = hidden > 0.5;
+    if scrolls_on && !live {
         widgets::fade_right(ui, row.inner_rect, super::chats::CHIP_FADE, palette.panel);
+    }
+    if hosted {
+        // The scroll area's rectangle can run on down the column: the view
+        // covers the chips' own height only.
+        let mut view = row.inner_rect;
+        view.max.y = view.max.y.min(view.min.y + CHIP_ROW_HEIGHT);
+        native::submit(native::Frame {
+            rect: view,
+            hidden: !live,
+            fade: scrolls_on.then_some(super::chats::CHIP_FADE),
+            fade_left: (row.state.clamped_offset().x > 0.5).then_some(super::chats::CHIP_FADE),
+            items,
+            style: native_style(palette),
+        });
     }
     ui.ctx()
         .data_mut(|data| data.insert_temp(chip_row_id(), row.inner_rect));
 }
 
-fn label_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
+fn label_chips(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    live: bool,
+    items: &mut Vec<native::Item>,
+) {
+    let hosted = native::hosted(ui.ctx());
     let active = active_label(app);
     let rows: Vec<(String, String, usize, Color32)> = app
         .labels
@@ -131,11 +185,38 @@ fn label_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     let mut pick: Option<Option<String>> = None;
     for (index, (id, name, count, color)) in rows.into_iter().enumerate() {
         let selected = active.as_deref() == Some(id.as_str());
-        let chip =
-            widgets::unread_chip(ui, app.locale, palette, Some(color), &name, count, selected)
-                .tab_stop(Stop::Label(u8::try_from(index).unwrap_or(u8::MAX)));
+        let chip = widgets::unread_chip_painting(
+            ui,
+            app.locale,
+            palette,
+            Some(color),
+            &name,
+            count,
+            selected,
+            !live,
+        )
+        .tab_stop(Stop::Label(u8::try_from(index).unwrap_or(u8::MAX)));
         ui.ctx()
             .data_mut(|data| data.insert_temp(chip_id(&id), chip.rect));
+        if hosted {
+            items.push(native::Item {
+                id: id.clone(),
+                manage: false,
+                selected,
+                focus: chip.has_focus(),
+                rect: native::pack(chip.rect),
+                dot: Some(color.to_srgba_unmultiplied()),
+                name: name.clone(),
+                count: if count > 0 {
+                    count.to_string()
+                } else {
+                    String::new()
+                },
+                tooltip: String::new(),
+                access: widgets::unread_chats_label(app.locale, &name, count),
+                icon: &[],
+            });
+        }
         if chip.clicked() {
             // A second click on the active chip returns to every chat, the
             // way the other chips behave.
@@ -143,17 +224,34 @@ fn label_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         }
     }
     let locale = app.locale;
-    if theme::icon_button(
+    let manage = gettext(locale, "Manage labels");
+    // AppKit draws the plus; egui keeps its room, focus and name.
+    let ink = |color: Color32| if live { Color32::TRANSPARENT } else { color };
+    let button = theme::icon_button(
         ui,
         Icon::Plus,
         15.0,
-        palette.secondary,
-        palette.text,
-        &gettext(locale, "Manage labels"),
+        ink(palette.secondary),
+        ink(palette.text),
+        &manage,
     )
-    .tab_stop(Stop::ManageLabels)
-    .clicked()
-    {
+    .tab_stop(Stop::ManageLabels);
+    if hosted {
+        items.push(native::Item {
+            id: String::new(),
+            manage: true,
+            selected: false,
+            focus: button.has_focus(),
+            rect: native::pack(button.rect),
+            dot: None,
+            name: String::new(),
+            count: String::new(),
+            tooltip: manage.to_string(),
+            access: manage.to_string(),
+            icon: Icon::Plus.bytes(),
+        });
+    }
+    if button.clicked() {
         app.actions.push(Action::ShowDialog(Dialog::Labels));
     }
     if let Some(label) = pick {
@@ -161,8 +259,151 @@ fn label_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     }
 }
 
-/// The labels a chat wears, as a submenu of the chat's context menu.
+/// What AppKit's chips, chat menu and colour panel sent since the last frame,
+/// applied as the egui chips and menu rows apply their own clicks.
+pub fn apply_native(app: &mut App) {
+    for click in native::take_clicks() {
+        match click {
+            native::Click::Chip(id) => {
+                if app.labels.iter().any(|label| label.id == id) {
+                    let selected = active_label(app).as_deref() == Some(id.as_str());
+                    app.actions
+                        .push(Action::SelectLabel((!selected).then_some(id)));
+                }
+            }
+            native::Click::Manage => app.actions.push(Action::ShowDialog(Dialog::Labels)),
+        }
+    }
+    for choice in native::take_choices() {
+        match choice {
+            native::Choice::Toggle { chat, label } => {
+                if let Some(chat) = app.chat(&chat).cloned() {
+                    app.actions.push(Action::SetChatLabels {
+                        labels: toggled(&chat.labels, &label),
+                        chat: chat.id,
+                    });
+                }
+            }
+            native::Choice::New | native::Choice::Manage => {
+                app.actions.push(Action::ShowDialog(Dialog::Labels));
+            }
+        }
+    }
+    for event in native::take_colors() {
+        match event {
+            native::ColorEvent::Changed { target, hex } => {
+                if target == NEW_LABEL {
+                    app.label_color = format!("#{hex}");
+                } else {
+                    PICKED.with_borrow_mut(|picked| *picked = Some((target, format!("#{hex}"))));
+                }
+            }
+            native::ColorEvent::Closed { target } => {
+                if target != NEW_LABEL
+                    && let Some((id, hex)) = PICKED.with_borrow_mut(Option::take)
+                    && let Some(label) = app.labels.iter().find(|label| label.id == id)
+                {
+                    let name = app
+                        .label_editing
+                        .as_ref()
+                        .filter(|(editing, draft)| editing == &id && !draft.trim().is_empty())
+                        .map_or_else(|| label.name.clone(), |(_, draft)| draft.trim().to_owned());
+                    app.actions.push(Action::UpdateLabel {
+                        id,
+                        name,
+                        color_hex: hex,
+                    });
+                }
+            }
+        }
+    }
+    // The panel belongs to the manager: it goes with it.
+    if !matches!(app.dialog, Some(Dialog::Labels)) {
+        native::close_color_panel();
+        PICKED.with_borrow_mut(|picked| *picked = None);
+    }
+}
+
+/// The colour panel's target while it edits the new label's colour.
+const NEW_LABEL: &str = "new";
+
+thread_local! {
+    /// The colour the panel last showed for a label being edited, kept until
+    /// the panel closes, so that one drag makes one save.
+    static PICKED: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The labels a chat wears after one is switched on or off.
+fn toggled(worn: &[String], label: &str) -> Vec<String> {
+    let mut next: Vec<String> = worn.to_vec();
+    if worn.iter().any(|id| id == label) {
+        next.retain(|id| id != label);
+    } else {
+        next.push(label.to_owned());
+    }
+    next
+}
+
+/// The labels a chat wears, as a submenu of the chat's context menu. In a
+/// live window the row opens AppKit's own menu at the pointer: each label with
+/// its colour dot, a check on the ones the chat wears, and New label.
 pub fn chat_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
+    let locale = app.locale;
+    if native_menu_available(ui.ui().ctx()) {
+        let title = gettext(locale, "Labels…");
+        if super::menu::item(ui, Some(Icon::Tag), &title) {
+            open_native_menu(app, chat);
+        }
+        return;
+    }
+    legacy_menu(app, ui, chat);
+}
+
+/// Whether the chat's labels can open as AppKit's menu.
+pub fn native_menu_available(ctx: &egui::Context) -> bool {
+    native::hosted(ctx) && native::ready()
+}
+
+/// Pops AppKit's labels menu for `chat` at the pointer.
+pub fn open_native_menu(app: &App, chat: &Chat) {
+    let locale = app.locale;
+    {
+        {
+            let palette = app.palette;
+            let rows: Vec<(String, String, [u8; 4], bool)> = app
+                .labels
+                .iter()
+                .map(|label| {
+                    (
+                        label.id.clone(),
+                        label.name.clone(),
+                        color_of(&palette, &label.color_hex).to_srgba_unmultiplied(),
+                        app.chat_wears(chat, &label.id),
+                    )
+                })
+                .collect();
+            let labels: Vec<native::MenuLabel<'_>> = rows
+                .iter()
+                .map(|(id, name, rgba, worn)| native::MenuLabel {
+                    id,
+                    name,
+                    rgba: *rgba,
+                    worn: *worn,
+                })
+                .collect();
+            native::open_menu(
+                &chat.id,
+                &labels,
+                &gettext(locale, "New label…"),
+                &gettext(locale, "Manage labels…"),
+            );
+        }
+    }
+}
+
+/// egui's own submenu, for windows that cannot host AppKit's.
+fn legacy_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
     let locale = app.locale;
     let manage = gettext(locale, "Manage labels…");
     super::menu::submenu(ui, Icon::Tag, &gettext(locale, "Labels"), |ui| {
@@ -180,15 +421,9 @@ pub fn chat_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) 
         for (id, name, worn) in labels {
             let icon = if worn { Some(Icon::Check) } else { None };
             if super::menu::item(ui, icon, &name) {
-                let mut next: Vec<String> = chat.labels.clone();
-                if worn {
-                    next.retain(|label| label != &id);
-                } else {
-                    next.push(id);
-                }
                 app.actions.push(Action::SetChatLabels {
                     chat: chat.id.clone(),
-                    labels: next,
+                    labels: toggled(&chat.labels, &id),
                 });
             }
         }
@@ -199,6 +434,91 @@ pub fn chat_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) 
             app.actions.push(Action::ShowDialog(Dialog::Labels));
         }
     });
+}
+
+/// The header's status line after `subtitle`: the chat's labels as a colour dot
+/// and a name each, two at most and then "+N". Returns the line's rectangle and
+/// the labels' own, which the header makes one button.
+pub fn header_line(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    font: egui::FontId,
+    subtitle: &str,
+    color: Color32,
+    dots: &[(String, Color32)],
+    max_width: f32,
+) -> (Rect, Rect) {
+    // One allocation of the status line's own height, so the name above it
+    // and the glass around both keep the places they have without labels.
+    const GAP: f32 = 8.0;
+    const DOT: f32 = 12.0;
+    let ink = palette.secondary;
+    let mut height: f32 = 0.0;
+    let mut x = 0.0;
+    let mut pieces = Vec::new();
+    if !subtitle.is_empty() {
+        let line = widgets::line(ui, subtitle, font.clone(), color, max_width, 1);
+        height = height.max(line.size().y);
+        x += line.size().x;
+        pieces.push((0.0, line, None));
+    }
+    let first = x;
+    let shown = dots.len().min(2);
+    for (name, dot) in &dots[..shown] {
+        if x > 0.0 {
+            x += GAP;
+        }
+        let room = (max_width - x - DOT).clamp(24.0, 110.0);
+        let line = widgets::line(ui, name, font.clone(), ink, room, 1);
+        height = height.max(line.size().y);
+        pieces.push((x, line, Some(*dot)));
+        x += DOT + pieces.last().map_or(0.0, |piece| piece.1.size().x);
+    }
+    if dots.len() > shown {
+        if x > 0.0 {
+            x += GAP;
+        }
+        let line = widgets::line(ui, &format!("+{}", dots.len() - shown), font, ink, 40.0, 1);
+        height = height.max(line.size().y);
+        let width = line.size().x;
+        pieces.push((x, line, None));
+        x += width;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(x, height), Sense::hover());
+    let mut labels = Rect::NOTHING;
+    for (at, line, dot) in &pieces {
+        let origin = pos2(rect.left() + at, rect.top());
+        match dot {
+            Some(dot) => {
+                let center = pos2(origin.x + 4.0, rect.center().y);
+                ui.painter().circle_filled(center, 4.0, *dot);
+                line.paint(ui, pos2(origin.x + DOT, origin.y), ink);
+            }
+            None => line.paint(
+                ui,
+                origin,
+                if *at == 0.0 && !subtitle.is_empty() {
+                    color
+                } else {
+                    ink
+                },
+            ),
+        }
+    }
+    if x > first {
+        let start = if subtitle.is_empty() {
+            0.0
+        } else {
+            first + GAP
+        };
+        labels = Rect::from_min_max(pos2(rect.left() + start, rect.top()), rect.right_bottom());
+    }
+    (rect, labels)
+}
+
+/// Stable id of the header's labels button.
+pub fn header_labels_id(chat: &str) -> egui::Id {
+    egui::Id::unique(("header-labels", chat))
 }
 
 /// The manager: create, rename, recolour and delete labels.
@@ -329,11 +649,23 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             swatch.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, true, gettext(locale, "Next colour"))
             });
+            // The colour panel's latest pick shows while it is open.
+            let shown = PICKED
+                .with_borrow(|picked| picked.clone())
+                .filter(|(id, _)| id == &label.id)
+                .map_or_else(|| label.color_hex.clone(), |(_, hex)| hex);
             ui.painter().rect_filled(
                 swatch_rect,
                 CornerRadius::same(4),
-                color_of(palette, &label.color_hex),
+                color_of(palette, &shown),
             );
+            if native::hosted(ui.ctx()) {
+                let custom_rect =
+                    Rect::from_min_size(rect.left_center() + vec2(214.0, -9.0), vec2(18.0, 18.0));
+                if custom_swatch(ui, palette, locale, custom_rect, None, &label.id).clicked() {
+                    open_panel(palette, &label.id, &shown);
+                }
+            }
             let typed = draft.1.trim().to_owned();
             let name = if typed.is_empty() {
                 label.name.clone()
@@ -508,7 +840,82 @@ fn swatches(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                 app.label_color = hex.to_owned();
             }
         }
+        if native::hosted(ui.ctx()) {
+            let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            let custom = !PRESET_COLORS
+                .iter()
+                .any(|preset| preset.eq_ignore_ascii_case(&app.label_color));
+            let current = custom.then(|| app.label_color.clone());
+            if custom_swatch(ui, palette, locale, rect, current.as_deref(), NEW_LABEL).clicked() {
+                open_panel(palette, NEW_LABEL, &app.label_color);
+            }
+        }
     });
+}
+
+/// Stable id for the swatch that opens the system colour panel.
+pub fn custom_swatch_id(target: &str) -> egui::Id {
+    egui::Id::unique(("label-custom-swatch", target))
+}
+
+/// The swatch that opens the system colour panel: four preset colours, or the
+/// custom colour once one is chosen.
+fn custom_swatch(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: Locale,
+    rect: Rect,
+    chosen: Option<&str>,
+    target: &str,
+) -> egui::Response {
+    let response = ui.interact(rect, custom_swatch_id(target), Sense::click());
+    let name = gettext(locale, "Custom colour…");
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, chosen.is_some(), name.as_ref())
+    });
+    theme::reveal_focus(&response);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(custom_swatch_id(target), rect));
+    match chosen {
+        Some(hex) => {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), color_of(palette, hex));
+        }
+        None => {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), palette.surface_active);
+            let quarter = rect.width() / 4.0;
+            for (at, hex) in [
+                (vec2(-1.0, -1.0), PRESET_COLORS[0]),
+                (vec2(1.0, -1.0), PRESET_COLORS[2]),
+                (vec2(-1.0, 1.0), PRESET_COLORS[3]),
+                (vec2(1.0, 1.0), PRESET_COLORS[4]),
+            ] {
+                ui.painter().circle_filled(
+                    rect.center() + at * quarter,
+                    quarter * 0.8,
+                    color_of(palette, hex),
+                );
+            }
+        }
+    }
+    if chosen.is_some() || response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(5),
+            Stroke::new(1.5, palette.text),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+        .on_hover_text(name.as_ref())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Opens the system colour panel on `hex`, for `target`.
+fn open_panel(palette: &Palette, target: &str, hex: &str) {
+    let color = color_of(palette, hex);
+    native::open_color_panel(target, [color.r(), color.g(), color.b()]);
 }
 
 #[cfg(test)]

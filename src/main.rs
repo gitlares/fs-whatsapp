@@ -350,6 +350,10 @@ fn run() -> eframe::Result<()> {
     if demo {
         fs_whats::demo::populate(&mut app);
         fs_whats::demo::apply_flags(&mut app, cli.demo_page.as_deref());
+        // A plain demo wears the sample labels, so the chips and the dots show.
+        if cli.demo_page.is_none() && !cli.demo_tour {
+            fs_whats::demo::labels_sample(&mut app);
+        }
         if cli.demo_tour {
             tour_script(&cli.demo_tour_script).prepare(&mut app);
         }
@@ -619,6 +623,9 @@ impl Shell {
                 if let Some((rail, x, y)) = fs_whats::macos::rail::snapshot() {
                     image::imageops::overlay(&mut buffer, &rail, x, y);
                 }
+                if let Some((chips, x, y)) = fs_whats::macos::labels::snapshot() {
+                    image::imageops::overlay(&mut buffer, &chips, x, y);
+                }
                 match buffer.save(&shot.path) {
                     Ok(()) => log::info!("wrote {}x{} to {}", width, height, shot.path.display()),
                     Err(error) => log::error!("could not write {}: {error}", shot.path.display()),
@@ -668,12 +675,14 @@ impl eframe::App for Shell {
         fs_whats::macos::new_chat::begin(ui.ctx());
         fs_whats::macos::chat_list::begin(ui.ctx());
         fs_whats::macos::rail::begin(ui.ctx());
+        fs_whats::macos::labels::begin(ui.ctx());
         fs_whats::macos::header::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::chat_list::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::rail::sync(ui.ctx(), _frame);
+        fs_whats::macos::labels::sync(ui.ctx(), _frame);
         fs_whats::macos::header::sync(&self.app, ui.ctx(), _frame);
         self.stalls = stalls;
     }
@@ -683,6 +692,7 @@ impl eframe::App for Shell {
         fs_whats::macos::chat_search::close();
         fs_whats::macos::chat_list::close();
         fs_whats::macos::rail::close();
+        fs_whats::macos::labels::close();
         fs_whats::macos::header::close();
         self.app.save_state();
     }

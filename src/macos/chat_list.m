@@ -77,6 +77,9 @@ static NSAttributedString *plain(NSString *s, CGFloat size, int weight, NSColor 
 @property(nonatomic, strong) NSAttributedString *preview;
 @property(nonatomic, strong) NSColor *avatarFill, *nameInk, *stampInk, *communityInk, *tickInk;
 @property(nonatomic) uint8_t placeholder, flags, badge, tick;
+// The labels the chat wears: each one's name and colour, in order.
+@property(nonatomic, copy) NSArray<NSString *> *dotNames;
+@property(nonatomic, copy) NSArray<NSColor *> *dotColors;
 @end
 @implementation FSRowData
 @end
@@ -107,6 +110,13 @@ static FSRowData *makeRow(const FSRow *r) {
         [preview appendAttributedString:plain(str(run->text), kLineSize, run->weight, col(run->rgba))];
     }
     d.preview = preview;
+    NSMutableArray *names = [NSMutableArray new], *colors = [NSMutableArray new];
+    for (size_t i = 0; i < r->dot_count; i++) {
+        [names addObject:str(r->dots[i].name)];
+        [colors addObject:col(r->dots[i].rgba)];
+    }
+    d.dotNames = names;
+    d.dotColors = colors;
     return d;
 }
 
@@ -160,10 +170,22 @@ static NSImage *avatarImage(NSString *path, CGFloat pixels, void (^loaded)(void)
 // ---------------------------------------------------------------------------
 // The controller
 
+// A label's dot: it takes the hover for its tooltip and hands every click to the row.
+@interface FSDotView : NSView
+@end
+@implementation FSDotView
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
 @interface FSChatRowView : NSView
 @property(nonatomic, strong) FSRowData *data;
 @property(nonatomic, weak) FSListController *owner;
 @property(nonatomic) BOOL hovered, selected, pressed;
+// Where the label dots were last drawn, in egui points, with what a tooltip over each says.
+@property(nonatomic, strong) NSMutableArray<NSValue *> *dotRects;
+@property(nonatomic, strong) NSMutableArray<NSString *> *dotTips;
+@property(nonatomic, copy) NSString *tipSignature;
+@property(nonatomic, strong) NSMutableArray<FSDotView *> *dotViews;
 - (void)refresh;
 @end
 
@@ -247,6 +269,32 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)isOpaque { return NO; }
+
+// Each label's dot (and the "+N") is a small real view over the row, with the
+// label's name as its own toolTip: AppKit shows a view's toolTip when the
+// pointer rests on it. A click on one passes up to the row, which opens the
+// chat. Their places are known only once the row is drawn, so they follow it.
+- (void)syncDotViews {
+    CGFloat s = self.owner.scale ?: 1;
+    NSMutableArray<FSDotView *> *views = self.dotViews ?: (self.dotViews = [NSMutableArray new]);
+    while (views.count > self.dotRects.count) {
+        [views.lastObject removeFromSuperview];
+        [views removeLastObject];
+    }
+    while (views.count < self.dotRects.count) {
+        FSDotView *v = [FSDotView new];
+        [self addSubview:v];
+        [views addObject:v];
+    }
+    for (NSUInteger i = 0; i < views.count; i++) {
+        CGRect r = self.dotRects[i].rectValue;
+        CGRect f = CGRectMake((r.origin.x - 2) * s, (CGRectGetMidY(r) - 8) * s, (r.size.width + 4) * s, 16 * s);
+        if (!NSEqualRects(views[i].frame, f)) views[i].frame = f;
+        if (![views[i].toolTip isEqualToString:self.dotTips[i]]) views[i].toolTip = self.dotTips[i];
+        [views[i] setAccessibilityElement:NO];
+    }
+}
+
 
 - (void)refresh {
     [self setNeedsDisplay:YES];
@@ -442,6 +490,41 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     if (d.flags & FSRowPinned) {
         [self drawIcon:4 in:CGRectMake(badgeRight - 8 - 7, markY - 7, 14, 14) color:dim context:cg];
         badgeRight -= 20;
+    }
+
+    // The labels the chat wears: up to three colour dots, then "+N", beside
+    // the marks and before the preview, which gives up the room.
+    self.dotRects = [NSMutableArray new];
+    self.dotTips = [NSMutableArray new];
+    NSUInteger shown = MIN(d.dotColors.count, 3), more = d.dotColors.count - shown;
+    if (shown) {
+        const CGFloat kDot = 8, kDotGap = 4;
+        NSAttributedString *moreText = more ? plain([NSString stringWithFormat:@"+%lu", (unsigned long)more], 10.5, 1, dim) : nil;
+        CGFloat moreWidth = moreText ? drawLine(cg, moreText, 0, 0, 0, 10000, YES) : 0;
+        CGFloat width = shown * kDot + (shown - 1) * kDotGap + (more ? kDotGap + moreWidth : 0);
+        CGFloat dx = badgeRight - width;
+        for (NSUInteger i = 0; i < shown; i++) {
+            CGRect rect = CGRectMake(dx, markY - kDot / 2, kDot, kDot);
+            fillCircle(cg, CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)), kDot / 2, d.dotColors[i]);
+            [self.dotRects addObject:[NSValue valueWithRect:rect]];
+            [self.dotTips addObject:d.dotNames[i]];
+            dx += kDot + kDotGap;
+        }
+        if (more) {
+            NSFont *mf = font(10.5, 1);
+            CGFloat th = mf.ascender - mf.descender + mf.leading;
+            drawLine(cg, moreText, dx, markY - th / 2, mf.ascender, 10000, NO);
+            NSArray *rest = [d.dotNames subarrayWithRange:NSMakeRange(shown, more)];
+            [self.dotRects addObject:[NSValue valueWithRect:CGRectMake(dx, markY - 8, moreWidth, 16)]];
+            [self.dotTips addObject:[rest componentsJoinedByString:@", "]];
+        }
+        badgeRight -= width + 8;
+    }
+    NSString *tipSig = [NSString stringWithFormat:@"%@|%@|%.1f", self.dotRects, self.dotTips, s];
+    if (![tipSig isEqualToString:self.tipSignature]) {
+        self.tipSignature = tipSig;
+        __weak FSChatRowView *weak = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weak syncDotViews]; });
     }
 
     // The preview line, after the delivery marks.

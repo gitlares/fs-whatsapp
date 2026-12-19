@@ -1743,7 +1743,7 @@ pub fn filter_chip(
     selected: bool,
 ) -> egui::Response {
     let enabled = ui.is_enabled();
-    let chip = dotted_chip(ui, palette, None, label, count, selected);
+    let chip = dotted_chip(ui, palette, None, label, count, selected, true);
     chip.widget_info(|| {
         let label = if count > 0 {
             format!("{label}, {count}")
@@ -1766,8 +1766,24 @@ pub fn unread_chip(
     count: usize,
     selected: bool,
 ) -> egui::Response {
+    unread_chip_painting(ui, locale, palette, dot, label, count, selected, true)
+}
+
+/// [`unread_chip`] that leaves the drawing to AppKit's view when `paints` is
+/// false: it still takes its room, its focus and its name for a screen reader.
+#[allow(clippy::too_many_arguments)]
+pub fn unread_chip_painting(
+    ui: &mut Ui,
+    locale: crate::i18n::Locale,
+    palette: &Palette,
+    dot: Option<Color32>,
+    label: &str,
+    count: usize,
+    selected: bool,
+    paints: bool,
+) -> egui::Response {
     let enabled = ui.is_enabled();
-    let chip = dotted_chip(ui, palette, dot, label, count, selected);
+    let chip = dotted_chip(ui, palette, dot, label, count, selected, paints);
     chip.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::Button,
@@ -1788,6 +1804,7 @@ fn dotted_chip(
     label: &str,
     count: usize,
     selected: bool,
+    paints: bool,
 ) -> egui::Response {
     let color = if selected {
         palette.accent
@@ -1805,7 +1822,7 @@ fn dotted_chip(
     let (rect, response) = ui.allocate_exact_size(vec2(width + 18.0, 28.0), Sense::click());
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
-    if ui.is_rect_visible(rect) {
+    if paints && ui.is_rect_visible(rect) {
         let radius = rect.height() / 2.0;
         if selected {
             ui.painter()
@@ -1851,7 +1868,7 @@ fn dotted_chip(
 /// What a screen reader reads for a chip that counts unread chats: its name,
 /// then how many chats under it are unread, in this language's own plural
 /// form. The number is of chats, not of the messages inside them.
-fn unread_chats_label(locale: crate::i18n::Locale, label: &str, count: usize) -> String {
+pub(crate) fn unread_chats_label(locale: crate::i18n::Locale, label: &str, count: usize) -> String {
     if count == 0 {
         return label.to_owned();
     }

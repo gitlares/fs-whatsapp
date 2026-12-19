@@ -35,6 +35,11 @@ pub fn prepare(app: &mut App) {
         "The difference engine, finally assembled",
     );
     super::super::labels_sample(app);
+    // The chat open while the Work chip is clicked does not wear it: its
+    // header would paint a second "Work" for the cursor to find.
+    if let Some(chat) = app.chats.iter_mut().find(|chat| chat.name == "Rust Berlin") {
+        chat.labels.clear();
+    }
     app.label_filter = None;
     app.chat_filter = crate::model::ChatFilter::All;
     for (name, unread) in [("Section 8 Berlin", 3), ("Family", 5)] {

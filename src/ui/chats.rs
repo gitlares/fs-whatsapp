@@ -771,6 +771,7 @@ fn all_unread_row(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow) -> 
                 community: None,
                 muted: row.muted,
                 pinned: false,
+                dots: Vec::new(),
             },
         );
         // The account it came to, ringed in the row's own colour, where
@@ -1369,6 +1370,21 @@ fn native_row(app: &mut App, chat: &Chat, now: i64) -> crate::macos::chat_list::
         widgets::Placeholder::Initials(initials) => row.initials = initials,
     }
     row.title = title;
+    row.dots = label_dots(app, chat)
+        .into_iter()
+        .map(|(name, color)| crate::macos::chat_list::Dot {
+            name,
+            rgba: rgba(color),
+        })
+        .collect();
+    if !row.dots.is_empty() {
+        let names: Vec<&str> = row.dots.iter().map(|dot| dot.name.as_str()).collect();
+        row.access = format!(
+            "{}. {}",
+            row.access,
+            crate::i18n::gettext(locale, "Labels: {names}").replace("{names}", &names.join(", "))
+        );
+    }
     let mut flags = 0;
     if chat.disappearing_timer().is_some() {
         flags |= flag::DISAPPEARING;
@@ -1469,6 +1485,23 @@ fn native_row(app: &mut App, chat: &Chat, now: i64) -> crate::macos::chat_list::
     }
     row.flags = flags;
     row
+}
+
+/// The local labels a chat wears, in the manager's order, with their colours.
+pub(super) fn label_dots(app: &App, chat: &Chat) -> Vec<(String, egui::Color32)> {
+    if chat.labels.is_empty() {
+        return Vec::new();
+    }
+    app.labels
+        .iter()
+        .filter(|label| app.chat_wears(chat, &label.id))
+        .map(|label| {
+            (
+                label.name.clone(),
+                labels::color_of(&app.palette, &label.color_hex),
+            )
+        })
+        .collect()
 }
 
 /// A preview line needs no more text than a row can show.
@@ -2008,6 +2041,10 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                     .map(|(name, color)| (name.as_str(), *color)),
                 muted,
                 pinned: chat.pinned,
+                dots: label_dots(app, chat)
+                    .into_iter()
+                    .map(|(_, color)| color)
+                    .collect(),
             },
         );
         let mut x = left;
@@ -2176,6 +2213,8 @@ struct RowHead<'a> {
     community: Option<(&'a str, egui::Color32)>,
     muted: bool,
     pinned: bool,
+    /// The colours of the labels the chat wears: three show, then "+N".
+    dots: Vec<egui::Color32>,
 }
 
 /// Where a row's preview line goes, once [`paint_row_head`] drew the rest.
@@ -2291,6 +2330,32 @@ fn paint_row_head(
             Rect::from_center_size(pos2(badge_right - 8.0, line_y + 8.0), Vec2::splat(14.0));
         Icon::Pin.image(palette.dim, 14.0).paint_at(ui, icon_rect);
         badge_right -= 20.0;
+    }
+    // The labels the chat wears, as AppKit's row draws them: before the
+    // preview, which gives up the room.
+    if !head.dots.is_empty() {
+        let shown = head.dots.len().min(3);
+        let more = head.dots.len() - shown;
+        let more_galley = (more > 0).then(|| {
+            ui.painter()
+                .layout_no_wrap(format!("+{more}"), theme::medium(10.5), palette.dim)
+        });
+        let width = shown as f32 * 8.0
+            + (shown - 1) as f32 * 4.0
+            + more_galley
+                .as_ref()
+                .map_or(0.0, |galley| 4.0 + galley.size().x);
+        let mut x = badge_right - width;
+        for color in &head.dots[..shown] {
+            ui.painter()
+                .circle_filled(pos2(x + 4.0, line_y + 8.0), 4.0, *color);
+            x += 12.0;
+        }
+        if let Some(galley) = more_galley {
+            let y = line_y + 8.0 - galley.size().y / 2.0;
+            ui.painter().galley(pos2(x, y), galley, palette.dim);
+        }
+        badge_right -= width + 8.0;
     }
     let preview_color = if unread && !muted {
         palette.secondary

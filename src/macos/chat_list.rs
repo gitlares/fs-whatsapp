@@ -48,6 +48,12 @@ struct FfiRun {
 }
 
 #[repr(C)]
+struct FfiDot {
+    name: FfiStr,
+    rgba: [u8; 4],
+}
+
+#[repr(C)]
 struct FfiRow {
     id: FfiStr,
     title: FfiStr,
@@ -60,6 +66,8 @@ struct FfiRow {
     community: FfiStr,
     runs: *const FfiRun,
     run_count: usize,
+    dots: *const FfiDot,
+    dot_count: usize,
     avatar_fill: [u8; 4],
     name_rgba: [u8; 4],
     stamp_rgba: [u8; 4],
@@ -146,6 +154,13 @@ pub(crate) struct Run {
     pub rgba: [u8; 4],
 }
 
+/// One local label a chat wears: its colour and name, drawn as a dot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Dot {
+    pub name: String,
+    pub rgba: [u8; 4],
+}
+
 /// Everything a chat row shows. The plain data AppKit draws from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Row {
@@ -161,6 +176,8 @@ pub(crate) struct Row {
     pub badge_text: String,
     pub community: String,
     pub runs: Vec<Run>,
+    /// The labels the chat wears, in the manager's order. The row draws three.
+    pub dots: Vec<Dot>,
     pub avatar_fill: [u8; 4],
     pub name_rgba: [u8; 4],
     pub stamp_rgba: [u8; 4],
@@ -579,12 +596,29 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     } else {
         Vec::new()
     };
+    let ffi_dots: Vec<Vec<FfiDot>> = if resend {
+        pending
+            .rows
+            .iter()
+            .map(|row| {
+                row.dots
+                    .iter()
+                    .map(|dot| FfiDot {
+                        name: FfiStr::of(&dot.name),
+                        rgba: dot.rgba,
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let ffi_rows: Vec<FfiRow> = if resend {
         pending
             .rows
             .iter()
-            .zip(&ffi_runs)
-            .map(|(row, runs)| FfiRow {
+            .zip(ffi_runs.iter().zip(&ffi_dots))
+            .map(|(row, (runs, dots))| FfiRow {
                 id: FfiStr::of(&row.id),
                 title: FfiStr::of(&row.title),
                 stamp: FfiStr::of(&row.stamp),
@@ -596,6 +630,8 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
                 community: FfiStr::of(&row.community),
                 runs: runs.as_ptr(),
                 run_count: runs.len(),
+                dots: dots.as_ptr(),
+                dot_count: dots.len(),
                 avatar_fill: row.avatar_fill,
                 name_rgba: row.name_rgba,
                 stamp_rgba: row.stamp_rgba,

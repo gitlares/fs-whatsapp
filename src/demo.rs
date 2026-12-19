@@ -2311,8 +2311,8 @@ fn large_group_sample(app: &mut App, group: &str) {
     );
 }
 
-/// Three local labels worn by some of the sample chats.
-fn labels_sample(app: &mut App) {
+/// Five local labels worn by some of the sample chats.
+pub fn labels_sample(app: &mut App) {
     let label = |id: &str, name: &str, color_hex: &str, created_at| crate::model::Label {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -2320,12 +2320,24 @@ fn labels_sample(app: &mut App) {
         created_at,
     };
     app.labels = vec![
-        label("label-work", "Work", "#3b82f6", 1),
-        label("label-family", "Family", "#22c55e", 2),
-        label("label-follow-up", "Follow up", "#f97316", 3),
+        label("label-work", "Work", "#007aff", 1),
+        label("label-family", "Family", "#34c759", 2),
+        label("label-follow-up", "Follow up", "#ff9500", 3),
+        label("label-friends", "Friends", "#af52de", 4),
+        label("label-travel", "Travel", "#ff3b30", 5),
     ];
-    let worn: [(usize, &[&str]); 5] = [
+    let worn: [(usize, &[&str]); 6] = [
         (0, &["label-work", "label-follow-up"]),
+        (
+            3,
+            &[
+                "label-work",
+                "label-family",
+                "label-follow-up",
+                "label-friends",
+                "label-travel",
+            ],
+        ),
         (1, &["label-work"]),
         (2, &["label-follow-up"]),
         (4, &["label-family"]),

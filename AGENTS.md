@@ -201,6 +201,22 @@ files behind except explicitly requested deliverables.
   that is not the header's own menu, and for a slot a sliding panel clips,
   egui draws the buttons and their glass as before. The demo's
   `FS_WHATS_EGUI_HEADER=1` keeps egui's buttons, to compare them.
+- The label chips under the filters are one AppKit view too
+  (`src/macos/labels.rs`, `labels.m`), drawn like the rail's plates: `ui::labels::chip_row`
+  still lays the row out, scrolls it and keeps one invisible egui widget per chip for Tab
+  order and Enter, and describes each chip (name, colour dot, unread count, selection) as
+  plain data; the view draws them, answers the pointer, cursor, tooltip and VoiceOver, and
+  reports a click as the label's id for the same `Action::SelectLabel`. The fade over the
+  right edge is cut out of the chips (destination-out gradient), so it needs no colour and
+  works over the window's material. The chat context menu's Labels row pops a native
+  `NSMenu` at the pointer after the frame returns (a colour dot per label, a check on the
+  ones the chat wears, New label, Manage labels) and its choice comes back as
+  `Action::SetChatLabels`. A chat row's native table draws up to three label dots then
+  "+N" before the preview, with the label names as the row's tooltip by pointer position
+  and "Labels: A, B" for VoiceOver; the egui row draws the same dots. The manager's colour
+  choice offers Finder's seven tag colours and a swatch that opens the system
+  `NSColorPanel` (colours stay `#rrggbb`). A popup or dialog, or a headless window, keeps
+  egui's chips and submenu; the demo's `FS_WHATS_EGUI_LABELS=1` keeps them for comparison.
 - The main chat list (the rows `list()` draws for All, Unread, Private,
   Favorites and the archive) is an AppKit table in a live window
   (`src/macos/chat_list.rs`, `chat_list.m`): egui reserves the rectangle,

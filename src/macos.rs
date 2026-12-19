@@ -6,6 +6,7 @@
 pub mod chat_list;
 pub mod chat_search;
 pub mod header;
+pub mod labels;
 pub(crate) mod markup;
 pub mod new_chat;
 pub mod rail;

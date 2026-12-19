@@ -1,0 +1,567 @@
+//! The label chips as one AppKit view, the chat menu's labels as a native
+//! menu, and the system colour panel for a label's custom colour. Rust still
+//! owns the labels, the selection and every action: `ui::labels` lays the chip
+//! row out and scrolls it as before and describes each chip as plain data, one
+//! transparent view draws them with CoreGraphics and answers the pointer, the
+//! cursor and VoiceOver, and a click comes back as the label's id for the same
+//! `Action::SelectLabel` the egui chip pushed. The row's background is the
+//! window's own material, so the fade over the right edge is cut out of the
+//! chips instead of painted over them.
+use egui::{Context, Rect};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    cell::RefCell,
+    collections::hash_map::DefaultHasher,
+    ffi::c_void,
+    hash::{Hash, Hasher},
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FfiStr {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl FfiStr {
+    fn of(text: &str) -> Self {
+        Self {
+            ptr: text.as_ptr(),
+            len: text.len(),
+        }
+    }
+
+    fn of_bytes(bytes: &'static [u8]) -> Self {
+        Self {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+        }
+    }
+}
+
+#[repr(C)]
+struct FfiItem {
+    kind: u8,
+    selected: u8,
+    focus: u8,
+    has_dot: u8,
+    rect: [f64; 4],
+    dot: [u8; 4],
+    id: FfiStr,
+    name: FfiStr,
+    count: FfiStr,
+    tooltip: FfiStr,
+    access: FfiStr,
+    icon: FfiStr,
+}
+
+/// The colours the chips paint with.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Style {
+    pub text: [u8; 4],
+    pub secondary: [u8; 4],
+    pub accent: [u8; 4],
+    pub selected_fill: [u8; 4],
+    pub hover_fill: [u8; 4],
+    pub edge: [u8; 4],
+}
+
+#[repr(C)]
+struct FfiFrame {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    ppp: f64,
+    hidden: u8,
+    signature: u64,
+    fade: f64,
+    fade_left: f64,
+    items: *const FfiItem,
+    count: usize,
+    style: Style,
+}
+
+#[repr(C)]
+struct FfiMenuLabel {
+    id: FfiStr,
+    name: FfiStr,
+    rgba: [u8; 4],
+    worn: u8,
+}
+
+type Notify = extern "C" fn(i32, *const u8, usize, *const u8, usize);
+
+unsafe extern "C" {
+    fn fs_labels(view: *mut c_void, frame: *const FfiFrame, notify: Notify) -> bool;
+    fn fs_labels_remove(view: *mut c_void);
+    fn fs_label_menu(
+        chat: *const u8,
+        chat_len: usize,
+        labels: *const FfiMenuLabel,
+        count: usize,
+        new_title: *const u8,
+        new_len: usize,
+        manage_title: *const u8,
+        manage_len: usize,
+        notify: Notify,
+    );
+    fn fs_color_panel(target: *const u8, target_len: usize, rgb: *const u8, notify: Notify);
+    fn fs_color_panel_close();
+    #[cfg(feature = "demo")]
+    fn fs_labels_snapshot(
+        view: *mut c_void,
+        rgba: *mut *mut u8,
+        width: *mut i32,
+        height: *mut i32,
+        x: *mut i32,
+        y: *mut i32,
+    ) -> bool;
+    #[cfg(feature = "demo")]
+    fn fs_labels_free(rgba: *mut u8);
+}
+
+/// One chip, or the manage button, as the view draws it. Rectangles are in
+/// egui points, in the window.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub(crate) struct Item {
+    /// The label's id; empty for the manage button.
+    pub id: String,
+    pub manage: bool,
+    pub selected: bool,
+    /// Keyboard focus: drawn as the pointer's hover is.
+    pub focus: bool,
+    pub rect: [u32; 4],
+    pub dot: Option<[u8; 4]>,
+    pub name: String,
+    pub count: String,
+    pub tooltip: String,
+    pub access: String,
+    pub icon: &'static [u8],
+}
+
+/// Rectangles cross as hundredths of a point, so that equal layouts hash
+/// equal and a repaint is asked for only when something moved.
+pub(crate) fn pack(rect: Rect) -> [u32; 4] {
+    let hundredths = |value: f32| (value * 100.0).round() as i32 as u32;
+    [
+        hundredths(rect.min.x),
+        hundredths(rect.min.y),
+        hundredths(rect.width()),
+        hundredths(rect.height()),
+    ]
+}
+
+fn unpack(rect: [u32; 4]) -> [f64; 4] {
+    rect.map(|value| f64::from(value as i32) / 100.0)
+}
+
+/// What one frame asks of the view.
+pub(crate) struct Frame {
+    /// The row's visible part: the view covers exactly this.
+    pub rect: Rect,
+    /// Laid out but not shown: egui draws the chips this frame.
+    pub hidden: bool,
+    /// The row scrolls on past its right edge.
+    pub fade: Option<f32>,
+    /// The row has scrolled away from its start.
+    pub fade_left: Option<f32>,
+    pub items: Vec<Item>,
+    pub style: Style,
+}
+
+/// What the view, the menu or the colour panel sent back.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Click {
+    /// A label's chip, by its id.
+    Chip(String),
+    Manage,
+}
+
+/// A choice in the chat menu's labels.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Choice {
+    Toggle { chat: String, label: String },
+    New,
+    Manage,
+}
+
+/// A change in the colour panel, for the colour the manager asked about.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ColorEvent {
+    /// `rrggbb`.
+    Changed {
+        target: String,
+        hex: String,
+    },
+    Closed {
+        target: String,
+    },
+}
+
+/// One label in the chat menu.
+pub(crate) struct MenuLabel<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub rgba: [u8; 4],
+    pub worn: bool,
+}
+
+#[derive(Default)]
+struct State {
+    ctx: Option<Context>,
+    clicks: Vec<Click>,
+    choices: Vec<Choice>,
+    colors: Vec<ColorEvent>,
+    pending: Option<Frame>,
+    exists: bool,
+    host: usize,
+    panel_open: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    STATE.with_borrow_mut(f)
+}
+
+fn bridge() -> egui::Id {
+    egui::Id::unique("native-labels-bridge")
+}
+
+/// Only live windows can host AppKit. Headless fixtures keep the egui chips.
+pub fn begin(ctx: &Context) {
+    // The demo can draw the egui chips, to compare them with AppKit's.
+    #[cfg(feature = "demo")]
+    if std::env::var_os("FS_WHATS_EGUI_LABELS").is_some() {
+        return;
+    }
+    ctx.data_mut(|data| data.insert_temp(bridge(), true));
+    with(|state| {
+        if state.ctx.is_none() {
+            state.ctx = Some(ctx.clone());
+        }
+    });
+}
+
+/// Whether this window can host the chips, the menu and the panel at all.
+pub(crate) fn hosted(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
+}
+
+/// Whether the view exists, so that a frame may leave the chips to it.
+pub(crate) fn ready() -> bool {
+    with(|state| state.exists)
+}
+
+/// Hands the view this frame's chips.
+pub(crate) fn submit(frame: Frame) {
+    with(|state| state.pending = Some(frame));
+}
+
+pub(crate) fn take_clicks() -> Vec<Click> {
+    with(|state| std::mem::take(&mut state.clicks))
+}
+
+pub(crate) fn take_choices() -> Vec<Choice> {
+    with(|state| std::mem::take(&mut state.choices))
+}
+
+pub(crate) fn take_colors() -> Vec<ColorEvent> {
+    with(|state| std::mem::take(&mut state.colors))
+}
+
+fn text(ptr: *const u8, len: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: AppKit keeps the UTF-8 string alive for this call only.
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) }).into_owned()
+}
+
+extern "C" fn notify(kind: i32, a: *const u8, alen: usize, b: *const u8, blen: usize) {
+    let (a, b) = (text(a, alen), text(b, blen));
+    with(|state| {
+        match kind {
+            1 => state.clicks.push(Click::Chip(a)),
+            2 => state.clicks.push(Click::Manage),
+            3 => state.choices.push(Choice::Toggle { chat: a, label: b }),
+            4 => state.choices.push(Choice::New),
+            5 => state.choices.push(Choice::Manage),
+            6 => state.colors.push(ColorEvent::Changed { target: a, hex: b }),
+            7 => {
+                state.panel_open = false;
+                state.colors.push(ColorEvent::Closed { target: a });
+            }
+            _ => return,
+        }
+        if let Some(ctx) = &state.ctx {
+            ctx.request_repaint();
+        }
+    });
+}
+
+fn signature(frame: &Frame) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    frame.items.hash(&mut hasher);
+    frame.style.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
+    let handle = frame.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
+        _ => None,
+    }
+}
+
+/// Called after layout: shows, moves or hides the view to match this frame.
+pub fn sync(ctx: &Context, frame: &eframe::Frame) {
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    let Some(view) = host(frame) else {
+        return;
+    };
+    let pending = with(|state| {
+        state.host = view as usize;
+        state.pending.take()
+    });
+    let Some(pending) = pending else {
+        if with(|state| state.exists) {
+            // SAFETY: a null frame only hides the view.
+            unsafe { fs_labels(view, std::ptr::null(), notify) };
+        }
+        return;
+    };
+    let items: Vec<FfiItem> = pending
+        .items
+        .iter()
+        .map(|item| FfiItem {
+            kind: u8::from(item.manage),
+            selected: u8::from(item.selected),
+            focus: u8::from(item.focus),
+            has_dot: u8::from(item.dot.is_some()),
+            rect: unpack(item.rect),
+            dot: item.dot.unwrap_or([0; 4]),
+            id: FfiStr::of(&item.id),
+            name: FfiStr::of(&item.name),
+            count: FfiStr::of(&item.count),
+            tooltip: FfiStr::of(&item.tooltip),
+            access: FfiStr::of(&item.access),
+            icon: FfiStr::of_bytes(item.icon),
+        })
+        .collect();
+    let call = FfiFrame {
+        x: f64::from(pending.rect.left()),
+        y: f64::from(pending.rect.top()),
+        w: f64::from(pending.rect.width()),
+        h: f64::from(pending.rect.height()),
+        ppp: f64::from(ctx.pixels_per_point()),
+        hidden: u8::from(pending.hidden),
+        signature: signature(&pending)
+            ^ pending.fade.map_or(0, |fade| fade.to_bits().into())
+            ^ pending
+                .fade_left
+                .map_or(0, |fade| u64::from(fade.to_bits()) << 32),
+        fade: f64::from(pending.fade.unwrap_or(0.0)),
+        fade_left: f64::from(pending.fade_left.unwrap_or(0.0)),
+        items: items.as_ptr(),
+        count: items.len(),
+        style: pending.style,
+    };
+    // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
+    // during the call and retains only the static callback.
+    let ok = unsafe { fs_labels(view, &raw const call, notify) };
+    let created = with(|state| {
+        let created = ok && !state.exists;
+        state.exists = ok;
+        created
+    });
+    if created {
+        // The first frame had to draw the chips itself; the next leaves them.
+        ctx.request_repaint();
+    }
+}
+
+/// Release the old window's repaint handle and the view before the shell reopens.
+pub fn close() {
+    let host = with(|state| std::mem::take(&mut state.host));
+    if host != 0 && objc2::MainThreadMarker::new().is_some() {
+        // SAFETY: the view lives as long as the window being closed.
+        unsafe { fs_labels_remove(host as *mut c_void) };
+    }
+    close_color_panel();
+    STATE.take();
+}
+
+/// Pops the chat's labels as a native menu at the pointer, once this frame
+/// returns. The choice comes back through [`take_choices`].
+pub(crate) fn open_menu(chat: &str, labels: &[MenuLabel<'_>], new: &str, manage: &str) {
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    let rows: Vec<FfiMenuLabel> = labels
+        .iter()
+        .map(|label| FfiMenuLabel {
+            id: FfiStr::of(label.id),
+            name: FfiStr::of(label.name),
+            rgba: label.rgba,
+            worn: u8::from(label.worn),
+        })
+        .collect();
+    // SAFETY: AppKit copies every string before the call returns.
+    unsafe {
+        fs_label_menu(
+            chat.as_ptr(),
+            chat.len(),
+            rows.as_ptr(),
+            rows.len(),
+            new.as_ptr(),
+            new.len(),
+            manage.as_ptr(),
+            manage.len(),
+            notify,
+        );
+    }
+}
+
+/// Shows the system colour panel on `rgb`, reporting its changes under `target`.
+pub(crate) fn open_color_panel(target: &str, rgb: [u8; 3]) {
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    with(|state| state.panel_open = true);
+    // SAFETY: AppKit copies the target before the call returns.
+    unsafe { fs_color_panel(target.as_ptr(), target.len(), rgb.as_ptr(), notify) };
+}
+
+pub(crate) fn close_color_panel() {
+    if with(|state| std::mem::take(&mut state.panel_open))
+        && objc2::MainThreadMarker::new().is_some()
+    {
+        // SAFETY: closing the shared panel from the main thread.
+        unsafe { fs_color_panel_close() };
+    }
+}
+
+/// The chips as drawn, premultiplied RGBA at the window's pixel scale, with
+/// their origin in the window's pixels. For the demo's screenshots only.
+#[cfg(feature = "demo")]
+pub fn snapshot() -> Option<(image::RgbaImage, i64, i64)> {
+    let host = with(|state| state.host);
+    if host == 0 {
+        return None;
+    }
+    let (mut pixels, mut width, mut height, mut x, mut y) = (std::ptr::null_mut(), 0, 0, 0, 0);
+    // SAFETY: the pointers name locals; the buffer is freed below.
+    let drawn = unsafe {
+        fs_labels_snapshot(
+            host as *mut c_void,
+            &raw mut pixels,
+            &raw mut width,
+            &raw mut height,
+            &raw mut x,
+            &raw mut y,
+        )
+    };
+    if !drawn || pixels.is_null() {
+        return None;
+    }
+    // SAFETY: AppKit allocated width * height * 4 bytes.
+    let mut bytes =
+        unsafe { std::slice::from_raw_parts(pixels, width as usize * height as usize * 4) }
+            .to_vec();
+    // SAFETY: the buffer came from the call above.
+    unsafe { fs_labels_free(pixels) };
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = (u32::from(*channel) * 255 / alpha).min(255) as u8;
+            }
+        }
+    }
+    let image = image::RgbaImage::from_raw(width as u32, height as u32, bytes)?;
+    Some((image, i64::from(x), i64::from(y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2};
+
+    fn item(selected: bool) -> Item {
+        Item {
+            id: "label-1".into(),
+            manage: false,
+            selected,
+            focus: false,
+            rect: pack(Rect::from_min_size(pos2(8.0, 8.0), vec2(80.0, 28.0))),
+            dot: Some([1, 2, 3, 255]),
+            name: "Work".into(),
+            count: String::new(),
+            tooltip: String::new(),
+            access: "Work".into(),
+            icon: &[],
+        }
+    }
+
+    #[test]
+    fn a_changed_chip_changes_the_signature() {
+        let frame = |items: Vec<Item>| Frame {
+            rect: Rect::NOTHING,
+            hidden: false,
+            fade: None,
+            fade_left: None,
+            items,
+            style: Style::default(),
+        };
+        let a = signature(&frame(vec![item(false)]));
+        assert_eq!(a, signature(&frame(vec![item(false)])));
+        assert_ne!(a, signature(&frame(vec![item(true)])));
+    }
+
+    #[test]
+    fn what_the_view_sends_waits_for_the_next_frame() {
+        close();
+        notify(1, b"label-2".as_ptr(), 7, std::ptr::null(), 0);
+        notify(2, std::ptr::null(), 0, std::ptr::null(), 0);
+        notify(3, b"chat".as_ptr(), 4, b"label-2".as_ptr(), 7);
+        notify(4, std::ptr::null(), 0, std::ptr::null(), 0);
+        notify(6, b"new".as_ptr(), 3, b"22c55e".as_ptr(), 6);
+        notify(7, b"new".as_ptr(), 3, std::ptr::null(), 0);
+        assert_eq!(
+            take_clicks(),
+            vec![Click::Chip("label-2".into()), Click::Manage]
+        );
+        assert_eq!(
+            take_choices(),
+            vec![
+                Choice::Toggle {
+                    chat: "chat".into(),
+                    label: "label-2".into()
+                },
+                Choice::New
+            ]
+        );
+        assert_eq!(
+            take_colors(),
+            vec![
+                ColorEvent::Changed {
+                    target: "new".into(),
+                    hex: "22c55e".into()
+                },
+                ColorEvent::Closed {
+                    target: "new".into()
+                }
+            ]
+        );
+        assert!(take_clicks().is_empty());
+        close();
+    }
+}

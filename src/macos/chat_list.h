@@ -26,10 +26,18 @@ enum {
     FSRowCommunity = 128,
 };
 
+// A label the chat wears, drawn as a dot with its name in a tooltip.
+typedef struct {
+    FSStr name;
+    uint8_t rgba[4];
+} FSDot;
+
 typedef struct {
     FSStr id, title, stamp, tooltip, access, picture, initials, badge_text, community;
     const FSRun *runs;
     size_t run_count;
+    const FSDot *dots;
+    size_t dot_count;
     uint8_t avatar_fill[4], name_rgba[4], stamp_rgba[4], community_rgba[4], tick_rgba[4];
     // 0 initials, 1 group icon, 2 person icon.
     uint8_t placeholder;

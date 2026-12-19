@@ -489,6 +489,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 if subtitle == title {
                     subtitle.clear();
                 }
+                // The labels the chat wears share the status line.
+                let dots = super::chats::label_dots(app, chat);
+                let second_line = !subtitle.is_empty() || !dots.is_empty();
+                let mut labels_rect = Rect::NOTHING;
                 let call_here = app.call_live_here(&chat.id);
                 // More and Search, and the call
                 // buttons in a person's or a group's chat, each on its own
@@ -580,15 +584,12 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                     // On glass the lines centre on the avatar: the
                                     // column starts at the row's top otherwise.
                                     if palette.vibrant() {
-                                        let column = if subtitle.is_empty() {
-                                            40.0
-                                        } else {
-                                            NAME_GLASS_LINES
-                                        };
+                                        let column =
+                                            if !second_line { 40.0 } else { NAME_GLASS_LINES };
                                         let top = avatar.center().y - column / 2.0;
                                         ui.add_space((top - ui.cursor().top()).max(0.0));
                                     }
-                                    if subtitle.is_empty() {
+                                    if !second_line {
                                         // Center the name on the avatar.
                                         ui.allocate_ui_with_layout(
                                             vec2(width, 40.0),
@@ -636,10 +637,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                                 ui.with_layout(
                                                     Layout::bottom_up(Align::Min),
                                                     |ui| {
-                                                        text = text.union(
-                                                            widgets::rich_text(
+                                                        let (line, labels) =
+                                                            super::labels::header_line(
                                                                 ui,
-                                                                &subtitle,
+                                                                &palette,
                                                                 theme::regular(
                                                                     if palette.vibrant() {
                                                                         11.5
@@ -647,10 +648,13 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                                                         12.5
                                                                     },
                                                                 ),
+                                                                &subtitle,
                                                                 color,
-                                                            )
-                                                            .rect,
-                                                        );
+                                                                &dots,
+                                                                width,
+                                                            );
+                                                        labels_rect = labels;
+                                                        text = text.union(line);
                                                     },
                                                 );
                                             },
@@ -665,7 +669,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     // A lone name gets Apple's roomier padding.
                     let padding = vec2(
                         NAME_GLASS_PADDING.x,
-                        if subtitle.is_empty() {
+                        if !second_line {
                             NAME_GLASS_SINGLE
                         } else {
                             NAME_GLASS_PADDING.y
@@ -689,6 +693,33 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if block.clicked() {
                     app.actions.push(Action::OpenInfo(chat.id.clone()));
+                }
+                // The labels on the status line are a button of their own, on
+                // top of the info block: a click opens the labels menu.
+                if labels_rect.is_positive() {
+                    let names: Vec<&str> = dots.iter().map(|(name, _)| name.as_str()).collect();
+                    let all = names.join(", ");
+                    let spoken = crate::i18n::gettext(app.locale, "Labels: {names}")
+                        .replace("{names}", &all);
+                    let button = ui
+                        .interact(
+                            labels_rect.expand2(vec2(2.0, 2.0)),
+                            super::labels::header_labels_id(&chat.id),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    button.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, spoken.as_str())
+                    });
+                    if button.clicked() {
+                        if super::labels::native_menu_available(ui.ctx()) {
+                            super::labels::open_native_menu(app, chat);
+                        } else {
+                            app.actions
+                                .push(Action::ShowDialog(crate::model::Dialog::Labels));
+                        }
+                    }
+                    button.on_hover_text(all);
                 }
                 // The item and the width that has to hold it are measured from
                 // the same localized label: a translation wider than the
@@ -1236,37 +1267,6 @@ fn typed_face(text: &str, cursor: usize) -> Option<Action> {
     })
 }
 
-/// Active emoji query from its `:` through the current text cursor. Spaces
-/// and punctuation end autocomplete without changing what the user typed.
-fn active_emoji(text: &str, start: Option<usize>, cursor: usize) -> Option<(usize, &str)> {
-    let start = start?;
-    let after = start.checked_add(1)?;
-    if text.get(start..after) != Some(":") {
-        return None;
-    }
-    let end = text
-        .char_indices()
-        .nth(cursor)
-        .map_or(text.len(), |(at, _)| at);
-    let query = text.get(after..end)?;
-    query
-        .chars()
-        .all(|character| character.is_alphanumeric() || matches!(character, '_' | '-' | '+'))
-        .then_some((end, query))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct EmojiSuggestion {
-    emoji: &'static str,
-    shortcode: String,
-    name: &'static str,
-}
-
-fn emoji_match_score(emoji: &emojis::Emoji, query: &str) -> Option<u8> {
-    let name = emoji.name();
-    let shortcodes = emoji.shortcodes();
-    if shortcodes.clone().any(|code| code == query) {
-        Some(0)
 /// A whole shortcode closed by its second colon, such as `:joy:`, becomes its
 /// emoji at once, as in the phone's keyboard, without picking it from the
 /// suggestions. Times and URLs keep their colons: the name must be a real
@@ -1299,6 +1299,37 @@ fn closed_shortcode(text: &str, cursor: usize) -> Option<Action> {
     })
 }
 
+/// Active emoji query from its `:` through the current text cursor. Spaces
+/// and punctuation end autocomplete without changing what the user typed.
+fn active_emoji(text: &str, start: Option<usize>, cursor: usize) -> Option<(usize, &str)> {
+    let start = start?;
+    let after = start.checked_add(1)?;
+    if text.get(start..after) != Some(":") {
+        return None;
+    }
+    let end = text
+        .char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(at, _)| at);
+    let query = text.get(after..end)?;
+    query
+        .chars()
+        .all(|character| character.is_alphanumeric() || matches!(character, '_' | '-' | '+'))
+        .then_some((end, query))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EmojiSuggestion {
+    emoji: &'static str,
+    shortcode: String,
+    name: &'static str,
+}
+
+fn emoji_match_score(emoji: &emojis::Emoji, query: &str) -> Option<u8> {
+    let name = emoji.name();
+    let shortcodes = emoji.shortcodes();
+    if shortcodes.clone().any(|code| code == query) {
+        Some(0)
     } else if shortcodes.clone().any(|code| code.starts_with(query)) {
         Some(1)
     } else if name == query {
@@ -2301,6 +2332,10 @@ fn composer(
                                     if face_key && let Some(face) = typed_face(&app.composer, cursor) {
                                         app.actions.push(face);
                                     } else if typed_colon
+                                        && let Some(closed) = closed_shortcode(&app.composer, cursor)
+                                    {
+                                        app.actions.push(closed);
+                                    } else if typed_colon
                                         && let Some(at) = standalone_trigger(
                                             &app.composer,
                                             cursor,
@@ -2331,10 +2366,6 @@ fn composer(
                                     .cursor_range
                                     .map(|range| range.primary.index.0)
                                     .unwrap_or_else(|| app.composer.chars().count());
-                                    } else if typed_colon
-                                        && let Some(closed) = closed_shortcode(&app.composer, cursor)
-                                    {
-                                        app.actions.push(closed);
                                 if app.emoji_start.is_some()
                                     && active_emoji(&app.composer, app.emoji_start, cursor).is_none()
                                 {
@@ -15346,6 +15377,22 @@ END:VCARD"
     }
 
     #[test]
+    fn a_shortcode_closed_by_its_colon_becomes_its_emoji() {
+        let joy = closed_shortcode("hola :joy:", 10).expect("a real shortcode");
+        match joy {
+            Action::InsertEmojiCompletion { emoji, start, end } => {
+                assert_eq!(emoji, "😂");
+                assert_eq!((start, end), (5, 10));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(closed_shortcode(":notarealemojiname:", 19).is_none());
+        assert!(closed_shortcode("la hora es 12:30:", 17).is_none());
+        assert!(closed_shortcode("http://a:joy:", 13).is_none());
+        assert!(closed_shortcode("::", 2).is_none());
+    }
+
+    #[test]
     fn emoji_shortcodes_rank_ahead_of_name_matches() {
         let grinning = emojis::get("😀").expect("known emoji");
         assert_eq!(emoji_match_score(grinning, "grinning"), Some(0));
@@ -15375,22 +15422,6 @@ END:VCARD"
 mod reaction_tests {
     use super::*;
     use crate::model::{Delivery, Reaction};
-
-    #[test]
-    fn a_shortcode_closed_by_its_colon_becomes_its_emoji() {
-        let joy = closed_shortcode("hola :joy:", 10).expect("a real shortcode");
-        match joy {
-            Action::InsertEmojiCompletion { emoji, start, end } => {
-                assert_eq!(emoji, "😂");
-                assert_eq!((start, end), (5, 10));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        assert!(closed_shortcode(":notarealemojiname:", 19).is_none());
-        assert!(closed_shortcode("la hora es 12:30:", 17).is_none());
-        assert!(closed_shortcode("http://a:joy:", 13).is_none());
-        assert!(closed_shortcode("::", 2).is_none());
-    }
 
     fn with_reactions(reactions: Vec<Reaction>) -> Message {
         Message {
