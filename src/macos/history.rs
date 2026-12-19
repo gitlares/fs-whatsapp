@@ -125,8 +125,10 @@ mod native {
         hidden: u8,
         reset: u8,
         chip: FfiChip,
-        holes: *const FfiHole,
-        hole_count: usize,
+        hint: FfiHint,
+        toasts: *const FfiToast,
+        toast_count: usize,
+        toast_bottom: f64,
         append: *const FfiItem,
         append_count: usize,
         prepend: *const FfiItem,
@@ -154,15 +156,25 @@ mod native {
         text: [u8; 4],
         sub: [u8; 4],
         on_avatar: [u8; 4],
+        badge: u8,
+        dots: [[u8; 4]; 3],
+        dot_count: usize,
     }
 
     #[repr(C)]
-    struct FfiHole {
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        radius: f64,
+    struct FfiHint {
+        shown: u8,
+        row: [f64; 4],
+        close: [f64; 4],
+        keys: [f64; 4],
+        text: FfiStr,
+        color: [u8; 4],
+    }
+
+    #[repr(C)]
+    struct FfiToast {
+        text: FfiStr,
+        error: u8,
     }
 
     #[repr(C)]
@@ -198,19 +210,23 @@ mod native {
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State::default());
-        static HOLES: RefCell<Vec<(egui::Rect, f32)>> = const { RefCell::new(Vec::new()) };
+        static HINT: RefCell<Option<super::Hint>> = const { RefCell::new(None) };
+        static TOASTS: RefCell<(Vec<(String, bool)>, f32)> = const { RefCell::new((Vec::new(), 0.0)) };
+        static EVENTS: RefCell<Vec<(i32, i64)>> = const { RefCell::new(Vec::new()) };
         static CHIP: RefCell<Option<super::Chip>> = const { RefCell::new(None) };
         static UNDER: Cell<f32> = const { Cell::new(0.0) };
         static COVERING: Cell<bool> = const { Cell::new(false) };
         static WANTS_OLDER: Cell<bool> = const { Cell::new(false) };
     }
 
-    extern "C" fn notify(kind: i32, _value: i64) {
+    extern "C" fn notify(kind: i32, value: i64) {
         if kind == 1 {
             WANTS_OLDER.set(true);
-            if let Some(ctx) = STATE.with_borrow(|state| state.ctx.clone()) {
-                ctx.request_repaint();
-            }
+        } else {
+            EVENTS.with_borrow_mut(|events| events.push((kind, value)));
+        }
+        if let Some(ctx) = STATE.with_borrow(|state| state.ctx.clone()) {
+            ctx.request_repaint();
         }
     }
 
@@ -220,13 +236,15 @@ mod native {
         CHIP.with_borrow_mut(|slot| *slot = Some(chip));
     }
 
-    /// A rectangle egui draws itself (the header's title, the hint under the
-    /// composer): the native history leaves it uncovered, and the wallpaper and
-    /// egui's own drawing show there. Registered each frame, taken by `sync`.
-    pub fn hole(rect: egui::Rect, radius: f32) {
-        if COVERING.get() {
-            HOLES.with_borrow_mut(|holes| holes.push((rect, radius)));
-        }
+    /// The hint row under the composer, drawn natively over the history.
+    pub fn hint(hint: super::Hint) {
+        HINT.with_borrow_mut(|slot| *slot = Some(hint));
+    }
+
+    /// The toasts on screen (message, is an error) and the room kept below
+    /// them for the composer, drawn natively over the history.
+    pub fn toasts(toasts: Vec<(String, bool)>, bottom: f32) {
+        TOASTS.with_borrow_mut(|slot| *slot = (toasts, bottom));
     }
 
     /// The header's height, which the transcript scrolls under on a vibrant window.
@@ -263,7 +281,7 @@ mod native {
 
     /// Called after layout: hosts, moves or hides the history over the
     /// transcript's rectangle.
-    pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
+    pub fn sync(app: &mut App, ctx: &Context, frame: &eframe::Frame) {
         if !enabled() || objc2::MainThreadMarker::new().is_none() {
             return;
         }
@@ -284,7 +302,11 @@ mod native {
             && !app.app_lock.is_locked()
             && app.dialog.is_none()
             && !app.call_screen_up()
-            && !egui::Popup::is_any_open(ctx);
+            && !egui::Popup::is_any_open(ctx)
+            // Whenever the native composer steps aside (a preview, the sticker
+            // view, a reaction, a drop) egui draws its own: the history must not
+            // cover that, so it steps aside too.
+            && crate::macos::composer::usable(app, ctx);
         COVERING.set(available && rect.is_some());
         let Some(rect) = rect else {
             return;
@@ -297,6 +319,14 @@ mod native {
             }
             (state.lowest.is_none(), state.now)
         });
+        if first && std::env::var_os("FS_WHATS_NATIVE_HISTORY_SPIKE_TEST").is_some() {
+            app.toasts.push(crate::model::Toast {
+                message: "Prueba del spike: no se pudo enviar".to_owned(),
+                kind: crate::model::ToastKind::Error,
+                created: std::time::Instant::now(),
+            });
+        }
+        drain_events(app);
         let older = WANTS_OLDER.replace(false);
         let lowest = STATE.with_borrow(|state| state.lowest);
         let (reset, append, prepend) = if first {
@@ -317,17 +347,6 @@ mod native {
             let from = lowest.unwrap_or(0).saturating_sub(CHUNK);
             STATE.with_borrow_mut(|state| state.lowest = Some(from));
         }
-        let holes: Vec<FfiHole> = HOLES
-            .with_borrow_mut(std::mem::take)
-            .iter()
-            .map(|(rect, radius)| FfiHole {
-                x: f64::from(rect.min.x),
-                y: f64::from(rect.min.y),
-                w: f64::from(rect.width()),
-                h: f64::from(rect.height()),
-                radius: f64::from(*radius),
-            })
-            .collect();
         let chip_data = CHIP.with_borrow_mut(Option::take);
         let rect4 = |rect: egui::Rect| {
             [
@@ -351,6 +370,9 @@ mod native {
                 text: rgba(data.text),
                 sub: rgba(data.sub),
                 on_avatar: [255, 255, 255, 255],
+                badge: u8::from(data.badge),
+                dots: std::array::from_fn(|i| data.dots.get(i).map_or([0; 4], |c| rgba(*c))),
+                dot_count: data.dots.len().min(3),
             },
             None => FfiChip {
                 shown: 0,
@@ -365,8 +387,38 @@ mod native {
                 text: [0; 4],
                 sub: [0; 4],
                 on_avatar: [0; 4],
+                badge: 0,
+                dots: [[0; 4]; 3],
+                dot_count: 0,
             },
         };
+        let hint_data = HINT.with_borrow_mut(Option::take);
+        let hint = match &hint_data {
+            Some(data) => FfiHint {
+                shown: 1,
+                row: rect4(data.row),
+                close: rect4(data.close),
+                keys: rect4(data.keys),
+                text: FfiStr::of(&data.text),
+                color: rgba(data.color),
+            },
+            None => FfiHint {
+                shown: 0,
+                row: [0.0; 4],
+                close: [0.0; 4],
+                keys: [0.0; 4],
+                text: FfiStr::EMPTY,
+                color: [0; 4],
+            },
+        };
+        let (toast_list, toast_bottom) = TOASTS.with_borrow_mut(std::mem::take);
+        let toast_items: Vec<FfiToast> = toast_list
+            .iter()
+            .map(|(message, error)| FfiToast {
+                text: FfiStr::of(message),
+                error: u8::from(*error),
+            })
+            .collect();
         let palette = &app.palette;
         let (append_items, prepend_items) = (ffi(&append), ffi(&prepend));
         // Out under the header above and the composer below.
@@ -383,8 +435,10 @@ mod native {
             hidden: u8::from(!available),
             reset: u8::from(reset),
             chip,
-            holes: holes.as_ptr(),
-            hole_count: holes.len(),
+            hint,
+            toasts: toast_items.as_ptr(),
+            toast_count: toast_items.len(),
+            toast_bottom: f64::from(toast_bottom),
             append: append_items.as_ptr(),
             append_count: append_items.len(),
             prepend: prepend_items.as_ptr(),
@@ -403,6 +457,28 @@ mod native {
         unsafe { fs_history(view, &raw const frame, &raw mut state, notify) };
     }
 
+    /// Turns what the native controls reported into the same actions egui's
+    /// widgets push.
+    fn drain_events(app: &mut App) {
+        use crate::model::{Action, Dialog};
+        for (kind, value) in EVENTS.with_borrow_mut(std::mem::take) {
+            match kind {
+                2 => app.actions.push(Action::DismissToast(value as usize)),
+                3 => {
+                    if let Some(toast) = app.toasts.get(value as usize) {
+                        app.actions.push(Action::CopyText(toast.message.clone()));
+                    }
+                }
+                4 => app.actions.push(Action::SetShortcutHints(false)),
+                5 => app.actions.push(Action::ShowDialog(Dialog::Shortcuts)),
+                // React, reply and forward act on a message of the chat; the
+                // spike's messages are synthetic and belong to no chat.
+                6..=8 => eprintln!("history-spike: hover button {kind} on paragraph {value}"),
+                _ => {}
+            }
+        }
+    }
+
     /// Releases the view before the window goes.
     pub fn close() {
         let host = STATE.with_borrow_mut(std::mem::take);
@@ -414,7 +490,7 @@ mod native {
 }
 
 #[cfg(feature = "demo")]
-pub use native::{chip, close, covering, hole, note_under, sync};
+pub use native::{chip, close, covering, hint, note_under, sync, toasts};
 
 /// What the native title chip shows (plain data, egui points).
 #[cfg(feature = "demo")]
@@ -430,11 +506,23 @@ pub struct Chip {
     pub sub: egui::Color32,
     pub radius: f32,
     pub two_lines: bool,
+    pub badge: bool,
+    pub dots: Vec<egui::Color32>,
+}
+
+/// The hint row under the composer: egui lays it out, the history draws it.
+#[cfg(feature = "demo")]
+pub struct Hint {
+    pub row: egui::Rect,
+    pub close: egui::Rect,
+    pub keys: egui::Rect,
+    pub text: String,
+    pub color: egui::Color32,
 }
 
 /// Without the demo feature there is no spike.
 #[cfg(not(feature = "demo"))]
-pub fn sync(_app: &crate::app::App, _ctx: &egui::Context, _frame: &eframe::Frame) {}
+pub fn sync(_app: &mut crate::app::App, _ctx: &egui::Context, _frame: &eframe::Frame) {}
 
 /// Without the demo feature there is no spike.
 #[cfg(not(feature = "demo"))]

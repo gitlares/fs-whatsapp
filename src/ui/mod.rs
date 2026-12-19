@@ -528,6 +528,23 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
     if app.toasts.is_empty() {
         return;
     }
+    // The native history spike draws the toasts itself, above the messages.
+    #[cfg(feature = "demo")]
+    if crate::macos::history::covering() {
+        let bottom = ctx
+            .data(|data| data.get_temp::<egui::Rect>(composer_rect_id()))
+            .map_or(20.0, |composer| {
+                ctx.content_rect().bottom() - composer.top() + 12.0
+            });
+        crate::macos::history::toasts(
+            app.toasts
+                .iter()
+                .map(|toast| (toast.message.clone(), toast.kind == ToastKind::Error))
+                .collect(),
+            bottom,
+        );
+        return;
+    }
     let palette = app.palette;
     let lifetime = crate::app::INFO_TOAST_LIFETIME.as_secs_f32();
     // Errors carry buttons, so the area must take clicks while one is shown.

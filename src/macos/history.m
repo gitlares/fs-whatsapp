@@ -15,18 +15,23 @@
 
 typedef struct { const uint8_t *ptr; size_t len; } FSHStr;
 typedef struct { FSHStr text; int64_t ts; uint8_t from_me; } FSHItem;
-typedef struct { double x, y, w, h, radius; } FSHHole;
 typedef struct {
     uint8_t shown;
     double glass[4], avatar[4], radius;
     FSHStr title, subtitle, picture, initials;
     uint8_t fill[4], text[4], sub[4], on_avatar[4];
+    uint8_t badge;
+    uint8_t dots[3][4];
+    size_t dot_count;
 } FSHChip;
+typedef struct { uint8_t shown; double row[4], close[4], keys[4]; FSHStr text; uint8_t color[4]; } FSHHint;
+typedef struct { FSHStr text; uint8_t error; } FSHToast;
 typedef struct {
     double x, y, w, h, ppp, inset_top, inset_bottom;
     uint8_t hidden, reset;
     FSHChip chip;
-    const FSHHole *holes; size_t hole_count;
+    FSHHint hint;
+    const FSHToast *toasts; size_t toast_count; double toast_bottom;
     const FSHItem *append; size_t append_count;
     const FSHItem *prepend; size_t prepend_count;
     uint8_t background[4], bubble_in[4], bubble_out[4], text[4], dim[4], pill[4], pill_text[4];
@@ -55,6 +60,7 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 
 @interface FSHText : NSTextView
 @property(weak) FSHController *owner;
+@property NSTrackingArea *tracking;
 @end
 
 @interface FSHController : NSObject
@@ -72,8 +78,16 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 @property NSMutableDictionary<NSNumber *, NSParagraphStyle *> *styles;
 @property NSCalendar *calendar;
 @property NSDateFormatter *timeFormat, *dayFormat;
+- (void)hoverAt:(NSPoint)point;
 @property double lastDrift, lastHeight;
-@property(copy) NSString *holeSignature;
+@property(copy) NSString *toastSignature;
+@property NSView *hintView, *toastView;
+@property NSTextField *hintLabel;
+@property NSButton *hintClose, *hintKeys;
+@property NSView *badgeView;
+@property NSMutableArray<NSView *> *dotViews;
+@property NSGlassEffectContainerView *hoverBar API_AVAILABLE(macos(26.0));
+@property NSUInteger hoverStart;
 @property NSView *chipLayer;
 @property NSGlassEffectView *chipGlass API_AVAILABLE(macos(26.0));
 @property NSTextField *chipName, *chipSub, *avatarLabel;
@@ -85,6 +99,22 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 
 @implementation FSHText
 - (BOOL)isOpaque { return NO; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.tracking) [self removeTrackingArea:self.tracking];
+    self.tracking = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                 options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+                                                   owner:self userInfo:nil];
+    [self addTrackingArea:self.tracking];
+}
+- (void)mouseMoved:(NSEvent *)event {
+    [super mouseMoved:event];
+    [self.owner hoverAt:[self convertPoint:event.locationInWindow fromView:nil]];
+}
+- (void)mouseExited:(NSEvent *)event {
+    [super mouseExited:event];
+    [self.owner hoverAt:NSMakePoint(-1e6, -1e6)];
+}
 - (void)drawRect:(NSRect)dirty {
     FSHController *c = self.owner;
     NSLayoutManager *lm = self.layoutManager;
@@ -355,6 +385,67 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
     if (self.atBottom && !self.programmatic) [self scrollTo:[self maxOffset]];
 }
 
+- (void)hintPressed:(NSButton *)b { if (self.notify) self.notify((int32_t)b.tag, 0); }
+- (void)toastPressed:(NSButton *)b { if (self.notify) self.notify((int32_t)(b.tag / 1000), b.tag % 1000); }
+- (void)hoverPressed:(NSButton *)b { if (self.notify) self.notify((int32_t)b.tag, (int64_t)self.hoverStart); }
+
+- (void)hideHover {
+    if (@available(macOS 26.0, *)) self.hoverBar.hidden = YES;
+    self.hoverStart = NSNotFound;
+}
+
+// The reaction, reply and forward buttons beside the bubble under the pointer: system glass,
+// shown while the pointer is on the bubble or the buttons.
+- (void)hoverAt:(NSPoint)point {
+    if (@available(macOS 26.0, *)); else return;
+    if (!self.storage.length) return;
+    if (!self.hoverBar.hidden && NSPointInRect(point, NSInsetRect(self.hoverBar.frame, -8, -8))) return;
+    NSPoint origin = self.text.textContainerOrigin;
+    NSPoint inContainer = NSMakePoint(point.x - origin.x, point.y - origin.y);
+    CGFloat fraction;
+    NSUInteger glyph = [self.layout glyphIndexForPoint:inContainer inTextContainer:self.text.textContainer fractionOfDistanceThroughGlyph:&fraction];
+    NSUInteger ch = [self.layout characterIndexForGlyphAtIndex:MIN(glyph, MAX(self.layout.numberOfGlyphs, 1) - 1)];
+    NSUInteger start, contents;
+    [self.storage.string getParagraphStart:&start end:NULL contentsEnd:&contents forRange:NSMakeRange(MIN(ch, self.storage.length - 1), 0)];
+    NSNumber *kind = [self.storage attribute:kKind atIndex:start effectiveRange:NULL];
+    if (!kind || kind.intValue == kSeparator || contents <= start) { [self hideHover]; return; }
+    NSRange g = [self.layout glyphRangeForCharacterRange:NSMakeRange(start, contents - start) actualCharacterRange:NULL];
+    __block NSRect used = NSZeroRect; __block BOOL any = NO;
+    [self.layout enumerateLineFragmentsForGlyphRange:g usingBlock:^(NSRect r __unused, NSRect u, NSTextContainer *t __unused, NSRange rr __unused, BOOL *stop __unused) {
+        used = any ? NSUnionRect(used, u) : u; any = YES;
+    }];
+    if (!any) { [self hideHover]; return; }
+    NSRect bubble = NSInsetRect(NSOffsetRect(used, origin.x, origin.y), -kPadH, -kPadV);
+    if (!NSPointInRect(point, bubble)) { [self hideHover]; return; }
+    if (!self.hoverBar) {
+        NSGlassEffectContainerView *bar = [[NSGlassEffectContainerView alloc] initWithFrame:NSMakeRect(0, 0, 96, 28)];
+        bar.spacing = 0;
+        NSView *holder = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 96, 28)];
+        NSArray *symbols = @[@"face.smiling", @"arrowshape.turn.up.left", @"arrowshape.turn.up.right"];
+        NSArray *names = @[@"Reaccionar", @"Responder", @"Reenviar"];
+        for (int i = 0; i < 3; i++) {
+            NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:NSMakeRect(i * 34, 0, 28, 28)];
+            glass.cornerRadius = 14;
+            NSButton *button = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:names[i]] target:self action:@selector(hoverPressed:)];
+            button.bordered = NO;
+            button.tag = 6 + i;
+            button.contentTintColor = self.textColor;
+            button.toolTip = names[i];
+            glass.contentView = button;
+            [holder addSubview:glass];
+        }
+        bar.contentView = holder;
+        [self.text addSubview:bar];
+        self.hoverBar = bar;
+    }
+    NSRect bar = self.hoverBar.frame;
+    bar.origin.x = kind.intValue == kMessageIn ? NSMaxX(bubble) + 8 : NSMinX(bubble) - 8 - NSWidth(bar);
+    bar.origin.y = NSMidY(bubble) - NSHeight(bar) / 2;
+    self.hoverBar.frame = bar;
+    self.hoverBar.hidden = NO;
+    self.hoverStart = start;
+}
+
 @end
 
 static char historyKey;
@@ -491,6 +582,21 @@ static void selfTest(FSHController *c) {
         hlog(@"shot written");
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ fullLayout(c); });
+    // Layer order: the composer's glass must stay above the history, and shown.
+    for (NSUInteger i = 0; i < c.host.subviews.count; i++) {
+        NSView *v = c.host.subviews[i];
+        if ([NSStringFromClass(v.class) isEqualToString:@"FSComposerGlass"])
+            hlog([NSString stringWithFormat:@"composer glass at index %lu (history at %lu), hidden=%d, frame %@", (unsigned long)i, (unsigned long)[c.host.subviews indexOfObject:c.scroll], v.hidden, NSStringFromRect(v.frame)]);
+    }
+    hlog([NSString stringWithFormat:@"hint row shown=%d toasts view=%d", c.hintView && !c.hintView.hidden, c.toastView != nil]);
+    // Hover: the buttons appear beside the bubble under the pointer.
+    if (@available(macOS 26.0, *)) {
+        NSRect vis = c.text.visibleRect;
+        for (CGFloat y = NSMaxY(vis) - 30; y > NSMinY(vis) && (!c.hoverBar || c.hoverBar.hidden); y -= 9)
+            for (CGFloat x = 70; x < NSWidth(vis); x += NSWidth(vis) - 140) { [c hoverAt:NSMakePoint(x, y)]; if (c.hoverBar && !c.hoverBar.hidden) break; }
+        hlog([NSString stringWithFormat:@"hover buttons: shown=%d frame %@", c.hoverBar && !c.hoverBar.hidden, c.hoverBar ? NSStringFromRect(c.hoverBar.frame) : @"-"]);
+        [c hideHover];
+    }
     // A narrower window re-wraps every bubble and keeps the bottom.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [c scrollTo:[c maxOffset]];
@@ -510,38 +616,13 @@ static void selfTest(FSHController *c) {
     });
 }
 
-// Cuts the rectangles egui draws itself (title, hint) out of the history, so that what is
-// painted there shows, and the history still runs under the glass beside them.
-static void applyHoles(FSHController *c, const FSHFrame *f, CGFloat scale, NSPoint topLeft) {
-    NSMutableString *sig = [NSMutableString stringWithFormat:@"%.1f,%.1f;", NSWidth(c.scroll.bounds), NSHeight(c.scroll.bounds)];
-    for (size_t i = 0; i < f->hole_count; i++)
-        [sig appendFormat:@"%.1f,%.1f,%.1f,%.1f,%.1f;", f->holes[i].x, f->holes[i].y, f->holes[i].w, f->holes[i].h, f->holes[i].radius];
-    if ([sig isEqualToString:c.holeSignature]) return;
-    c.holeSignature = sig;
-    c.scroll.wantsLayer = YES;
-    if (!f->hole_count) { c.scroll.layer.mask = nil; return; }
-    NSRect bounds = c.scroll.bounds;
-    CGMutablePathRef path = CGPathCreateMutable();
-    CGPathAddRect(path, NULL, bounds);
-    for (size_t i = 0; i < f->hole_count; i++) {
-        const FSHHole *h = &f->holes[i];
-        CGFloat lx = h->x * scale - topLeft.x, ly = h->y * scale - topLeft.y;
-        CGRect r = CGRectMake(lx, NSHeight(bounds) - ly - h->h * scale, h->w * scale, h->h * scale);
-        CGFloat radius = MIN(h->radius * scale, MIN(r.size.width, r.size.height) / 2);
-        CGPathAddRoundedRect(path, NULL, r, radius, radius);
-    }
-    CAShapeLayer *mask = [CAShapeLayer layer];
-    mask.frame = bounds;
-    mask.path = path;
-    mask.fillRule = kCAFillRuleEvenOdd;
-    CGPathRelease(path);
-    c.scroll.layer.mask = mask;
-}
-
 @interface FSHPass : NSView
 @end
 @implementation FSHPass
-- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *v = [super hitTest:point];
+    return v == self ? nil : v;
+}
 - (BOOL)isFlipped { return YES; }
 @end
 
@@ -561,6 +642,9 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
     if (!c.chipLayer) {
         FSHPass *layer = [[FSHPass alloc] initWithFrame:NSZeroRect];
         NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:NSZeroRect];
+        // FS_WHATS_NATIVE_HISTORY_SPIKE_GLASS=clear tries the clearer glass for comparison.
+        const char *style = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_GLASS");
+        if (style && !strcmp(style, "clear")) glass.style = NSGlassEffectViewStyleClear;
         NSView *body = [[NSView alloc] initWithFrame:NSZeroRect];
         c.chipName = label([NSFont systemFontOfSize:14 weight:NSFontWeightSemibold]);
         c.chipSub = label([NSFont systemFontOfSize:11.5]);
@@ -583,7 +667,11 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
         c.chipLayer = layer;
         [host addSubview:layer positioned:NSWindowAbove relativeTo:c.scroll];
     }
-    c.chipLayer.hidden = !k->shown || f->hidden;
+    c.chipLayer.hidden = f->hidden;
+    c.chipGlass.hidden = !k->shown;
+    c.avatarView.hidden = !k->shown;
+    c.badgeView.hidden = YES;
+    for (NSView *dot in c.dotViews) dot.hidden = YES;
     if (!k->shown) return;
     NSRect bounds = host.bounds;
     c.chipLayer.frame = bounds;
@@ -618,10 +706,135 @@ static void applyChip(FSHController *c, const FSHFrame *f, CGFloat scale, NSView
         c.avatarImage.image = path.length ? [[NSImage alloc] initWithContentsOfFile:path] : nil;
     }
     c.avatarLabel.hidden = c.avatarImage.image != nil;
+    // The disappearing-messages badge on the avatar's corner.
+    if (!c.badgeView) {
+        NSView *badge = [[NSView alloc] initWithFrame:NSZeroRect];
+        badge.wantsLayer = YES;
+        NSImageView *icon = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"timer" accessibilityDescription:@"Mensajes temporales"]];
+        icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:9 weight:NSFontWeightBold];
+        icon.contentTintColor = NSColor.secondaryLabelColor;
+        icon.tag = 77;
+        [badge addSubview:icon];
+        c.badgeView = badge;
+        [c.chipLayer addSubview:badge];
+    }
+    CGFloat bd = 16 * scale;
+    c.badgeView.hidden = !k->badge;
+    c.badgeView.frame = NSMakeRect(NSMaxX(a) - bd + 2, NSMaxY(a) - bd + 2, bd, bd);
+    c.badgeView.layer.cornerRadius = bd / 2;
+    c.badgeView.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+    [c.badgeView viewWithTag:77].frame = NSInsetRect(c.badgeView.bounds, 2, 2);
+    // Label dots on the status line.
+    if (!c.dotViews) c.dotViews = [NSMutableArray new];
+    while (c.dotViews.count < 3) {
+        NSView *dot = [[NSView alloc] initWithFrame:NSZeroRect];
+        dot.wantsLayer = YES;
+        [c.chipLayer addSubview:dot];
+        [c.dotViews addObject:dot];
+    }
+    CGFloat subW = two ? ceil(c.chipSub.attributedStringValue.size.width) : 0;
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSView *dot = c.dotViews[i];
+        dot.hidden = i >= k->dot_count;
+        if (dot.hidden) continue;
+        CGFloat d = 7 * scale;
+        dot.frame = NSMakeRect(NSMinX(g) + padX + subW + 6 + i * (d + 3), NSMinY(g) + top + nameH + (subH - d) / 2, d, d);
+        dot.layer.cornerRadius = d / 2;
+        dot.layer.backgroundColor = color(k->dots[i]).CGColor;
+    }
     if (c.test && !c.chipLogged) {
         c.chipLogged = YES;
         hlog([NSString stringWithFormat:@"title chip: glass %@ avatar %@ name '%@' (%.0f x %.0f)", NSStringFromRect(g), NSStringFromRect(a), c.chipName.stringValue.length ? @"set" : @"empty", NSWidth(c.chipName.frame), NSHeight(c.chipName.frame)]);
     }
+}
+
+
+static NSButton *symbolButton(NSString *symbol, NSString *tip, id target, SEL action, NSInteger tag) {
+    NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip] target:target action:action];
+    b.bordered = NO;
+    b.tag = tag;
+    b.toolTip = tip;
+    return b;
+}
+
+// The hint row under the composer (close, text, keyboard), above the history.
+static void applyHint(FSHController *c, const FSHFrame *f, CGFloat scale) {
+    if (!c.chipLayer) return;
+    const FSHHint *k = &f->hint;
+    if (!c.hintView) {
+        NSView *row = [[FSHPass alloc] initWithFrame:NSZeroRect];
+        c.hintLabel = label([NSFont systemFontOfSize:11]);
+        c.hintClose = symbolButton(@"xmark", @"Ocultar las sugerencias de atajos", c, @selector(hintPressed:), 4);
+        c.hintKeys = symbolButton(@"keyboard", @"Todos los atajos", c, @selector(hintPressed:), 5);
+        for (NSView *v in @[c.hintLabel, c.hintClose, c.hintKeys]) [row addSubview:v];
+        [c.chipLayer addSubview:row];
+        c.hintView = row;
+    }
+    c.hintView.hidden = !k->shown || f->hidden;
+    if (!k->shown) return;
+    NSRect row = NSMakeRect(k->row[0] * scale, k->row[1] * scale, k->row[2] * scale, k->row[3] * scale);
+    c.hintView.frame = row;
+    NSRect x = NSMakeRect(k->close[0] * scale - row.origin.x, k->close[1] * scale - row.origin.y, k->close[2] * scale, k->close[3] * scale);
+    NSRect kb = NSMakeRect(k->keys[0] * scale - row.origin.x, k->keys[1] * scale - row.origin.y, k->keys[2] * scale, k->keys[3] * scale);
+    c.hintClose.frame = x;
+    c.hintKeys.frame = kb;
+    NSColor *dim = color(k->color);
+    c.hintClose.contentTintColor = dim;
+    c.hintKeys.contentTintColor = dim;
+    c.hintLabel.stringValue = str(k->text);
+    c.hintLabel.textColor = dim;
+    CGFloat h = ceil(c.hintLabel.intrinsicContentSize.height);
+    c.hintLabel.frame = NSMakeRect(NSMaxX(x) + 6, (NSHeight(row) - h) / 2, MAX(NSMinX(kb) - NSMaxX(x) - 12, 0), h);
+}
+
+// Toasts at the window's bottom right, clear of the composer: glass, with copy and close on errors.
+static void applyToasts(FSHController *c, const FSHFrame *f, CGFloat scale, NSView *host) {
+    if (!c.chipLayer) return;
+    if (@available(macOS 26.0, *)); else return;
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%zu;%.0f;%.0f;", f->toast_count, f->toast_bottom, NSWidth(host.bounds)];
+    for (size_t i = 0; i < f->toast_count; i++) [sig appendFormat:@"%d:%@;", f->toasts[i].error, str(f->toasts[i].text)];
+    if ([sig isEqualToString:c.toastSignature]) return;
+    c.toastSignature = sig;
+    [c.toastView removeFromSuperview];
+    c.toastView = nil;
+    if (!f->toast_count) return;
+    NSView *stack = [[FSHPass alloc] initWithFrame:host.bounds];
+    CGFloat right = NSWidth(host.bounds) - 20 * scale, y = NSHeight(host.bounds) - f->toast_bottom * scale;
+    for (size_t i = f->toast_count; i-- > 0;) {
+        BOOL error = f->toasts[i].error;
+        NSTextField *text = label([NSFont systemFontOfSize:13.5 weight:NSFontWeightMedium]);
+        text.stringValue = str(f->toasts[i].text);
+        text.lineBreakMode = NSLineBreakByWordWrapping;
+        text.maximumNumberOfLines = 0;
+        text.preferredMaxLayoutWidth = MIN(MAX(NSWidth(host.bounds) - 150 * scale, 80), 360 * scale);
+        NSSize ts = [text sizeThatFits:NSMakeSize(text.preferredMaxLayoutWidth, CGFLOAT_MAX)];
+        CGFloat buttons = error ? 2 * 26 + 12 : 0;
+        CGFloat w = 14 + 16 + 8 + ceil(ts.width) + (error ? 10 + buttons : 0) + 14;
+        CGFloat h = MAX(ceil(ts.height), 26) + 20;
+        NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:NSMakeRect(right - w, y - h, w, h)];
+        glass.cornerRadius = 12;
+        NSView *body = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+        NSImageView *icon = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:error ? @"exclamationmark.circle" : @"checkmark.circle" accessibilityDescription:nil]];
+        icon.contentTintColor = error ? NSColor.systemRedColor : NSColor.controlAccentColor;
+        icon.frame = NSMakeRect(14, (h - 16) / 2, 16, 16);
+        text.textColor = NSColor.labelColor;
+        text.frame = NSMakeRect(14 + 16 + 8, (h - ts.height) / 2, ceil(ts.width), ts.height);
+        [body addSubview:icon];
+        [body addSubview:text];
+        if (error) {
+            NSButton *copy = symbolButton(@"doc.on.doc", @"Copiar este mensaje", c, @selector(toastPressed:), 3000 + (NSInteger)i);
+            NSButton *close = symbolButton(@"xmark", @"Descartar", c, @selector(toastPressed:), 2000 + (NSInteger)i);
+            copy.frame = NSMakeRect(w - 14 - 2 * 26 - 12, (h - 26) / 2, 26, 26);
+            close.frame = NSMakeRect(w - 14 - 26, (h - 26) / 2, 26, 26);
+            [body addSubview:copy];
+            [body addSubview:close];
+        }
+        glass.contentView = body;
+        [stack addSubview:glass];
+        y -= h + 8;
+    }
+    [c.chipLayer addSubview:stack];
+    c.toastView = stack;
 }
 
 bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) {
@@ -705,7 +918,8 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
         if (c.test) hlog([NSString stringWithFormat:@"prepend anchor row before %@ after %@ (same row: %d)", [textBefore stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [[c preview:[c anchorChar:&y]] stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [textBefore isEqualToString:[c preview:[c anchorChar:&y]]]]);
     }
     applyChip(c, f, scale, host);
-    applyHoles(c, f, scale, NSMakePoint(f->x * scale, (f->y) * scale));
+    applyHint(c, f, scale);
+    applyToasts(c, f, scale, host);
     report(c, out);
     return true;
 }

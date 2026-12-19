@@ -838,7 +838,7 @@ impl eframe::App for Shell {
         fs_whats::macos::rail::sync(ui.ctx(), _frame);
         fs_whats::macos::labels::sync(ui.ctx(), _frame);
         fs_whats::macos::header::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::history::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::history::sync(&mut self.app, ui.ctx(), _frame);
         fs_whats::macos::call_controls::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::composer::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::label_manager::sync(&self.app, ui.ctx(), _frame);

@@ -705,6 +705,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             sub: color,
                             radius: NAME_GLASS_RADIUS,
                             two_lines: second_line,
+                            badge: chat.disappearing_timer().is_some(),
+                            dots: dots.iter().take(3).map(|(_, color)| *color).collect(),
                         });
                     } else {
                         ui.painter()
@@ -2582,25 +2584,35 @@ fn composer(
                 };
                 let hint = super::keys::label(hint_text.as_ref());
                 ui.add_space(2.0);
+                // The native history draws this row itself (above the messages);
+                // egui only lays it out and keeps its widgets' places.
                 #[cfg(feature = "demo")]
+                let native_hint = crate::macos::history::covering();
+                #[cfg(not(feature = "demo"))]
+                let native_hint = false;
                 let hint_top = ui.cursor().top();
+                let mut close_rect = egui::Rect::NOTHING;
+                let mut keys_rect = egui::Rect::NOTHING;
                 ui.horizontal(|ui| {
-                    if theme::icon_button(
+                    if native_hint {
+                        ui.set_invisible();
+                    }
+                    let close = theme::icon_button(
                         ui,
                         Icon::X,
                         13.0,
                         palette.dim,
                         palette.secondary,
                         crate::i18n::gettext(app.locale, "Hide shortcut hints (bring them back from Keyboard shortcuts)").as_ref(),
-                    )
-                    .clicked()
-                    {
+                    );
+                    close_rect = close.rect;
+                    if close.clicked() {
                         app.actions.push(Action::SetShortcutHints(false));
                     }
                     theme::text(ui, &hint, theme::regular(11.0), palette.dim);
                     // Open the shortcut list without consuming typed `?`.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::icon_button(
+                        let keys = theme::icon_button(
                             ui,
                             Icon::Keyboard,
                             13.0,
@@ -2608,22 +2620,28 @@ fn composer(
                             palette.secondary,
                             &crate::i18n::gettext(app.locale, "All shortcuts ({})")
                                 .replace("{}", &super::keys::label("Ctrl+/")),
-                        )
-                        .clicked()
-                        {
+                        );
+                        keys_rect = keys.rect;
+                        if keys.clicked() {
                             app.actions.push(Action::ShowDialog(Dialog::Shortcuts));
                         }
                     });
                 });
-                // The hint row stays egui's: the native history leaves it uncovered.
+                #[cfg(not(feature = "demo"))]
+                let _ = (hint_top, close_rect, keys_rect);
                 #[cfg(feature = "demo")]
-                crate::macos::history::hole(
-                    egui::Rect::from_min_max(
-                        pos2(ui.max_rect().left(), hint_top),
-                        pos2(ui.max_rect().right(), ui.min_rect().bottom() + 4.0),
-                    ),
-                    0.0,
-                );
+                if native_hint {
+                    crate::macos::history::hint(crate::macos::history::Hint {
+                        row: egui::Rect::from_min_max(
+                            pos2(ui.max_rect().left(), hint_top),
+                            pos2(ui.max_rect().right(), ui.min_rect().bottom()),
+                        ),
+                        close: close_rect,
+                        keys: keys_rect,
+                        text: hint.to_string(),
+                        color: palette.dim,
+                    });
+                }
             }
         });
     // A bottom panel is placed from last frame's height. When the composer
