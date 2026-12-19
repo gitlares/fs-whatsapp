@@ -25,6 +25,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/settings.m");
     println!("cargo:rerun-if-changed=src/macos/sheet.m");
     println!("cargo:rerun-if-changed=src/macos/info_column.m");
+    println!("cargo:rerun-if-changed=src/macos/emoji_panel.m");
     cc::Build::new()
         .file("src/macos/new_chat.m")
         .file("src/macos/chat_search.m")
@@ -37,6 +38,7 @@ fn main() {
         .file("src/macos/settings.m")
         .file("src/macos/sheet.m")
         .file("src/macos/info_column.m")
+        .file("src/macos/emoji_panel.m")
         .file("src/macos/video.m")
         .file("src/macos/thumbnail.m")
         .file("src/macos/preview.m")

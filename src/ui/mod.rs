@@ -25,6 +25,7 @@ pub mod look;
 pub mod menu;
 pub mod message_info;
 pub mod native_dialogs;
+pub(crate) mod native_pages;
 pub mod new_group;
 pub(crate) mod overlay;
 pub mod pane;

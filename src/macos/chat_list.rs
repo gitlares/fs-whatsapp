@@ -21,7 +21,7 @@ const REFRESH_AT: usize = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct FfiStr {
+pub(super) struct FfiStr {
     ptr: *const u8,
     len: usize,
 }
@@ -32,7 +32,7 @@ impl FfiStr {
         len: 0,
     };
 
-    fn of(text: &str) -> Self {
+    pub(super) fn of(text: &str) -> Self {
         Self {
             ptr: text.as_ptr(),
             len: text.len(),
@@ -77,6 +77,17 @@ struct FfiRow {
     flags: u8,
     badge: u8,
     tick: u8,
+    button_tip: FfiStr,
+    tail: FfiStr,
+    ring: [u8; 4],
+    glyph_rgba: [u8; 4],
+    tail_rgba: [u8; 4],
+    button_rgba: [u8; 4],
+    button_hover_rgba: [u8; 4],
+    kind: u8,
+    extra: u8,
+    glyph: u8,
+    button: u8,
 }
 
 #[repr(C)]
@@ -96,7 +107,7 @@ struct FfiFrame {
     total: usize,
     selected: FfiStr,
     style: Style,
-    icons: [FfiStr; 5],
+    icons: [FfiStr; ICONS],
     label: FfiStr,
 }
 
@@ -131,6 +142,23 @@ unsafe extern "C" {
     ) -> bool;
     #[cfg(feature = "demo")]
     fn fs_chat_list_free(rgba: *mut u8);
+}
+
+/// How many icons the table is handed, as `FSIconCount` in `chat_list.h`.
+pub(crate) const ICONS: usize = 13;
+
+/// A page row's kind: a hairline or a link line (0 is a chat or call-like row).
+pub(crate) mod kind {
+    pub const DIVIDER: u8 = 1;
+    pub const LINK: u8 = 2;
+}
+
+/// A page row's extra bits, as `FSExtra*` in `chat_list.h`.
+pub(crate) mod extra {
+    pub const RING: u8 = 1;
+    pub const NAME_MEDIUM: u8 = 2;
+    pub const NAME_LARGE: u8 = 4;
+    pub const CHEVRON: u8 = 8;
 }
 
 /// Row flag bits, as `FSRow*` in `chat_list.h`.
@@ -190,6 +218,23 @@ pub(crate) struct Row {
     pub badge: u8,
     /// 0 none, 1 clock, 2 one tick, 3 two ticks, 4 failed.
     pub tick: u8,
+    /// The trailing button's tooltip, and the end of the line kept whole when
+    /// the line is cut (page rows).
+    pub button_tip: String,
+    pub tail: String,
+    pub ring: [u8; 4],
+    pub glyph_rgba: [u8; 4],
+    pub tail_rgba: [u8; 4],
+    pub button_rgba: [u8; 4],
+    pub button_hover_rgba: [u8; 4],
+    /// See [`kind`].
+    pub kind: u8,
+    /// See [`extra`].
+    pub extra: u8,
+    /// The line's leading icon: 0 none, else the icon's index plus one.
+    pub glyph: u8,
+    /// The trailing button's icon, the same way.
+    pub button: u8,
 }
 
 /// The colours a row paints with besides its own.
@@ -221,8 +266,10 @@ pub(crate) struct Frame {
     pub total: usize,
     pub selected: String,
     pub style: Style,
-    pub icons: [&'static [u8]; 5],
+    pub icons: [&'static [u8]; ICONS],
     pub label: String,
+    /// Which list this is (see `Page`): each keeps its own scroll position.
+    pub page: u8,
 }
 
 /// What the table sent back.
@@ -238,6 +285,8 @@ pub(crate) enum ListEvent {
     Text(String),
     Focus(bool),
     Moved,
+    /// The row's trailing button.
+    Button(String),
 }
 
 #[derive(Default)]
@@ -262,6 +311,9 @@ struct State {
     keep_focus: u8,
     menu: Option<MenuRequest>,
     host: usize,
+    /// The list shown last and where each list was scrolled to.
+    page: u8,
+    offsets: std::collections::HashMap<u8, f32>,
 }
 
 /// A letter typed in the list, on its way to the message field.
@@ -359,8 +411,18 @@ pub(crate) fn next_window(
 }
 
 /// Hands the table this frame's rows, or nothing to hide it.
-pub(crate) fn submit(frame: Frame) {
-    with(|state| state.pending = Some(frame));
+pub(crate) fn submit(mut frame: Frame) {
+    with(|state| {
+        if frame.page != state.page {
+            // Another list takes the table: each returns to where it was left.
+            let left = state.offset;
+            state.offsets.insert(state.page, left);
+            frame.offset = Some(state.offsets.get(&frame.page).copied().unwrap_or(0.0));
+            state.page = frame.page;
+            state.last_hash = None;
+        }
+        state.pending = Some(frame);
+    });
 }
 
 pub(crate) fn take_events() -> Vec<ListEvent> {
@@ -467,6 +529,7 @@ extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64, b: f64) {
             11 => ListEvent::Focus(true),
             12 => ListEvent::Focus(false),
             13 => ListEvent::Moved,
+            15 => ListEvent::Button(text()),
             9 | 10 | 14 => {
                 let key = if kind == 14 { Key::Escape } else { Key::Tab };
                 let modifiers = Modifiers {
@@ -530,6 +593,7 @@ fn hash_of(frame: &Frame) -> u64 {
     frame.total.hash(&mut hasher);
     frame.style.hash(&mut hasher);
     frame.label.hash(&mut hasher);
+    frame.page.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -641,6 +705,17 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
                 flags: row.flags,
                 badge: row.badge,
                 tick: row.tick,
+                button_tip: FfiStr::of(&row.button_tip),
+                tail: FfiStr::of(&row.tail),
+                ring: row.ring,
+                glyph_rgba: row.glyph_rgba,
+                tail_rgba: row.tail_rgba,
+                button_rgba: row.button_rgba,
+                button_hover_rgba: row.button_hover_rgba,
+                kind: row.kind,
+                extra: row.extra,
+                glyph: row.glyph,
+                button: row.button,
             })
             .collect()
     } else {
@@ -869,8 +944,9 @@ mod tests {
             total: 1,
             selected: String::new(),
             style: Style::default(),
-            icons: [&[]; 5],
+            icons: [&[]; ICONS],
             label: String::new(),
+            page: 0,
         };
         let before = hash_of(&frame(&a));
         assert_eq!(before, hash_of(&frame(&a)));

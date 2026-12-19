@@ -758,6 +758,9 @@ impl Shell {
                 if let Some((column, x, y)) = fs_whats::macos::info_column::snapshot() {
                     image::imageops::overlay(&mut buffer, &column, x, y);
                 }
+                if let Some((panel, x, y)) = fs_whats::macos::emoji_panel::snapshot() {
+                    image::imageops::overlay(&mut buffer, &panel, x, y);
+                }
                 if let Some((sheet, x, y)) = fs_whats::macos::sheet::snapshot() {
                     image::imageops::overlay(&mut buffer, &sheet, x, y);
                 }
@@ -823,6 +826,7 @@ impl eframe::App for Shell {
         fs_whats::macos::settings::begin(ui.ctx());
         fs_whats::macos::sheet::begin(ui.ctx());
         fs_whats::macos::info_column::begin(ui.ctx());
+        fs_whats::macos::emoji_panel::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
@@ -834,6 +838,7 @@ impl eframe::App for Shell {
         fs_whats::macos::label_manager::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::settings::sync(ui.ctx(), _frame);
         fs_whats::macos::info_column::sync(ui.ctx(), _frame);
+        fs_whats::macos::emoji_panel::sync(ui.ctx(), _frame);
         let sheet = fs_whats::ui::native_dialogs::sheet_spec(&mut self.app);
         fs_whats::macos::sheet::sync(sheet.as_ref(), ui.ctx(), _frame);
         self.stalls = stalls;
@@ -842,6 +847,7 @@ impl eframe::App for Shell {
     /// Saves essential state before the window closes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         fs_whats::macos::chat_search::close();
+        fs_whats::macos::emoji_panel::close();
         fs_whats::macos::chat_list::close();
         fs_whats::macos::rail::close();
         fs_whats::macos::labels::close();

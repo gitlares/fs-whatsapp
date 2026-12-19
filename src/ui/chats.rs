@@ -1242,13 +1242,15 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
         return false;
     }
     let total = order.len();
+    // The archive and the locked folder have no Unread chip to keep a chat in.
+    let keeps_unread = !app.show_archived && !app.locked_folder_open();
     let mut menu_asked = false;
     for event in native::take_events() {
         use native::ListEvent;
         match event {
             ListEvent::Open(chat) => {
                 app.actions.push(Action::OpenChat(chat.clone()));
-                if !app.show_archived {
+                if keeps_unread {
                     app.actions.push(Action::KeepUnread(chat));
                 }
             }
@@ -1269,7 +1271,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
                     memory.surrender_focus(list_id);
                 }
             }),
-            ListEvent::Moved => {}
+            ListEvent::Moved | ListEvent::Button(_) => {}
             step @ (ListEvent::Step(_) | ListEvent::Home | ListEvent::End | ListEvent::Page(_)) => {
                 let (_, visible) = native::visible();
                 let chats: Vec<String> = order
@@ -1285,7 +1287,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
                     let chat = chats[next].clone();
                     app.scroll_chat_into_view = Some(chat.clone());
                     app.actions.push(Action::OpenChat(chat.clone()));
-                    if !app.show_archived {
+                    if keeps_unread {
                         app.actions.push(Action::KeepUnread(chat));
                     }
                     native::keep_focus();
@@ -1345,14 +1347,9 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
         total,
         selected,
         style: native_style(&palette),
-        icons: [
-            Icon::Users.bytes(),
-            Icon::User.bytes(),
-            Icon::Timer.bytes(),
-            Icon::VolumeX.bytes(),
-            Icon::Pin.bytes(),
-        ],
+        icons: super::native_pages::icons(),
         label: crate::i18n::gettext(app.locale, "Chats").into_owned(),
+        page: 0,
     });
     if !live {
         // The table is not up yet: egui draws this frame's rows.
@@ -1365,7 +1362,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
     true
 }
 
-fn native_style(palette: &Palette) -> crate::macos::chat_list::Style {
+pub(super) fn native_style(palette: &Palette) -> crate::macos::chat_list::Style {
     let rgba = |color: egui::Color32| color.to_srgba_unmultiplied();
     let (selected, hover) = if palette.vibrant() {
         (
@@ -1649,6 +1646,11 @@ fn locked_list(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let chats: Vec<Chat> = chats.into_iter().cloned().collect();
+    // The folder's chats are the chat list's rows, in the same table.
+    let order = app.visible_chat_indices();
+    if native_list(app, ui, &order, false) {
+        return;
+    }
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("locked-chats")

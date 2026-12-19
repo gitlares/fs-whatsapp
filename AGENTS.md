@@ -341,6 +341,20 @@ files behind except explicitly requested deliverables.
   or links, a failed media listing and an overlaid panel; a dialog, popup or
   full-window surface hides it and keeps its height. `FS_WHATS_EGUI_INFO=1`
   and headless fixtures draw egui's page.
+- The pages in the list column share that table. Calls history, Updates, Communities
+  and the locked folder build plain rows (`ui/native_pages.rs`, `native_row` in
+  `calls.rs`/`updates.rs`, `native_list` in `communities.rs`) with the chat row's
+  measures plus a ring, a call glyph, a trailing call-back button, a chevron, a
+  divider and a "View all" line, and `macos::chat_list` draws them; each page keeps
+  its own scroll position (`Frame::page`) and sends all its rows. Clicks return as
+  `ListEvent::Open` or `Button` and become the egui rows' actions. Starred, search
+  results and every account's unread chats stay in egui (variable-height bubbles
+  and sections). `FS_WHATS_EGUI_PAGES=1` draws the egui rows in the demo. The
+  emoji tab of the picker is an AppKit panel (`macos/emoji_panel.rs`, `.m`): system
+  glass, `NSSearchField`, a reused-row grid drawn with the system emoji font, the
+  category bar and the Emoji, GIF and Stickers switch; rows, recents, selection and
+  `Action::InsertEmoji` stay in `ui/picker.rs`. The GIF and Sticker tabs and the
+  reaction picker stay in egui; `FS_WHATS_EGUI_PICKER=1` draws the egui emoji tab.
 - `src/archive.rs` is the SQLite store of chats, messages, contacts, and
   privacy-id mappings. The phone sends recent history at link time and can
   supply older history on request, but recovery is not guaranteed. Preserve

@@ -6,6 +6,7 @@
 pub mod chat_list;
 pub mod chat_search;
 pub mod composer;
+pub mod emoji_panel;
 pub mod header;
 pub mod info_column;
 pub mod label_manager;

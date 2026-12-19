@@ -90,6 +90,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .left()
         .clamp(screen.left() + 8.0, (screen.right() - WIDTH - 8.0).max(8.0));
     let y = (anchor.top() - HEIGHT - 10.0).max(screen.top() + 8.0);
+    if tab == PickerTab::Emoji && native_emoji(app, ctx, pos2(x, y), anchor) {
+        return;
+    }
     let area = egui::Area::new(area_id())
         .fixed_pos(pos2(x, y))
         .order(egui::Order::Foreground)
@@ -122,7 +125,223 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     // Close on outside clicks, except on the toggle button, a sticker menu, or
     // a dialog the picker opened.
-    let rect = area.response.rect;
+    close_on_outside(app, ctx, area.response.rect, anchor);
+}
+
+/// Emoji across the grid: the egui picker's width in whole cells.
+const COLUMNS: usize = 10;
+
+/// The emoji tab drawn by AppKit's panel, over the glass the system gives it.
+/// Returns whether the panel took the picker: otherwise egui draws it, as
+/// headless fixtures and `FS_WHATS_EGUI_PICKER=1` do. The GIF and Sticker tabs
+/// stay in egui (their tiles stream animated textures), and the picker made for
+/// reacting to a message does too.
+fn native_emoji(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, anchor: Rect) -> bool {
+    use crate::macos::emoji_panel as native;
+    use native::{Event, Move};
+    if !native::hosted(ctx)
+        || egui::Popup::is_any_open(ctx)
+        || app.dialog.is_some()
+        || app.app_lock.is_locked()
+    {
+        return false;
+    }
+    let palette = app.palette;
+    let locale = app.locale;
+    let rect = Rect::from_min_size(
+        pos,
+        vec2(
+            WIDTH + f32::from(FRAME_MARGIN) * 2.0,
+            HEIGHT + f32::from(FRAME_MARGIN) * 2.0,
+        ),
+    );
+    let newly_opened = app.picker_focus;
+    let events = native::take_events();
+    let mut query_changed = false;
+    for event in &events {
+        match event {
+            Event::Query(query) if *query != app.picker_search => {
+                app.picker_search = query.clone();
+                app.emoji_selected = 0;
+                query_changed = true;
+            }
+            Event::Jump(label) => {
+                app.picker_search.clear();
+                app.emoji_selected = 0;
+                app.emoji_jump = category_entries(true, "Recent")
+                    .map(|(_, _, key)| key)
+                    .find(|key| key == label);
+            }
+            Event::Tab(index) => {
+                let tab = [PickerTab::Emoji, PickerTab::Gifs, PickerTab::Stickers]
+                    .get(*index)
+                    .copied();
+                if let Some(tab) = tab.filter(|tab| Some(*tab) != app.picker) {
+                    app.actions.push(Action::TogglePicker(tab));
+                }
+            }
+            _ => {}
+        }
+    }
+    let recent = app
+        .picker_recent
+        .clone()
+        .unwrap_or_else(|| app.settings.recent_emoji.clone());
+    let rows = rows_for(&app.picker_search, &recent, COLUMNS, "Recent");
+    let flat: Vec<&'static str> = rows
+        .iter()
+        .flat_map(|row| match row {
+            Row::Header(_) => &[][..],
+            Row::Emoji { values, .. } => values.as_slice(),
+        })
+        .copied()
+        .collect();
+    let mut movement = false;
+    for event in &events {
+        match event {
+            Event::Key(key) => {
+                let arrow = match key {
+                    Move::Up => Some(Key::ArrowUp),
+                    Move::Down => Some(Key::ArrowDown),
+                    Move::Left => Some(Key::ArrowLeft),
+                    Move::Right => Some(Key::ArrowRight),
+                    Move::Enter => {
+                        if let Some(emoji) = flat.get(app.emoji_selected) {
+                            app.actions.push(Action::InsertEmoji((*emoji).to_owned()));
+                        }
+                        None
+                    }
+                    Move::Escape => {
+                        app.actions.push(Action::ClosePicker);
+                        None
+                    }
+                };
+                if let Some(arrow) = arrow {
+                    app.emoji_selected =
+                        move_emoji_selection(app.emoji_selected, flat.len(), COLUMNS, arrow);
+                    movement = true;
+                }
+            }
+            Event::Pick(emoji, index) => {
+                app.emoji_selected = (*index).min(flat.len().saturating_sub(1));
+                app.actions.push(Action::InsertEmoji(emoji.clone()));
+            }
+            _ => {}
+        }
+    }
+    app.emoji_selected = app.emoji_selected.min(flat.len().saturating_sub(1));
+    // The grid's scroll: a category's jump, a new query, or the selection's row.
+    let grid_height = HEIGHT - 44.0 - 40.0 - 34.0 - 6.0;
+    let offset = native::offset();
+    let jump = resolve_jump(app.emoji_jump.take(), &rows);
+    let target = if let Some(row) = jump.and_then(|label| header_row(&rows, label)) {
+        Some(row as f32 * CELL)
+    } else if newly_opened || query_changed {
+        Some(0.0)
+    } else if movement
+        && let Some(row) = rows.iter().position(|row| match row {
+            Row::Header(_) => false,
+            Row::Emoji { first, values } => {
+                (*first..*first + values.len()).contains(&app.emoji_selected)
+            }
+        })
+    {
+        let top = row as f32 * CELL;
+        let bottom = top + CELL;
+        Some(if top < offset {
+            top
+        } else if bottom > offset + grid_height {
+            bottom - grid_height
+        } else {
+            offset
+        })
+    } else {
+        None
+    };
+    let has_recent = recent.iter().any(|emoji| emoji::lookup(emoji).is_some());
+    let categories: Vec<_> = category_entries(has_recent, "Recent").collect();
+    let visible = visible_label_at(&rows, offset, &app.picker_search);
+    let current = visible
+        .filter(|label| categories.iter().any(|&(_, _, tab)| tab == *label))
+        .or_else(|| {
+            app.picker_search
+                .is_empty()
+                .then(|| categories.first().map(|&(_, _, label)| label))
+                .flatten()
+        });
+    let current = current
+        .and_then(|label| categories.iter().position(|&(_, _, tab)| tab == label))
+        .map_or(-1, |index| index as i64);
+    let hint = gettext(locale, "Search emoji").into_owned();
+    // The search field keeps the keyboard it has, and takes it as the picker
+    // opens, until the composer asks for it back.
+    let focus = (app.picker_focus || native::searching()) && !app.focus_composer;
+    app.picker_focus = false;
+    native::submit(native::Frame {
+        rect,
+        hidden: false,
+        focus,
+        offset: target,
+        rows: rows
+            .iter()
+            .map(|row| match row {
+                Row::Header(label) => native::Row {
+                    header: true,
+                    text: section_name(locale, label).into_owned(),
+                    first: 0,
+                },
+                Row::Emoji { first, values } => native::Row {
+                    header: false,
+                    text: values.join(&native::SEPARATOR.to_string()),
+                    first: *first as i64,
+                },
+            })
+            .collect(),
+        selected: app.emoji_selected as i64,
+        query: app.picker_search.clone(),
+        label: hint.clone(),
+        hint,
+        categories: categories
+            .iter()
+            .map(|&(_, glyph, label)| native::Category {
+                glyph: glyph.to_owned(),
+                tip: section_name(locale, label).into_owned(),
+                key: label.to_owned(),
+            })
+            .collect(),
+        category: current,
+        tabs: [
+            gettext(locale, "Emoji").into_owned(),
+            gettext(locale, "GIF").into_owned(),
+            gettext(locale, "Stickers").into_owned(),
+        ],
+        tab: 0,
+        text: palette.text.to_srgba_unmultiplied(),
+        secondary: palette.secondary.to_srgba_unmultiplied(),
+        accent: palette.accent.to_srgba_unmultiplied(),
+    });
+    close_on_outside(app, ctx, rect, anchor);
+    true
+}
+
+/// The heading the grid has scrolled to, as `emoji_grid` reads it off its rows.
+fn visible_label_at(rows: &[Row], offset: f32, query: &str) -> Option<&'static str> {
+    if !query.trim().is_empty() {
+        return None;
+    }
+    let index = (offset / CELL).floor().max(0.0) as usize;
+    rows.iter()
+        .take(index.saturating_add(1).min(rows.len()))
+        .rev()
+        .find_map(|row| match row {
+            Row::Header(label) => Some(*label),
+            Row::Emoji { .. } => None,
+        })
+}
+
+/// Closes the picker on a click outside it, except on its toggle button, a
+/// menu, or a dialog the picker opened.
+fn close_on_outside(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) {
     let clicked_outside = !egui::Popup::is_any_open(ctx)
         && app.dialog.is_none()
         && ctx.input(|input| {
@@ -926,6 +1145,28 @@ mod emoji_tests {
         assert_eq!(page[tabs], "🎉");
         assert_eq!(page[tabs + 1], "😀");
         assert_eq!(page.len(), tabs + FIRST_PAGE);
+    }
+
+    #[test]
+    fn the_scrolled_heading_names_the_category_the_native_bar_lights() {
+        let rows = rows_for("", &["👍".into()], COLUMNS, "Recent");
+        // The first row is the Recent heading, the second its emoji.
+        assert_eq!(visible_label_at(&rows, 0.0, ""), Some("Recent"));
+        assert_eq!(visible_label_at(&rows, CELL, ""), Some("Recent"));
+        let smileys = header_row(&rows, "Smileys & Emotion").unwrap();
+        assert_eq!(
+            visible_label_at(&rows, smileys as f32 * CELL, ""),
+            Some("Smileys & Emotion")
+        );
+        // A search shows no category, and a short grid has none to read.
+        assert_eq!(visible_label_at(&rows, 0.0, "crab"), None);
+        assert_eq!(visible_label_at(&[], 400.0, ""), None);
+    }
+
+    #[test]
+    fn the_native_grid_has_the_columns_the_egui_one_fits() {
+        // The panel's rows are chunked for the egui grid's width and cell.
+        assert_eq!(((WIDTH - 6.0) / CELL).floor() as usize, COLUMNS);
     }
 
     #[test]

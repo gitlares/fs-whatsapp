@@ -10,6 +10,7 @@
 // and reports clicks and keys. Lengths are egui points: a row view scales its
 // context by `scale` (egui points to view points) before it draws.
 
+static const CGFloat kDividerHeight = 9, kLinkHeight = 36, kButtonSide = 34, kButtonInset = 30;
 static const CGFloat kRowHeight = 68, kAvatar = 48, kAvatarCenter = 38, kTextLeft = 76,
                      kRightInset = 14, kNameTop = 14, kLineTop = 38, kNameSize = 13.5,
                      kLineSize = 13, kStampSize = 11.5;
@@ -76,7 +77,9 @@ static NSAttributedString *plain(NSString *s, CGFloat size, int weight, NSColor 
 @property(nonatomic, copy) NSString *rid, *title, *stamp, *tooltip, *access, *picture, *initials, *badgeText, *community;
 @property(nonatomic, strong) NSAttributedString *preview;
 @property(nonatomic, strong) NSColor *avatarFill, *nameInk, *stampInk, *communityInk, *tickInk;
-@property(nonatomic) uint8_t placeholder, flags, badge, tick;
+@property(nonatomic) uint8_t placeholder, flags, badge, tick, kind, extra, glyph, button;
+@property(nonatomic, copy) NSString *buttonTip, *tail;
+@property(nonatomic, strong) NSColor *ringInk, *glyphInk, *tailInk, *buttonInk, *buttonHoverInk;
 // The labels the chat wears: each one's name and colour, in order.
 @property(nonatomic, copy) NSArray<NSString *> *dotNames;
 @property(nonatomic, copy) NSArray<NSColor *> *dotColors;
@@ -104,6 +107,17 @@ static FSRowData *makeRow(const FSRow *r) {
     d.flags = r->flags;
     d.badge = r->badge;
     d.tick = r->tick;
+    d.kind = r->kind;
+    d.extra = r->extra;
+    d.glyph = r->glyph;
+    d.button = r->button;
+    d.buttonTip = str(r->button_tip);
+    d.tail = str(r->tail);
+    d.ringInk = col(r->ring);
+    d.glyphInk = col(r->glyph_rgba);
+    d.tailInk = col(r->tail_rgba);
+    d.buttonInk = col(r->button_rgba);
+    d.buttonHoverInk = col(r->button_hover_rgba);
     NSMutableAttributedString *preview = [NSMutableAttributedString new];
     for (size_t i = 0; i < r->run_count; i++) {
         const FSRun *run = &r->runs[i];
@@ -177,6 +191,19 @@ static NSImage *avatarImage(NSString *path, CGFloat pixels, void (^loaded)(void)
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 @end
 
+// A page row's trailing button: hover and clicks stay with the row, which draws
+// it and tells it from the row by position; this view gives it a tooltip and a
+// VoiceOver button of its own.
+@interface FSButtonView : FSDotView
+@property(nonatomic, copy) void (^press)(void);
+@end
+@implementation FSButtonView
+- (BOOL)accessibilityPerformPress {
+    if (self.press) self.press();
+    return YES;
+}
+@end
+
 @interface FSChatRowView : NSView
 @property(nonatomic, strong) FSRowData *data;
 @property(nonatomic, weak) FSListController *owner;
@@ -186,6 +213,9 @@ static NSImage *avatarImage(NSString *path, CGFloat pixels, void (^loaded)(void)
 @property(nonatomic, strong) NSMutableArray<NSString *> *dotTips;
 @property(nonatomic, copy) NSString *tipSignature;
 @property(nonatomic, strong) NSMutableArray<FSDotView *> *dotViews;
+// The trailing button (page rows): a view of its own for the tooltip and VoiceOver.
+@property(nonatomic, strong) FSButtonView *buttonView;
+@property(nonatomic) BOOL buttonHovered;
 - (void)refresh;
 @end
 
@@ -207,6 +237,7 @@ static NSImage *avatarImage(NSString *path, CGFloat pixels, void (^loaded)(void)
 @property(nonatomic) FSListEvent notify;
 @property(nonatomic, weak) NSView *host;
 @property(nonatomic) NSInteger lastFirst, lastCount;
+@property(nonatomic) NSUInteger kindSignature;
 - (void)emit:(int)kind text:(NSString *)text a:(double)a b:(double)b;
 - (CGImageRef)maskForIcon:(int)icon pixels:(CGFloat)pixels;
 - (NSPoint)eguiPoint:(NSEvent *)event;
@@ -296,16 +327,60 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 }
 
 
+// The trailing button's square, in egui points, or empty when the row has none.
+- (CGRect)buttonRect {
+    if (!self.data.button) return CGRectZero;
+    CGFloat s = self.owner.scale ?: 1, W = NSWidth(self.bounds) / s;
+    return CGRectMake(W - kButtonInset - kButtonSide / 2, (kRowHeight - kButtonSide) / 2, kButtonSide, kButtonSide);
+}
+
+- (void)syncButtonView {
+    CGFloat s = self.owner.scale ?: 1;
+    if (!self.data.button) {
+        [self.buttonView removeFromSuperview];
+        self.buttonView = nil;
+        return;
+    }
+    if (!self.buttonView) {
+        FSButtonView *v = [FSButtonView new];
+        __weak FSChatRowView *weak = self;
+        v.press = ^{ [weak.owner emit:15 text:weak.data.rid a:0 b:0]; };
+        [v setAccessibilityElement:YES];
+        [v setAccessibilityRole:NSAccessibilityButtonRole];
+        [self addSubview:v];
+        self.buttonView = v;
+    }
+    CGRect r = [self buttonRect];
+    NSRect f = NSMakeRect(r.origin.x * s, r.origin.y * s, r.size.width * s, r.size.height * s);
+    if (!NSEqualRects(self.buttonView.frame, f)) self.buttonView.frame = f;
+    self.buttonView.toolTip = self.data.buttonTip;
+    [self.buttonView setAccessibilityLabel:self.data.buttonTip];
+}
+
+- (BOOL)overButton:(NSEvent *)event {
+    if (!self.data.button) return NO;
+    CGFloat s = self.owner.scale ?: 1;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    return CGRectContainsPoint([self buttonRect], CGPointMake(p.x / s, p.y / s));
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    BOOL over = [self overButton:event];
+    if (over != self.buttonHovered) { self.buttonHovered = over; [self setNeedsDisplay:YES]; }
+}
+
 - (void)refresh {
+    [self syncButtonView];
     [self setNeedsDisplay:YES];
     self.toolTip = self.data.tooltip.length ? self.data.tooltip : nil;
-    [self setAccessibilityElement:YES];
+    [self setAccessibilityElement:self.data.kind != 1];
     [self setAccessibilityRole:NSAccessibilityButtonRole];
     [self setAccessibilityLabel:self.data.access];
     [self setAccessibilitySelected:self.selected];
 }
 
 - (void)resetCursorRects {
+    if (self.data.kind == 1) return;
     [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
 }
 
@@ -314,14 +389,15 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     for (NSTrackingArea *old in self.trackingAreas) [self removeTrackingArea:old];
     [self addTrackingArea:[[NSTrackingArea alloc]
         initWithRect:NSZeroRect
-             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect
+             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect
                owner:self userInfo:nil]];
     BOOL inside = self.window && NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream
                                                          fromView:nil], self.bounds);
+    inside = inside && self.data.kind != 1;
     if (inside != self.hovered) { self.hovered = inside; [self setNeedsDisplay:YES]; }
 }
-- (void)mouseEntered:(NSEvent *)event { self.hovered = YES; [self setNeedsDisplay:YES]; }
-- (void)mouseExited:(NSEvent *)event { self.hovered = NO; self.pressed = NO; [self setNeedsDisplay:YES]; }
+- (void)mouseEntered:(NSEvent *)event { self.hovered = self.data.kind != 1; [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent *)event { self.hovered = NO; self.pressed = NO; self.buttonHovered = NO; [self setNeedsDisplay:YES]; }
 
 - (void)mouseDown:(NSEvent *)event {
     if (event.modifierFlags & NSEventModifierFlagControl) { [self rightMouseDown:event]; return; }
@@ -330,10 +406,12 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 - (void)mouseUp:(NSEvent *)event {
     if (!self.pressed) return;
     self.pressed = NO;
+    if (self.data.kind == 1) return;
     if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds))
-        [self.owner emit:1 text:self.data.rid a:0 b:0];
+        [self.owner emit:[self overButton:event] ? 15 : 1 text:self.data.rid a:0 b:0];
 }
 - (void)rightMouseDown:(NSEvent *)event {
+    if (self.data.kind != 0) return;
     NSPoint p = [self.owner eguiPoint:event];
     [self.owner emit:2 text:self.data.rid a:p.x b:p.y];
 }
@@ -367,10 +445,18 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     CGContextScaleCTM(cg, s, s);
     CGFloat W = NSWidth(self.bounds) / s;
     BOOL selected = self.selected;
+    if (d.kind == 1) {
+        // A hairline from the text's edge to the list's.
+        CGContextSetFillColorWithColor(cg, d.nameInk.CGColor);
+        CGContextFillRect(cg, CGRectMake(kTextLeft, kDividerHeight / 2 - 0.5, W - kTextLeft, 1));
+        CGContextRestoreGState(cg);
+        return;
+    }
+    CGFloat height = d.kind == 2 ? kLinkHeight : kRowHeight;
 
     // The highlight: a card inset from the list's edges.
     if (selected || self.hovered) {
-        CGRect card = CGRectMake(8, 2, W - 16, kRowHeight - 4);
+        CGRect card = CGRectMake(8, 2, W - 16, height - 4);
         const uint8_t *fill = selected ? st.selected_fill : st.hover_fill;
         if (st.vibrant) {
             fillPill(cg, card, 10, col(fill));
@@ -382,6 +468,16 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
             fillPill(cg, CGRectOffset(card, 0, -1), 10, col(selected ? st.selected_edge : st.hover_edge));
             fillPill(cg, card, 10, col(fill));
         }
+    }
+
+    if (d.kind == 2) {
+        // "View all": the accent's medium line at the text's edge.
+        NSFont *lf = font(kLineSize, 1);
+        NSAttributedString *t = plain(d.title, kLineSize, 1, d.nameInk);
+        CGFloat th = lf.ascender - lf.descender + lf.leading;
+        drawLine(cg, t, kTextLeft, (kLinkHeight - th) / 2, lf.ascender, MAX(W - kTextLeft - kRightInset, 0), NO);
+        CGContextRestoreGState(cg);
+        return;
     }
 
     // The avatar.
@@ -401,7 +497,13 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
         CGContextRestoreGState(cg);
     } else {
         fillCircle(cg, CGPointMake(CGRectGetMidX(avatar), CGRectGetMidY(avatar)), kAvatar / 2, d.avatarFill);
-        if (d.placeholder == 0) {
+        if (d.placeholder >= 3) {
+            // The Announcements bell, or a call link's chain.
+            CGFloat icon = d.placeholder == 3 ? 22 : kAvatar * 0.45;
+            [self drawIcon:d.placeholder == 3 ? 11 : 12
+                        in:CGRectMake(CGRectGetMidX(avatar) - icon / 2, CGRectGetMidY(avatar) - icon / 2, icon, icon)
+                     color:d.placeholder == 3 ? d.ringInk : ink context:cg];
+        } else if (d.placeholder == 0) {
             NSFont *f = font(kAvatar * 0.38, 2);
             NSAttributedString *t = plain(d.initials, kAvatar * 0.38, 2, NSColor.whiteColor);
             CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)t);
@@ -416,6 +518,12 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
                      color:NSColor.whiteColor context:cg];
         }
     }
+    if (d.extra & FSExtraRing) {
+        // Clear of the picture, inside the row's highlight.
+        CGContextSetStrokeColorWithColor(cg, d.ringInk.CGColor);
+        CGContextSetLineWidth(cg, 2);
+        CGContextStrokeEllipseInRect(cg, CGRectInset(avatar, -3, -3));
+    }
     if (d.flags & FSRowDisappearing) {
         CGFloat side = MIN(MAX(kAvatar * 0.38, 14), 18);
         CGPoint c = CGPointMake(CGRectGetMaxX(avatar) - side * 0.15, CGRectGetMaxY(avatar) - side * 0.15);
@@ -424,13 +532,15 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     }
 
     // The time, the name and its community badge.
-    CGFloat left = kTextLeft, right = W - kRightInset, nameTop = kNameTop;
+    CGFloat left = kTextLeft, right = W - (d.button ? kButtonInset + kButtonSide / 2 + 6 : kRightInset), nameTop = kNameTop;
     NSFont *stampFont = font(kStampSize, 0);
     NSAttributedString *stamp = plain(d.stamp, kStampSize, 0, d.stampInk);
     CGFloat stampWidth = drawLine(cg, stamp, 0, 0, 0, 10000, YES);
     drawLine(cg, stamp, right - stampWidth, nameTop + 1, stampFont.ascender, 10000, NO);
     BOOL bold = d.flags & FSRowNameBold;
-    NSFont *nameFont = font(kNameSize, bold ? 2 : 0);
+    int nameWeight = bold ? 2 : (d.extra & FSExtraNameMedium) ? 1 : 0;
+    CGFloat nameSize = (d.extra & FSExtraNameLarge) ? 14.5 : kNameSize;
+    NSFont *nameFont = font(nameSize, nameWeight);
     CGFloat nameRight = right - stampWidth - 8;
     if (d.flags & FSRowCommunity) {
         CGFloat lineHeight = nameFont.ascender - nameFont.descender + nameFont.leading;
@@ -454,7 +564,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
             nameRight -= width + 6;
         }
     }
-    drawLine(cg, plain(d.title, kNameSize, bold ? 2 : 0, d.nameInk), left, nameTop, nameFont.ascender,
+    drawLine(cg, plain(d.title, nameSize, nameWeight, d.nameInk), left, nameTop, nameFont.ascender,
              MAX(nameRight - left, 0), NO);
 
     // The unread count, mention, mute and pin marks, right to left.
@@ -472,6 +582,10 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     } else if (d.badge == 2) {
         fillCircle(cg, CGPointMake(badgeRight - 10, markY), 5, (d.flags & FSRowBadgeMuted) ? dim : accent);
         badgeRight -= 16;
+    }
+    if ((d.extra & FSExtraChevron) && !d.badge) {
+        [self drawIcon:10 in:CGRectMake(badgeRight - 14, markY - 7, 14, 14) color:dim context:cg];
+        badgeRight -= 20;
     }
     if (d.flags & FSRowMention) {
         NSFont *mf = font(12, 2);
@@ -533,8 +647,35 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
         if (d.tick) strokeTicks(cg, CGRectMake(x, lineY, 16, 16), d.tick, d.tickInk);
         x += 20;
     }
+    if (d.glyph) {
+        [self drawIcon:d.glyph - 1 in:CGRectMake(x, lineY + 1, 15, 15) color:d.glyphInk context:cg];
+        x += 21;
+    }
     NSFont *lf = font(kLineSize, 0);
-    drawLine(cg, d.preview, x, lineY, lf.ascender, MAX(badgeRight - x, 0), NO);
+    CGFloat avail = MAX(badgeRight - x, 0);
+    if (d.tail.length) {
+        // The kind of call gives way; how long it was stays whole.
+        NSAttributedString *tail = plain(d.tail, kLineSize, 0, d.tailInk);
+        CGFloat tw = drawLine(cg, tail, 0, 0, 0, 100000, YES), sp = drawLine(cg, plain(@" ", kLineSize, 0, dim), 0, 0, 0, 100000, YES);
+        CGFloat hw = drawLine(cg, d.preview, 0, 0, 0, 100000, YES);
+        CGFloat dots = drawLine(cg, plain(@"…", kLineSize, 0, dim), 0, 0, 0, 100000, YES);
+        if (hw + sp + tw > avail && tw + sp + dots <= avail) {
+            CGFloat shown = drawLine(cg, d.preview, x, lineY, lf.ascender, avail - tw - sp, NO);
+            drawLine(cg, tail, x + shown + sp, lineY, lf.ascender, tw, NO);
+        } else {
+            NSMutableAttributedString *all = [d.preview mutableCopy];
+            [all appendAttributedString:plain(@" ", kLineSize, 0, dim)];
+            [all appendAttributedString:tail];
+            drawLine(cg, all, x, lineY, lf.ascender, avail, NO);
+        }
+    } else {
+        drawLine(cg, d.preview, x, lineY, lf.ascender, avail, NO);
+    }
+    if (d.button) {
+        CGRect b = [self buttonRect];
+        [self drawIcon:d.button - 1 in:CGRectMake(CGRectGetMidX(b) - 9, CGRectGetMidY(b) - 9, 18, 18)
+                 color:self.buttonHovered ? d.buttonHoverInk : d.buttonInk context:cg];
+    }
     CGContextRestoreGState(cg);
 }
 @end
@@ -626,7 +767,10 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView { return self.total; }
-- (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row { return kRowHeight * self.scale; }
+- (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row {
+    FSRowData *d = [self dataAtRow:row];
+    return (d.kind == 1 ? kDividerHeight : d.kind == 2 ? kLinkHeight : kRowHeight) * self.scale;
+}
 - (BOOL)tableView:(NSTableView *)tableView shouldSelectRow:(NSInteger)row { return NO; }
 
 - (FSRowData *)dataAtRow:(NSInteger)row {
@@ -768,7 +912,7 @@ bool fs_chat_list(void *view, const FSListFrame *f, FSListState *out, FSListEven
     c.style = f->style;
     if (c.iconData.count == 0 || f->icons[0].ptr) {
         NSMutableArray *icons = [NSMutableArray new];
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < FSIconCount; i++)
             [icons addObject:[NSData dataWithBytes:f->icons[i].ptr length:f->icons[i].len]];
         if (![icons isEqualToArray:c.iconData]) { c.iconData = icons; [c.masks removeAllObjects]; }
     }
@@ -787,7 +931,16 @@ bool fs_chat_list(void *view, const FSListFrame *f, FSListState *out, FSListEven
     BOOL reload = rescaled || c.total != (NSInteger)f->total;
     if (f->rows) {
         NSMutableArray *rows = [NSMutableArray arrayWithCapacity:f->row_count];
-        for (size_t i = 0; i < f->row_count; i++) [rows addObject:makeRow(&f->rows[i])];
+        NSUInteger signature = 0;
+        BOOL mixed = NO;
+        for (size_t i = 0; i < f->row_count; i++) {
+            [rows addObject:makeRow(&f->rows[i])];
+            mixed |= f->rows[i].kind != 0;
+        }
+        if (mixed)
+            for (size_t i = 0; i < f->row_count; i++) signature = signature * 31 + f->rows[i].kind + 1;
+        // Rows of other heights (dividers, links) need the table laid out again.
+        if (signature != c.kindSignature) { c.kindSignature = signature; reload = YES; }
         c.rows = rows;
         c.rowStart = (NSInteger)f->row_start;
     }

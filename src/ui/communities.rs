@@ -194,6 +194,9 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
+    if native_list(app, ui, &communities, &needle) {
+        return;
+    }
     egui::ScrollArea::vertical()
         .id_salt("communities-list")
         .auto_shrink([false, false])
@@ -216,6 +219,286 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                 community_rows(app, ui, community, &needle, &mut stop_index);
             }
         });
+}
+
+/// One row of the list for AppKit, with what a click on it does.
+struct NativeEntry {
+    row: crate::macos::chat_list::Row,
+    action: Option<Action>,
+    selected: bool,
+}
+
+/// What `entry_row` draws for one `Entry`, as data for AppKit's table.
+#[allow(clippy::too_many_arguments)]
+fn native_entry(
+    app: &mut App,
+    id: String,
+    lead: Lead<'_>,
+    title: &str,
+    line: &str,
+    stamp: String,
+    unread: Option<(u32, bool, bool)>,
+    chevron: bool,
+    selected: bool,
+    action: Action,
+) -> NativeEntry {
+    use crate::macos::chat_list::{Run, extra, flag};
+    use crate::ui::native_pages::{avatar_row, badge_text, rgba};
+    let palette = app.palette;
+    let mut row = match lead {
+        Lead::Avatar { name, id: lead_id } => {
+            let picture = app.avatar(lead_id);
+            avatar_row(&palette, id, name, lead_id, picture)
+        }
+        Lead::Announcements => {
+            let mut row = avatar_row(&palette, id, title, "", None);
+            row.placeholder = 3;
+            row.initials.clear();
+            row.avatar_fill = rgba(Color32::from_rgba_unmultiplied(
+                ANNOUNCEMENTS_COLOR.r(),
+                ANNOUNCEMENTS_COLOR.g(),
+                ANNOUNCEMENTS_COLOR.b(),
+                (0.20 * 255.0_f32).round() as u8,
+            ));
+            row.ring = rgba(ANNOUNCEMENTS_COLOR);
+            row
+        }
+    };
+    row.title = title.to_owned();
+    row.access = if line.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title}, {line}")
+    };
+    row.stamp = stamp;
+    let unread = unread.filter(|(count, marked, _)| *count > 0 || *marked);
+    row.stamp_rgba = rgba(if unread.is_some() {
+        palette.accent
+    } else {
+        palette.dim
+    });
+    if let Some((count, _, muted)) = unread {
+        row.flags |= flag::NAME_BOLD;
+        if count > 0 {
+            row.badge = 1;
+            row.badge_text = badge_text(count);
+        } else {
+            row.badge = 2;
+        }
+        if muted {
+            row.flags |= flag::BADGE_MUTED;
+        }
+    } else {
+        row.extra |= extra::NAME_MEDIUM;
+        if chevron {
+            row.extra |= extra::CHEVRON;
+        }
+    }
+    row.runs.push(Run {
+        text: line.to_owned(),
+        weight: 0,
+        rgba: rgba(if unread.is_some() {
+            palette.secondary
+        } else {
+            palette.dim
+        }),
+    });
+    NativeEntry {
+        row,
+        action: Some(action),
+        selected,
+    }
+}
+
+/// A community's rows for AppKit, as `community_rows` lays them out.
+fn native_community(
+    app: &mut App,
+    community: &CommunityInfo,
+    needle: &str,
+    out: &mut Vec<NativeEntry>,
+) {
+    use crate::macos::chat_list::{Row, kind};
+    use crate::ui::native_pages::rgba;
+    let palette = app.palette;
+    let locale = app.locale;
+    let visible_count = visible_subgroups(app, community).len();
+    let unread = app.community_unread(community);
+    let meta = community_meta(locale, visible_count, community.participant_count);
+    let selected =
+        app.selected_community.as_deref() == Some(community.id.as_str()) && app.open_chat.is_none();
+    out.push(native_entry(
+        app,
+        format!("c:{}", community.id),
+        Lead::Avatar {
+            name: &community.name,
+            id: &community.id,
+        },
+        &community.name,
+        &meta,
+        String::new(),
+        (unread > 0).then(|| (u32::try_from(unread).unwrap_or(u32::MAX), false, false)),
+        true,
+        selected,
+        Action::OpenCommunity(community.id.clone()),
+    ));
+    if let Some(announce) = visible_announcements(app, community)
+        && let Some(entry) = native_subgroup(app, community, announce, true)
+    {
+        out.push(entry);
+    }
+    let mut joined: Vec<&CommunitySubgroup> = community
+        .subgroups
+        .iter()
+        .filter(|sg| !sg.is_default_sub_group)
+        .filter(|sg| is_joined(app, &sg.id))
+        .filter(|sg| needle.is_empty() || app.name_matches(&sg.name, needle))
+        .collect();
+    joined.sort_by_key(|sg| {
+        std::cmp::Reverse(visible_chat(app, &sg.id).map_or(0, |chat| chat.last_activity))
+    });
+    for sg in joined.iter().take(3) {
+        if let Some(entry) = native_subgroup(app, community, sg, false) {
+            out.push(entry);
+        }
+    }
+    if visible_count > 0 {
+        let label = format!("{} ({visible_count})", gettext(locale, "View all"));
+        out.push(NativeEntry {
+            row: Row {
+                id: format!("v:{}", community.id),
+                access: format!("{label} \u{b7} {}", community.name),
+                name_rgba: rgba(palette.accent),
+                kind: kind::LINK,
+                title: label,
+                ..Default::default()
+            },
+            action: Some(Action::OpenCommunity(community.id.clone())),
+            selected: false,
+        });
+    }
+}
+
+/// A subgroup's row for AppKit, as `subgroup_row` draws it.
+fn native_subgroup(
+    app: &mut App,
+    community: &CommunityInfo,
+    sg: &CommunitySubgroup,
+    is_announcements: bool,
+) -> Option<NativeEntry> {
+    if is_locked(app, &sg.id) {
+        return None;
+    }
+    let locale = app.locale;
+    let chat = visible_chat(app, &sg.id).filter(|c| !c.left).cloned();
+    let title = if is_announcements {
+        gettext(locale, "Announcements").into_owned()
+    } else {
+        sg.name.clone()
+    };
+    let line = match &chat {
+        Some(chat) => chat
+            .last
+            .as_ref()
+            .map(|last| last_message_preview(app, last))
+            .unwrap_or_default(),
+        None => match sg.participant_count {
+            Some(count) => format!(
+                "{} \u{b7} {}",
+                members_count_label(locale, count as usize),
+                gettext(locale, "Not joined")
+            ),
+            None => gettext(locale, "Not joined").into_owned(),
+        },
+    };
+    let stamp = chat
+        .as_ref()
+        .filter(|c| c.last_activity > 0)
+        .map(|c| crate::util::chat_stamp(locale, c.last_activity))
+        .unwrap_or_default();
+    let unread = chat
+        .as_ref()
+        .map(|c| (c.unread, c.marked_unread, c.muted(crate::util::now())));
+    let selected = app.open_chat.as_deref() == Some(sg.id.as_str());
+    let action = if chat.is_some() {
+        Action::OpenChat(sg.id.clone())
+    } else {
+        Action::JoinCommunitySubgroup {
+            community: community.id.clone(),
+            subgroup: sg.id.clone(),
+        }
+    };
+    let lead = if is_announcements {
+        Lead::Announcements
+    } else {
+        Lead::Avatar {
+            name: &sg.name,
+            id: &sg.id,
+        }
+    };
+    // The same group is listed under its community and in the overview: each
+    // place gives its row an id of its own.
+    Some(native_entry(
+        app,
+        format!("s:{}:{}", community.id, sg.id),
+        lead,
+        &title,
+        &line,
+        stamp,
+        unread,
+        false,
+        selected,
+        action,
+    ))
+}
+
+/// The communities drawn by AppKit's table, when the window can host it.
+/// Returns whether it took the list: otherwise egui's rows draw it.
+fn native_list(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    communities: &[CommunityInfo],
+    needle: &str,
+) -> bool {
+    use crate::macos::chat_list::{ListEvent, Row, kind};
+    use crate::ui::native_pages as pages;
+    let Some(host) = pages::begin(app, ui) else {
+        return false;
+    };
+    let mut entries: Vec<NativeEntry> = Vec::new();
+    for (index, community) in communities.iter().enumerate() {
+        if index > 0 {
+            // A hairline from the text's edge parts one community from the next.
+            entries.push(NativeEntry {
+                row: Row {
+                    id: format!("d:{index}"),
+                    name_rgba: pages::rgba(app.palette.outline),
+                    kind: kind::DIVIDER,
+                    ..Default::default()
+                },
+                action: None,
+                selected: false,
+            });
+        }
+        native_community(app, community, needle, &mut entries);
+    }
+    for event in &host.events {
+        if let ListEvent::Open(id) = event
+            && let Some(action) = entries
+                .iter()
+                .find(|entry| entry.row.id == *id)
+                .and_then(|entry| entry.action.clone())
+        {
+            app.actions.push(action);
+        }
+    }
+    let selected = entries
+        .iter()
+        .find(|entry| entry.selected)
+        .map(|entry| entry.row.id.clone())
+        .unwrap_or_default();
+    let rows = entries.into_iter().map(|entry| entry.row).collect();
+    let label = gettext(app.locale, "Communities").into_owned();
+    pages::finish(app, ui, &host, pages::COMMUNITIES, rows, selected, label)
 }
 
 fn next_stop(counter: &mut u16, make: fn(u16) -> Stop) -> Stop {

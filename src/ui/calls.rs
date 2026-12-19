@@ -247,6 +247,9 @@ fn history(app: &mut App, ui: &mut egui::Ui) {
         .filter(|row| shown(row) && matches(app, &row[0].chat, &needle))
         .map(|row| row.into_iter().cloned().collect())
         .collect();
+    if native_history(app, ui, &rows) {
+        return;
+    }
     let mut actions = Vec::new();
     egui::ScrollArea::vertical()
         .id_salt("call-history")
@@ -270,6 +273,159 @@ fn history(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(12.0);
         });
     app.actions.extend(actions);
+}
+
+/// The id a history row has in the AppKit table: its newest call.
+fn native_id(chat: &str, message: &str) -> String {
+    format!("{chat}\u{1f}{message}")
+}
+
+/// The chat and message a table row's id names.
+fn split_native_id(id: &str) -> Option<(&str, &str)> {
+    id.split_once('\u{1f}')
+}
+
+/// Whether a history row has a button to call back the same way: a person's
+/// call, and a group's while group calls are on. A call joined through a link
+/// has no chat to call, and a call among several people with no group none.
+fn callable(entry: &Entry, chat: &str) -> bool {
+    let group_chat = crate::model::ChatKind::from_id(chat) == crate::model::ChatKind::Group
+        && crate::calls::group_calls_enabled();
+    chat != crate::model::CALL_LINK_CHAT && (!entry.group || group_chat)
+}
+
+/// A history row's contents for AppKit: what `history_row` draws, as data.
+fn native_row(app: &mut App, row: &[Message]) -> Option<crate::macos::chat_list::Row> {
+    use crate::macos::chat_list::extra;
+    use crate::ui::native_pages::{avatar_row, glyph_of, icon, rgba};
+    let message = &row[0];
+    let entry = Entry::of(message)?;
+    let palette = app.palette;
+    let locale = app.locale;
+    let link = message.chat == crate::model::CALL_LINK_CHAT;
+    let name = row_name(app, &message.chat);
+    let picture = if link {
+        None
+    } else {
+        app.avatar(&message.chat)
+    };
+    let mut label = name.clone();
+    if row.len() > 1 {
+        label = format!("{label} ({})", row.len());
+    }
+    let summary = summary(&entry, locale);
+    let (kind, detail) = summary_parts(&entry, locale);
+    let stamp = crate::util::chat_stamp(locale, message.timestamp);
+    let mut out = avatar_row(
+        &palette,
+        native_id(&message.chat, &message.id),
+        &name,
+        &message.chat,
+        picture,
+    );
+    out.title = label.clone();
+    if link {
+        out.picture.clear();
+        out.initials.clear();
+        out.placeholder = 4;
+        out.avatar_fill = rgba(palette.surface_active);
+    }
+    out.access = format!("{label}, {summary}, {stamp}");
+    out.stamp = stamp;
+    out.stamp_rgba = rgba(palette.dim);
+    // A missed call's name is red, as on the phone.
+    out.name_rgba = rgba(if entry.missed() {
+        palette.danger
+    } else {
+        palette.text
+    });
+    out.extra = extra::NAME_MEDIUM | extra::NAME_LARGE;
+    out.glyph = glyph_of(entry.direction_icon());
+    out.glyph_rgba = rgba(if entry.status.is_bad() {
+        palette.danger
+    } else {
+        palette.accent
+    });
+    let secondary = rgba(palette.secondary);
+    // Right-to-left text stays one line, laid out in its own order.
+    let rtl = summary.chars().any(crate::bidi::is_strong_rtl);
+    match detail.filter(|_| !rtl) {
+        Some(detail) => {
+            out.runs.push(crate::macos::chat_list::Run {
+                text: kind,
+                weight: 0,
+                rgba: secondary,
+            });
+            out.tail = format!("· {detail}");
+            out.tail_rgba = secondary;
+        }
+        None => out.runs.push(crate::macos::chat_list::Run {
+            text: summary,
+            weight: 0,
+            rgba: secondary,
+        }),
+    }
+    if callable(&entry, &message.chat) {
+        let (button, tip) = if entry.video {
+            (icon::VIDEO, gettext(locale, "Video call"))
+        } else {
+            (icon::PHONE, gettext(locale, "Voice call"))
+        };
+        out.button = button + 1;
+        out.button_tip = tip.into_owned();
+        out.button_rgba = secondary;
+        out.button_hover_rgba = rgba(palette.text);
+    }
+    Some(out)
+}
+
+/// The history drawn by AppKit's table, when the window can host it. Returns
+/// whether it took the list: otherwise egui's rows draw it.
+fn native_history(app: &mut App, ui: &mut egui::Ui, rows: &[Vec<Message>]) -> bool {
+    use crate::macos::chat_list::ListEvent;
+    use crate::ui::native_pages as pages;
+    let Some(host) = pages::begin(app, ui) else {
+        return false;
+    };
+    for event in &host.events {
+        match event {
+            ListEvent::Open(id) => {
+                if let Some((chat, message)) = split_native_id(id)
+                    && chat != crate::model::CALL_LINK_CHAT
+                {
+                    app.actions.push(Action::PickCall {
+                        chat: chat.to_owned(),
+                        message: message.to_owned(),
+                    });
+                }
+            }
+            ListEvent::Button(id) => {
+                let Some((chat, message)) = split_native_id(id) else {
+                    continue;
+                };
+                let entry = rows
+                    .iter()
+                    .flatten()
+                    .find(|m| m.chat == chat && m.id == message)
+                    .and_then(Entry::of);
+                if let Some(entry) = entry.filter(|entry| callable(entry, chat)) {
+                    app.actions.push(if entry.video {
+                        Action::StartVideoCall(chat.to_owned())
+                    } else {
+                        Action::StartCall(chat.to_owned())
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let native: Vec<_> = rows.iter().filter_map(|row| native_row(app, row)).collect();
+    let selected = match (&app.picked_call, app.call_picked()) {
+        (Some((chat, id)), true) => native_id(chat, id),
+        _ => String::new(),
+    };
+    let label = gettext(app.locale, "Calls").into_owned();
+    pages::finish(app, ui, &host, pages::CALLS, native, selected, label)
 }
 
 /// Stable id of a call filter chip, for tests.

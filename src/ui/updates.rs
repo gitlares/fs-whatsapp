@@ -140,6 +140,9 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     schedule_expiry(ui.ctx(), &app.statuses);
     let groups = grouped(&app.statuses);
+    if !groups.is_empty() && native_list(app, ui, &groups) {
+        return;
+    }
     let mut actions = Vec::new();
     // The rows start right under the header, as the chat header's line.
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -181,6 +184,75 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     app.actions.extend(actions);
+}
+
+/// One poster's row for AppKit: what `row` draws, as data.
+fn native_row(app: &mut App, group: &Group) -> crate::macos::chat_list::Row {
+    use crate::macos::chat_list::{Run, extra, flag};
+    use crate::ui::native_pages::{avatar_row, rgba};
+    let palette = app.palette;
+    let locale = app.locale;
+    let unseen = group.unseen() > 0;
+    let stamp = crate::util::chat_stamp(locale, group.latest());
+    let summary = row_summary(locale, group);
+    let name = group.title(locale);
+    let picture = app.avatar(&group.sender);
+    let mut row = avatar_row(
+        &palette,
+        group.sender.clone(),
+        &group.name,
+        &group.sender,
+        picture,
+    );
+    row.title = name.clone();
+    row.access = format!("{name}, {summary}, {stamp}");
+    row.stamp = stamp;
+    let (stamp_color, line_color) = if unseen {
+        (palette.accent, palette.secondary)
+    } else {
+        (palette.dim, palette.dim)
+    };
+    row.stamp_rgba = rgba(stamp_color);
+    row.extra = extra::RING | if unseen { 0 } else { extra::NAME_MEDIUM };
+    if unseen {
+        row.flags |= flag::NAME_BOLD;
+    }
+    // The ring stands clear of the picture, in the accent while something is unseen.
+    row.ring = rgba(if unseen {
+        palette.accent
+    } else {
+        palette.outline
+    });
+    row.runs.push(Run {
+        text: summary,
+        weight: 0,
+        rgba: rgba(line_color),
+    });
+    row
+}
+
+/// The poster rows drawn by AppKit's table, when the window can host it.
+/// Returns whether it took the list: otherwise egui's rows draw it.
+fn native_list(app: &mut App, ui: &mut egui::Ui, groups: &[Group]) -> bool {
+    use crate::macos::chat_list::ListEvent;
+    use crate::ui::native_pages as pages;
+    let Some(host) = pages::begin(app, ui) else {
+        return false;
+    };
+    for event in &host.events {
+        if let ListEvent::Open(sender) = event
+            && groups.iter().any(|group| group.sender == *sender)
+        {
+            app.actions.push(Action::OpenStatusSender(sender.clone()));
+        }
+    }
+    let rows: Vec<_> = groups.iter().map(|group| native_row(app, group)).collect();
+    let selected = match &app.status_viewer {
+        Some(sender) if !app.status_composing => sender.clone(),
+        _ => String::new(),
+    };
+    let label = gettext(app.locale, "Updates").into_owned();
+    pages::finish(app, ui, &host, pages::UPDATES, rows, selected, label)
 }
 
 /// What a poster's row says under their name: how many posts, and how many

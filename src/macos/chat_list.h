@@ -46,7 +46,25 @@ typedef struct {
     uint8_t badge;
     // 0 none, 1 clock, 2 sent, 3 two ticks, 4 failed.
     uint8_t tick;
+    // Page rows (Calls, Updates, Communities). `button_tip` is the tooltip of the
+    // trailing button, `tail` the end of the line that is kept whole when the
+    // line is cut. `ring` is the avatar ring's colour and the bell's.
+    FSStr button_tip, tail;
+    uint8_t ring[4], glyph_rgba[4], tail_rgba[4], button_rgba[4], button_hover_rgba[4];
+    // kind: 0 chat row, 1 divider, 2 link row. glyph and button: 0 none, else
+    // the icon's index plus one.
+    uint8_t kind, extra, glyph, button;
 } FSRow;
+
+enum {
+    FSExtraRing = 1,
+    FSExtraNameMedium = 2,
+    FSExtraNameLarge = 4,
+    FSExtraChevron = 8,
+};
+// Icons: users, user, timer, volume-x, pin, phone-missed, phone-outgoing,
+// phone-incoming, phone, video, chevron-right, bell, link.
+#define FSIconCount 13
 
 typedef struct {
     uint8_t accent[4], on_accent[4], dim[4], text[4], surface[4];
@@ -69,7 +87,7 @@ typedef struct {
     FSStr selected;
     FSStyle style;
     // Users, user, timer, volume-x, pin: SVG sources, drawn tinted.
-    FSStr icons[5];
+    FSStr icons[FSIconCount];
     FSStr label;
 } FSListFrame;
 
@@ -84,5 +102,5 @@ typedef struct {
 // kind: 1 open, 2 context menu (a, b: pointer), 3 step (a: rows), 4 home, 5 end,
 // 6 page (a: -1 or 1), 7 enter, 8 text, 9 tab, 10 backtab, 11 focus gained,
 // 12 focus lost, 13 the rows shown left the loaded ones (a: first, b: count),
-// 14 escape.
+// 14 escape, 15 the row's trailing button.
 typedef void (*FSListEvent)(int kind, const uint8_t *text, size_t len, double a, double b);
