@@ -3,7 +3,8 @@
 # builds early, before an unattended agent can fill the default target.
 if [[ "$OSTYPE" == darwin* && "${GITHUB_ACTIONS:-}" != true ]]; then
     if [[ -z "${FS_WHATS_WORK:-}" || ! -d "$FS_WHATS_WORK" ||
-          "${CARGO_TARGET_DIR:-}" != "$FS_WHATS_WORK/target" ]]; then
+          -z "${FS_WHATS_CACHE:-}" ||
+          "${CARGO_TARGET_DIR:-}" != "$FS_WHATS_CACHE/target" ]]; then
         echo 'FS Whats: use scripts/with-build cargo <command> or scripts/check for automatic cleanup.' >&2
         exit 1
     fi

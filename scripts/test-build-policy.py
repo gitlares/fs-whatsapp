@@ -36,7 +36,7 @@ class BuildPolicy(unittest.TestCase):
         (self.root / "src").mkdir()
         (self.root / "src/main.rs").write_text("fn main() {}")
         env = os.environ.copy()
-        for key in ("GITHUB_ACTIONS", "FS_WHATS_WORK", "CARGO_TARGET_DIR",
+        for key in ("GITHUB_ACTIONS", "FS_WHATS_WORK", "FS_WHATS_CACHE", "CARGO_TARGET_DIR",
                     "CARGO_BUILD_BUILD_DIR", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"):
             env.pop(key, None)
         cmd = ["cargo", "test", "--offline", "--quiet"]
@@ -50,12 +50,29 @@ class BuildPolicy(unittest.TestCase):
         for code in (0, 17):
             result = subprocess.run([self.runner, "sh", "-ec", """
                 test "$CARGO_INCREMENTAL" = 0
-                test "$CARGO_TARGET_DIR" = "$FS_WHATS_WORK/target"
-                mkdir "$CARGO_TARGET_DIR"
+                test "$CARGO_TARGET_DIR" = "$PWD/.fs-cache/target"
                 touch "$CARGO_TARGET_DIR/binary" "$TMPDIR/log"
                 exit "$1"
-            """, "sh", str(code)])
+            """, "sh", str(code)], cwd=self.root)
             self.assertEqual(result.returncode, code)
+
+    def test_one_cache_survives_between_jobs(self):
+        for _ in range(2):
+            subprocess.run([self.runner, "sh", "-ec",
+                            'touch "$CARGO_TARGET_DIR/artifact"'], cwd=self.root, check=True)
+        self.assertTrue((self.root / ".fs-cache/target/artifact").exists())
+        self.assertEqual([p.name for p in self.root.glob(".fs-*")], [".fs-cache"])
+
+    def test_a_cache_over_its_limit_is_removed_whole(self):
+        subprocess.run([self.runner, "sh", "-ec",
+                        'head -c 2000000 /dev/zero > "$CARGO_TARGET_DIR/big"'],
+                       cwd=self.root, check=True)
+        env = dict(os.environ, FS_WHATS_CACHE_LIMIT_GIB="0")
+        result = subprocess.run([self.runner, "true"], cwd=self.root, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("removing it", result.stderr)
+        self.assertFalse((self.root / ".fs-cache/target/big").exists())
 
     def test_signals_and_concurrent_build(self):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

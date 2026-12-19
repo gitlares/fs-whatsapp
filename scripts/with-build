@@ -12,6 +12,11 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024**3
+# The one build cache this checkout keeps between jobs: every job compiles
+# into it, so dependencies build once. It never grows past CACHE_LIMIT: a
+# job that finds it larger removes all of it (nothing is trimmed in part).
+CACHE = ROOT / ".fs-cache"
+CACHE_LIMIT = int(os.environ.get("FS_WHATS_CACHE_LIMIT_GIB", "15")) * GIB
 
 
 def free():
@@ -24,6 +29,24 @@ def report(label):
     print(f"{label}: checkout {available / GIB:.1f} GiB free, "
           f"system temp {temporary / GIB:.1f} GiB free", file=sys.stderr)
     return available
+
+
+def cache_size():
+    if not CACHE.exists():
+        return 0
+    out = subprocess.run(["/usr/bin/du", "-sk", str(CACHE)], capture_output=True, text=True)
+    return int(out.stdout.split()[0]) * 1024 if out.returncode == 0 and out.stdout else 0
+
+
+def trim_cache(label):
+    size = cache_size()
+    over = size > CACHE_LIMIT
+    print(f"{label}: build cache {size / GIB:.1f} GiB of {CACHE_LIMIT / GIB:.0f}"
+          f"{', over the limit, removing it' if over else ''}", file=sys.stderr)
+    if over:
+        shutil.rmtree(CACHE)
+        if os.path.lexists(CACHE):
+            raise OSError(f"cannot remove the build cache at {CACHE}")
 
 
 def group_alive(proc):
@@ -61,10 +84,11 @@ def stop_group(proc):
 def run(command, lock, work):
     tmp = work / "tmp"
     tmp.mkdir()
-    env = dict(os.environ, FS_WHATS_WORK=str(work), TMPDIR=str(tmp),
+    (CACHE / "target").mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, FS_WHATS_WORK=str(work), FS_WHATS_CACHE=str(CACHE), TMPDIR=str(tmp),
                TMP=str(tmp), TEMP=str(tmp), CARGO_INCREMENTAL="0",
-               CARGO_TARGET_DIR=str(work / "target"),
-               CARGO_BUILD_BUILD_DIR=str(work / "target"),
+               CARGO_TARGET_DIR=str(CACHE / "target"),
+               CARGO_BUILD_BUILD_DIR=str(CACHE / "target"),
                PYTHONDONTWRITEBYTECODE="1",
                XDG_CACHE_HOME=str(work / "cache"))
     # Use installed dependencies. A cold build can opt into fetching
@@ -104,6 +128,7 @@ def main(command):
         sys.exit("Another build owns this checkout. Wait for it to finish.")
     try:
         report("Before build")
+        trim_cache("Before build")
         for old in ROOT.glob(".fs-build-*"):
             print(f"Inspect existing workspace before proceeding: {old}", file=sys.stderr)
             return 1
@@ -127,6 +152,10 @@ def main(command):
             return status or 1
         return status
     finally:
+        try:
+            trim_cache("After build")
+        except OSError as error:
+            print(error, file=sys.stderr)
         report("After build")
         os.close(lock)
 

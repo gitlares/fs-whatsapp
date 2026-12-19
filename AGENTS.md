@@ -933,12 +933,19 @@ profiling, documentation, packaging and release verification.
 3. The runner serializes jobs in this checkout and disables incremental
    compilation. It reports the free space before and after, and removes its
    workspace when the job ends. There is no free-space reserve: cleanup keeps
-   the disk clear. If a disk fills anyway, stop and report it. Never solve
+   the disk clear. Every job compiles into the one build cache,
+   `.fs-cache/target` (ignored by Git, and what `$CARGO_TARGET_DIR` points
+   at), so dependencies build once and later jobs recompile only our code.
+   It is the only thing a job leaves behind. The runner prints its size
+   before and after each job and removes the whole cache, not part of it,
+   when it passes 15 GiB (`FS_WHATS_CACHE_LIMIT_GIB`), so the next job builds
+   cold. Never make another target directory or trim the cache by hand. To
+   start cold, delete `.fs-cache` while no build is running. If a disk fills anyway, stop and report it. Never solve
    this by deleting other projects, shared Cargo/mbx caches, account data,
    installed apps or user files.
 4. Keep logs, QA output, profiles, screenshots, test databases and unpacked
    bundles inside `$FS_WHATS_WORK`. Use `$CARGO_TARGET_DIR` for build products.
-   Never write scratch data to /tmp, Downloads or a permanent target directory.
+   Never write scratch data to /tmp, Downloads or any target directory other than the build cache.
    Only explicitly requested deliverables may survive, e.g. signed release
    artifacts in `dist/<version>/`. Keep release validation downloads temporary.
 5. Cleanup is part of the task on success, failure, cancellation and timeout.
@@ -946,7 +953,7 @@ profiling, documentation, packaging and release verification.
    After a crash, power loss or SIGKILL, inspect any leftover `.fs-build-*`
    directories before continuing. Remove only confirmed abandoned workspaces
    belonging to this checkout. Never use broad cleanup globs.
-6. Verify the workspace is gone, no task processes remain, and check
+6. Verify the workspace is gone (the build cache is the one expected leftover), no task processes remain, and check
    `git status --short` and `df -h . "${TMPDIR:-/tmp}"` again. Report before/after free space,
    retained deliverables and any leftovers or cleanup failures explicitly.
    A clean Git status alone cannot verify ignored files.
