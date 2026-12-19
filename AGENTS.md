@@ -217,6 +217,21 @@ files behind except explicitly requested deliverables.
   choice offers Finder's seven tag colours and a swatch that opens the system
   `NSColorPanel` (colours stay `#rrggbb`). A popup or dialog, or a headless window, keeps
   egui's chips and submenu; the demo's `FS_WHATS_EGUI_LABELS=1` keeps them for comparison.
+- The chat list's chip rows share one AppKit view type (`src/macos/labels.rs`,
+  `labels.m`), one instance per `labels::Row`: the built-in filters (All,
+  Unread, Private, Favorites, Groups, Channels; `ui::chats::filter_chips`) and
+  the label chips under them. Rust lays out and scrolls the row, hands each
+  chip over as plain data, and a click returns as the filter's or label's id
+  for the same `SetChatFilter` or `SelectLabel`; egui keeps an invisible widget
+  per chip for Tab, Enter, Space and the Channels chip's right click menu.
+  The fade over a hidden edge is cut out of the chips, only while content is
+  hidden. `FS_WHATS_EGUI_CHIPS=1` in the demo draws the filters with egui. Our
+  account avatar at the foot of the rail is one more item of the rail view
+  (`macos::rail::Avatar`: circle with the picture decoded at the size drawn,
+  placeholder, and the dot for unread chats elsewhere); its click sets
+  `App::account_menu` so the egui switcher opens as before, a mouse wheel over
+  it cycles accounts, and the focus ring stays egui's. `FS_WHATS_EGUI_RAIL=1`
+  draws the avatar with egui too.
 - The main chat list (the rows `list()` draws for All, Unread, Private,
   Favorites and the archive) is an AppKit table in a live window
   (`src/macos/chat_list.rs`, `chat_list.m`): egui reserves the rectangle,

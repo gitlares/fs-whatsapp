@@ -623,7 +623,7 @@ impl Shell {
                 if let Some((rail, x, y)) = fs_whats::macos::rail::snapshot() {
                     image::imageops::overlay(&mut buffer, &rail, x, y);
                 }
-                if let Some((chips, x, y)) = fs_whats::macos::labels::snapshot() {
+                for (chips, x, y) in fs_whats::macos::labels::snapshot() {
                     image::imageops::overlay(&mut buffer, &chips, x, y);
                 }
                 match buffer.save(&shot.path) {

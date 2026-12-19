@@ -6,6 +6,7 @@ use egui::{Align2, CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::app::App;
 use crate::i18n::gettext;
+use crate::macos::rail as native;
 use crate::model::{AccountId, Action};
 use crate::theme::{self, Icon};
 
@@ -28,6 +29,19 @@ pub fn button_id() -> egui::Id {
 /// Our avatar as the switcher's button. A dot on it says another account has
 /// unread chats.
 pub fn avatar_button(app: &mut App, ui: &mut egui::Ui, size: f32) -> egui::Response {
+    avatar_button_painting(app, ui, size, true).0
+}
+
+/// [`avatar_button`] that leaves the circle and the dot to AppKit's rail view
+/// when `paints` is false: egui keeps the room, the focus ring, the keyboard
+/// click, the menu and the name for a screen reader. The second value says
+/// what the view draws.
+pub(crate) fn avatar_button_painting(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    size: f32,
+    paints: bool,
+) -> (egui::Response, native::Avatar, String, String) {
     let palette = app.palette;
     let me = app.me.clone().unwrap_or_default();
     let name = app
@@ -38,31 +52,73 @@ pub fn avatar_button(app: &mut App, ui: &mut egui::Ui, size: f32) -> egui::Respo
     let label = gettext(app.locale, "Switch account");
     let response = ui
         .push_id(button_id(), |ui| {
-            widgets::clickable_avatar(ui, &palette, &name, &me, size, picture.as_deref(), &label)
+            widgets::clickable_avatar_painting(
+                ui,
+                &palette,
+                &name,
+                &me,
+                size,
+                picture.as_deref(),
+                &label,
+                paints,
+            )
         })
         .inner;
     #[cfg(any(test, feature = "demo"))]
     super::focus::name_button(ui.ctx(), &label, response.id);
     let elsewhere = app.unread_chat_count_elsewhere();
-    if elsewhere > 0 {
+    if elsewhere > 0 && paints {
         // Ringed in the panel colour so it reads on any picture.
         let at = response.rect.right_top() + vec2(-3.0, 3.0);
         ui.painter().circle_filled(at, 6.0, palette.panel);
         ui.painter().circle_filled(at, 4.5, palette.accent);
+    }
+    if !paints && picture.as_deref().is_some_and(|path| !path.is_file()) {
+        // The file may be gone from the cache folder: wake once the app next
+        // checks pictures against the disk, so it fetches it again.
+        ui.ctx().request_repaint_after(crate::app::PICTURE_CHECK);
     }
     let tooltip = match (&app.me_about, app.has_several_accounts()) {
         (_, true) => app.account().display_label(app.locale),
         (Some(about), false) => format!("{name}\n{about}"),
         (None, false) => name.clone(),
     };
+    let facts = native::Avatar {
+        picture: picture
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .map(str::to_owned),
+        initials: match widgets::placeholder(&name, &me) {
+            widgets::Placeholder::Initials(initials) => initials,
+            widgets::Placeholder::Icon(_) => String::new(),
+        },
+        fill: palette
+            .avatar(crate::util::hue(&me))
+            .to_srgba_unmultiplied(),
+        ring: palette.panel.to_srgba_unmultiplied(),
+        dot: elsewhere > 0,
+    };
     let response = response
-        .on_hover_text(tooltip)
+        .on_hover_text(tooltip.clone())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if let Some(step) = wheel_step(app, ui, &response) {
         app.actions.push(Action::CycleAccount(step));
     }
     menu(app, &response);
-    response
+    (response, facts, tooltip, label.into_owned())
+}
+
+/// The glyph a placeholder avatar shows instead of initials, for AppKit.
+pub(crate) fn avatar_glyph(app: &App) -> &'static [u8] {
+    let me = app.me.clone().unwrap_or_default();
+    let name = app
+        .me_name
+        .clone()
+        .unwrap_or_else(|| gettext(app.locale, "You").into_owned());
+    match widgets::placeholder(&name, &me) {
+        widgets::Placeholder::Icon(icon) => icon.bytes(),
+        widgets::Placeholder::Initials(_) => &[],
+    }
 }
 
 /// Which way the wheel asks to move among the accounts, with the pointer on

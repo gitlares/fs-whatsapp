@@ -1,9 +1,11 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 
-// The label chips under the chat list's filters, the labels submenu of a
-// chat's context menu, and the system colour panel the label manager uses.
-// The chips are one transparent view drawn with CoreGraphics, as the rail's
+// The chip rows of the chat list (the built-in filters, slot 1, and the label
+// chips under them, slot 0, which also has the manage button), the labels
+// submenu of a chat's context menu, and the system colour panel the label
+// manager uses. Both rows are the one view type below, one instance each. The
+// chips are one transparent view drawn with CoreGraphics, as the rail's
 // plates are: Rust lays the row out and scrolls it, and describes each chip as
 // plain data; this file draws them, answers the pointer, the cursor and
 // VoiceOver, and reports a click as the label's id. The C mirror of these
@@ -45,7 +47,8 @@ typedef struct {
     uint8_t worn;
 } FSLMenuLabel;
 
-// kind: 1 chip clicked (a: label id), 2 manage button, 3 menu toggled a label
+// kind: 1 label chip clicked (a: label id), 8 filter chip clicked (a: filter id),
+// 2 manage button, 3 menu toggled a label
 // (a: chat, b: label), 4 menu asked for a new label, 5 menu asked for the
 // manager, 6 colour chosen (a: target, b: "rrggbb"), 7 colour panel closed (a: target).
 typedef void (*FSLEvent)(int kind, const uint8_t *a, size_t alen, const uint8_t *b, size_t blen);
@@ -94,7 +97,7 @@ static void lemit(FSLEvent notify, int kind, NSString *a, NSString *b) {
 @property(nonatomic) CGFloat scale, backing, fade, fadeLeft;
 @property(nonatomic) CGPoint origin;
 @property(nonatomic) uint64_t signature;
-@property(nonatomic) NSInteger hovered, pressed;
+@property(nonatomic) NSInteger hovered, pressed, slot;
 @property(nonatomic) NSMutableDictionary<NSString *, id> *masks;
 @property(nonatomic) NSArray<FSLabelButton *> *buttons;
 - (CGRect)rectAt:(NSInteger)index;
@@ -151,7 +154,7 @@ static void lemit(FSLEvent notify, int kind, NSString *a, NSString *b) {
 - (void)emit:(NSInteger)index {
     if (index < 0 || index >= (NSInteger)self.items.count || !self.notify) return;
     FSLabelData *d = self.items[index];
-    lemit(self.notify, d.kind == 1 ? 2 : 1, d.lid, nil);
+    lemit(self.notify, d.kind == 1 ? 2 : (self.slot == 1 ? 8 : 1), d.lid, nil);
 }
 
 - (NSRect)screenRectAt:(NSInteger)index {
@@ -341,12 +344,14 @@ static void lfillPill(CGContextRef cg, CGRect rect, CGFloat radius, NSColor *col
 }
 @end
 
-static char labelsKey;
+// One key per row: 0 the label chips, 1 the built-in filters.
+static char labelsKeys[2];
 
-static FSLabelsView *labelsFor(NSView *host, BOOL create) {
-    FSLabelsView *view = objc_getAssociatedObject(host, &labelsKey);
+static FSLabelsView *labelsFor(NSView *host, int slot, BOOL create) {
+    FSLabelsView *view = objc_getAssociatedObject(host, &labelsKeys[slot]);
     if (view || !create) return view;
     view = [[FSLabelsView alloc] initWithFrame:NSZeroRect];
+    view.slot = slot;
     view.hovered = view.pressed = -1;
     // Since macOS 14 a view's drawing may reach past its bounds unless it clips.
     view.clipsToBounds = YES;
@@ -355,15 +360,15 @@ static FSLabelsView *labelsFor(NSView *host, BOOL create) {
     view.masks = [NSMutableDictionary new];
     view.items = @[];
     [host addSubview:view];
-    objc_setAssociatedObject(host, &labelsKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(host, &labelsKeys[slot], view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return view;
 }
 
 // Hides the chips (the frame is NULL), or lays them out and updates what changed.
-bool fs_labels(void *hostView, const FSLFrame *f, FSLEvent notify) {
+bool fs_labels(void *hostView, int slot, const FSLFrame *f, FSLEvent notify) {
     NSView *host = (__bridge NSView *)hostView;
     NSWindow *window = host.window;
-    FSLabelsView *view = labelsFor(host, f && window);
+    FSLabelsView *view = labelsFor(host, slot, f && window);
     if (!view) return false;
     view.notify = notify;
     if (!f || !window) {
@@ -421,18 +426,20 @@ bool fs_labels(void *hostView, const FSLFrame *f, FSLEvent notify) {
 
 void fs_labels_remove(void *hostView) {
     NSView *host = (__bridge NSView *)hostView;
-    FSLabelsView *view = objc_getAssociatedObject(host, &labelsKey);
-    if (!view) return;
-    view.notify = NULL;
-    [view removeFromSuperview];
-    objc_setAssociatedObject(host, &labelsKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    for (int slot = 0; slot < 2; slot++) {
+        FSLabelsView *view = objc_getAssociatedObject(host, &labelsKeys[slot]);
+        if (!view) continue;
+        view.notify = NULL;
+        [view removeFromSuperview];
+        objc_setAssociatedObject(host, &labelsKeys[slot], nil, OBJC_ASSOCIATION_ASSIGN);
+    }
 }
 
 // The chips as drawn, premultiplied RGBA at the window's pixel scale, for the
 // demo's screenshots. Origin in the host's top-left space, in pixels.
-bool fs_labels_snapshot(void *hostView, uint8_t **rgba, int32_t *w, int32_t *h, int32_t *x, int32_t *y) {
+bool fs_labels_snapshot(void *hostView, int slot, uint8_t **rgba, int32_t *w, int32_t *h, int32_t *x, int32_t *y) {
     NSView *host = (__bridge NSView *)hostView;
-    FSLabelsView *view = objc_getAssociatedObject(host, &labelsKey);
+    FSLabelsView *view = objc_getAssociatedObject(host, &labelsKeys[slot]);
     if (!view || view.hidden || !host.window) return false;
     CGFloat backing = host.window.backingScaleFactor;
     NSRect bounds = view.bounds;

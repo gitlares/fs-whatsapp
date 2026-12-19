@@ -388,11 +388,27 @@ pub fn clickable_avatar(
     picture: Option<&Path>,
     label: &str,
 ) -> egui::Response {
+    clickable_avatar_painting(ui, palette, name, id, size, picture, label, true)
+}
+
+/// [`clickable_avatar`] that leaves the circle to AppKit's view when `paints`
+/// is false: it keeps its room, focus ring and name for a screen reader.
+#[allow(clippy::too_many_arguments)]
+pub fn clickable_avatar_painting(
+    ui: &mut Ui,
+    palette: &Palette,
+    name: &str,
+    id: &str,
+    size: f32,
+    picture: Option<&Path>,
+    label: &str,
+    paints: bool,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, size / 2.0);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    if ui.is_rect_visible(rect) {
+    if paints && ui.is_rect_visible(rect) {
         paint_avatar(ui, palette, rect, name, id, picture);
     }
     response

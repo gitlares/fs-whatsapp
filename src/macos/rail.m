@@ -19,6 +19,10 @@ typedef struct {
     double plate[4], badge[4], outer[4];
     uint8_t ring_rest[4], ring_hover[4], ring_lit[4];
     FSRStr badge_text, tooltip, access, icon;
+    // Our avatar, drawn as a circle in place of a plate.
+    uint8_t avatar, has_dot;
+    uint8_t fill[4], ring[4];
+    FSRStr picture, initials;
 } FSRailItem;
 
 typedef struct {
@@ -36,7 +40,12 @@ typedef struct {
     FSRailStyle style;
 } FSRailFrame;
 
+// A click reports the destination's id. 255 is our avatar; 250 and 251 are a
+// mouse wheel turned over it, towards the next account and back.
 typedef void (*FSRailEvent)(int id);
+
+static const int kWheelNext = 250, kWheelBack = 251;
+static const CGFloat kAvatarDot = 4.5, kAvatarDotRing = 6;
 
 static const CGFloat kIcon = 20, kRadius = 10, kPressed = 0.92, kRing = 1.5;
 
@@ -51,12 +60,14 @@ static NSString *rstr(FSRStr s) {
 
 @interface FSRailData : NSObject {
 @public
-    uint8_t ringRest[4], ringHover[4], ringLit[4];
+    uint8_t ringRest[4], ringHover[4], ringLit[4], fill[4], ring[4];
 }
 @property(nonatomic) int rid;
 @property(nonatomic) BOOL lit, focus, hasBadge;
 @property(nonatomic) CGRect plate, badge, outer;
-@property(nonatomic, copy) NSString *badgeText, *tooltip, *access;
+@property(nonatomic, copy) NSString *badgeText, *tooltip, *access, *picture, *initials;
+@property(nonatomic) BOOL avatar, hasDot;
+@property(nonatomic, strong) NSData *avatarIcon;
 @end
 @implementation FSRailData
 @end
@@ -79,6 +90,8 @@ static NSString *rstr(FSRStr s) {
 @property(nonatomic) NSMutableDictionary<NSString *, id> *masks;
 @property(nonatomic) NSMutableDictionary<NSNumber *, NSData *> *icons;
 @property(nonatomic) NSArray<FSRailButton *> *buttons;
+@property(nonatomic) NSImage *picture;
+@property(nonatomic, copy) NSString *pictureKey;
 - (CGRect)plateAt:(NSInteger)index;
 - (NSInteger)indexAt:(NSPoint)point;
 - (void)emit:(NSInteger)index;
@@ -189,6 +202,51 @@ static NSString *rstr(FSRStr s) {
     [self setNeedsDisplay:YES];
 }
 
+// A mouse wheel turned over our avatar cycles the accounts, as the egui avatar
+// did. A touchpad's gesture passes on to the window, as it did there.
+- (void)scrollWheel:(NSEvent *)event {
+    NSInteger index = [self indexAt:[self convertPoint:event.locationInWindow fromView:nil]];
+    if (index >= 0 && self.items[index].avatar && !event.hasPreciseScrollingDeltas && event.scrollingDeltaY != 0) {
+        if (self.notify) self.notify(event.scrollingDeltaY < 0 ? kWheelNext : kWheelBack);
+        return;
+    }
+    [super scrollWheel:event];
+}
+
+// The picture at the size drawn, decoded off the main thread; one is kept.
+- (NSImage *)pictureAt:(NSString *)path pixels:(CGFloat)pixels {
+    NSString *key = [NSString stringWithFormat:@"%@@%d", path, (int)pixels];
+    if ([key isEqualToString:self.pictureKey]) return self.picture;
+    self.pictureKey = key;
+    self.picture = nil;
+    __weak FSRailView *weak = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSImage *image = nil;
+        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+        if (source) {
+            NSDictionary *options = @{
+                (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+                (id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+                (id)kCGImageSourceThumbnailMaxPixelSize : @(pixels),
+                (id)kCGImageSourceShouldCacheImmediately : @YES,
+            };
+            CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+            if (cg) {
+                image = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg))];
+                CGImageRelease(cg);
+            }
+            CFRelease(source);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FSRailView *view = weak;
+            if (!view || ![view.pictureKey isEqualToString:key]) return;
+            view.picture = image;
+            [view setNeedsDisplay:YES];
+        });
+    });
+    return nil;
+}
+
 - (void)mouseDown:(NSEvent *)event {
     self.pressed = [self indexAt:[self convertPoint:event.locationInWindow fromView:nil]];
     [self setNeedsDisplay:YES];
@@ -229,6 +287,72 @@ static void fillPill(CGContextRef cg, CGRect rect, CGFloat radius, NSColor *colo
     CGPathRelease(path);
 }
 
+// Our avatar: the picture, or the placeholder on its colour, and the dot.
+- (void)drawAvatar:(FSRailData *)d in:(CGRect)rect context:(CGContextRef)cg unit:(CGFloat)unit {
+    CGFloat side = rect.size.width;
+    CGContextSaveGState(cg);
+    CGContextAddEllipseInRect(cg, rect);
+    CGContextClip(cg);
+    NSImage *image = d.picture.length ? [self pictureAt:d.picture pixels:ceil(side * unit)] : nil;
+    if (image) {
+        NSSize size = image.size;
+        CGFloat edge = MIN(size.width, size.height);
+        NSRect from = NSMakeRect((size.width - edge) / 2, (size.height - edge) / 2, edge, edge);
+        [image drawInRect:rect fromRect:from operation:NSCompositingOperationSourceOver fraction:1
+           respectFlipped:YES hints:@{NSImageHintInterpolation : @(NSImageInterpolationHigh)}];
+    } else {
+        CGContextSetFillColorWithColor(cg, rcol(d->fill).CGColor);
+        CGContextFillRect(cg, rect);
+        NSColor *white = NSColor.whiteColor;
+        if (d.avatarIcon.length) {
+            CGFloat glyph = side * 0.5;
+            CGRect box = CGRectMake(CGRectGetMidX(rect) - glyph / 2, CGRectGetMidY(rect) - glyph / 2, glyph, glyph);
+            CGImageRef mask = [self maskForData:d.avatarIcon pixels:ceil(glyph * unit)];
+            if (mask) {
+                CGContextSaveGState(cg);
+                CGContextTranslateCTM(cg, box.origin.x, box.origin.y + glyph);
+                CGContextScaleCTM(cg, 1, -1);
+                CGContextClipToMask(cg, CGRectMake(0, 0, glyph, glyph), mask);
+                CGContextSetFillColorWithColor(cg, white.CGColor);
+                CGContextFillRect(cg, CGRectMake(0, 0, glyph, glyph));
+                CGContextRestoreGState(cg);
+            }
+        } else if (d.initials.length) {
+            NSDictionary *attrs = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:side * 0.38 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: white,
+            };
+            NSSize text = [d.initials sizeWithAttributes:attrs];
+            [d.initials drawAtPoint:NSMakePoint(CGRectGetMidX(rect) - text.width / 2, CGRectGetMidY(rect) - text.height / 2)
+                     withAttributes:attrs];
+        }
+    }
+    CGContextRestoreGState(cg);
+    if (d.hasDot) {
+        // Ringed in the panel's colour so it reads on any picture.
+        CGPoint at = CGPointMake(CGRectGetMaxX(rect) - 3, CGRectGetMinY(rect) + 3);
+        CGContextSetFillColorWithColor(cg, rcol(d->ring).CGColor);
+        CGContextFillEllipseInRect(cg, CGRectMake(at.x - kAvatarDotRing, at.y - kAvatarDotRing, kAvatarDotRing * 2, kAvatarDotRing * 2));
+        CGContextSetFillColorWithColor(cg, rcol(self.style.accent).CGColor);
+        CGContextFillEllipseInRect(cg, CGRectMake(at.x - kAvatarDot, at.y - kAvatarDot, kAvatarDot * 2, kAvatarDot * 2));
+    }
+}
+
+// A glyph's mask at a pixel size, cached by its bytes.
+- (CGImageRef)maskForData:(NSData *)data pixels:(CGFloat)pixels {
+    NSString *key = [NSString stringWithFormat:@"d%lu@%d", (unsigned long)data.hash, (int)pixels];
+    id hit = self.masks[key];
+    if (hit) return hit == NSNull.null ? NULL : (__bridge CGImageRef)hit;
+    CGImageRef mask = NULL;
+    NSImage *image = [[NSImage alloc] initWithData:data];
+    if (image.isValid) {
+        NSRect rect = NSMakeRect(0, 0, pixels, pixels);
+        mask = [image CGImageForProposedRect:&rect context:nil hints:nil];
+    }
+    self.masks[key] = mask ? (__bridge id)mask : NSNull.null;
+    return mask;
+}
+
 - (void)drawRect:(NSRect)dirty {
     CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
     FSRailStyle st = self.style;
@@ -240,6 +364,10 @@ static void fillPill(CGContextRef cg, CGRect rect, CGFloat radius, NSColor *colo
         FSRailData *d = self.items[i];
         CGRect plate = CGRectMake(d.plate.origin.x - self.origin.x, d.plate.origin.y - self.origin.y,
                                   d.plate.size.width, d.plate.size.height);
+        if (d.avatar) {
+            [self drawAvatar:d in:plate context:cg unit:unit];
+            continue;
+        }
         BOOL hot = i == self.hovered || d.focus;
         if (d.lit || hot) {
             const uint8_t *fill = d.lit ? st.selected_fill : st.hover_fill;
@@ -345,7 +473,15 @@ bool fs_rail(void *hostView, const FSRailFrame *f, FSRailEvent notify) {
             d.badgeText = rstr(it->badge_text);
             d.tooltip = rstr(it->tooltip);
             d.access = rstr(it->access);
-            if (it->icon.ptr && ![view.icons[@(it->id)] length]) {
+            d.avatar = it->avatar;
+            if (it->avatar) {
+                d.hasDot = it->has_dot;
+                memcpy(d->fill, it->fill, 4);
+                memcpy(d->ring, it->ring, 4);
+                d.picture = rstr(it->picture);
+                d.initials = rstr(it->initials);
+                if (it->icon.ptr && it->icon.len) d.avatarIcon = [NSData dataWithBytes:it->icon.ptr length:it->icon.len];
+            } else if (it->icon.ptr && ![view.icons[@(it->id)] length]) {
                 view.icons[@(it->id)] = [NSData dataWithBytes:it->icon.ptr length:it->icon.len];
                 [view.masks removeAllObjects];
             }

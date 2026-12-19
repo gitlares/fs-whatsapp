@@ -236,6 +236,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     // A click AppKit's view took last frame, applied as an egui click is.
     for id in native::take_clicks() {
+        match id {
+            // Our avatar opens the switcher, as the egui click does.
+            native::AVATAR_ID => app.account_menu = true,
+            native::WHEEL_NEXT | native::WHEEL_BACK if app.has_several_accounts() => {
+                let step = if id == native::WHEEL_NEXT { 1 } else { -1 };
+                app.actions.push(Action::CycleAccount(step));
+            }
+            _ => {}
+        }
         if let Some(destination) = Destination::from_id(id).filter(|d| d.offered(app)) {
             let actions = destination.actions(app);
             app.actions.extend(actions);
@@ -315,7 +324,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.add_space(GAP);
             ui.vertical_centered(|ui| {
-                super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
+                let (button, avatar, tooltip, access) =
+                    super::accounts::avatar_button_painting(app, ui, AVATAR, !live);
+                let button = button.tab_stop(Stop::Profile);
+                if hosted {
+                    paint.items.push(native::Item {
+                        id: native::AVATAR_ID,
+                        lit: false,
+                        focus: false,
+                        plate: native::pack(button.rect),
+                        badge: None,
+                        tooltip,
+                        access,
+                        icon: super::accounts::avatar_glyph(app),
+                        avatar: Some(avatar),
+                    });
+                }
             });
             native_rect = ui.clip_rect();
         });
@@ -476,6 +500,7 @@ fn destination_button(
             tooltip: label.clone(),
             access: spoken.clone(),
             icon: icon.bytes(),
+            avatar: None,
         });
     }
     if egui_paints && ui.is_rect_visible(plate) {

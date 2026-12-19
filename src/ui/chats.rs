@@ -3,6 +3,7 @@
 use egui::{Align, Frame, Key, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::app::App;
+use crate::macos::labels as native;
 use crate::model::{Action, Chat, ChatActivity, ChatFilter, Contact, Dialog, Message, Page};
 use crate::theme::{self, Icon, Palette};
 
@@ -519,6 +520,32 @@ pub fn filter_chip_id(filter: ChatFilter) -> egui::Id {
 /// Width of the fade over the filter chips' right edge.
 pub(super) const CHIP_FADE: f32 = 16.0;
 
+/// Whether a filter's chip reads as chosen: the filters let go while a label,
+/// the archive or the locked folder is open.
+fn filter_selected(app: &App, filter: ChatFilter) -> bool {
+    !app.locked_folder_open()
+        && !app.show_archived
+        && app.label_filter.is_none()
+        && app.chat_filter == filter
+}
+
+/// A click AppKit's chips took, applied as the egui chip applies its own.
+pub(super) fn apply_native_filter(app: &mut App, id: &str) {
+    let Some(filter) = ChatFilter::EVERY
+        .into_iter()
+        .find(|filter| (*filter as u8).to_string() == id)
+    else {
+        return;
+    };
+    // A second click on the active chip returns to every chat.
+    let next = if filter_selected(app, filter) {
+        ChatFilter::All
+    } else {
+        filter
+    };
+    app.actions.push(Action::SetChatFilter(next));
+}
+
 /// Filter chips under the search field. Search lists every match, so the
 /// chips hide there.
 fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
@@ -531,6 +558,9 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     }
     let palette = app.palette;
     let locale = app.locale;
+    let hosted = native::hosted(ui.ctx());
+    let live = hosted && labels::native_live(ui.ctx(), app, native::Row::Filters);
+    let mut items: Vec<native::Item> = Vec::new();
     ui.add_space(8.0);
     let output = widgets::chip_scroll_row(ui, "chat-filters", |ui| {
         ui.horizontal(|ui| {
@@ -540,18 +570,17 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                     ChatFilter::All => 0,
                     _ => app.unread_chats(filter),
                 };
-                let selected = !app.locked_folder_open()
-                    && !app.show_archived
-                    && app.label_filter.is_none()
-                    && app.chat_filter == filter;
-                let chip = widgets::unread_chip(
+                let selected = filter_selected(app, filter);
+                let name = filter.label(app.locale);
+                let chip = widgets::unread_chip_painting(
                     ui,
                     app.locale,
                     &palette,
                     None,
-                    filter.label(app.locale).as_ref(),
+                    name.as_ref(),
                     count,
                     selected,
+                    !live,
                 )
                 .tab_stop(match filter {
                     ChatFilter::All => Stop::All,
@@ -564,6 +593,25 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                 // Store the chip rect for interaction tests.
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(filter_chip_id(filter), chip.rect));
+                if hosted {
+                    items.push(native::Item {
+                        id: (filter as u8).to_string(),
+                        manage: false,
+                        selected,
+                        focus: chip.has_focus(),
+                        rect: native::pack(chip.rect),
+                        dot: None,
+                        name: name.to_string(),
+                        count: if count > 0 {
+                            count.to_string()
+                        } else {
+                            String::new()
+                        },
+                        tooltip: String::new(),
+                        access: widgets::unread_chats_label(app.locale, name.as_ref(), count),
+                        icon: &[],
+                    });
+                }
                 let chip = if filter == ChatFilter::Channels {
                     let now = crate::util::now();
                     let all_muted = app
@@ -608,9 +656,24 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     if hidden > 0.5 {
         // A translucent sidebar would show the fade as a band; the chips
         // are only cut there.
-        if !palette.vibrant() {
+        if !palette.vibrant() && !live {
             widgets::fade_right(ui, output.inner_rect, CHIP_FADE, palette.panel);
         }
+    }
+    if hosted {
+        // The scroll area's rectangle can run on down the column: the view
+        // covers the chips' own height only.
+        let mut view = output.inner_rect;
+        view.max.y = view.max.y.min(view.min.y + labels::CHIP_ROW_HEIGHT);
+        native::submit(native::Frame {
+            row: native::Row::Filters,
+            rect: view,
+            hidden: !live,
+            fade: (hidden > 0.5).then_some(CHIP_FADE),
+            fade_left: (output.state.clamped_offset().x > 0.5).then_some(CHIP_FADE),
+            items,
+            style: labels::native_style(&palette),
+        });
     }
     labels::chip_row(app, ui, &palette);
 }

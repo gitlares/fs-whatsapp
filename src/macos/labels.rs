@@ -1,5 +1,6 @@
-//! The label chips as one AppKit view, the chat menu's labels as a native
-//! menu, and the system colour panel for a label's custom colour. Rust still
+//! The chat list's chip rows (the built-in filters, then the labels) as AppKit
+//! views of one type, the chat menu's labels as a native menu, and the system
+//! colour panel for a label's custom colour. Rust still
 //! owns the labels, the selection and every action: `ui::labels` lays the chip
 //! row out and scrolls it as before and describes each chip as plain data, one
 //! transparent view draws them with CoreGraphics and answers the pointer, the
@@ -94,7 +95,7 @@ struct FfiMenuLabel {
 type Notify = extern "C" fn(i32, *const u8, usize, *const u8, usize);
 
 unsafe extern "C" {
-    fn fs_labels(view: *mut c_void, frame: *const FfiFrame, notify: Notify) -> bool;
+    fn fs_labels(view: *mut c_void, slot: i32, frame: *const FfiFrame, notify: Notify) -> bool;
     fn fs_labels_remove(view: *mut c_void);
     fn fs_label_menu(
         chat: *const u8,
@@ -112,6 +113,7 @@ unsafe extern "C" {
     #[cfg(feature = "demo")]
     fn fs_labels_snapshot(
         view: *mut c_void,
+        slot: i32,
         rgba: *mut *mut u8,
         width: *mut i32,
         height: *mut i32,
@@ -157,8 +159,20 @@ fn unpack(rect: [u32; 4]) -> [f64; 4] {
     rect.map(|value| f64::from(value as i32) / 100.0)
 }
 
+/// Which chip row a frame is for: each has a view of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Row {
+    /// The label chips, with the manage button.
+    Labels = 0,
+    /// The built-in filters: All, Unread, Private and the rest.
+    Filters = 1,
+}
+
+const ROWS: [Row; 2] = [Row::Labels, Row::Filters];
+
 /// What one frame asks of the view.
 pub(crate) struct Frame {
+    pub row: Row,
     /// The row's visible part: the view covers exactly this.
     pub rect: Rect,
     /// Laid out but not shown: egui draws the chips this frame.
@@ -176,6 +190,8 @@ pub(crate) struct Frame {
 pub(crate) enum Click {
     /// A label's chip, by its id.
     Chip(String),
+    /// A built-in filter's chip, by its id.
+    Filter(String),
     Manage,
 }
 
@@ -214,8 +230,10 @@ struct State {
     clicks: Vec<Click>,
     choices: Vec<Choice>,
     colors: Vec<ColorEvent>,
-    pending: Option<Frame>,
-    exists: bool,
+    pending: [Option<Frame>; 2],
+    exists: [bool; 2],
+    /// The demo draws the filters with egui, to compare them with AppKit's.
+    egui_filters: bool,
     host: usize,
     panel_open: bool,
 }
@@ -241,6 +259,10 @@ pub fn begin(ctx: &Context) {
     }
     ctx.data_mut(|data| data.insert_temp(bridge(), true));
     with(|state| {
+        #[cfg(feature = "demo")]
+        {
+            state.egui_filters = std::env::var_os("FS_WHATS_EGUI_CHIPS").is_some();
+        }
         if state.ctx.is_none() {
             state.ctx = Some(ctx.clone());
         }
@@ -252,14 +274,17 @@ pub(crate) fn hosted(ctx: &Context) -> bool {
     ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
-/// Whether the view exists, so that a frame may leave the chips to it.
-pub(crate) fn ready() -> bool {
-    with(|state| state.exists)
+/// Whether the row's view exists, so that a frame may leave the chips to it.
+pub(crate) fn ready(row: Row) -> bool {
+    with(|state| state.exists[row as usize] && !(row == Row::Filters && state.egui_filters))
 }
 
 /// Hands the view this frame's chips.
 pub(crate) fn submit(frame: Frame) {
-    with(|state| state.pending = Some(frame));
+    with(|state| {
+        let row = frame.row as usize;
+        state.pending[row] = Some(frame);
+    });
 }
 
 pub(crate) fn take_clicks() -> Vec<Click> {
@@ -288,6 +313,7 @@ extern "C" fn notify(kind: i32, a: *const u8, alen: usize, b: *const u8, blen: u
         match kind {
             1 => state.clicks.push(Click::Chip(a)),
             2 => state.clicks.push(Click::Manage),
+            8 => state.clicks.push(Click::Filter(a)),
             3 => state.choices.push(Choice::Toggle { chat: a, label: b }),
             4 => state.choices.push(Choice::New),
             5 => state.choices.push(Choice::Manage),
@@ -319,7 +345,7 @@ fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
     }
 }
 
-/// Called after layout: shows, moves or hides the view to match this frame.
+/// Called after layout: shows, moves or hides the views to match this frame.
 pub fn sync(ctx: &Context, frame: &eframe::Frame) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
@@ -327,14 +353,19 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
     let Some(view) = host(frame) else {
         return;
     };
-    let pending = with(|state| {
-        state.host = view as usize;
-        state.pending.take()
-    });
+    with(|state| state.host = view as usize);
+    for row in ROWS {
+        sync_row(ctx, view, row);
+    }
+}
+
+fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
+    let slot = row as usize;
+    let pending = with(|state| state.pending[slot].take());
     let Some(pending) = pending else {
-        if with(|state| state.exists) {
+        if with(|state| state.exists[slot]) {
             // SAFETY: a null frame only hides the view.
-            unsafe { fs_labels(view, std::ptr::null(), notify) };
+            unsafe { fs_labels(view, slot as i32, std::ptr::null(), notify) };
         }
         return;
     };
@@ -376,10 +407,10 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
     };
     // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
     // during the call and retains only the static callback.
-    let ok = unsafe { fs_labels(view, &raw const call, notify) };
+    let ok = unsafe { fs_labels(view, slot as i32, &raw const call, notify) };
     let created = with(|state| {
-        let created = ok && !state.exists;
-        state.exists = ok;
+        let created = ok && !state.exists[slot];
+        state.exists[slot] = ok;
         created
     });
     if created {
@@ -452,7 +483,14 @@ pub(crate) fn close_color_panel() {
 /// The chips as drawn, premultiplied RGBA at the window's pixel scale, with
 /// their origin in the window's pixels. For the demo's screenshots only.
 #[cfg(feature = "demo")]
-pub fn snapshot() -> Option<(image::RgbaImage, i64, i64)> {
+pub fn snapshot() -> Vec<(image::RgbaImage, i64, i64)> {
+    ROWS.into_iter()
+        .filter_map(|row| snapshot_row(row as i32))
+        .collect()
+}
+
+#[cfg(feature = "demo")]
+fn snapshot_row(slot: i32) -> Option<(image::RgbaImage, i64, i64)> {
     let host = with(|state| state.host);
     if host == 0 {
         return None;
@@ -462,6 +500,7 @@ pub fn snapshot() -> Option<(image::RgbaImage, i64, i64)> {
     let drawn = unsafe {
         fs_labels_snapshot(
             host as *mut c_void,
+            slot,
             &raw mut pixels,
             &raw mut width,
             &raw mut height,
@@ -514,6 +553,7 @@ mod tests {
     #[test]
     fn a_changed_chip_changes_the_signature() {
         let frame = |items: Vec<Item>| Frame {
+            row: Row::Labels,
             rect: Rect::NOTHING,
             hidden: false,
             fade: None,
@@ -531,13 +571,18 @@ mod tests {
         close();
         notify(1, b"label-2".as_ptr(), 7, std::ptr::null(), 0);
         notify(2, std::ptr::null(), 0, std::ptr::null(), 0);
+        notify(8, b"1".as_ptr(), 1, std::ptr::null(), 0);
         notify(3, b"chat".as_ptr(), 4, b"label-2".as_ptr(), 7);
         notify(4, std::ptr::null(), 0, std::ptr::null(), 0);
         notify(6, b"new".as_ptr(), 3, b"22c55e".as_ptr(), 6);
         notify(7, b"new".as_ptr(), 3, std::ptr::null(), 0);
         assert_eq!(
             take_clicks(),
-            vec![Click::Chip("label-2".into()), Click::Manage]
+            vec![
+                Click::Chip("label-2".into()),
+                Click::Manage,
+                Click::Filter("1".into())
+            ]
         );
         assert_eq!(
             take_choices(),

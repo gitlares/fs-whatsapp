@@ -27,7 +27,7 @@ pub const PRESET_COLORS: [&str; 7] = [
 const ROW_HEIGHT: f32 = 34.0;
 
 /// A chip's height and the row spacing under it: the native view's height.
-const CHIP_ROW_HEIGHT: f32 = 34.0;
+pub(super) const CHIP_ROW_HEIGHT: f32 = 34.0;
 
 /// Stable label-chip id used by interaction tests.
 pub fn chip_id(label: &str) -> egui::Id {
@@ -92,12 +92,15 @@ fn active_label(app: &App) -> Option<String> {
 
 /// Whether AppKit's view draws the chips now, not egui: it exists, and no
 /// popup or dialog of egui's would be covered by it.
-fn native_live(ctx: &egui::Context, app: &App) -> bool {
-    native::hosted(ctx) && native::ready() && !egui::Popup::is_any_open(ctx) && app.dialog.is_none()
+pub(super) fn native_live(ctx: &egui::Context, app: &App, row: native::Row) -> bool {
+    native::hosted(ctx)
+        && native::ready(row)
+        && !egui::Popup::is_any_open(ctx)
+        && app.dialog.is_none()
 }
 
 /// The colours AppKit's view paints chips with: what `unread_chip` uses.
-fn native_style(palette: &Palette) -> native::Style {
+pub(super) fn native_style(palette: &Palette) -> native::Style {
     let rgba = |color: Color32| color.to_srgba_unmultiplied();
     let (hover, edge) = if palette.vibrant() {
         (
@@ -128,7 +131,7 @@ pub fn chip_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         return;
     }
     let hosted = native::hosted(ui.ctx());
-    let live = native_live(ui.ctx(), app);
+    let live = native_live(ui.ctx(), app, native::Row::Labels);
     let mut items: Vec<native::Item> = Vec::new();
     ui.add_space(2.0);
     let row = widgets::chip_scroll_row(ui, "label-chips", |ui| {
@@ -149,6 +152,7 @@ pub fn chip_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         let mut view = row.inner_rect;
         view.max.y = view.max.y.min(view.min.y + CHIP_ROW_HEIGHT);
         native::submit(native::Frame {
+            row: native::Row::Labels,
             rect: view,
             hidden: !live,
             fade: scrolls_on.then_some(super::chats::CHIP_FADE),
@@ -271,6 +275,7 @@ pub fn apply_native(app: &mut App) {
                         .push(Action::SelectLabel((!selected).then_some(id)));
                 }
             }
+            native::Click::Filter(id) => super::chats::apply_native_filter(app, &id),
             native::Click::Manage => app.actions.push(Action::ShowDialog(Dialog::Labels)),
         }
     }
@@ -362,7 +367,7 @@ pub fn chat_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) 
 
 /// Whether the chat's labels can open as AppKit's menu.
 pub fn native_menu_available(ctx: &egui::Context) -> bool {
-    native::hosted(ctx) && native::ready()
+    native::hosted(ctx) && native::ready(native::Row::Labels)
 }
 
 /// Pops AppKit's labels menu for `chat` at the pointer.

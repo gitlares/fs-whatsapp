@@ -4,9 +4,11 @@
 //! destination as plain data, and one transparent view draws them with
 //! CoreGraphics, answers the pointer, the cursor, the tooltips and VoiceOver.
 //! A click comes back as the destination's id, and `ui::rail` applies the
-//! same `Destination::actions` it always did. The background and the account
-//! avatar stay with egui; the background is the palette's tint over the
-//! window's system material (see `macos::vibrancy`).
+//! same `Destination::actions` it always did. Our account avatar at the foot
+//! is one more item of the same view (a circle, with the dot for unread chats
+//! elsewhere); its click opens the switcher and a mouse wheel over it cycles
+//! the accounts. The background stays with egui: it is the palette's tint over
+//! the window's system material (see `macos::vibrancy`).
 use egui::{Context, Rect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -55,6 +57,13 @@ struct FfiItem {
     tooltip: FfiStr,
     access: FfiStr,
     icon: FfiStr,
+    // Our avatar, which the view draws as a circle instead of a plate.
+    avatar: u8,
+    has_dot: u8,
+    fill: [u8; 4],
+    ring: [u8; 4],
+    picture: FfiStr,
+    initials: FfiStr,
 }
 
 /// The colours the rail paints with.
@@ -118,7 +127,28 @@ pub(crate) struct Item {
     pub tooltip: String,
     pub access: String,
     pub icon: &'static [u8],
+    /// Set for our own picture at the foot of the rail, in place of a plate.
+    pub avatar: Option<Avatar>,
 }
+
+/// Our account's picture: a circle holding the picture, or the placeholder
+/// (`icon` on `item.icon`, else the initials) over `fill`, and a dot when
+/// another account has unread chats.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub(crate) struct Avatar {
+    pub picture: Option<String>,
+    pub initials: String,
+    pub fill: [u8; 4],
+    /// The ring around the dot, the panel's colour.
+    pub ring: [u8; 4],
+    pub dot: bool,
+}
+
+/// The id the view reports a click on our avatar under.
+pub(crate) const AVATAR_ID: u8 = 255;
+/// A mouse wheel turned over our avatar: towards the next account, or back.
+pub(crate) const WHEEL_NEXT: u8 = 250;
+pub(crate) const WHEEL_BACK: u8 = 251;
 
 /// A count on an icon: the pill and the ring around it, and the rings to use
 /// over each background the plate can have.
@@ -261,6 +291,7 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
         .iter()
         .map(|item| {
             let badge = item.badge.as_ref();
+            let avatar = item.avatar.as_ref();
             FfiItem {
                 id: item.id,
                 lit: u8::from(item.lit),
@@ -276,6 +307,14 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
                 tooltip: FfiStr::of(&item.tooltip),
                 access: FfiStr::of(&item.access),
                 icon: FfiStr::of_bytes(item.icon),
+                avatar: u8::from(avatar.is_some()),
+                has_dot: avatar.map_or(0, |avatar| u8::from(avatar.dot)),
+                fill: avatar.map_or([0; 4], |avatar| avatar.fill),
+                ring: avatar.map_or([0; 4], |avatar| avatar.ring),
+                picture: avatar
+                    .and_then(|avatar| avatar.picture.as_deref())
+                    .map_or(FfiStr::of(""), FfiStr::of),
+                initials: avatar.map_or(FfiStr::of(""), |avatar| FfiStr::of(&avatar.initials)),
             }
         })
         .collect();
@@ -378,6 +417,7 @@ mod tests {
             tooltip: "Calls".into(),
             access: "Calls".into(),
             icon: &[],
+            avatar: None,
         }
     }
 
@@ -398,8 +438,9 @@ mod tests {
     fn a_click_waits_for_the_next_frame() {
         close();
         notify(3);
-        notify(5);
-        assert_eq!(take_clicks(), vec![3, 5]);
+        notify(i32::from(AVATAR_ID));
+        notify(i32::from(WHEEL_NEXT));
+        assert_eq!(take_clicks(), vec![3, AVATAR_ID, WHEEL_NEXT]);
         assert!(take_clicks().is_empty());
         close();
     }
