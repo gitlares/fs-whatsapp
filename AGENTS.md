@@ -276,6 +276,36 @@ files behind except explicitly requested deliverables.
   files still drop on the window. While a popup, a dialog, a viewer, the app
   lock or the recorder may draw over it, and in headless fixtures, the egui
   editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
+- The message history can be one AppKit text view (`src/macos/history.rs`,
+  `history.m`, `history_rows.rs`), off unless `FS_WHATS_NATIVE_HISTORY=1` while
+  it lacks the message context menu, links and formatting, media rows and an
+  anchor kept across a switch to egui (`FS_WHATS_EGUI_HISTORY=1` always keeps
+  egui's list). `history::decide` runs before the screen is laid out: it builds
+  `history_rows::Row`s from the open chat's loaded messages and the native view
+  draws the chat only when every loaded message is supported (plain text with
+  no link, mention or markup, deleted messages, simple text quotes; the footer
+  has time, ticks, edited, star; reactions and the unread divider and day
+  pills are rows). Any other content, a headless fixture, a popup, dialog, call
+  screen, app lock, a composer that is not native (`composer::usable`) or a
+  selection with check boxes sends the whole chat to egui. egui still lays the
+  list out, invisibly (`covering()`), and keeps its scroll requests, which the
+  native view reads (`history::observe`); its rectangle is `App::selection_view`.
+  One `NSTextView` (TextKit 1, contiguous layout: estimated heights of lazy
+  layout were off by a factor of two) inside an `NSScrollView` holds every row
+  as a paragraph, so selection and copy run across messages; a bubble is drawn
+  behind its lines by the view and shrink-wrapped with paragraph indents, and
+  copy builds the phone's `[time, date] Name:` lines. Row updates are the
+  cheapest of append, prepend or rebuild by row key (`history_rows::diff`). The
+  view scrolls under the header and the composer with content insets; the
+  header and the composer's frost bands, the title chip, the hint row, the
+  toasts and the hover buttons are views above it that egui lays out invisibly.
+  The frost is computed from the history's own pixels with egui's `glass.wgsl`
+  kernel (vImage) and refreshed from the clip view's bounds notification with
+  animations off, not with compositor filters, which did not render reliably.
+  Hover reaction, reply and forward and a double click beside a bubble push the
+  same `Action`s as egui's controls; reaching the top pushes `LoadOlder`.
+  `FS_WHATS_WINDOW_SHOT_ONLY=<png>` writes the system's image of the window
+  after nine seconds, for looking at either mode.
 - The label manager (`Dialog::Labels`) is a native sheet over the window
   (`src/macos/label_manager.rs`, `label_manager.m`): an `NSPanel` shown with
   `beginSheet`, its backdrop the system's own glass (`NSGlassEffectView` on
