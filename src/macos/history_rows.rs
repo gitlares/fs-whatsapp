@@ -281,6 +281,96 @@ pub fn diff(old: &[Row], new: &[Row]) -> Change {
     Change::Reset
 }
 
+/// How many rows the native view holds at most around what is on screen.
+pub const WINDOW: usize = 300;
+
+/// The window the native view held last time, by row keys, so it survives older
+/// rows being added above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub first: u64,
+    pub last: u64,
+    /// The window reaches the newest row, so it grows with new messages.
+    pub tail: bool,
+}
+
+/// What the view shows and asks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look {
+    /// Key of the row at the top and at the bottom of the view.
+    pub top: Option<u64>,
+    pub bottom: Option<u64>,
+    /// The view reached the first row it holds and wants older ones.
+    pub edge_up: bool,
+    /// The view reached the last row it holds and wants newer ones.
+    pub edge_down: bool,
+    /// A row that must be in the window (a jump), and whether the end must be.
+    pub target: Option<u64>,
+    pub want_tail: bool,
+}
+
+fn index_of(rows: &[Row], key: u64) -> Option<usize> {
+    rows.iter().position(|row| row.key == key)
+}
+
+fn around(rows: &[Row], at: usize) -> (usize, usize) {
+    let first = at
+        .saturating_sub(WINDOW / 2)
+        .min(rows.len().saturating_sub(WINDOW));
+    (first, (first + WINDOW).min(rows.len()))
+}
+
+/// The slice of `rows` the native view should hold: the newest rows when there
+/// is no window yet, the window it had while the reader stays inside it, and a
+/// window centred on the reader when they come near its edge or jump.
+pub fn window(rows: &[Row], held: Option<Held>, look: Look) -> (usize, usize, Held) {
+    let total = rows.len();
+    let make = |first: usize, last: usize| {
+        (
+            first,
+            last,
+            Held {
+                first: rows[first].key,
+                last: rows[last - 1].key,
+                tail: last == total,
+            },
+        )
+    };
+    let newest = (total.saturating_sub(WINDOW), total);
+    let (first, last) = if look.want_tail {
+        newest
+    } else if let Some(at) = look.target.and_then(|key| index_of(rows, key)) {
+        around(rows, at)
+    } else if let Some(held) = held {
+        let first = index_of(rows, held.first);
+        let last = index_of(rows, held.last);
+        match (first, last) {
+            (Some(first), Some(last)) => {
+                let last = if held.tail { total } else { last + 1 };
+                let visible = look.top.and_then(|key| index_of(rows, key));
+                if look.edge_up
+                    && let Some(at) = visible
+                {
+                    around(rows, at)
+                } else if look.edge_down
+                    && let Some(at) = look.bottom.and_then(|key| index_of(rows, key))
+                {
+                    around(rows, at)
+                } else if held.tail && last - first > 2 * WINDOW {
+                    newest
+                } else {
+                    let _ = visible;
+                    (first, last)
+                }
+            }
+            _ => newest,
+        }
+    } else {
+        newest
+    };
+    make(first, last.max(first + 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +561,81 @@ mod tests {
         assert_eq!(key_of("abc"), key_of("abc"));
         assert_ne!(key_of("abc"), key_of("abd"));
         assert_ne!(key_of(""), 0);
+    }
+
+    fn numbered(count: usize) -> Vec<Row> {
+        let name = |id: &str, _: Option<&str>| id.to_owned();
+        let messages: Vec<Message> = (0..count)
+            .map(|i| text(&i.to_string(), i % 2 == 0, 100 + i as i64, "x"))
+            .collect();
+        let rows = build(&messages, &context(&name, None)).unwrap();
+        rows.into_iter()
+            .filter(|row| row.kind == Kind::Message)
+            .collect()
+    }
+
+    #[test]
+    fn a_new_window_holds_the_newest_rows_and_a_short_chat_all_of_them() {
+        let rows = numbered(1000);
+        let (first, last, held) = window(&rows, None, Look::default());
+        assert_eq!((first, last), (1000 - WINDOW, 1000));
+        assert!(held.tail);
+        let few = numbered(5);
+        assert_eq!(window(&few, None, Look::default()).0, 0);
+    }
+
+    #[test]
+    fn the_window_stays_while_the_reader_is_inside_it_and_follows_new_rows() {
+        let rows = numbered(1000);
+        let (first, last, held) = window(&rows, None, Look::default());
+        let more = numbered(1003);
+        let (first2, last2, _) = window(&more, Some(held), Look::default());
+        assert_eq!(first2, first, "the start does not move");
+        assert_eq!(last2, 1003, "the tail grows");
+        assert_eq!(last, 1000);
+    }
+
+    #[test]
+    fn reaching_an_edge_recentres_on_the_reader_and_a_jump_goes_to_its_row() {
+        let rows = numbered(1000);
+        let (_, _, held) = window(&rows, None, Look::default());
+        let look = Look {
+            top: Some(rows[720].key),
+            edge_up: true,
+            ..Look::default()
+        };
+        let (first, last, moved) = window(&rows, Some(held), look);
+        assert_eq!(first, 720 - WINDOW / 2);
+        assert_eq!(last, first + WINDOW);
+        assert!(!moved.tail);
+        let jump = Look {
+            target: Some(rows[10].key),
+            ..Look::default()
+        };
+        let (first, last, _) = window(&rows, Some(moved), jump);
+        assert!(first == 0 && last == WINDOW, "{first} {last}");
+        let end = Look {
+            want_tail: true,
+            ..Look::default()
+        };
+        assert_eq!(window(&rows, Some(moved), end).1, 1000);
+    }
+
+    #[test]
+    fn a_tail_window_that_grew_too_long_is_cut_back_and_a_lost_window_restarts() {
+        let rows = numbered(2000);
+        let held = Held {
+            first: rows[100].key,
+            last: rows[1999].key,
+            tail: true,
+        };
+        let (first, last, _) = window(&rows, Some(held), Look::default());
+        assert_eq!((first, last), (2000 - WINDOW, 2000));
+        let lost = Held {
+            first: 1,
+            last: 2,
+            tail: false,
+        };
+        assert_eq!(window(&rows, Some(lost), Look::default()).1, 2000);
     }
 }
