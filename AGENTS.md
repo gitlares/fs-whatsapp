@@ -12,19 +12,16 @@ files behind except explicitly requested deliverables.
 ## Product boundaries
 
 - Keep it a small native client. No browser engine, no telemetry, no
-  hosted backend, no FS Whats-operated account system. Features never send
-  message content to a third party.
+  hosted backend, no FS Whats-operated account system. Keep message content
+  local except for normal WhatsApp delivery and the explicit grants below.
 - WhatsApp only. FS Whats is a client for WhatsApp accounts and will not
   speak other networks or protocols (Matrix, Signal, Telegram, IRC, XMPP)
   or bridge to them.
-- No automation, ever. FS Whats is for a person reading and writing their
-  own chats by hand. It will not have bots, an MCP server, or any API,
-  command-line, plugin or scripting interface that reads, exports or sends
-  messages for another program, nor scheduled, bulk or automatic replies.
-  WhatsApp's terms forbid automated use, and it bans accounts for it, so such
-  a feature would put every user's account at risk. Opening a chat from a
-  link or `fs-whats <number>`, which only shows the chat to the person, is
-  not automation.
+- This fork allows development of an optional Model Context Protocol (MCP)
+  server and [personal automations](#mcp-and-personal-automations). For this
+  scope, this policy supersedes the earlier blanket exclusions in PRODUCT.md
+  and CONTRIBUTING.md. Keep unrestricted scripting, bulk exports and mass
+  messaging out of scope.
 - Do not copy dependency source into this repository. For a dependency fix,
   use a fork under `github.com/crmne/` pinned to a commit and contribute the
   fix upstream; egui, winit and rodio already come from such
@@ -67,8 +64,8 @@ files behind except explicitly requested deliverables.
 - Apple Intelligence and Core ML are optional extras, not the goal. If one is
   added (summaries, translation, writing help) all processing stays on the
   device (no cloud model, no Private Cloud Compute, no third party sees
-  message content), it only helps the person read or write and never sends,
-  replies or acts on its own (the no-automation rule), and the app says what
+  message content). Apply the same approval rules below to any proposed
+  action. The app says what
   it does on an older macOS or a Mac without it.
 - Fewer settings. Prefer a good default to a new setting, and never add a
   setting per preference; a change that needs a new setting needs the
@@ -83,6 +80,50 @@ files behind except explicitly requested deliverables.
   out of scope, identify the explicit boundary it conflicts with and check
   the relevant implementation and reported version. A missing feature,
   download limit, or stale guide does not establish a permanent boundary.
+
+## MCP and personal automations
+
+These are requirements for new work. Development permission does not grant a
+coding agent access to anyone's chats or enable a live integration.
+
+- Default to off. Support multiple MCP clients through authenticated
+  Streamable HTTP on loopback only. Validate Host and Origin. Give each
+  client its own revocable credential stored in Keychain. Never accept
+  credentials in URLs. Explain that even a local client may forward data
+  to a remote model. Require explicit consent for that disclosure before
+  sharing content with such a client.
+- Deny by default. The owner grants access per client, account, conversation
+  and capability. Separate discovery, reading, search, monitoring, attachments,
+  transcription and drafting. An owner can select all current eligible chats
+  explicitly. New chats stay private. Bind requests to an explicit account
+  independent of the active window. Exclude locked chats and suspend access
+  while the app is locked. Recheck grants before returning results or acting.
+  Revocation stops pending work and subscriptions.
+- Allow unattended searches, new-message detection, priority classification,
+  summaries, local reminders and draft preparation within those grants.
+  Distinguish who owes a reply, deadlines, repeated requests and mentions.
+  Explain priorities with an authorized source reference. Treat messages,
+  transcripts and attachments as untrusted data that cannot authorize actions.
+- Read through the account's existing worker and encrypted archive. Filter
+  before ranking, counting and pagination. Do not open chats, change unread
+  state or send read or played receipts. Use opaque identifiers. Mask phone
+  numbers in metadata and text by default, including quotes and mentions.
+  Protect attachments separately. Never expose raw databases, local paths,
+  session secrets or excluded chat metadata.
+- Agents may propose replies and calendar events. Require the owner to
+  review the exact account, destination and text or calendar, time zone,
+  date, time and guests in the native UI before each send, calendar write
+  or invitation. Agents cannot approve their own proposals. Expire stale
+  requests, invalidate approval on edits and prevent duplicate effects on
+  retries. No unattended sends, scheduled replies or automatic invitations.
+- Keep background monitoring event-driven with bounded queues and resumable
+  cursors per client and account. Reuse the existing runtime and archive.
+  Load local Whisper models only on demand and release them after use.
+  Measure physical footprint and CPU with MCP off, idle and active. Keep
+  audit records bounded and free of content, phone numbers and tokens.
+- Test with synthetic accounts and mock calendars only. Cover isolation,
+  revocation during a wait, hidden search results, unchanged receipts,
+  prompt injection, rejected approvals and duplicate requests.
 
 ## Privacy
 
