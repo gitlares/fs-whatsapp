@@ -1,5 +1,13 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.7](packaging/release-notes/v0.1.0-alpha.7.md) · Sparkle build 7
+
+- Host the chat list, the navigation rail, the conversation header buttons and the label chips in AppKit, with system Liquid Glass on macOS 26. Remove the narrow window mode and the sidebar collapse, and keep a 720 point minimum width.
+- Show chat labels as colour dots in the list and beside the status in the header, with a native menu and the system colour panel. Labels stay local to this Mac.
+- Insert the emoji when a whole shortcode such as `:joy:` is closed by its colon.
+- Bound retained image textures, decode JPEG photos with ImageIO, release inactive chat history and limit video prefetch.
+- Keep one bounded local build cache between jobs.
+
 ## [0.1.0-alpha.6](packaging/release-notes/v0.1.0-alpha.6.md) · Sparkle build 6
 
 - Use Sparkle exclusively. Remove the previous update helper and test the bundled framework and feed configuration.
