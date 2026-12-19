@@ -3685,6 +3685,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
     // wallpaper shows through.
     #[cfg(feature = "demo")]
     if crate::macos::history::covering() {
+        crate::macos::history::note_under(under);
         ui.set_invisible();
     }
     let palette = app.palette;

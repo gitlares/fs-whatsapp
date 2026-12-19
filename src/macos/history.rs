@@ -120,6 +120,8 @@ mod native {
         w: f64,
         h: f64,
         ppp: f64,
+        inset_top: f64,
+        inset_bottom: f64,
         hidden: u8,
         reset: u8,
         append: *const FfiItem,
@@ -168,6 +170,7 @@ mod native {
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State::default());
+        static UNDER: Cell<f32> = const { Cell::new(0.0) };
         static COVERING: Cell<bool> = const { Cell::new(false) };
         static WANTS_OLDER: Cell<bool> = const { Cell::new(false) };
     }
@@ -179,6 +182,11 @@ mod native {
                 ctx.request_repaint();
             }
         }
+    }
+
+    /// The header's height, which the transcript scrolls under on a vibrant window.
+    pub fn note_under(height: f32) {
+        UNDER.set(height);
     }
 
     /// Whether the native history is drawing over the transcript this frame.
@@ -266,11 +274,16 @@ mod native {
         }
         let palette = &app.palette;
         let (append_items, prepend_items) = (ffi(&append), ffi(&prepend));
+        // Out under the header above and the composer below.
+        let under = UNDER.get().max(0.0);
+        let bottom = (ctx.content_rect().bottom() - rect.max.y).max(0.0);
         let frame = FfiFrame {
             x: f64::from(rect.min.x),
-            y: f64::from(rect.min.y),
+            y: f64::from(rect.min.y - under),
             w: f64::from(rect.width()),
-            h: f64::from(rect.height()),
+            h: f64::from(rect.height() + under + bottom),
+            inset_top: f64::from(under),
+            inset_bottom: f64::from(bottom),
             ppp: f64::from(ctx.pixels_per_point()),
             hidden: u8::from(!available),
             reset: u8::from(reset),
@@ -303,7 +316,7 @@ mod native {
 }
 
 #[cfg(feature = "demo")]
-pub use native::{close, covering, sync};
+pub use native::{close, covering, note_under, sync};
 
 /// Without the demo feature there is no spike.
 #[cfg(not(feature = "demo"))]

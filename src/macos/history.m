@@ -15,7 +15,7 @@
 typedef struct { const uint8_t *ptr; size_t len; } FSHStr;
 typedef struct { FSHStr text; int64_t ts; uint8_t from_me; } FSHItem;
 typedef struct {
-    double x, y, w, h, ppp;
+    double x, y, w, h, ppp, inset_top, inset_bottom;
     uint8_t hidden, reset;
     const FSHItem *append; size_t append_count;
     const FSHItem *prepend; size_t prepend_count;
@@ -200,13 +200,15 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 }
 
 - (CGFloat)offset { return self.scroll.contentView.bounds.origin.y; }
-- (CGFloat)maxOffset { return MAX(0, NSHeight(self.text.frame) - NSHeight(self.scroll.contentView.bounds)); }
+// The text scrolls under the header and the composer: the insets are the room they take.
+- (CGFloat)minOffset { return -self.scroll.contentInsets.top; }
+- (CGFloat)maxOffset { return MAX([self minOffset], NSHeight(self.text.frame) - NSHeight(self.scroll.contentView.bounds) + self.scroll.contentInsets.bottom); }
 
 - (void)scrollTo:(CGFloat)y {
     BOOL was = self.programmatic;
     self.programmatic = YES;
     NSClipView *clip = self.scroll.contentView;
-    [clip scrollToPoint:NSMakePoint(0, MIN(MAX(y, 0), [self maxOffset]))];
+    [clip scrollToPoint:NSMakePoint(0, MIN(MAX(y, [self minOffset]), [self maxOffset]))];
     [self.scroll reflectScrolledClipView:clip];
     self.programmatic = was;
 }
@@ -226,7 +228,7 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 // The paragraph under the viewport's top, and where its first line sits in the viewport.
 - (NSUInteger)anchorChar:(CGFloat *)y {
     if (!self.storage.length) { *y = 0; return 0; }
-    CGFloat top = MAX([self offset] - self.text.textContainerOrigin.y, 0);
+    CGFloat top = MAX([self offset] + self.scroll.contentInsets.top - self.text.textContainerOrigin.y, 0);
     NSUInteger glyph = [self.layout glyphIndexForPoint:NSMakePoint(self.width / 2, top) inTextContainer:self.text.textContainer fractionOfDistanceThroughGlyph:NULL];
     NSUInteger ch = [self.layout characterIndexForGlyphAtIndex:glyph];
     NSUInteger start;
@@ -312,7 +314,7 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
 }
 
 - (void)scrolled:(NSNotification *)n {
-    if (self.programmatic) return;
+    if (self.programmatic || !self.built) return;
     // The document grew or shrank as layout replaced estimates: not the reader's doing.
     if (fabs(NSHeight(self.text.frame) - self.lastHeight) > 0.5) {
         self.lastHeight = NSHeight(self.text.frame);
@@ -322,7 +324,7 @@ static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.U
     BOOL was = self.atBottom;
     self.atBottom = [self offset] >= [self maxOffset] - 4;
     if (self.test && was != self.atBottom) hlog([NSString stringWithFormat:@"at_bottom %d -> %d (offset %.1f max %.1f height %.1f)", was, self.atBottom, [self offset], [self maxOffset], NSHeight(self.text.frame)]);
-    if (!self.askedOlder && self.notify && [self offset] < 600) {
+    if (!self.askedOlder && self.notify && [self offset] < 600 + [self minOffset]) {
         self.askedOlder = YES;
         if (self.test) hlog([NSString stringWithFormat:@"near the top (offset %.0f): asking for older messages", [self offset]]);
         self.notify(1, 0);
@@ -504,6 +506,15 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
     c.textColor = color(f->text);
     c.dimColor = color(f->dim);
     c.pillText = color(f->pill_text);
+    // Under the header's and the composer's glass, so the system blurs what passes below them.
+    NSView *lowest = host.subviews.firstObject;
+    if (lowest != c.scroll) [host addSubview:c.scroll positioned:NSWindowBelow relativeTo:lowest];
+    NSEdgeInsets insets = NSEdgeInsetsMake(f->inset_top * scale, 0, f->inset_bottom * scale, 0);
+    BOOL pinned = c.atBottom;
+    if (insets.top != c.scroll.contentInsets.top || insets.bottom != c.scroll.contentInsets.bottom) {
+        c.scroll.contentInsets = insets;
+        if (c.built && pinned) [c scrollToBottom];
+    }
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     if (!NSEqualRects(c.scroll.frame, rect)) {
         BOOL bottom = c.atBottom;
