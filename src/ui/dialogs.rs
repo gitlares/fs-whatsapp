@@ -12,9 +12,14 @@ pub(crate) fn modal_id() -> egui::Id {
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    super::native_dialogs::apply(app);
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
+    // The sheets draw their dialogs from the first frame.
+    if super::native_dialogs::drawn_natively(app, ctx) {
+        return;
+    }
     // The label manager is a native sheet once it is up.
     if matches!(dialog, Dialog::Labels) && crate::macos::label_manager::live() {
         return;
@@ -99,43 +104,32 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::Labels => super::labels::manager(app, ui, &palette),
                 Dialog::Shortcuts => shortcuts(app, ui),
                 Dialog::About => about(app, ui),
-                Dialog::ConfirmUnlink => confirm_unlink(app, ui),
-                Dialog::ConfirmRemoveAccount(id) => confirm_remove(app, ui, id),
-                Dialog::ConfirmClearMediaCache(id) => confirm_clear_media(app, ui, id),
                 Dialog::ConfirmLeaveGroup(id) => confirm_leave_group(app, ui, &id),
                 Dialog::PairWithPhone => pair_with_phone(app, ui),
                 Dialog::NewContact => new_contact(app, ui),
                 Dialog::NewChat => new_chat(app, ui),
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
                 Dialog::ConfirmLockChat(id) => confirm_lock_chat(app, ui, &id),
-                Dialog::ConfirmDeleteChat(id) => confirm_delete_chat(app, ui, &id),
-                Dialog::ConfirmClearChat(id) => confirm_clear_chat(app, ui, &id),
                 Dialog::ExportChat {
                     chat,
                     include_media,
                 } => super::chat_export::show(app, ui, &chat, include_media),
                 Dialog::BlockedContacts => super::blocking::list(app, ui),
-                Dialog::ConfirmBlock { chat, blocked, .. } => {
-                    super::blocking::confirmation(app, ui, &chat, blocked)
-                }
-                Dialog::ConfirmDeleteMessage {
-                    chat,
-                    message,
-                    for_everyone,
-                } => confirm_delete_message(app, ui, &chat, &message, for_everyone),
-                Dialog::ConfirmRemoveStickerPack { name, dir } => {
-                    confirm_remove_sticker_pack(app, ui, &name, dir)
-                }
-                Dialog::ConfirmDeleteSelection {
-                    chat,
-                    messages,
-                    for_everyone,
-                } => {
-                    confirm_delete_messages(app, ui, &chat, &messages, for_everyone, true);
-                }
                 Dialog::Forward { messages, .. } => forward(app, ui, &messages),
                 Dialog::JoinGroup => join_group(app, ui),
-                Dialog::ConfirmStartOver => confirm_start_over(app, ui),
+                Dialog::ConfirmUnlink
+                | Dialog::ConfirmRemoveAccount(_)
+                | Dialog::ConfirmClearMediaCache(_)
+                | Dialog::ConfirmDeleteChat(_)
+                | Dialog::ConfirmClearChat(_)
+                | Dialog::ConfirmBlock { .. }
+                | Dialog::ConfirmDeleteMessage { .. }
+                | Dialog::ConfirmDeleteSelection { .. }
+                | Dialog::ConfirmRemoveStickerPack { .. }
+                | Dialog::ConfirmStartOver
+                | Dialog::ConfirmResetInviteLink(_)
+                | Dialog::ConfirmRemoveMember { .. }
+                | Dialog::ConfirmJoinCallLink { .. } => confirm_dialog(app, ui),
                 Dialog::StickerPack => sticker_pack(app, ui),
                 Dialog::StickerMaker => sticker_maker(app, ui),
                 Dialog::MessageInfo { chat, message } => {
@@ -147,13 +141,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     } else {
                         app.actions.push(Action::CloseDialog);
                     }
-                }
-                Dialog::ConfirmResetInviteLink(chat) => confirm_reset_invite_link(app, ui, &chat),
-                Dialog::ConfirmRemoveMember { chat, member } => {
-                    confirm_remove_member(app, ui, &chat, &member)
-                }
-                Dialog::ConfirmJoinCallLink { token, video } => {
-                    confirm_join_call_link(app, ui, token, video)
                 }
             }
         });
@@ -932,7 +919,7 @@ fn forward_footer(app: &mut App, ui: &mut egui::Ui) {
 
 /// Whether the forward search `needle` (a `search_key`) finds a chat by
 /// its title, ignoring case and accents, or by its number.
-fn forward_matches(title: &str, phone: Option<&str>, needle: &str) -> bool {
+pub(super) fn forward_matches(title: &str, phone: Option<&str>, needle: &str) -> bool {
     needle.is_empty()
         || crate::util::search_key(title).contains(needle)
         || phone.is_some_and(|phone| phone.contains(needle))
@@ -1161,48 +1148,6 @@ fn selected_message_count(locale: crate::i18n::Locale, count: usize) -> String {
         count as u32,
     )
     .replace("{count}", &count.to_string())
-}
-
-fn confirm_delete_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
-    let locale = app.locale;
-    let name = app.chat(id).map_or_else(
-        || crate::i18n::gettext(locale, "this chat").into_owned(),
-        |chat| chat.name.clone(),
-    );
-    let body = crate::i18n::gettext(
-        locale,
-        "This deletes your chat with {name}, including all messages, on this computer and on your phone. It cannot be undone.",
-    )
-    .replace("{name}", &name);
-    confirm_destructive(
-        app,
-        ui,
-        &crate::i18n::gettext(locale, "Delete chat?"),
-        &[&body],
-        &crate::i18n::gettext(locale, "Delete"),
-        [Action::DeleteChat(id.to_owned())],
-    );
-}
-
-fn confirm_clear_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
-    let locale = app.locale;
-    let name = app.chat(id).map_or_else(
-        || crate::i18n::gettext(locale, "this chat").into_owned(),
-        |chat| chat.name.clone(),
-    );
-    let body = crate::i18n::gettext(
-        locale,
-        "This clears every message in your chat with {name}, including downloaded media, on this computer and on your phone. The chat itself stays. It cannot be undone.",
-    )
-    .replace("{name}", &name);
-    confirm_destructive(
-        app,
-        ui,
-        &crate::i18n::gettext(locale, "Clear chat?"),
-        &[&body],
-        &crate::i18n::gettext(locale, "Clear chat"),
-        [Action::ClearChat(id.to_owned())],
-    );
 }
 
 fn join_group(app: &mut App, ui: &mut egui::Ui) {
@@ -1506,27 +1451,6 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-fn confirm_start_over(app: &mut App, ui: &mut egui::Ui) {
-    let locale = app.locale;
-    confirm_destructive(
-        app,
-        ui,
-        &crate::i18n::gettext(locale, "Start over?"),
-        &[
-            &crate::i18n::gettext(
-                locale,
-                "FS Whats keeps your unreadable archive as a separate file, creates a new one, and asks you to link again. Linking again brings back recent history from your phone. Afterwards, remove the old FS Whats entry under Linked devices on your phone.",
-            ),
-            &crate::i18n::gettext(
-                locale,
-                "If you can restore the original keyring instead, choose Cancel and Try again: nothing is lost that way.",
-            ),
-        ],
-        &crate::i18n::gettext(locale, "Start over"),
-        [Action::StartOverArchive],
-    );
-}
-
 /// Formats localized deletion guidance for direct or selected messages and the chosen scope.
 fn deletion_body(locale: crate::i18n::Locale, for_everyone: bool, count: Option<usize>) -> String {
     match (for_everyone, count) {
@@ -1537,40 +1461,215 @@ fn deletion_body(locale: crate::i18n::Locale, for_everyone: bool, count: Option<
     }
 }
 
-/// Confirms deleting one message. Enter is deliberately not bound here: a
-/// stray keypress must not destroy a message.
-fn confirm_delete_message(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    chat: &str,
-    id: &str,
-    for_everyone: bool,
-) {
-    confirm_delete_messages(app, ui, chat, &[id.to_owned()], for_everyone, false);
+/// A confirmation: the question, what it does (the first paragraph in the
+/// text colour, any after it as a smaller note), Cancel, and one button that
+/// queues `actions`. The egui dialog and the native sheet both read it, so the
+/// words and the actions cannot drift apart.
+pub(crate) struct Confirm {
+    pub heading: String,
+    pub body: Vec<String>,
+    pub button: String,
+    pub actions: Vec<Action>,
+    /// Whether the button also closes the dialog. Actions that end it
+    /// themselves (a reset link, a removed member) leave it to them.
+    pub close: bool,
+    /// Red, and Return does not press it: a stray key must not destroy anything.
+    pub destructive: bool,
 }
 
-/// Confirms deleting messages, one or the whole selection, and queues one
-/// deletion per message in the chosen scope. A confirmed selection ends.
-fn confirm_delete_messages(
-    app: &mut App,
-    ui: &mut egui::Ui,
+impl Confirm {
+    fn new(heading: String, body: Vec<String>, button: String, actions: Vec<Action>) -> Self {
+        Self {
+            heading,
+            body,
+            button,
+            actions,
+            close: true,
+            destructive: true,
+        }
+    }
+}
+
+/// The confirmation `dialog` asks, when it is one of the plain ones. Callers
+/// pass the app's own state; the text is translated here.
+pub(crate) fn confirm_of(app: &App, dialog: &Dialog) -> Option<Confirm> {
+    use crate::i18n::gettext;
+    let locale = app.locale;
+    let chat_name = |id: &str| {
+        app.chat(id).map_or_else(
+            || gettext(locale, "this chat").into_owned(),
+            |chat| chat.name.clone(),
+        )
+    };
+    Some(match dialog {
+        Dialog::ConfirmStartOver => Confirm::new(
+            gettext(locale, "Start over?").into_owned(),
+            vec![
+                gettext(locale, "FS Whats keeps your unreadable archive as a separate file, creates a new one, and asks you to link again. Linking again brings back recent history from your phone. Afterwards, remove the old FS Whats entry under Linked devices on your phone.").into_owned(),
+                gettext(locale, "If you can restore the original keyring instead, choose Cancel and Try again: nothing is lost that way.").into_owned(),
+            ],
+            gettext(locale, "Start over").into_owned(),
+            vec![Action::StartOverArchive],
+        ),
+        Dialog::ConfirmUnlink => Confirm::new(
+            gettext(locale, "Unlink this computer?").into_owned(),
+            vec![gettext(locale, "This removes the device from WhatsApp and deletes the chats stored here. You can link again with a new code.").into_owned()],
+            gettext(locale, "Unlink").into_owned(),
+            vec![Action::Unlink],
+        ),
+        Dialog::ConfirmClearMediaCache(id) => {
+            let account = app
+                .accounts
+                .iter()
+                .find(|account| account.id == *id)
+                .map(|account| account.display_label(locale))
+                .unwrap_or_default();
+            Confirm::new(
+                gettext(locale, "Clear the media cache?").into_owned(),
+                vec![
+                    gettext(locale, "This deletes the photos, videos, stickers and files {account} downloaded to this computer. Messages stay, and attachments download again when you open them, while WhatsApp still has them.").into_owned()
+                        .replace("{account}", &account),
+                    gettext(locale, "Files in a download folder you chose are kept.").into_owned(),
+                ],
+                gettext(locale, "Clear").into_owned(),
+                vec![Action::ClearMediaCache(id.clone())],
+            )
+        }
+        Dialog::ConfirmRemoveAccount(id) => Confirm::new(
+            gettext(locale, "Remove this account?").into_owned(),
+            vec![gettext(locale, "This unlinks the number on this computer and deletes its local chats. Other accounts stay.").into_owned()],
+            gettext(locale, "Remove").into_owned(),
+            vec![Action::RemoveAccount(id.clone())],
+        ),
+        Dialog::ConfirmDeleteChat(id) => Confirm::new(
+            gettext(locale, "Delete chat?").into_owned(),
+            vec![gettext(locale, "This deletes your chat with {name}, including all messages, on this computer and on your phone. It cannot be undone.").into_owned()
+                .replace("{name}", &chat_name(id))],
+            gettext(locale, "Delete").into_owned(),
+            vec![Action::DeleteChat(id.clone())],
+        ),
+        Dialog::ConfirmClearChat(id) => Confirm::new(
+            gettext(locale, "Clear chat?").into_owned(),
+            vec![gettext(locale, "This clears every message in your chat with {name}, including downloaded media, on this computer and on your phone. The chat itself stays. It cannot be undone.").into_owned()
+                .replace("{name}", &chat_name(id))],
+            gettext(locale, "Clear chat").into_owned(),
+            vec![Action::ClearChat(id.clone())],
+        ),
+        Dialog::ConfirmBlock { chat, blocked, .. } => {
+            let name = super::blocking::name(app, chat);
+            Confirm::new(
+                if *blocked {
+                    gettext(locale, "Block contact?").into_owned()
+                } else {
+                    gettext(locale, "Unblock contact?").into_owned()
+                },
+                vec![if *blocked {
+                    gettext(locale, "Block {name}? You will no longer receive their direct messages or calls. This keeps your chat history.").into_owned()
+                } else {
+                    gettext(locale, "Unblock {name}? You will be able to exchange messages and calls again.").into_owned()
+                }
+                .replace("{name}", &name)],
+                if *blocked { gettext(locale, "Block").into_owned() } else { gettext(locale, "Unblock").into_owned() },
+                vec![Action::SetBlocked {
+                    chat: chat.clone(),
+                    blocked: *blocked,
+                }],
+            )
+        }
+        Dialog::ConfirmDeleteMessage {
+            chat,
+            message,
+            for_everyone,
+        } => delete_confirm(
+            locale,
+            chat,
+            std::slice::from_ref(message),
+            *for_everyone,
+            false,
+        ),
+        Dialog::ConfirmDeleteSelection {
+            chat,
+            messages,
+            for_everyone,
+        } => delete_confirm(locale, chat, messages, *for_everyone, true),
+        Dialog::ConfirmRemoveStickerPack { name, dir } => Confirm::new(
+            gettext(locale, "Remove sticker pack?").into_owned(),
+            vec![gettext(locale, "This deletes \"{name}\" and its stickers from this computer. To use it again, import it again.").into_owned()
+                .replace("{name}", name)],
+            gettext(locale, "Remove").into_owned(),
+            vec![Action::DeleteStickerPack(dir.clone())],
+        ),
+        Dialog::ConfirmResetInviteLink(chat) => Confirm {
+            close: false,
+            ..Confirm::new(
+                gettext(locale, "Reset the invite link?").into_owned(),
+                vec![gettext(locale, "The current link will stop working, and nobody can join with it any more. A new link replaces it.").into_owned()],
+                gettext(locale, "Reset link").into_owned(),
+                vec![Action::ResetInviteLink(chat.clone())],
+            )
+        },
+        Dialog::ConfirmJoinCallLink { token, video } => Confirm {
+            close: false,
+            destructive: false,
+            ..Confirm::new(
+                gettext(locale, "Join the call?").into_owned(),
+                vec![if *video {
+                    gettext(locale, "This link joins a video call. Your microphone and camera turn on as you join.").into_owned()
+                } else {
+                    gettext(locale, "This link joins a voice call. Your microphone turns on as you join.").into_owned()
+                }],
+                gettext(locale, "Join").into_owned(),
+                vec![Action::JoinCallLink {
+                    token: token.clone(),
+                    video: *video,
+                }],
+            )
+        },
+        Dialog::ConfirmRemoveMember { chat, member } => {
+            let name = app.display_name(member);
+            let group = app
+                .chat(chat)
+                .map(|chat| app.chat_title(chat))
+                .unwrap_or_default();
+            Confirm {
+                close: false,
+                ..Confirm::new(
+                    gettext(locale, "Remove from the group?").into_owned(),
+                    vec![gettext(locale, "{name} will no longer receive messages from {group}. You can add them again later.").into_owned()
+                        .replace("{name}", &name)
+                        .replace("{group}", &group)],
+                    gettext(locale, "Remove").into_owned(),
+                    vec![Action::ChangeGroupMember {
+                        chat: chat.clone(),
+                        member: member.clone(),
+                        change: crate::group_admin::MemberChange::Remove,
+                    }],
+                )
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Deleting one message or the whole selection, for me or for everyone. A
+/// confirmed selection ends.
+fn delete_confirm(
+    locale: crate::i18n::Locale,
     chat: &str,
     ids: &[String],
     for_everyone: bool,
     selection: bool,
-) {
-    let locale = app.locale;
+) -> Confirm {
     let heading = if for_everyone {
         crate::i18n::gettext(locale, "Delete for everyone?")
     } else {
         crate::i18n::gettext(locale, "Delete for me?")
     };
     let body = deletion_body(locale, for_everyone, selection.then_some(ids.len()));
-    let count = selected_message_count(locale, ids.len());
-    let paragraphs: Vec<&str> = if selection && !ids.is_empty() {
-        vec![&count, &body]
+    let body = if selection && !ids.is_empty() {
+        vec![selected_message_count(locale, ids.len()), body]
     } else {
-        vec![&body]
+        vec![body]
     };
     let mut actions: Vec<Action> = ids
         .iter()
@@ -1586,132 +1685,46 @@ fn confirm_delete_messages(
     if selection {
         actions.push(Action::CancelSelection);
     }
-    confirm_destructive(
-        app,
-        ui,
-        &heading,
-        &paragraphs,
-        &crate::i18n::gettext(locale, "Delete"),
+    Confirm::new(
+        heading.into_owned(),
+        body,
+        crate::i18n::gettext(locale, "Delete").into_owned(),
         actions,
-    );
-}
-
-fn confirm_remove_sticker_pack(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    name: &str,
-    dir: std::path::PathBuf,
-) {
-    let locale = app.locale;
-    let body = crate::i18n::gettext(
-        locale,
-        "This deletes \"{name}\" and its stickers from this computer. To use it again, import it again.",
     )
-    .replace("{name}", name);
-    confirm_destructive(
-        app,
-        ui,
-        &crate::i18n::gettext(locale, "Remove sticker pack?"),
-        &[&body],
-        &crate::i18n::gettext(locale, "Remove"),
-        [Action::DeleteStickerPack(dir)],
-    );
 }
 
-fn confirm_unlink(app: &mut App, ui: &mut egui::Ui) {
-    let locale = app.locale;
-    confirm_destructive(
-        app,
-        ui,
-        &crate::i18n::gettext(locale, "Unlink this computer?"),
-        &[&crate::i18n::gettext(
-            locale,
-            "This removes the device from WhatsApp and deletes the chats stored here. You can link again with a new code.",
-        )],
-        &crate::i18n::gettext(locale, "Unlink"),
-        [Action::Unlink],
-    );
-}
-
-fn confirm_clear_media(app: &mut App, ui: &mut egui::Ui, id: crate::model::AccountId) {
-    let locale = app.locale;
-    let account = app
-        .accounts
-        .iter()
-        .find(|account| account.id == id)
-        .map(|account| account.display_label(locale))
-        .unwrap_or_default();
-    confirm_destructive(
-        app,
-        ui,
-        &crate::i18n::gettext(locale, "Clear the media cache?"),
-        &[
-            &crate::i18n::gettext(
-                locale,
-                "This deletes the photos, videos, stickers and files {account} downloaded to this computer. Messages stay, and attachments download again when you open them, while WhatsApp still has them.",
-            )
-            .replace("{account}", &account),
-            &crate::i18n::gettext(
-                locale,
-                "Files in a download folder you chose are kept.",
-            ),
-        ],
-        &crate::i18n::gettext(locale, "Clear"),
-        [Action::ClearMediaCache(id)],
-    );
-}
-
-fn confirm_remove(app: &mut App, ui: &mut egui::Ui, id: crate::model::AccountId) {
-    let locale = app.locale;
-    confirm_destructive(
-        app,
-        ui,
-        &crate::i18n::gettext(locale, "Remove this account?"),
-        &[&crate::i18n::gettext(
-            locale,
-            "This unlinks the number on this computer and deletes its local chats. Other accounts stay.",
-        )],
-        &crate::i18n::gettext(locale, "Remove"),
-        [Action::RemoveAccount(id)],
-    );
-}
-
-/// A confirmation for a destructive or sensitive action: the question, its
-/// consequences (the first paragraph in the text colour, any after it as a smaller
-/// note), then Cancel and a red button that queues `action` and closes the
-/// dialog. Callers pass translated text. Enter is deliberately not bound: a
-/// stray keypress must not destroy anything.
-pub(super) fn confirm_destructive(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    heading: &str,
-    body: &[&str],
-    button: &str,
-    actions: impl IntoIterator<Item = Action>,
-) {
+/// Draws a plain confirmation in egui. Enter is deliberately not bound.
+fn confirm_dialog(app: &mut App, ui: &mut egui::Ui) {
+    let Some(dialog) = app.dialog.clone() else {
+        return;
+    };
+    let Some(confirm) = confirm_of(app, &dialog) else {
+        return;
+    };
     let palette = app.palette;
-    title(ui, app, heading);
-    for (index, paragraph) in body.iter().enumerate() {
+    title(ui, app, &confirm.heading);
+    for (index, paragraph) in confirm.body.iter().enumerate() {
         let (font, colour) = if index == 0 {
             (theme::regular(13.5), palette.text)
         } else {
             (theme::regular(13.0), palette.secondary)
         };
-        theme::paragraph(ui, *paragraph, font, colour);
+        theme::paragraph(ui, paragraph, font, colour);
     }
     ui.add_space(10.0);
     let cancel = crate::i18n::gettext(app.locale, "Cancel");
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let enabled = !matches!(app.dialog, Some(Dialog::ConfirmBlock { .. }))
-                || (app.is_connected() && app.blocklist.editable());
+            let enabled = confirm_enabled(app, &dialog);
             if ui
-                .add_enabled_ui(enabled, |ui| danger_button(ui, app, button))
+                .add_enabled_ui(enabled, |ui| danger_button(ui, app, &confirm.button))
                 .inner
                 .clicked()
             {
-                app.actions.extend(actions);
-                app.actions.push(Action::CloseDialog);
+                app.actions.extend(confirm.actions.iter().cloned());
+                if confirm.close {
+                    app.actions.push(Action::CloseDialog);
+                }
             }
             if theme::pill_button(ui, &palette, &cancel, false).clicked() {
                 app.actions.push(Action::CloseDialog);
@@ -1720,117 +1733,10 @@ pub(super) fn confirm_destructive(
     });
 }
 
-/// Asks before revoking a group's invite link: everyone holding the old
-/// one loses the way in.
-fn confirm_reset_invite_link(app: &mut App, ui: &mut egui::Ui, chat: &str) {
-    let palette = app.palette;
-    let locale = app.locale;
-    title(
-        ui,
-        app,
-        crate::i18n::gettext(locale, "Reset the invite link?").as_ref(),
-    );
-    theme::paragraph(
-        ui,
-        crate::i18n::gettext(
-            locale,
-            "The current link will stop working, and nobody can join with it any more. A new link replaces it.",
-        ),
-        theme::regular(13.5),
-        palette.text,
-    );
-    ui.add_space(10.0);
-    confirm_buttons(
-        app,
-        ui,
-        crate::i18n::gettext(locale, "Reset link").as_ref(),
-        Action::ResetInviteLink(chat.to_owned()),
-    );
-}
-
-/// Asks before joining a call link: the message, button or preview that
-/// held it may have said anything, and joining turns on the microphone.
-fn confirm_join_call_link(app: &mut App, ui: &mut egui::Ui, token: String, video: bool) {
-    let palette = app.palette;
-    let locale = app.locale;
-    title(
-        ui,
-        app,
-        crate::i18n::gettext(locale, "Join the call?").as_ref(),
-    );
-    let said = if video {
-        crate::i18n::gettext(
-            locale,
-            "This link joins a video call. Your microphone and camera turn on as you join.",
-        )
-    } else {
-        crate::i18n::gettext(
-            locale,
-            "This link joins a voice call. Your microphone turns on as you join.",
-        )
-    };
-    theme::paragraph(ui, said, theme::regular(13.5), palette.text);
-    ui.add_space(10.0);
-    confirm_buttons(
-        app,
-        ui,
-        crate::i18n::gettext(locale, "Join").as_ref(),
-        Action::JoinCallLink { token, video },
-    );
-}
-
-/// Asks before removing someone from a group.
-fn confirm_remove_member(app: &mut App, ui: &mut egui::Ui, chat: &str, member: &str) {
-    let palette = app.palette;
-    let locale = app.locale;
-    let name = app.display_name(member);
-    let group = app
-        .chat(chat)
-        .map(|chat| app.chat_title(chat))
-        .unwrap_or_default();
-    title(
-        ui,
-        app,
-        crate::i18n::gettext(locale, "Remove from the group?").as_ref(),
-    );
-    theme::paragraph(
-        ui,
-        crate::i18n::gettext(
-            locale,
-            "{name} will no longer receive messages from {group}. You can add them again later.",
-        )
-        .replace("{name}", &name)
-        .replace("{group}", &group),
-        theme::regular(13.5),
-        palette.text,
-    );
-    ui.add_space(10.0);
-    confirm_buttons(
-        app,
-        ui,
-        crate::i18n::gettext(locale, "Remove").as_ref(),
-        Action::ChangeGroupMember {
-            chat: chat.to_owned(),
-            member: member.to_owned(),
-            change: crate::group_admin::MemberChange::Remove,
-        },
-    );
-}
-
-/// A destructive button and Cancel, at the right.
-fn confirm_buttons(app: &mut App, ui: &mut egui::Ui, label: &str, action: Action) {
-    let palette = app.palette;
-    let cancel = crate::i18n::gettext(app.locale, "Cancel");
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if danger_button(ui, app, label).clicked() {
-                app.actions.push(action);
-            }
-            if theme::pill_button(ui, &palette, cancel.as_ref(), false).clicked() {
-                app.actions.push(Action::CloseDialog);
-            }
-        });
-    });
+/// Whether the confirming button works: blocking waits for the phone.
+pub(crate) fn confirm_enabled(app: &App, dialog: &Dialog) -> bool {
+    !matches!(dialog, Dialog::ConfirmBlock { .. })
+        || (app.is_connected() && app.blocklist.editable())
 }
 
 fn confirm_leave_group(app: &mut App, ui: &mut egui::Ui, id: &str) {

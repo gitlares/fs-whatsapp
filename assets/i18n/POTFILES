@@ -40,6 +40,7 @@ src/backend/worker/stickers.rs
 src/opener.rs
 src/ui/accounts.rs
 src/ui/info.rs
+src/ui/info/native.rs
 src/ui/info/notes.rs
 src/ui/login.rs
 src/ui/rail.rs
@@ -55,3 +56,4 @@ src/ui/chat_export.rs
 src/ui/communities.rs
 src/ui/voice_bar.rs
 src/ui/viewfinder.rs
+src/ui/native_dialogs.rs

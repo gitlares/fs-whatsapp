@@ -23,6 +23,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/composer.m");
     println!("cargo:rerun-if-changed=src/macos/label_manager.m");
     println!("cargo:rerun-if-changed=src/macos/settings.m");
+    println!("cargo:rerun-if-changed=src/macos/sheet.m");
+    println!("cargo:rerun-if-changed=src/macos/info_column.m");
     cc::Build::new()
         .file("src/macos/new_chat.m")
         .file("src/macos/chat_search.m")
@@ -33,6 +35,8 @@ fn main() {
         .file("src/macos/composer.m")
         .file("src/macos/label_manager.m")
         .file("src/macos/settings.m")
+        .file("src/macos/sheet.m")
+        .file("src/macos/info_column.m")
         .file("src/macos/video.m")
         .file("src/macos/thumbnail.m")
         .file("src/macos/preview.m")

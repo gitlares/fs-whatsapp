@@ -4,6 +4,7 @@
 //! the conversation narrows beside it; when there is too little room for a
 //! column, it lies over the conversation instead.
 
+pub(crate) mod native;
 pub(crate) mod notes;
 
 use egui::{Align, Align2, Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Vec2};
@@ -88,6 +89,7 @@ pub fn release_thumbnails(app: &mut App, ctx: &egui::Context) {
 /// Otherwise returns the conversation's rect for [`show_overlay`], drawn
 /// after the conversation so it lies on top.
 pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
+    native::apply(app);
     if !app.info_visible() {
         ui.ctx().data_mut(|data| data.remove::<bool>(docked_id()));
         // The thumbnails go with the panel, not with the resident window.
@@ -340,6 +342,10 @@ fn overview(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
         (Icon::X, crate::i18n::gettext(app.locale, "Close"))
     };
     header(app, ui, icon, &close, &title, Action::CloseInfo, false);
+    // The native column draws what it has controls for; the rest is egui's.
+    if native::page(app, ui, &shown, overlay) {
+        return;
+    }
     egui::ScrollArea::vertical()
         .id_salt(("chat-info", id))
         .auto_shrink([false, false])
@@ -826,9 +832,13 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
     }
 }
 
-/// The actions the chat offers, as many per row as fit, centred.
-fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable: bool) {
-    let palette = app.palette;
+/// The actions the chat offers: an icon, a label and what a press does.
+fn action_buttons(
+    app: &App,
+    shown: &Shown,
+    mine: bool,
+    editable: bool,
+) -> Vec<(Icon, String, Vec<Action>)> {
     let locale = app.locale;
     let id = shown.id.as_str();
     let mut buttons: Vec<(Icon, String, Vec<Action>)> = Vec::new();
@@ -916,6 +926,13 @@ fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable
             ],
         ));
     }
+    buttons
+}
+
+/// The actions the chat offers, as many per row as fit, centred.
+fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable: bool) {
+    let palette = app.palette;
+    let buttons = action_buttons(app, shown, mine, editable);
     let spacing = ui.spacing().item_spacing.x;
     let available = ui.available_width();
     let mut fired: Option<Vec<Action>> = None;

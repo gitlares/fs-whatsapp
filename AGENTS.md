@@ -306,6 +306,41 @@ files behind except explicitly requested deliverables.
   app lock form is open) stays in egui as a whole. The card sizes follow AppKit's
   points, not the egui zoom. A dialog over the page hides the cards and keeps
   their height. `FS_WHATS_EGUI_SETTINGS=1` and headless fixtures draw egui's rows.
+- Dialogs are system sheets where they map cleanly (`src/macos/sheet.rs`,
+  `sheet.m`, `ui/native_dialogs.rs`): an `NSAlert` on the window, so macOS 26
+  gives it Liquid Glass and decides the transparency. `native_dialogs::spec`
+  describes the open `Dialog` as a `sheet::Spec` (title, paragraphs, fields,
+  check boxes, a searchable list, buttons), sent as JSON once per change;
+  AppKit answers with `sheet::Event`s (button index, typed values, search text,
+  a toggled row, Escape) that `native_dialogs::apply` turns into the same
+  `Action`s the egui dialog pushed. The words and actions of every plain
+  confirmation come from `dialogs::confirm_of`, which the egui dialog also
+  draws, so the two cannot drift. The alert's buttons are re-pointed at the
+  controller so the sheet stays up until Rust closes the dialog (a form can
+  wait on a result); Return presses Cancel on a destructive confirmation, and a
+  key monitor answers Escape and Command+. whatever Cancel is called. In the
+  sheet: every `Confirm*` dialog, Lock chat, Leave group, the locked chats'
+  code, Link with a phone number, New contact and the Forward picker. Still
+  egui: Shortcuts, About, New chat's contact list, New group and Add members,
+  polls, locations, message info, stickers, export, blocked contacts, the
+  invite preview and the interactive list. `FS_WHATS_EGUI_DIALOGS=1`, headless
+  fixtures and a locked app draw egui's dialogs.
+- The info panel's overview is one native column when it can be
+  (`src/macos/info_column.rs`, `info_column.m`, `ui/info/native.rs`): an
+  `NSScrollView` with the picture, name, details, the disappearing-timer menu,
+  the action buttons (AppKit buttons with SF Symbols), the media row with its
+  three pictures, the groups in common, a group's members and Leave. egui still
+  draws the pane, its header and the Members, Media, Notes and Permissions
+  pages, and reserves the column's rectangle (inset 4 points for the resize
+  handle). `native::build` describes the page as JSON items with ids and keeps
+  what each id does (`Reply`) until AppKit reports a click, which `native::apply`
+  runs as the egui control's actions. It steps aside, whole, for the egui page
+  while an editor is open (`contact_edit`, `group_name_edit`,
+  `group_description_edit`), for a group's admin rows (editing, adding,
+  invite link, permissions), a community's section, a description with markup
+  or links, a failed media listing and an overlaid panel; a dialog, popup or
+  full-window surface hides it and keeps its height. `FS_WHATS_EGUI_INFO=1`
+  and headless fixtures draw egui's page.
 - `src/archive.rs` is the SQLite store of chats, messages, contacts, and
   privacy-id mappings. The phone sends recent history at link time and can
   supply older history on request, but recovery is not guaranteed. Preserve

@@ -656,6 +656,45 @@ impl Shell {
                 );
             }
         }
+        // The info column's checks: FS_WHATS_INFO_PROBE is a list of
+        // `step[:id]` run in order, one every half second before the picture.
+        if let Ok(plan) = std::env::var("FS_WHATS_INFO_PROBE") {
+            let left = shot
+                .due
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis();
+            let steps: Vec<&str> = plan.split(',').collect();
+            let slot = (7000u128.saturating_sub(left) / 500) as usize;
+            if left < 7000 && slot < steps.len() && self.probed != 400 + slot as i32 {
+                self.probed = 400 + slot as i32;
+                let (step, target) = steps[slot].split_once(':').unwrap_or((steps[slot], ""));
+                log::info!(
+                    "info probe {step}:{target}: {}",
+                    fs_whats::macos::info_column::probe(step.parse().unwrap_or(1), target)
+                );
+            }
+        }
+        // The dialog sheets' checks: FS_WHATS_SHEET_PROBE is a list of
+        // `step[:arg]` run in order, one every half second before the picture.
+        if let Ok(plan) = std::env::var("FS_WHATS_SHEET_PROBE") {
+            let left = shot
+                .due
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis();
+            let steps: Vec<&str> = plan.split(',').collect();
+            let slot = (7000u128.saturating_sub(left) / 500) as usize;
+            if left < 7000 && slot < steps.len() && self.probed != 300 + slot as i32 {
+                self.probed = 300 + slot as i32;
+                let (step, arg) = steps[slot].split_once(':').unwrap_or((steps[slot], "0"));
+                log::info!(
+                    "sheet probe {step}:{arg}: {}",
+                    fs_whats::macos::sheet::probe(
+                        step.parse().unwrap_or(1),
+                        arg.parse().unwrap_or(0)
+                    )
+                );
+            }
+        }
         // The label manager's checks drive the live sheet with its own
         // controls at fixed distances before the picture.
         if std::env::var_os("FS_WHATS_MANAGER_PROBE").is_some() {
@@ -715,6 +754,12 @@ impl Shell {
                 }
                 for (card, x, y) in fs_whats::macos::settings::snapshot() {
                     image::imageops::overlay(&mut buffer, &card, x, y);
+                }
+                if let Some((column, x, y)) = fs_whats::macos::info_column::snapshot() {
+                    image::imageops::overlay(&mut buffer, &column, x, y);
+                }
+                if let Some((sheet, x, y)) = fs_whats::macos::sheet::snapshot() {
+                    image::imageops::overlay(&mut buffer, &sheet, x, y);
                 }
                 if let Some((sheet, x, y)) = fs_whats::macos::label_manager::snapshot() {
                     image::imageops::overlay(&mut buffer, &sheet, x, y);
@@ -776,6 +821,8 @@ impl eframe::App for Shell {
         fs_whats::macos::header::begin(ui.ctx());
         fs_whats::macos::composer::begin(ui.ctx());
         fs_whats::macos::settings::begin(ui.ctx());
+        fs_whats::macos::sheet::begin(ui.ctx());
+        fs_whats::macos::info_column::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
@@ -786,6 +833,9 @@ impl eframe::App for Shell {
         fs_whats::macos::composer::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::label_manager::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::settings::sync(ui.ctx(), _frame);
+        fs_whats::macos::info_column::sync(ui.ctx(), _frame);
+        let sheet = fs_whats::ui::native_dialogs::sheet_spec(&mut self.app);
+        fs_whats::macos::sheet::sync(sheet.as_ref(), ui.ctx(), _frame);
         self.stalls = stalls;
     }
 
@@ -799,6 +849,8 @@ impl eframe::App for Shell {
         fs_whats::macos::composer::close();
         fs_whats::macos::label_manager::close();
         fs_whats::macos::settings::close();
+        fs_whats::macos::sheet::close();
+        fs_whats::macos::info_column::close();
         self.app.save_state();
     }
 }

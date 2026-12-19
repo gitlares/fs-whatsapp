@@ -1,0 +1,621 @@
+// The window's dialogs as system sheets. Rust describes one dialog as JSON
+// (title, paragraphs, fields, check boxes, a searchable list, buttons) and
+// applies every answer exactly as the egui dialog did; this file owns the
+// NSAlert, its text fields and its table. NSAlert is the system's own sheet,
+// so macOS 26 gives it Liquid Glass and decides the transparency. The alert's
+// buttons are re-pointed at this controller so the sheet stays up until Rust
+// closes the dialog (a form can wait on a result), and Escape and Command+.
+// are taken by a key monitor so a translated Cancel still answers them.
+
+#import <Cocoa/Cocoa.h>
+#include <dlfcn.h>
+
+typedef void (*FSSNotify)(const uint8_t *json, size_t len);
+
+static CGFloat const kAccessoryWidth = 330;
+static CGFloat const kPickerWidth = 380;
+static CGFloat const kRowHeight = 48;
+
+// A circle with an initial, for a chat that has no picture.
+@interface FSSAvatar : NSView
+@property (nonatomic, copy) NSString *initial;
+@property (nonatomic, strong) NSImage *picture;
+@property (nonatomic, strong) NSColor *tint;
+@end
+
+@implementation FSSAvatar
+- (BOOL)isFlipped { return NO; }
+- (void)drawRect:(NSRect)dirty {
+    NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:self.bounds];
+    if (self.picture) {
+        [NSGraphicsContext saveGraphicsState];
+        [circle addClip];
+        [self.picture drawInRect:self.bounds fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
+        [NSGraphicsContext restoreGraphicsState];
+        return;
+    }
+    [(self.tint ?: NSColor.systemGrayColor) setFill];
+    [circle fill];
+    NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold],
+                            NSForegroundColorAttributeName: NSColor.whiteColor};
+    NSSize size = [self.initial sizeWithAttributes:attrs];
+    [self.initial drawAtPoint:NSMakePoint(NSMidX(self.bounds) - size.width / 2, NSMidY(self.bounds) - size.height / 2)
+               withAttributes:attrs];
+}
+- (BOOL)accessibilityElement { return NO; }
+@end
+
+@interface FSSRow : NSTableCellView
+@property (nonatomic, strong) FSSAvatar *avatar;
+@property (nonatomic, strong) NSTextField *title;
+@property (nonatomic, strong) NSTextField *subtitle;
+@property (nonatomic, strong) NSImageView *mark;
+@end
+
+@implementation FSSRow
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _avatar = [[FSSAvatar alloc] initWithFrame:NSMakeRect(8, (kRowHeight - 34) / 2, 34, 34)];
+        _title = [NSTextField labelWithString:@""];
+        _title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        _title.lineBreakMode = NSLineBreakByTruncatingTail;
+        _subtitle = [NSTextField labelWithString:@""];
+        _subtitle.font = [NSFont systemFontOfSize:11];
+        _subtitle.textColor = NSColor.secondaryLabelColor;
+        _subtitle.lineBreakMode = NSLineBreakByTruncatingTail;
+        _mark = [NSImageView new];
+        _mark.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightRegular];
+        for (NSView *v in @[_avatar, _title, _subtitle, _mark]) [self addSubview:v];
+    }
+    return self;
+}
+- (void)layout {
+    [super layout];
+    CGFloat w = self.bounds.size.width;
+    CGFloat textX = 50, textW = MAX(10, w - textX - 38);
+    BOOL two = self.subtitle.stringValue.length > 0;
+    self.title.frame = NSMakeRect(textX, two ? 25 : 16, textW, 17);
+    self.subtitle.frame = NSMakeRect(textX, 7, textW, 15);
+    self.subtitle.hidden = !two;
+    self.mark.frame = NSMakeRect(w - 32, (kRowHeight - 22) / 2, 22, 22);
+}
+@end
+
+// A table that toggles the highlighted row with the space bar.
+@interface FSSTable : NSTableView
+@property (nonatomic, copy) void (^toggle)(NSInteger row);
+@end
+@implementation FSSTable
+- (void)keyDown:(NSEvent *)event {
+    if ([event.characters isEqualToString:@" "] && self.selectedRow >= 0) {
+        if (self.toggle) self.toggle(self.selectedRow);
+        return;
+    }
+    [super keyDown:event];
+}
+@end
+
+@interface FSSController : NSObject <NSTextFieldDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@property (nonatomic, strong) NSAlert *alert;
+@property (nonatomic, weak) NSWindow *parent;
+@property (nonatomic, assign) FSSNotify notify;
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, copy) NSString *last;
+@property (nonatomic, strong) NSArray<NSButton *> *buttons;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSTextField *> *fields;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSButton *> *checks;
+@property (nonatomic, strong) NSStackView *accessory;
+@property (nonatomic, strong) NSTextField *errorLabel;
+@property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSProgressIndicator *spinner;
+@property (nonatomic, strong) NSTextField *noteLabel;
+@property (nonatomic, strong) NSSearchField *search;
+@property (nonatomic, strong) FSSTable *table;
+@property (nonatomic, strong) NSScrollView *scroll;
+@property (nonatomic, strong) NSTextField *emptyLabel;
+@property (nonatomic, strong) NSArray<NSDictionary *> *rows;
+@property (nonatomic, strong) NSCache<NSString *, NSImage *> *pictures;
+@property (nonatomic, strong) id monitor;
+@property (nonatomic, assign) BOOL closing;
+@property (nonatomic, assign) NSInteger cancelIndex;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *generations;
+@end
+
+static FSSController *sheet;
+
+static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? value : @""; }
+
+@implementation FSSController
+
+- (void)send:(NSDictionary *)event {
+    if (!self.notify) return;
+    NSMutableDictionary *full = [event mutableCopy];
+    full[@"key"] = self.key ?: @"";
+    NSMutableDictionary *values = [NSMutableDictionary new];
+    for (NSString *k in self.fields) values[k] = self.fields[k].stringValue ?: @"";
+    full[@"fields"] = values;
+    NSMutableDictionary *checks = [NSMutableDictionary new];
+    for (NSString *k in self.checks) checks[k] = @(self.checks[k].state == NSControlStateValueOn);
+    full[@"checks"] = checks;
+    if (self.search) full[@"search"] = self.search.stringValue ?: @"";
+    NSData *data = [NSJSONSerialization dataWithJSONObject:full options:0 error:nil];
+    if (data) self.notify(data.bytes, data.length);
+}
+
+- (void)pressed:(NSButton *)button {
+    [self send:@{@"kind": @"button", @"index": @(button.tag)}];
+}
+
+- (void)checkChanged:(NSButton *)box {
+    [self send:@{@"kind": @"change"}];
+}
+
+- (void)controlTextDidChange:(NSNotification *)note {
+    NSTextField *field = note.object;
+    if (field == self.search) [self send:@{@"kind": @"search"}];
+    else [self send:@{@"kind": @"change"}];
+}
+
+- (NSTextField *)wrapping:(NSString *)text font:(NSFont *)font colour:(NSColor *)colour {
+    NSTextField *label = [NSTextField wrappingLabelWithString:text];
+    label.font = font;
+    label.textColor = colour;
+    label.selectable = NO;
+    label.preferredMaxLayoutWidth = kAccessoryWidth;
+    return label;
+}
+
+- (NSImage *)pictureAt:(NSString *)path {
+    if (!path.length) return nil;
+    NSImage *image = [self.pictures objectForKey:path];
+    if (!image) {
+        image = [[NSImage alloc] initWithContentsOfFile:path];
+        if (image) [self.pictures setObject:image forKey:path];
+    }
+    return image;
+}
+
+// Builds the alert for `spec` and shows it on the parent window.
+- (void)build:(NSDictionary *)spec {
+    NSAlert *alert = [NSAlert new];
+    self.alert = alert;
+    alert.messageText = str(spec[@"title"]);
+    NSArray *paragraphs = spec[@"paragraphs"];
+    NSArray *fields = spec[@"fields"];
+    NSArray *checks = spec[@"checks"];
+    NSDictionary *picker = [spec[@"picker"] isKindOfClass:NSDictionary.class] ? spec[@"picker"] : nil;
+    BOOL form = fields.count || checks.count || picker || str(spec[@"error"]).length || str(spec[@"busy"]).length;
+    // A confirmation is plain text; a form keeps its paragraphs in the
+    // accessory so that the wrapped lines match its width.
+    if (!form) alert.informativeText = [paragraphs componentsJoinedByString:@"\n\n"];
+    self.fields = [NSMutableDictionary new];
+    self.generations = [NSMutableDictionary new];
+    self.checks = [NSMutableDictionary new];
+    self.search = nil;
+    self.table = nil;
+
+    NSMutableArray<NSButton *> *buttons = [NSMutableArray new];
+    NSArray *specs = spec[@"buttons"];
+    self.cancelIndex = -1;
+    NSInteger defaultIndex = -1;
+    for (NSUInteger i = 0; i < specs.count; i++) {
+        NSDictionary *b = specs[i];
+        NSButton *button = [alert addButtonWithTitle:str(b[@"title"])];
+        button.target = self;
+        button.action = @selector(pressed:);
+        button.tag = i;
+        NSString *role = str(b[@"role"]);
+        if ([role isEqual:@"destructive"]) {
+            if (@available(macOS 11.0, *)) button.hasDestructiveAction = YES;
+            button.keyEquivalent = @"";
+        }
+        if ([role isEqual:@"cancel"]) self.cancelIndex = i;
+        if ([role isEqual:@"primary"]) defaultIndex = i;
+        [buttons addObject:button];
+    }
+    // The first button NSAlert adds takes Return. A confirmation of something
+    // destructive gives it to Cancel instead, so a stray key destroys nothing.
+    BOOL destructive = NO;
+    for (NSDictionary *b in specs) if ([str(b[@"role"]) isEqual:@"destructive"]) destructive = YES;
+    if (destructive && self.cancelIndex >= 0) {
+        for (NSButton *b in buttons) b.keyEquivalent = @"";
+        buttons[self.cancelIndex].keyEquivalent = @"\r";
+    } else if (defaultIndex >= 0) {
+        for (NSButton *b in buttons) b.keyEquivalent = @"";
+        buttons[defaultIndex].keyEquivalent = @"\r";
+    }
+    self.buttons = buttons;
+
+    if (form) {
+        CGFloat width = picker ? kPickerWidth : kAccessoryWidth;
+        NSStackView *stack = [NSStackView stackViewWithViews:@[]];
+        stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+        stack.alignment = NSLayoutAttributeLeading;
+        stack.spacing = 8;
+        stack.translatesAutoresizingMaskIntoConstraints = NO;
+        for (NSString *p in paragraphs) {
+            NSTextField *label = [self wrapping:p font:[NSFont systemFontOfSize:NSFont.smallSystemFontSize + 1]
+                                         colour:NSColor.secondaryLabelColor];
+            label.preferredMaxLayoutWidth = width;
+            [stack addArrangedSubview:label];
+            [label.widthAnchor constraintEqualToConstant:width].active = YES;
+        }
+        if (picker) {
+            NSSearchField *search = [[NSSearchField alloc] initWithFrame:NSMakeRect(0, 0, width, 24)];
+            search.placeholderString = str(picker[@"placeholder"]);
+            search.stringValue = str(picker[@"search"]);
+            search.delegate = self;
+            search.sendsSearchStringImmediately = YES;
+            self.search = search;
+            [stack addArrangedSubview:search];
+            [search.widthAnchor constraintEqualToConstant:width].active = YES;
+            FSSTable *table = [[FSSTable alloc] initWithFrame:NSZeroRect];
+            NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"row"];
+            column.width = width - 4;
+            [table addTableColumn:column];
+            table.headerView = nil;
+            table.backgroundColor = NSColor.clearColor;
+            table.rowHeight = kRowHeight;
+            table.intercellSpacing = NSMakeSize(0, 0);
+            table.dataSource = self;
+            table.delegate = self;
+            table.target = self;
+            table.action = @selector(rowClicked:);
+            table.allowsEmptySelection = YES;
+            table.style = NSTableViewStyleInset;
+            __weak FSSController *weak = self;
+            table.toggle = ^(NSInteger row) { [weak toggleRow:row]; };
+            self.table = table;
+            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, width, 300)];
+            scroll.documentView = table;
+            scroll.hasVerticalScroller = YES;
+            scroll.drawsBackground = NO;
+            scroll.borderType = NSNoBorder;
+            scroll.translatesAutoresizingMaskIntoConstraints = NO;
+            self.scroll = scroll;
+            [stack addArrangedSubview:scroll];
+            [scroll.widthAnchor constraintEqualToConstant:width].active = YES;
+            [scroll.heightAnchor constraintEqualToConstant:300].active = YES;
+            self.emptyLabel = [self wrapping:@"" font:[NSFont systemFontOfSize:13] colour:NSColor.secondaryLabelColor];
+            self.emptyLabel.alignment = NSTextAlignmentCenter;
+            [stack addArrangedSubview:self.emptyLabel];
+            [self.emptyLabel.widthAnchor constraintEqualToConstant:width].active = YES;
+        }
+        for (NSDictionary *f in fields) {
+            BOOL secure = [f[@"secure"] boolValue];
+            NSTextField *field = secure ? [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, width, 24)]
+                                        : [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, width, 24)];
+            field.placeholderString = str(f[@"placeholder"]);
+            field.stringValue = str(f[@"initial"]);
+            field.delegate = self;
+            field.usesSingleLineMode = YES;
+            field.lineBreakMode = NSLineBreakByTruncatingTail;
+            field.accessibilityLabel = str(f[@"placeholder"]);
+            self.fields[str(f[@"id"])] = field;
+            self.generations[str(f[@"id"])] = f[@"generation"] ?: @0;
+            NSString *prefix = str(f[@"prefix"]);
+            if (prefix.length) {
+                NSTextField *plus = [NSTextField labelWithString:prefix];
+                plus.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+                plus.textColor = NSColor.secondaryLabelColor;
+                NSStackView *row = [NSStackView stackViewWithViews:@[plus, field]];
+                row.spacing = 4;
+                [stack addArrangedSubview:row];
+                [field.widthAnchor constraintEqualToConstant:width - 14].active = YES;
+            } else {
+                [stack addArrangedSubview:field];
+                [field.widthAnchor constraintEqualToConstant:width].active = YES;
+            }
+        }
+        // Fields that share a line (a first name and a surname) are not
+        // needed: each takes its own, as in the egui dialog's narrow width.
+        for (NSDictionary *c in checks) {
+            NSButton *box = [NSButton checkboxWithTitle:str(c[@"title"]) target:self action:@selector(checkChanged:)];
+            box.state = [c[@"value"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+            self.checks[str(c[@"id"])] = box;
+            [stack addArrangedSubview:box];
+        }
+        self.errorLabel = [self wrapping:@"" font:[NSFont systemFontOfSize:12] colour:NSColor.systemRedColor];
+        self.errorLabel.hidden = YES;
+        [stack addArrangedSubview:self.errorLabel];
+        [self.errorLabel.widthAnchor constraintEqualToConstant:width].active = YES;
+        self.statusLabel = [self wrapping:@"" font:[NSFont systemFontOfSize:12] colour:NSColor.secondaryLabelColor];
+        self.spinner = [NSProgressIndicator new];
+        self.spinner.style = NSProgressIndicatorStyleSpinning;
+        self.spinner.controlSize = NSControlSizeSmall;
+        self.spinner.displayedWhenStopped = NO;
+        NSStackView *busy = [NSStackView stackViewWithViews:@[self.spinner, self.statusLabel]];
+        busy.spacing = 6;
+        busy.hidden = YES;
+        busy.identifier = @"busy";
+        [stack addArrangedSubview:busy];
+        self.noteLabel = [self wrapping:@"" font:[NSFont systemFontOfSize:12] colour:NSColor.secondaryLabelColor];
+        self.noteLabel.hidden = YES;
+        [stack addArrangedSubview:self.noteLabel];
+        [self.noteLabel.widthAnchor constraintEqualToConstant:width].active = YES;
+        self.accessory = stack;
+        alert.accessoryView = stack;
+    }
+    [self update:spec];
+    NSSize fit = self.accessory.fittingSize;
+    if (self.accessory) self.accessory.frame = NSMakeRect(0, 0, MAX(fit.width, 10), fit.height);
+    [alert layout];
+    NSString *first = nil;
+    for (NSDictionary *f in fields) { first = str(f[@"id"]); break; }
+    __weak FSSController *weak = self;
+    [alert beginSheetModalForWindow:self.parent completionHandler:^(NSModalResponse __unused r) {
+        FSSController *me = weak;
+        if (me && !me.closing && me.alert == alert) {
+            me.alert = nil;
+            [me send:@{@"kind": @"close"}];
+        }
+    }];
+    if (self.search) [alert.window makeFirstResponder:self.search];
+    else if (first) [alert.window makeFirstResponder:self.fields[first]];
+    self.monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        FSSController *me = weak;
+        if (!me || !me.alert || NSApp.keyWindow != me.alert.window) return event;
+        BOOL escape = event.keyCode == 53;
+        BOOL period = (event.modifierFlags & NSEventModifierFlagCommand) && [event.charactersIgnoringModifiers isEqual:@"."];
+        if (escape || period) {
+            [me send:@{@"kind": @"cancel"}];
+            return nil;
+        }
+        return event;
+    }];
+}
+
+// Applies what can change while the sheet is up: texts, which buttons work,
+// the status line and the list.
+- (void)update:(NSDictionary *)spec {
+    NSArray *specs = spec[@"buttons"];
+    for (NSUInteger i = 0; i < specs.count && i < self.buttons.count; i++) {
+        NSDictionary *b = specs[i];
+        self.buttons[i].title = str(b[@"title"]);
+        self.buttons[i].enabled = [b[@"enabled"] boolValue];
+    }
+    for (NSDictionary *c in spec[@"checks"]) {
+        self.checks[str(c[@"id"])].enabled = [c[@"enabled"] boolValue];
+    }
+    // A field whose generation moved is emptied (or reset) by Rust.
+    for (NSDictionary *f in spec[@"fields"]) {
+        NSString *id = str(f[@"id"]);
+        NSNumber *generation = f[@"generation"] ?: @0;
+        if (self.fields[id] && ![self.generations[id] isEqual:generation]) {
+            self.generations[id] = generation;
+            self.fields[id].stringValue = str(f[@"initial"]);
+        }
+    }
+    NSString *error = str(spec[@"error"]);
+    self.errorLabel.stringValue = error;
+    self.errorLabel.hidden = error.length == 0;
+    NSString *busy = str(spec[@"busy"]);
+    self.statusLabel.stringValue = busy;
+    for (NSView *v in self.accessory.arrangedSubviews)
+        if ([v.identifier isEqual:@"busy"]) v.hidden = busy.length == 0;
+    if (busy.length) [self.spinner startAnimation:nil]; else [self.spinner stopAnimation:nil];
+    NSString *note = str(spec[@"note"]);
+    self.noteLabel.stringValue = note;
+    self.noteLabel.hidden = note.length == 0;
+    NSDictionary *picker = [spec[@"picker"] isKindOfClass:NSDictionary.class] ? spec[@"picker"] : nil;
+    if (picker) {
+        NSArray *rows = picker[@"rows"];
+        self.rows = rows;
+        NSString *empty = str(picker[@"empty"]);
+        self.emptyLabel.stringValue = rows.count ? @"" : empty;
+        self.emptyLabel.hidden = rows.count > 0;
+        [self.table reloadData];
+    }
+    if (self.accessory && self.alert.window.isVisible) {
+        [self.accessory layoutSubtreeIfNeeded];
+        NSSize fit = self.accessory.fittingSize;
+        self.accessory.frame = NSMakeRect(0, 0, fit.width, fit.height);
+        [self.alert layout];
+    }
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView { return self.rows.count; }
+
+- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)index {
+    FSSRow *row = [tableView makeViewWithIdentifier:@"row" owner:self];
+    if (!row) {
+        row = [[FSSRow alloc] initWithFrame:NSMakeRect(0, 0, column.width, kRowHeight)];
+        row.identifier = @"row";
+    }
+    NSDictionary *d = self.rows[index];
+    row.title.stringValue = str(d[@"title"]);
+    row.subtitle.stringValue = str(d[@"subtitle"]);
+    NSString *seed = str(d[@"seed"]);
+    NSUInteger hash = seed.hash;
+    row.avatar.tint = [NSColor colorWithHue:(hash % 360) / 360.0 saturation:0.55 brightness:0.72 alpha:1];
+    NSString *name = str(d[@"title"]);
+    row.avatar.initial = name.length ? [[name substringToIndex:[name rangeOfComposedCharacterSequenceAtIndex:0].length] uppercaseString] : @"";
+    row.avatar.picture = [self pictureAt:str(d[@"avatar"])];
+    row.avatar.needsDisplay = YES;
+    BOOL checked = [d[@"checked"] boolValue];
+    BOOL enabled = [d[@"enabled"] boolValue];
+    row.mark.image = [NSImage imageWithSystemSymbolName:checked ? @"checkmark.circle.fill" : @"circle" accessibilityDescription:nil];
+    row.mark.contentTintColor = checked ? NSColor.controlAccentColor : NSColor.tertiaryLabelColor;
+    row.alphaValue = enabled || checked ? 1 : 0.45;
+    [row setAccessibilityLabel:name];
+    row.accessibilityRole = NSAccessibilityCheckBoxRole;
+    row.accessibilityValue = @(checked);
+    [row setNeedsLayout:YES];
+    return row;
+}
+
+- (void)toggleRow:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.rows.count) return;
+    NSDictionary *d = self.rows[index];
+    if (![d[@"enabled"] boolValue] && ![d[@"checked"] boolValue]) return;
+    [self send:@{@"kind": @"toggle", @"row": str(d[@"id"])}];
+}
+
+- (void)rowClicked:(NSTableView *)table { [self toggleRow:table.clickedRow]; }
+
+- (void)dismiss {
+    if (self.monitor) { [NSEvent removeMonitor:self.monitor]; self.monitor = nil; }
+    NSAlert *alert = self.alert;
+    self.alert = nil;
+    self.closing = YES;
+    if (alert) {
+        if (alert.window.sheetParent) [alert.window.sheetParent endSheet:alert.window];
+        [alert.window orderOut:nil];
+    }
+    self.closing = NO;
+    self.accessory = nil;
+    self.table = nil;
+    self.search = nil;
+    self.buttons = @[];
+    self.fields = nil;
+    self.checks = nil;
+    self.last = nil;
+    self.key = nil;
+}
+
+@end
+
+// Shows or updates the sheet. `json` describes the dialog; the same `key`
+// keeps the sheet and updates it, a new one replaces it. Returns whether a
+// sheet is up.
+bool fs_sheet(void *host, const uint8_t *json, size_t len, FSSNotify notify) {
+    NSView *view = (__bridge NSView *)host;
+    if (!view.window) return false;
+    NSData *data = [NSData dataWithBytes:json length:len];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!sheet) { sheet = [FSSController new]; sheet.pictures = [NSCache new]; sheet.pictures.countLimit = 64; }
+    if (sheet.alert && sheet.last && [sheet.last isEqual:text]) return YES;
+    NSDictionary *spec = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![spec isKindOfClass:NSDictionary.class]) return sheet.alert != nil;
+    sheet.notify = notify;
+    NSString *key = str(spec[@"key"]);
+    if (sheet.alert && ![sheet.key isEqual:key]) [sheet dismiss];
+    if (!sheet.alert) {
+        sheet.parent = view.window;
+        sheet.key = key;
+        [sheet build:spec];
+    } else {
+        [sheet update:spec];
+    }
+    sheet.last = text;
+    return sheet.alert != nil;
+}
+
+void fs_sheet_hide(void) {
+    if (sheet && sheet.alert) [sheet dismiss];
+}
+
+// For the demo's checks, with real controls. 1 reports the layout, 2 types
+// into field `arg` ("15551234567"), 3 presses button `arg`, 4 clicks list row
+// `arg`, 5 presses Escape through the window, 6 types into the search field.
+bool fs_sheet_probe(int step, int arg, char *out, size_t cap) {
+    if (!sheet || !sheet.alert) { snprintf(out, cap, "no sheet"); return false; }
+    FSSController *s = sheet;
+    switch (step) {
+    case 2: {
+        NSArray *keys = [s.fields.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        NSTextField *field = arg < (int)keys.count ? s.fields[keys[arg]] : nil;
+        if (!field) { snprintf(out, cap, "no field"); return false; }
+        [s.alert.window makeFirstResponder:field];
+        field.stringValue = @"15551234567";
+        [s controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:field]];
+        snprintf(out, cap, "typed into %s", [keys[arg] UTF8String]);
+        return true;
+    }
+    case 3: {
+        if (arg >= (int)s.buttons.count) { snprintf(out, cap, "no button"); return false; }
+        NSButton *b = s.buttons[arg];
+        snprintf(out, cap, "press %s enabled=%d", b.title.UTF8String, b.enabled);
+        [b performClick:nil];
+        return true;
+    }
+    case 4: {
+        if (!s.table || arg >= (int)s.rows.count) { snprintf(out, cap, "no row"); return false; }
+        [s toggleRow:arg];
+        snprintf(out, cap, "toggled row %d", arg);
+        return true;
+    }
+    case 5: {
+        NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0
+            windowNumber:s.alert.window.windowNumber context:nil characters:@"\033" charactersIgnoringModifiers:@"\033"
+            isARepeat:NO keyCode:53];
+        [NSApp sendEvent:e];
+        snprintf(out, cap, "escape sent key=%d", s.alert.window.isKeyWindow);
+        return true;
+    }
+    case 6: {
+        if (!s.search) { snprintf(out, cap, "no search"); return false; }
+        [s.alert.window makeFirstResponder:s.search];
+        s.search.stringValue = @"ma";
+        [s controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:s.search]];
+        snprintf(out, cap, "searched");
+        return true;
+    }
+    default: {
+        NSWindow *w = s.alert.window;
+        NSMutableString *names = [NSMutableString new];
+        for (NSButton *b in s.buttons)
+            [names appendFormat:@"[%@ en=%d def=%d des=%d] ", b.title, b.enabled, [b.keyEquivalent isEqual:@"\r"], b.hasDestructiveAction];
+        snprintf(out, cap, "sheet %.0fx%.0f inside=%d key=%d sheet=%d rows=%lu fields=%lu %s",
+                 w.frame.size.width, w.frame.size.height, NSContainsRect(s.parent.frame, w.frame),
+                 w.isKeyWindow, w.sheetParent != nil, (unsigned long)s.rows.count,
+                 (unsigned long)s.fields.count, names.UTF8String);
+        return true;
+    }
+    }
+}
+
+// The sheet's pixels with its glass, premultiplied RGBA, for the demo's
+// screenshots: the window server's own picture of the sheet window (an app may
+// capture its own windows), else the view tree without the compositor's glass.
+bool fs_sheet_snapshot(uint8_t **rgba, int *width, int *height, int *x, int *y) {
+    if (!sheet || !sheet.alert || !sheet.parent) return false;
+    NSWindow *win = sheet.alert.window;
+    typedef CGImageRef (*CaptureFn)(CGRect, uint32_t, uint32_t, uint32_t);
+    CaptureFn capture = (CaptureFn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    CGImageRef image = capture ? capture(CGRectNull, 8 /* kCGWindowListOptionIncludingWindow */,
+                                         (uint32_t)win.windowNumber, 1 | 8 /* bounds ignore framing, best resolution */) : NULL;
+    if (image) {
+        size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+        size_t bytes = w * h * 4;
+        uint8_t *buffer = calloc(1, bytes);
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef context = CGBitmapContextCreate(buffer, w, h, 8, w * 4, space,
+                                                     kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+        CGContextRelease(context);
+        CGColorSpaceRelease(space);
+        CGImageRelease(image);
+        *rgba = buffer;
+        *width = (int)w;
+        *height = (int)h;
+        CGFloat scale = sheet.parent.backingScaleFactor;
+        NSRect pf = sheet.parent.frame, sf = win.frame;
+        *x = (int)llround((NSMinX(sf) - NSMinX(pf)) * scale);
+        *y = (int)llround((NSMaxY(pf) - NSMaxY(sf)) * scale);
+        return true;
+    }
+    NSView *view = win.contentView;
+    NSRect b = view.bounds;
+    NSBitmapImageRep *rep = [view bitmapImageRepForCachingDisplayInRect:b];
+    [view cacheDisplayInRect:b toBitmapImageRep:rep];
+    NSBitmapImageRep *out = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:rep.pixelsWide
+        pixelsHigh:rep.pixelsHigh bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:rep.pixelsWide * 4 bitsPerPixel:32];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+    [rep drawInRect:NSMakeRect(0, 0, rep.pixelsWide, rep.pixelsHigh)];
+    [NSGraphicsContext restoreGraphicsState];
+    size_t bytes = rep.pixelsWide * rep.pixelsHigh * 4;
+    *rgba = malloc(bytes);
+    memcpy(*rgba, out.bitmapData, bytes);
+    *width = (int)rep.pixelsWide;
+    *height = (int)rep.pixelsHigh;
+    CGFloat scale = sheet.parent.backingScaleFactor;
+    NSRect pf = sheet.parent.frame, sf = win.frame;
+    *x = (int)llround((NSMinX(sf) - NSMinX(pf)) * scale);
+    *y = (int)llround((NSMaxY(pf) - NSMaxY(sf)) * scale);
+    return true;
+}
+
+void fs_sheet_free(uint8_t *rgba) { free(rgba); }

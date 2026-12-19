@@ -16,7 +16,7 @@ pub(super) fn label(app: &App, chat: &str) -> std::borrow::Cow<'static, str> {
     }
 }
 
-fn confirm(chat: &str, blocked: bool, from_list: bool) -> Action {
+pub(super) fn confirm(chat: &str, blocked: bool, from_list: bool) -> Action {
     Action::ShowDialog(Dialog::ConfirmBlock {
         chat: chat.into(),
         blocked,
@@ -62,41 +62,12 @@ fn hidden(app: &App, chat: &str) -> bool {
     app.chat(chat).is_some_and(|chat| chat.locked) && !app.locked_folder_open()
 }
 
-fn name(app: &App, chat: &str) -> String {
+pub(super) fn name(app: &App, chat: &str) -> String {
     if hidden(app, chat) {
         gettext(app.locale, "Locked chat").into_owned()
     } else {
         app.chat_title_of(chat)
     }
-}
-
-pub(super) fn confirmation(app: &mut App, ui: &mut egui::Ui, chat: &str, blocked: bool) {
-    let title = if blocked {
-        gettext(app.locale, "Block contact?")
-    } else {
-        gettext(app.locale, "Unblock contact?")
-    };
-    let body = if blocked {
-        gettext(app.locale, "Block {name}? You will no longer receive their direct messages or calls. This keeps your chat history.")
-    } else {
-        gettext(app.locale, "Unblock {name}? You will be able to exchange messages and calls again.")
-    }.replace("{name}", &name(app, chat));
-    let button = if blocked {
-        gettext(app.locale, "Block")
-    } else {
-        gettext(app.locale, "Unblock")
-    };
-    super::dialogs::confirm_destructive(
-        app,
-        ui,
-        &title,
-        &[&body],
-        &button,
-        [Action::SetBlocked {
-            chat: chat.into(),
-            blocked,
-        }],
-    );
 }
 
 pub(super) fn list(app: &mut App, ui: &mut egui::Ui) {
