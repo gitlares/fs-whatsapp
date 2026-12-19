@@ -831,6 +831,7 @@ impl eframe::App for Shell {
         fs_whats::macos::sheet::begin(ui.ctx());
         fs_whats::macos::info_column::begin(ui.ctx());
         fs_whats::macos::emoji_panel::begin(ui.ctx());
+        fs_whats::macos::history::decide(&self.app, ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);

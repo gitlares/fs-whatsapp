@@ -17,7 +17,13 @@
 #include <dlfcn.h>
 
 typedef struct { const uint8_t *ptr; size_t len; } FSHStr;
-typedef struct { FSHStr text; int64_t ts; uint8_t from_me; } FSHItem;
+typedef struct {
+    uint64_t key;
+    uint8_t kind, own, tick, flags;
+    int64_t ts;
+    FSHStr text, name, quote, reactions, footer, header;
+    uint8_t name_rgba[4];
+} FSHItem;
 typedef struct {
     uint8_t shown;
     double glass[4], avatar[4], radius;
@@ -32,13 +38,14 @@ typedef struct { uint8_t shown; double row[4], close[4], keys[4]; FSHStr text; u
 typedef struct { FSHStr text; uint8_t error; } FSHToast;
 typedef struct {
     double x, y, w, h, ppp, inset_top, inset_bottom;
-    uint8_t hidden, reset;
+    uint8_t hidden;
     FSHChip chip;
     FSHBand band, bottom_band;
     FSHHint hint;
     const FSHToast *toasts; size_t toast_count; double toast_bottom;
-    const FSHItem *append; size_t append_count;
-    const FSHItem *prepend; size_t prepend_count;
+    uint8_t mode;
+    const FSHItem *items; size_t item_count;
+    uint8_t scroll_bottom; uint64_t scroll_key; int8_t page;
     uint8_t background[4], bubble_in[4], bubble_out[4], text[4], dim[4], pill[4], pill_text[4];
 } FSHFrame;
 typedef struct {
@@ -50,6 +57,9 @@ typedef void (*FSHNotify)(int32_t kind, int64_t value);
 
 enum { kMessageIn = 1, kMessageOut = 2, kSeparator = 3 };
 static NSString *const kKind = @"FSHKind";
+static NSString *const kKey = @"FSHKey";
+static NSString *const kHeader = @"FSHHeader";
+static NSString *const kBody = @"FSHBody";
 static const CGFloat kMargin = 12, kPadH = 12, kPadV = 6, kRadius = 16;
 
 static NSColor *color(const uint8_t c[4]) {
@@ -59,7 +69,7 @@ static NSString *str(FSHStr s) {
     if (!s.ptr) return @"";
     return [[NSString alloc] initWithBytes:s.ptr length:s.len encoding:NSUTF8StringEncoding] ?: @"";
 }
-static void hlog(NSString *line) { fprintf(stderr, "history-spike: %s\n", line.UTF8String); }
+static void hlog(NSString *line) { fprintf(stderr, "history: %s\n", line.UTF8String); }
 
 @class FSHController;
 static void frostRefresh(FSHController *c);
@@ -78,13 +88,15 @@ static void frostRefresh(FSHController *c);
 @property FSHNotify notify;
 @property CGFloat width;
 @property BOOL atBottom, programmatic, askedOlder, built, test;
-@property NSInteger lastDay, firstDay, messages;
+@property NSInteger messages;
 @property NSColor *bubbleIn, *bubbleOut, *pill, *textColor, *dimColor, *pillText;
 @property NSFont *bodyFont, *timeFont, *separatorFont;
 @property NSMutableDictionary<NSNumber *, NSParagraphStyle *> *styles;
 @property NSCalendar *calendar;
 @property NSDateFormatter *timeFormat, *dayFormat;
 - (void)hoverAt:(NSPoint)point;
+- (NSNumber *)rowKeyBesideBubbleAt:(NSPoint)point;
+- (void)rowKeyAction:(int)kind key:(NSNumber *)key;
 - (void)scheduleFrost;
 @property BOOL frostScheduled, topShown, bottomShown;
 @property NSInteger contentVersion;
@@ -106,7 +118,7 @@ static void frostRefresh(FSHController *c);
 @property NSView *badgeView;
 @property NSMutableArray<NSView *> *dotViews;
 @property NSGlassEffectContainerView *hoverBar API_AVAILABLE(macos(26.0));
-@property NSUInteger hoverStart;
+@property uint64_t hoverKey;
 @property NSView *chipLayer;
 @property NSGlassEffectView *chipGlass API_AVAILABLE(macos(26.0));
 @property NSTextField *chipName, *chipSub, *avatarLabel;
@@ -130,6 +142,43 @@ static void frostRefresh(FSHController *c);
     [super mouseMoved:event];
     [self.owner hoverAt:[self convertPoint:event.locationInWindow fromView:nil]];
 }
+// A double click on the strip beside a bubble replies to it, as in egui; on the text it selects the word.
+- (void)mouseDown:(NSEvent *)event {
+    if (event.clickCount == 2) {
+        NSNumber *key = [self.owner rowKeyBesideBubbleAt:[self convertPoint:event.locationInWindow fromView:nil]];
+        if (key) { [self.owner rowKeyAction:10 key:key]; return; }
+    }
+    [super mouseDown:event];
+}
+
+// Copy: the selected message text only; across messages, one line each with the phone's
+// "[time, date] Name: " header (what transcript::refine gives egui's selection).
+- (BOOL)writeSelectionToPasteboard:(NSPasteboard *)pb types:(NSArray<NSPasteboardType> *)types {
+    NSRange sel = self.selectedRange;
+    if (!sel.length || ![types containsObject:NSPasteboardTypeString]) return [super writeSelectionToPasteboard:pb types:types];
+    NSString *string = self.textStorage.string;
+    NSMutableArray<NSString *> *lines = [NSMutableArray new], *bodies = [NSMutableArray new];
+    NSUInteger at = sel.location;
+    while (at < NSMaxRange(sel) && at < string.length) {
+        NSUInteger start, next;
+        [string getParagraphStart:&start end:&next contentsEnd:NULL forRange:NSMakeRange(at, 0)];
+        at = MAX(next, at + 1);
+        NSRange part = NSIntersectionRange(NSMakeRange(start, next - start), sel);
+        if (!part.length) continue;
+        NSMutableString *body = [NSMutableString new];
+        [self.textStorage enumerateAttribute:kBody inRange:part options:0 usingBlock:^(id value, NSRange range, BOOL *stop __unused) {
+            if (value) [body appendString:[string substringWithRange:range]];
+        }];
+        if (!body.length) continue;
+        [bodies addObject:body];
+        [lines addObject:[[self.textStorage attribute:kHeader atIndex:start effectiveRange:NULL] ?: @"" stringByAppendingString:body]];
+    }
+    if (!bodies.count) return [super writeSelectionToPasteboard:pb types:types];
+    NSString *out = bodies.count == 1 ? bodies[0] : [lines componentsJoinedByString:@"\n"];
+    [pb declareTypes:@[NSPasteboardTypeString] owner:nil];
+    return [pb setString:out forType:NSPasteboardTypeString];
+}
+
 - (void)mouseExited:(NSEvent *)event {
     [super mouseExited:event];
     [self.owner hoverAt:NSMakePoint(-1e6, -1e6)];
@@ -188,8 +237,7 @@ static void frostRefresh(FSHController *c);
         _timeFont = [NSFont systemFontOfSize:10.5];
         _separatorFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
         _atBottom = YES;
-        _lastDay = _firstDay = NSIntegerMin;
-        _test = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_TEST") != NULL;
+        _test = getenv("FS_WHATS_NATIVE_HISTORY_TEST") != NULL;
         _frostKeys = [@[@"", @""] mutableCopy];
         _frostReps = [@[NSNull.null, NSNull.null] mutableCopy];
         _frostRects = [@[[NSValue valueWithRect:NSZeroRect], [NSValue valueWithRect:NSZeroRect]] mutableCopy];
@@ -228,46 +276,79 @@ static void frostRefresh(FSHController *c);
     [p addAttribute:NSParagraphStyleAttributeName value:[self styleFor:kind tight:tight] range:NSMakeRange(0, p.length)];
 }
 
-// One message paragraph, newline included, shrink-wrapped to the current width.
+static NSString *const kLineBreak = @" ";
+
+// One row's paragraph, newline included: a message shrink-wrapped to the current width, or a centred pill.
 - (NSAttributedString *)message:(const FSHItem *)item {
-    int kind = item->from_me ? kMessageOut : kMessageIn;
-    NSMutableAttributedString *p = [[NSMutableAttributedString alloc] initWithString:str(item->text)
-                                                                          attributes:[self attrs:kind font:self.bodyFont color:self.textColor]];
-    NSString *time = [self.timeFormat stringFromDate:[NSDate dateWithTimeIntervalSince1970:item->ts]];
-    [p appendAttributedString:[[NSAttributedString alloc] initWithString:[@"  " stringByAppendingString:time]
-                                                              attributes:[self attrs:kind font:self.timeFont color:self.dimColor]]];
+    NSMutableAttributedString *p = [NSMutableAttributedString new];
+    int kind = item->own ? kMessageOut : kMessageIn;
+    if (item->kind != 0) {
+        NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+        style.alignment = NSTextAlignmentCenter;
+        style.paragraphSpacingBefore = 22;
+        style.paragraphSpacing = 4;
+        NSMutableDictionary *a = [[self attrs:kSeparator font:self.separatorFont color:self.pillText] mutableCopy];
+        a[NSParagraphStyleAttributeName] = style;
+        a[kKey] = @(item->key);
+        [p appendAttributedString:[[NSAttributedString alloc] initWithString:[str(item->text) stringByAppendingString:@"\n"] attributes:a]];
+        return p;
+    }
+    NSDictionary *plain = [self attrs:kind font:self.bodyFont color:self.textColor];
+    if (item->name.len) {
+        NSMutableDictionary *a = [[self attrs:kind font:[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold] color:color(item->name_rgba)] mutableCopy];
+        [p appendAttributedString:[[NSAttributedString alloc] initWithString:[str(item->name) stringByAppendingString:kLineBreak] attributes:a]];
+    }
+    if (item->quote.len) {
+        NSDictionary *a = [self attrs:kind font:[NSFont systemFontOfSize:12] color:self.dimColor];
+        [p appendAttributedString:[[NSAttributedString alloc] initWithString:[[@"▎ " stringByAppendingString:str(item->quote)] stringByAppendingString:kLineBreak] attributes:a]];
+    }
+    NSMutableDictionary *body = [plain mutableCopy];
+    body[kBody] = @YES;
+    [p appendAttributedString:[[NSAttributedString alloc] initWithString:str(item->text) attributes:body]];
+    NSMutableString *footer = [NSMutableString stringWithString:@"  "];
+    if (item->flags & 2) [footer appendString:@"★ "];
+    [footer appendString:[str(item->footer) stringByReplacingOccurrencesOfString:@" " withString:@"\u00a0"]];
+    [p appendAttributedString:[[NSAttributedString alloc] initWithString:footer attributes:[self attrs:kind font:self.timeFont color:self.dimColor]]];
+    if (item->own && item->tick) {
+        NSString *glyphs[] = {@"", @"\u00a0\u25f7", @"\u00a0\u2713", @"\u00a0\u2713\u2713", @"\u00a0\u2713\u2713", @"\u00a0!"};
+        NSColor *tint = item->tick == 4 ? NSColor.systemBlueColor : item->tick == 5 ? NSColor.systemRedColor : self.dimColor;
+        [p appendAttributedString:[[NSAttributedString alloc] initWithString:glyphs[item->tick] attributes:[self attrs:kind font:self.timeFont color:tint]]];
+    }
+    if (item->reactions.len) {
+        NSDictionary *a = [self attrs:kind font:[NSFont systemFontOfSize:13] color:self.textColor];
+        [p appendAttributedString:[[NSAttributedString alloc] initWithString:[kLineBreak stringByAppendingString:str(item->reactions)] attributes:a]];
+    }
     [self restyle:p kind:kind];
     NSParagraphStyle *style = [p attribute:NSParagraphStyleAttributeName atIndex:0 effectiveRange:NULL];
     [p appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
-                                                              attributes:@{NSFontAttributeName: self.bodyFont, kKind: @(kind),
-                                                                           NSParagraphStyleAttributeName: style}]];
+                                                              attributes:@{NSFontAttributeName: self.bodyFont, kKind: @(kind), NSParagraphStyleAttributeName: style}]];
+    [p addAttribute:kKey value:@(item->key) range:NSMakeRange(0, p.length)];
+    [p addAttribute:kHeader value:str(item->header) range:NSMakeRange(0, p.length)];
     return p;
 }
 
-- (NSInteger)dayOf:(int64_t)ts {
-    return [self.calendar ordinalityOfUnit:NSCalendarUnitDay inUnit:NSCalendarUnitEra forDate:[NSDate dateWithTimeIntervalSince1970:ts]];
-}
-
-- (NSAttributedString *)separator:(int64_t)ts {
-    NSMutableParagraphStyle *p = [NSMutableParagraphStyle new];
-    p.alignment = NSTextAlignmentCenter;
-    p.paragraphSpacingBefore = 22;
-    p.paragraphSpacing = 4;
-    NSString *label = [self.dayFormat stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts]];
-    NSMutableDictionary *a = [[self attrs:kSeparator font:self.separatorFont color:self.pillText] mutableCopy];
-    a[NSParagraphStyleAttributeName] = p;
-    return [[NSAttributedString alloc] initWithString:[label stringByAppendingString:@"\n"] attributes:a];
-}
-
-// Items oldest first, with a separator before the first message of each day.
-- (NSAttributedString *)build:(const FSHItem *)items count:(size_t)count after:(NSInteger *)day {
+// Rows oldest first.
+- (NSAttributedString *)build:(const FSHItem *)items count:(size_t)count {
     NSMutableAttributedString *out = [NSMutableAttributedString new];
-    for (size_t i = 0; i < count; i++) {
-        NSInteger d = [self dayOf:items[i].ts];
-        if (d != *day) { [out appendAttributedString:[self separator:items[i].ts]]; *day = d; }
-        [out appendAttributedString:[self message:&items[i]]];
-    }
+    for (size_t i = 0; i < count; i++) [out appendAttributedString:[self message:&items[i]]];
     return out;
+}
+
+// The row under `start`'s paragraph, by key, and the paragraph that holds a key.
+- (NSNumber *)keyAtChar:(NSUInteger)ch {
+    if (ch >= self.storage.length) return nil;
+    return [self.storage attribute:kKey atIndex:ch effectiveRange:NULL];
+}
+- (NSInteger)startOfKey:(NSNumber *)key {
+    NSString *s = self.storage.string;
+    NSUInteger at = 0;
+    while (at < s.length) {
+        NSUInteger next;
+        [s getParagraphStart:NULL end:&next contentsEnd:NULL forRange:NSMakeRange(at, 0)];
+        if ([[self.storage attribute:kKey atIndex:at effectiveRange:NULL] isEqual:key]) return (NSInteger)at;
+        at = next;
+    }
+    return -1;
 }
 
 - (CGFloat)offset { return self.scroll.contentView.bounds.origin.y; }
@@ -349,40 +430,56 @@ static void frostRefresh(FSHController *c);
     if (self.test) hlog([NSString stringWithFormat:@"rewrap: measuring and styling %.1f ms, layout %.1f ms", (styled - t0) * 1000, (CFAbsoluteTimeGetCurrent() - styled) * 1000]);
 }
 
-// Older messages above the first one, keeping what the reader sees where it is.
+// Older rows above the first one, keeping what the reader sees where it is.
 - (void)prepend:(const FSHItem *)items count:(size_t)count {
     if (!count) return;
     BOOL wasBottom = self.atBottom;
     self.programmatic = YES;
     CGFloat before = 0;
     NSUInteger anchor = [self anchorChar:&before];
-    NSInteger day = NSIntegerMin;
-    NSAttributedString *chunk = [self build:items count:count after:&day];
-    NSInteger newestDay = [self dayOf:items[count - 1].ts];
-    NSUInteger removed = 0;
-    [self.storage beginEditing];
-    // The old first day's separator goes when the new chunk already ends that day.
-    NSNumber *k = self.storage.length ? [self.storage attribute:kKind atIndex:0 effectiveRange:NULL] : nil;
-    if (k && k.intValue == kSeparator && newestDay == self.firstDay) {
-        NSUInteger next;
-        [self.storage.string getParagraphStart:NULL end:&next contentsEnd:NULL forRange:NSMakeRange(0, 0)];
-        [self.storage deleteCharactersInRange:NSMakeRange(0, next)];
-        removed = next;
-    }
+    NSAttributedString *chunk = [self build:items count:count];
     [self.storage insertAttributedString:chunk atIndex:0];
-    [self.storage endEditing];
-    self.firstDay = [self dayOf:items[0].ts];
     self.messages += count;
-    NSUInteger moved = anchor >= removed ? anchor - removed + chunk.length : chunk.length;
+    NSUInteger moved = anchor + chunk.length;
     [self.layout ensureLayoutForCharacterRange:NSMakeRange(0, MIN(moved + 1, self.storage.length))];
     [self.text sizeToFit];
-    if (!self.atBottom) [self scrollTo:NSMinY([self lineOfChar:moved]) + self.text.textContainerOrigin.y - before];
+    if (!wasBottom) [self scrollTo:NSMinY([self lineOfChar:moved]) + self.text.textContainerOrigin.y - before];
     CGFloat after;
     [self anchorChar:&after];
     self.lastDrift = after - before;
     self.askedOlder = NO;
     self.programmatic = NO;
     self.atBottom = wasBottom;
+}
+
+// Replaces every row, keeping the reader's place by the key of the row at the top of the view.
+- (void)resetItems:(const FSHItem *)items count:(size_t)count {
+    BOOL bottom = self.atBottom || !self.built;
+    CGFloat y = 0;
+    NSNumber *anchorKey = nil;
+    if (!bottom && self.storage.length) {
+        NSUInteger anchor = [self anchorChar:&y];
+        anchorKey = [self keyAtChar:anchor];
+    }
+    self.programmatic = YES;
+    [self.styles removeAllObjects];
+    self.width = self.scroll.contentSize.width;
+    [self.storage setAttributedString:[self build:items count:count]];
+    self.messages = count;
+    self.built = YES;
+    self.contentVersion++;
+    NSInteger start = anchorKey ? [self startOfKey:anchorKey] : -1;
+    if (start >= 0) {
+        [self.layout ensureLayoutForCharacterRange:NSMakeRange(0, MIN((NSUInteger)start + 1, self.storage.length))];
+        [self.text sizeToFit];
+        [self scrollTo:NSMinY([self lineOfChar:start]) + self.text.textContainerOrigin.y - y];
+        self.atBottom = NO;
+    } else {
+        [self scrollToBottom];
+        self.atBottom = YES;
+    }
+    self.programmatic = NO;
+    self.askedOlder = NO;
 }
 
 - (void)selectionChanged:(NSNotification *)n {
@@ -410,6 +507,7 @@ static void frostRefresh(FSHController *c);
     }
     BOOL was = self.atBottom;
     self.atBottom = [self offset] >= [self maxOffset] - 4;
+    if (was != self.atBottom && self.notify) self.notify(self.atBottom ? 12 : 11, 0);
     if (self.test && was != self.atBottom) hlog([NSString stringWithFormat:@"at_bottom %d -> %d (offset %.1f max %.1f height %.1f)", was, self.atBottom, [self offset], [self maxOffset], NSHeight(self.text.frame)]);
     if (!self.askedOlder && self.notify && [self offset] < 600 + [self minOffset]) {
         self.askedOlder = YES;
@@ -425,13 +523,39 @@ static void frostRefresh(FSHController *c);
     if (self.atBottom && !self.programmatic) [self scrollTo:[self maxOffset]];
 }
 
+// The key of the message whose row is at this height but whose bubble is not under the pointer.
+- (NSNumber *)rowKeyBesideBubbleAt:(NSPoint)point {
+    if (!self.storage.length) return nil;
+    NSPoint origin = self.text.textContainerOrigin;
+    CGFloat fraction;
+    NSUInteger glyph = [self.layout glyphIndexForPoint:NSMakePoint(self.width / 2, point.y - origin.y) inTextContainer:self.text.textContainer fractionOfDistanceThroughGlyph:&fraction];
+    NSUInteger ch = [self.layout characterIndexForGlyphAtIndex:MIN(glyph, MAX(self.layout.numberOfGlyphs, 1) - 1)];
+    NSUInteger start, contents;
+    [self.storage.string getParagraphStart:&start end:NULL contentsEnd:&contents forRange:NSMakeRange(MIN(ch, self.storage.length - 1), 0)];
+    NSNumber *kind = [self.storage attribute:kKind atIndex:start effectiveRange:NULL];
+    if (!kind || kind.intValue == kSeparator || contents <= start) return nil;
+    NSRange g = [self.layout glyphRangeForCharacterRange:NSMakeRange(start, contents - start) actualCharacterRange:NULL];
+    __block NSRect used = NSZeroRect; __block BOOL any = NO;
+    [self.layout enumerateLineFragmentsForGlyphRange:g usingBlock:^(NSRect r __unused, NSRect u, NSTextContainer *t __unused, NSRange rr __unused, BOOL *stop __unused) {
+        used = any ? NSUnionRect(used, u) : u; any = YES;
+    }];
+    if (!any) return nil;
+    NSRect bubble = NSInsetRect(NSOffsetRect(used, origin.x, origin.y), -kPadH, -kPadV);
+    if (point.y < NSMinY(bubble) || point.y > NSMaxY(bubble) || NSPointInRect(point, bubble)) return nil;
+    return [self.storage attribute:kKey atIndex:start effectiveRange:NULL];
+}
+
+- (void)rowKeyAction:(int)kind key:(NSNumber *)key {
+    if (self.notify) self.notify(kind, (int64_t)key.unsignedLongLongValue);
+}
+
 - (void)hintPressed:(NSButton *)b { if (self.notify) self.notify((int32_t)b.tag, 0); }
 - (void)toastPressed:(NSButton *)b { if (self.notify) self.notify((int32_t)(b.tag / 1000), b.tag % 1000); }
-- (void)hoverPressed:(NSButton *)b { if (self.notify) self.notify((int32_t)b.tag, (int64_t)self.hoverStart); }
+- (void)hoverPressed:(NSButton *)b { if (self.notify) self.notify((int32_t)b.tag, (int64_t)self.hoverKey); }
 
 - (void)hideHover {
     if (@available(macOS 26.0, *)) self.hoverBar.hidden = YES;
-    self.hoverStart = NSNotFound;
+    self.hoverKey = 0;
 }
 
 // The reaction, reply and forward buttons beside the bubble under the pointer: system glass,
@@ -483,7 +607,7 @@ static void frostRefresh(FSHController *c);
     bar.origin.y = NSMidY(bubble) - NSHeight(bar) / 2;
     self.hoverBar.frame = bar;
     self.hoverBar.hidden = NO;
-    self.hoverStart = start;
+    self.hoverKey = [[self.storage attribute:kKey atIndex:start effectiveRange:NULL] unsignedLongLongValue];
 }
 
 @end
@@ -498,7 +622,7 @@ static FSHController *controllerFor(NSView *host, BOOL make, FSHNotify notify) {
     c.notify = notify;
     c.storage = [NSTextStorage new];
     c.layout = [NSLayoutManager new];
-    c.layout.allowsNonContiguousLayout = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_LAZY") != NULL;
+    c.layout.allowsNonContiguousLayout = NO;
     [c.storage addLayoutManager:c.layout];
     NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:NSMakeSize(400, CGFLOAT_MAX)];
     tc.lineFragmentPadding = 0;
@@ -551,20 +675,6 @@ static void report(FSHController *c, FSHState *out) {
     out->at_bottom = c.atBottom;
 }
 
-static void fullLayout(FSHController *c) {
-    NSLayoutManager *lm = c.layout;
-    NSString *s = c.storage.string;
-    // Exact total height, by laying out everything once.
-    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    CGFloat estimated = NSHeight(c.text.frame);
-    [lm ensureLayoutForCharacterRange:NSMakeRange(0, s.length)];
-    [c.text sizeToFit];
-    hlog([NSString stringWithFormat:@"full layout of %lu chars: %.1f ms; document height estimated %.0f pt, exact %.0f pt", (unsigned long)s.length, (CFAbsoluteTimeGetCurrent() - t0) * 1000, estimated, NSHeight(c.text.frame)]);
-    [c scrollTo:[c maxOffset]];
-    c.atBottom = YES;
-}
-
-// Checks of the spike, run once the content is up (FS_WHATS_NATIVE_HISTORY_SPIKE_TEST=1).
 // The whole window as the compositor draws it (the system's own image of this process's window),
 // written as a PNG. CGWindowListCreateImage is looked up at run time: the SDK marks it obsolete.
 static void windowShot(FSHController *c, const char *path) {
@@ -589,123 +699,6 @@ void fs_history_window_shot_after(void *view, const char *path, double seconds) 
         if (!c) c = [FSHController new];
         c.host = host;
         windowShot(c, file.UTF8String);
-    });
-}
-
-static void selfTest(FSHController *c) {
-    NSLayoutManager *lm = c.layout;
-    NSString *s = c.storage.string;
-    // Variable heights: lines per message over the last 200 messages.
-    NSMutableDictionary *heights = [NSMutableDictionary new];
-    NSUInteger at = s.length, seen = 0;
-    while (at > 0 && seen < 200) {
-        NSUInteger start, next;
-        [s getParagraphStart:&start end:&next contentsEnd:NULL forRange:NSMakeRange(at - 1, 0)];
-        at = start;
-        NSNumber *k = [c.storage attribute:kKind atIndex:start effectiveRange:NULL];
-        if (!k || k.intValue == kSeparator) continue;
-        seen++;
-        NSRange g = [lm glyphRangeForCharacterRange:NSMakeRange(start, next - start) actualCharacterRange:NULL];
-        __block int lines = 0; __block CGFloat h = 0;
-        [lm enumerateLineFragmentsForGlyphRange:g usingBlock:^(NSRect r, NSRect u __unused, NSTextContainer *t __unused, NSRange rr __unused, BOOL *stop __unused) { lines++; h += NSHeight(r); }];
-        NSString *key = [NSString stringWithFormat:@"%02d lines", lines];
-        NSArray *prev = heights[key];
-        heights[key] = @[@(prev ? [prev[0] intValue] + 1 : 1), @(h)];
-    }
-    NSMutableString *desc = [NSMutableString new];
-    for (NSString *key in [heights.allKeys sortedArrayUsingSelector:@selector(compare:)])
-        [desc appendFormat:@"[%@ x%@ -> %.1f pt] ", key, heights[key][0], [heights[key][1] doubleValue]];
-    hlog([NSString stringWithFormat:@"heights, last 200 messages: %@", desc]);
-    NSMutableString *order = [NSMutableString new];
-    NSArray *subs = c.host.subviews;
-    for (NSUInteger i = 0; i < subs.count; i++) [order appendFormat:@"%lu:%@%@ ", (unsigned long)i, NSStringFromClass([subs[i] class]), subs[i] == c.scroll ? @"(history)" : @""];
-    hlog([NSString stringWithFormat:@"host subviews bottom to top: %@; history is a direct child: %d, lowest: %d", order, c.scroll.superview == c.host, subs.firstObject == c.scroll]);
-    hlog([NSString stringWithFormat:@"start: offset=%.1f max=%.1f at_bottom=%d doc=%.0f pt viewport=%.0f pt", [c offset], [c maxOffset], c.atBottom, NSHeight(c.text.frame), NSHeight(c.scroll.contentView.bounds)]);
-    // Continuous selection across rows, copied through a private pasteboard.
-    NSUInteger a = s.length - 1, hops = 0, b = 0;
-    while (a > 0 && hops < 4) {
-        NSUInteger st;
-        [s getParagraphStart:&st end:NULL contentsEnd:NULL forRange:NSMakeRange(a - 1, 0)];
-        a = st;
-        hops++;
-        if (hops == 1) b = st;
-    }
-    NSRange sel = NSMakeRange(a + 3, b + 5 - a - 3);
-    [c.text setSelectedRange:sel];
-    NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
-    [pb declareTypes:@[NSPasteboardTypeString] owner:nil];
-    BOOL wrote = [c.text writeSelectionToPasteboard:pb types:@[NSPasteboardTypeString]];
-    hlog([NSString stringWithFormat:@"writeSelection=%d selectedRange=%@ writable=%@", wrote, NSStringFromRange(c.text.selectedRange), c.text.writablePasteboardTypes]);
-    NSString *copied = [pb stringForType:NSPasteboardTypeString] ?: c.text.accessibilitySelectedText ?: @"";
-    NSUInteger breaks = [[copied componentsSeparatedByString:@"\n"] count] - 1;
-    hlog([NSString stringWithFormat:@"selection over %lu paragraphs: copied %lu chars with %lu line breaks, equals the storage slice: %d",
-          (unsigned long)hops, (unsigned long)copied.length, (unsigned long)breaks, [copied isEqualToString:[s substringWithRange:sel]]]);
-    [pb releaseGlobally];
-    [c.text setSelectedRange:NSMakeRange(0, 0)];
-    const char *shot = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_SHOT");
-    if (shot) {
-        NSBitmapImageRep *rep = [c.scroll bitmapImageRepForCachingDisplayInRect:c.scroll.bounds];
-        [c.scroll cacheDisplayInRect:c.scroll.bounds toBitmapImageRep:rep];
-        [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(shot) atomically:YES];
-        hlog(@"shot written");
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ fullLayout(c); });
-    // Rapid consecutive scrolls: after each one the frost must already match the offset, in the same pass.
-    {
-        int mismatches = 0, steps = 0;
-        c.frostCount = 0; c.frostTotal = 0; c.frostMax = 0;
-        CGFloat start = [c offset];
-        for (int i = 0; i < 60; i++) {
-            NSClipView *clip = c.scroll.contentView;
-            [clip scrollToPoint:NSMakePoint(0, MIN(MAX(start - 37.0 * (i + 1), [c minOffset]), [c maxOffset]))];
-            [c.scroll reflectScrolledClipView:clip];
-            steps++;
-            for (int b = 0; b < 2; b++) {
-                BOOL shown = b == 0 ? c.topShown : c.bottomShown;
-                if (shown && fabs([c.frostOffsets[b] doubleValue] - [c offset]) > 0.01) mismatches++;
-            }
-        }
-        hlog([NSString stringWithFormat:@"rapid scroll: %d steps, %d band/offset mismatches; %ld refreshes, mean %.2f ms, max %.2f ms (debug build, two bands each)", steps, mismatches, (long)c.frostCount, c.frostCount ? c.frostTotal / c.frostCount : 0, c.frostMax]);
-        c.atBottom = NO;
-    }
-    // Layer order: the composer's glass must stay above the history, and shown.
-    for (NSUInteger i = 0; i < c.host.subviews.count; i++) {
-        NSView *v = c.host.subviews[i];
-        if ([NSStringFromClass(v.class) isEqualToString:@"FSComposerGlass"])
-            hlog([NSString stringWithFormat:@"composer glass at index %lu (history at %lu), hidden=%d, frame %@", (unsigned long)i, (unsigned long)[c.host.subviews indexOfObject:c.scroll], v.hidden, NSStringFromRect(v.frame)]);
-    }
-    hlog([NSString stringWithFormat:@"rects (host %@): history %@ insets top %.0f bottom %.0f; band %@ hidden=%d; chip glass %@; hint %@; order band<chip: %d, history<band: %d",
-          NSStringFromSize(c.host.bounds.size), NSStringFromRect(c.scroll.frame), c.scroll.contentInsets.top, c.scroll.contentInsets.bottom,
-          NSStringFromRect(c.bandView.frame), c.bandView.hidden, NSStringFromRect(c.chipGlass.frame), NSStringFromRect(c.hintView.frame),
-          [c.host.subviews indexOfObject:c.bandView] < [c.host.subviews indexOfObject:c.chipLayer],
-          [c.host.subviews indexOfObject:c.scroll] < [c.host.subviews indexOfObject:c.bandView]]);
-    const char *wshot = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_WINDOW_SHOT");
-    if (wshot) windowShot(c, wshot);
-    hlog([NSString stringWithFormat:@"hint row shown=%d toasts view=%d", c.hintView && !c.hintView.hidden, c.toastView != nil]);
-    // Hover: the buttons appear beside the bubble under the pointer.
-    if (@available(macOS 26.0, *)) {
-        NSRect vis = c.text.visibleRect;
-        for (CGFloat y = NSMaxY(vis) - 30; y > NSMinY(vis) && (!c.hoverBar || c.hoverBar.hidden); y -= 9)
-            for (CGFloat x = 70; x < NSWidth(vis); x += NSWidth(vis) - 140) { [c hoverAt:NSMakePoint(x, y)]; if (c.hoverBar && !c.hoverBar.hidden) break; }
-        hlog([NSString stringWithFormat:@"hover buttons: shown=%d frame %@", c.hoverBar && !c.hoverBar.hidden, c.hoverBar ? NSStringFromRect(c.hoverBar.frame) : @"-"]);
-        [c hideHover];
-    }
-    // A narrower window re-wraps every bubble and keeps the bottom.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [c scrollTo:[c maxOffset]];
-        c.atBottom = YES;
-        NSWindow *w = c.host.window;
-        NSSize size = w.contentView.frame.size;
-        [w setContentSize:NSMakeSize(size.width - 140, size.height)];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            hlog([NSString stringWithFormat:@"after resize: width %.0f at_bottom=%d offset %.1f max %.1f", c.width, c.atBottom, [c offset], [c maxOffset]]);
-        });
-    });
-    // Scrolling by the reader to near the top asks Rust for older rows (the prepend check follows).
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSClipView *clip = c.scroll.contentView;
-        [clip scrollToPoint:NSMakePoint(0, 300)];
-        [c.scroll reflectScrolledClipView:clip];
     });
 }
 
@@ -1165,7 +1158,14 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
     if (out) memset(out, 0, sizeof *out);
     if (!c) return false;
     c.notify = notify;
-    if (!f || !window) { c.scroll.hidden = YES; report(c, out); return true; }
+    if (!f || !window) {
+        c.scroll.hidden = YES;
+        c.chipLayer.hidden = YES;
+        c.bandView.hidden = YES;
+        c.bottomBandView.hidden = YES;
+        report(c, out);
+        return true;
+    }
     CGFloat backing = window.backingScaleFactor, scale = f->ppp / backing;
     // The history runs down to the bottom of the composer's capsule, wherever the capsule is: AppKit
     // knows its glass, so this does not depend on what egui measured. The bottom band follows it.
@@ -1191,6 +1191,7 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
     NSRect rect = NSMakeRect(f->x * scale, f->y * scale, f->w * scale, f->h * scale);
     if (!host.isFlipped) rect.origin.y = NSHeight(host.bounds) - NSMaxY(rect);
     c.scroll.hidden = f->hidden;
+    c.chipLayer.hidden = f->hidden;
     c.bubbleIn = color(f->bubble_in);
     c.bubbleOut = color(f->bubble_out);
     c.pill = color(f->pill);
@@ -1221,48 +1222,43 @@ bool fs_history(void *view, const FSHFrame *f, FSHState *out, FSHNotify notify) 
         }
         if (bottom && c.built) [c scrollToBottom];
     }
-    if (f->reset || (!c.built && f->append_count)) {
-        c.width = c.scroll.contentSize.width;
-        [c.styles removeAllObjects];
+    // The rows: nothing new, an addition at an end, or a rebuild that keeps the reader's place.
+    if (f->mode == 1 || (!c.built && f->item_count)) {
         t0 = CFAbsoluteTimeGetCurrent();
-        NSInteger day = NSIntegerMin;
-        NSAttributedString *all = [c build:f->append count:f->append_count after:&day];
-        double buildMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000;
-        [c.storage setAttributedString:all];
-        c.lastDay = day;
-        c.firstDay = f->append_count ? [c dayOf:f->append[0].ts] : NSIntegerMin;
-        c.messages = f->append_count;
-        c.built = YES;
-        c.atBottom = YES;
-        t0 = CFAbsoluteTimeGetCurrent();
-        [c scrollToBottom];
-        // FS_WHATS_NATIVE_HISTORY_SPIKE_SCROLL=<points>: start that far above the bottom, to see messages pass under the bands.
-        const char *up = getenv("FS_WHATS_NATIVE_HISTORY_SPIKE_SCROLL");
-        if (up) { [c scrollTo:[c maxOffset] - atof(up)]; c.atBottom = NO; }
-        if (c.test) {
-            hlog([NSString stringWithFormat:@"%zu messages: build %.1f ms, layout at bottom %.1f ms, %lu chars", f->append_count, buildMs, (CFAbsoluteTimeGetCurrent() - t0) * 1000, (unsigned long)c.storage.length]);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ selfTest(c); });
-        }
-    } else if (f->append_count) {
-        NSInteger day = c.lastDay;
+        [c resetItems:f->items count:f->item_count];
+        if (c.test) hlog([NSString stringWithFormat:@"%zu rows: build and layout %.1f ms, %lu chars", f->item_count, (CFAbsoluteTimeGetCurrent() - t0) * 1000, (unsigned long)c.storage.length]);
+        c.contentVersion++;
+    } else if (f->mode == 2 && f->item_count) {
         BOOL bottom = c.atBottom;
-        [c.storage appendAttributedString:[c build:f->append count:f->append_count after:&day]];
-        c.lastDay = day;
-        c.messages += f->append_count;
+        [c.storage appendAttributedString:[c build:f->items count:f->item_count]];
+        c.messages += f->item_count;
+        c.contentVersion++;
         if (bottom) [c scrollToBottom];
+    } else if (f->mode == 3 && f->item_count) {
+        [c prepend:f->items count:f->item_count];
+        c.contentVersion++;
     }
-    if (f->prepend_count) {
-        t0 = CFAbsoluteTimeGetCurrent();
-        CGFloat y;
-        NSUInteger startBefore = [c anchorChar:&y];
-        NSString *textBefore = c.test ? [c preview:startBefore] : @"";
-        [c prepend:f->prepend count:f->prepend_count];
-        if (c.test)
-            hlog([NSString stringWithFormat:@"prepend %zu messages: %.1f ms; anchor row moved %.2f pt in the viewport",
-                  f->prepend_count, (CFAbsoluteTimeGetCurrent() - t0) * 1000, c.lastDrift]);
-        if (c.test) hlog([NSString stringWithFormat:@"prepend anchor row before %@ after %@ (same row: %d)", [textBefore stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [[c preview:[c anchorChar:&y]] stringByReplacingOccurrencesOfString:@"\n" withString:@"|"], [textBefore isEqualToString:[c preview:[c anchorChar:&y]]]]);
+    // Scroll requests from the screen (a jump to a message, the end, a page), as egui's list honours them.
+    if (f->scroll_bottom) {
+        [c scrollToBottom];
+        c.atBottom = YES;
+    } else if (f->scroll_key) {
+        NSInteger start = [c startOfKey:@(f->scroll_key)];
+        if (start >= 0) {
+            c.programmatic = YES;
+            [c.layout ensureLayoutForCharacterRange:NSMakeRange(0, MIN((NSUInteger)start + 1, c.storage.length))];
+            [c.text sizeToFit];
+            [c scrollTo:NSMinY([c lineOfChar:start]) + c.text.textContainerOrigin.y - c.scroll.contentInsets.top - 8];
+            c.programmatic = NO;
+            c.atBottom = [c offset] >= [c maxOffset] - 4;
+        }
+    } else if (f->page) {
+        CGFloat page = NSHeight(c.scroll.contentView.bounds) * 0.9;
+        CGFloat target = f->page == -2 ? [c minOffset] : f->page == 2 ? [c maxOffset] : [c offset] + page * f->page;
+        [c scrollTo:target];
+        c.atBottom = [c offset] >= [c maxOffset] - 4;
     }
-    if (f->append_count || f->prepend_count || f->reset) { c.contentVersion++; [c scheduleFrost]; }
+    if (f->mode || f->scroll_bottom || f->scroll_key || f->page) [c scheduleFrost];
     applyChip(c, f, scale, host);
     applyBand(c, f, scale, host);
     applyHint(c, f, scale);

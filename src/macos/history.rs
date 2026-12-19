@@ -1,15 +1,16 @@
-//! SPIKE: the message history as one AppKit text view (`history.m`), behind
-//! `FS_WHATS_NATIVE_HISTORY_SPIKE=1` in the demo build and for a text-only
-//! chat. egui still lays the screen out and reserves the transcript's rectangle
-//! (the one `App::selection_view` already tracks); AppKit draws the bubbles and
-//! scrolls, anchored at the bottom, and selects across rows. The rows are plain
-//! data: Rust hands the newest ones first and older ones when AppKit asks.
-//! Nothing here runs without the `demo` feature, and the default behaviour is
-//! untouched.
+//! The message history as one AppKit text view (`history.m`). egui lays the
+//! screen out and reserves the transcript's rectangle (the one
+//! `App::selection_view` tracks); AppKit draws the bubbles, scrolls anchored at
+//! the bottom, selects across rows and frosts the header and composer bands.
+//! The rows are plain data built from the open chat's real messages
+//! (`history_rows`). A chat uses it only while everything it has loaded is
+//! supported, and never in headless fixtures, behind a popup, dialog, call or
+//! the app lock, while selecting with check boxes, or with
+//! `FS_WHATS_EGUI_HISTORY=1`; then egui draws the transcript as it always did.
 
 /// Synthetic, deterministic chat content shared by the native spike and the
 /// egui baseline (`--demo-page history-spike`), so both draw the same text.
-#[cfg(feature = "demo")]
+#[cfg(any(test, feature = "demo"))]
 pub mod synthetic {
     /// Messages in the whole synthetic chat.
     pub const TOTAL: usize = 5_000;
@@ -91,26 +92,34 @@ pub mod synthetic {
     }
 }
 
-#[cfg(feature = "demo")]
+/// Whether the native history is on unless `FS_WHATS_EGUI_HISTORY=1` says otherwise.
+const DEFAULT_ON: bool = false;
+
 mod native {
-    use super::synthetic;
     use crate::app::App;
     use crate::macos::chat_list::FfiStr;
+    use crate::macos::history_rows::{self, Change, Kind, Row, Tick};
     use crate::model::Page;
     use egui::{Color32, Context};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::collections::HashSet;
     use std::{cell::Cell, cell::RefCell, ffi::c_void};
-
-    /// Rows handed over first, the newest ones.
-    const FIRST: usize = 4_000;
-    /// Rows handed over each time AppKit asks for older ones.
-    const CHUNK: usize = 500;
 
     #[repr(C)]
     struct FfiItem {
+        key: u64,
+        kind: u8,
+        own: u8,
+        tick: u8,
+        flags: u8,
+        timestamp: i64,
         text: FfiStr,
-        ts: i64,
-        from_me: u8,
+        name: FfiStr,
+        quote: FfiStr,
+        reactions: FfiStr,
+        footer: FfiStr,
+        header: FfiStr,
+        name_rgba: [u8; 4],
     }
 
     #[repr(C)]
@@ -123,7 +132,6 @@ mod native {
         inset_top: f64,
         inset_bottom: f64,
         hidden: u8,
-        reset: u8,
         chip: FfiChip,
         band: FfiBand,
         bottom_band: FfiBand,
@@ -131,10 +139,12 @@ mod native {
         toasts: *const FfiToast,
         toast_count: usize,
         toast_bottom: f64,
-        append: *const FfiItem,
-        append_count: usize,
-        prepend: *const FfiItem,
-        prepend_count: usize,
+        mode: u8,
+        items: *const FfiItem,
+        item_count: usize,
+        scroll_bottom: u8,
+        scroll_key: u64,
+        page: i8,
         background: [u8; 4],
         bubble_in: [u8; 4],
         bubble_out: [u8; 4],
@@ -217,10 +227,16 @@ mod native {
     #[derive(Default)]
     struct State {
         host: usize,
-        /// The oldest synthetic message handed over so far.
-        lowest: Option<usize>,
-        now: i64,
         ctx: Option<Context>,
+        /// The chat and rows the native view holds now.
+        chat: String,
+        sent: Vec<Row>,
+    }
+
+    /// The rows for the open chat this frame, decided before the screen is laid out.
+    struct Plan {
+        chat: String,
+        rows: Vec<Row>,
     }
 
     thread_local! {
@@ -233,15 +249,40 @@ mod native {
         static FIELD_BOTTOM: Cell<Option<f32>> = const { Cell::new(None) };
         static UNDER: Cell<f32> = const { Cell::new(0.0) };
         static COVERING: Cell<bool> = const { Cell::new(false) };
-        static WANTS_OLDER: Cell<bool> = const { Cell::new(false) };
+        static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
+        static CACHE: RefCell<(u64, Option<Vec<Row>>)> = const { RefCell::new((0, None)) };
+        static REQUESTS: RefCell<Requests> = RefCell::new(Requests::default());
+    }
+
+    /// What the screen asked of the list's scroll this frame.
+    #[derive(Default)]
+    struct Requests {
+        bottom: bool,
+        key: u64,
+        page: i8,
+    }
+
+    /// Called from the transcript before egui takes its scroll requests: the
+    /// native list honours the same ones.
+    pub fn observe(app: &App) {
+        REQUESTS.with_borrow_mut(|requests| {
+            requests.bottom |= app.scroll_to_bottom || app.scroll_to_bottom_forced;
+            if let Some(id) = app.scroll_anchor.as_deref() {
+                requests.key = history_rows::key_of(id);
+            }
+            if let Some(scroll) = app.scroll_page {
+                requests.page = match scroll {
+                    crate::model::Scroll::PageUp => -1,
+                    crate::model::Scroll::PageDown => 1,
+                    crate::model::Scroll::Top => -2,
+                    crate::model::Scroll::Bottom => 2,
+                };
+            }
+        });
     }
 
     extern "C" fn notify(kind: i32, value: i64) {
-        if kind == 1 {
-            WANTS_OLDER.set(true);
-        } else {
-            EVENTS.with_borrow_mut(|events| events.push((kind, value)));
-        }
+        EVENTS.with_borrow_mut(|events| events.push((kind, value)));
         if let Some(ctx) = STATE.with_borrow(|state| state.ctx.clone()) {
             ctx.request_repaint();
         }
@@ -304,26 +345,8 @@ mod native {
         }
     }
 
-    fn enabled() -> bool {
-        std::env::var_os("FS_WHATS_NATIVE_HISTORY_SPIKE").is_some_and(|value| value == "1")
-    }
-
     fn rgba(color: Color32) -> [u8; 4] {
         color.to_srgba_unmultiplied()
-    }
-
-    fn items(range: std::ops::Range<usize>, now: i64) -> Vec<(bool, i64, String)> {
-        range.map(|index| synthetic::message(index, now)).collect()
-    }
-
-    fn ffi(rows: &[(bool, i64, String)]) -> Vec<FfiItem> {
-        rows.iter()
-            .map(|(own, ts, text)| FfiItem {
-                text: FfiStr::of(text),
-                ts: *ts,
-                from_me: u8::from(*own),
-            })
-            .collect()
     }
 
     /// Called after layout: hosts, moves or hides the history over the
@@ -340,64 +363,96 @@ mod native {
         };
         let view = handle.ns_view.as_ptr();
         window_shot(view);
-        if !enabled() {
-            return;
-        }
         let rect = *app
             .selection_view
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let available = app.accounts.get(app.active).is_some()
-            && app.page == Page::Chats
-            && app.open_chat.is_some()
-            && !app.app_lock.is_locked()
-            && app.dialog.is_none()
-            && !app.call_screen_up()
-            && !egui::Popup::is_any_open(ctx)
-            // Whenever the native composer steps aside (a preview, the sticker
-            // view, a reaction, a drop) egui draws its own: the history must not
-            // cover that, so it steps aside too.
-            && crate::macos::composer::usable(app, ctx);
-        COVERING.set(available && rect.is_some());
-        let Some(rect) = rect else {
-            return;
-        };
-        let (first, now) = STATE.with_borrow_mut(|state| {
+        STATE.with_borrow_mut(|state| {
             state.host = view as usize;
             if state.ctx.is_none() {
                 state.ctx = Some(ctx.clone());
-                state.now = crate::util::now();
             }
-            (state.lowest.is_none(), state.now)
         });
-        if first && std::env::var_os("FS_WHATS_NATIVE_HISTORY_SPIKE_TEST").is_some() {
+        let plan = PLAN.with_borrow_mut(Option::take);
+        let available = plan.is_some() && rect.is_some();
+        let Some(rect) = rect else {
+            hide(view);
+            return;
+        };
+        if std::env::var_os("FS_WHATS_NATIVE_HISTORY_TEST").is_some()
+            && app.toasts.is_empty()
+            && STATE.with_borrow(|state| state.sent.is_empty())
+        {
             app.toasts.push(crate::model::Toast {
-                message: "Prueba del spike: no se pudo enviar".to_owned(),
+                message: "Toast de prueba".to_owned(),
                 kind: crate::model::ToastKind::Error,
                 created: std::time::Instant::now(),
             });
         }
         drain_events(app);
-        let older = WANTS_OLDER.replace(false);
-        let lowest = STATE.with_borrow(|state| state.lowest);
-        let (reset, append, prepend) = if first {
-            (
-                true,
-                items(synthetic::TOTAL - FIRST..synthetic::TOTAL, now),
-                Vec::new(),
-            )
-        } else if let (true, Some(lowest)) = (older, lowest.filter(|lowest| *lowest > 0)) {
-            let from = lowest.saturating_sub(CHUNK);
-            (false, Vec::new(), items(from..lowest, now))
-        } else {
-            (false, Vec::new(), Vec::new())
+        // What the native view must do to show these rows: nothing, add at an
+        // end, or rebuild keeping its place.
+        let (mode, send_from, send_to) = match &plan {
+            Some(plan) => STATE.with_borrow_mut(|state| {
+                let change = if state.chat == plan.chat {
+                    history_rows::diff(&state.sent, &plan.rows)
+                } else {
+                    Change::Reset
+                };
+                let total = plan.rows.len();
+                let result = match change {
+                    Change::Same => (0, 0, 0),
+                    Change::Append(n) => (2, total - n, total),
+                    Change::Prepend(n) => (3, 0, n),
+                    Change::Reset => (1, 0, total),
+                };
+                if !matches!(change, Change::Same) {
+                    state.chat.clone_from(&plan.chat);
+                    state.sent.clone_from(&plan.rows);
+                }
+                result
+            }),
+            None => (0, 0, 0),
         };
-        if first {
-            STATE.with_borrow_mut(|state| state.lowest = Some(synthetic::TOTAL - FIRST));
-        } else if !prepend.is_empty() {
-            let from = lowest.unwrap_or(0).saturating_sub(CHUNK);
-            STATE.with_borrow_mut(|state| state.lowest = Some(from));
-        }
+        let rows: &[Row] = plan
+            .as_ref()
+            .map_or(&[], |plan| &plan.rows[send_from..send_to]);
+        let palette = &app.palette;
+        let hues: Vec<[u8; 4]> = rows
+            .iter()
+            .map(|row| rgba(palette.avatar(row.name_hue)))
+            .collect();
+        let items: Vec<FfiItem> = rows
+            .iter()
+            .zip(&hues)
+            .map(|(row, hue)| FfiItem {
+                key: row.key,
+                kind: match row.kind {
+                    Kind::Message => 0,
+                    Kind::Separator => 1,
+                    Kind::Divider => 2,
+                },
+                own: u8::from(row.own),
+                tick: match row.tick {
+                    Tick::None => 0,
+                    Tick::Pending => 1,
+                    Tick::Sent => 2,
+                    Tick::Delivered => 3,
+                    Tick::Read => 4,
+                    Tick::Failed => 5,
+                },
+                flags: u8::from(row.edited) | (u8::from(row.starred) << 1),
+                timestamp: row.timestamp,
+                text: FfiStr::of(&row.text),
+                name: row.name.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+                quote: row.quote.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+                reactions: FfiStr::of(&row.reactions),
+                footer: FfiStr::of(&row.footer),
+                header: FfiStr::of(&row.copy_header),
+                name_rgba: *hue,
+            })
+            .collect();
+        let requests = REQUESTS.with_borrow_mut(std::mem::take);
         let chip_data = CHIP.with_borrow_mut(Option::take);
         let rect4 = |rect: egui::Rect| {
             [
@@ -508,8 +563,6 @@ mod native {
                 error: u8::from(*error),
             })
             .collect();
-        let palette = &app.palette;
-        let (append_items, prepend_items) = (ffi(&append), ffi(&prepend));
         // Out under the header above and the composer below.
         let under = UNDER.get().max(0.0);
         let bottom = FIELD_BOTTOM
@@ -524,7 +577,6 @@ mod native {
             inset_bottom: f64::from(bottom),
             ppp: f64::from(ctx.pixels_per_point()),
             hidden: u8::from(!available),
-            reset: u8::from(reset),
             chip,
             band,
             bottom_band,
@@ -532,10 +584,12 @@ mod native {
             toasts: toast_items.as_ptr(),
             toast_count: toast_items.len(),
             toast_bottom: f64::from(toast_bottom),
-            append: append_items.as_ptr(),
-            append_count: append_items.len(),
-            prepend: prepend_items.as_ptr(),
-            prepend_count: prepend_items.len(),
+            mode,
+            items: items.as_ptr(),
+            item_count: items.len(),
+            scroll_bottom: u8::from(requests.bottom),
+            scroll_key: requests.key,
+            page: requests.page,
             background: rgba(palette.chat),
             bubble_in: rgba(palette.bubble_in),
             bubble_out: rgba(palette.bubble_out),
@@ -550,12 +604,164 @@ mod native {
         unsafe { fs_history(view, &raw const frame, &raw mut state, notify) };
     }
 
+    /// Hides the view without touching what it holds.
+    fn hide(view: *mut c_void) {
+        // SAFETY: a null frame only hides the view.
+        let mut state = FfiState::default();
+        unsafe { fs_history(view, std::ptr::null(), &raw mut state, notify) };
+    }
+
+    /// Decides, before the screen is laid out, whether the native history
+    /// draws the open chat this frame, and builds its rows. Everything that
+    /// can make egui draw the transcript is checked here.
+    pub fn decide(app: &App, ctx: &Context) {
+        COVERING.set(false);
+        PLAN.with_borrow_mut(|plan| *plan = None);
+        if !wanted()
+            || objc2::MainThreadMarker::new().is_none()
+            || app.accounts.get(app.active).is_none()
+            || app.page != Page::Chats
+            || app.app_lock.is_locked()
+            || app.dialog.is_some()
+            || app.call_screen_up()
+            || egui::Popup::is_any_open(ctx)
+            || !crate::macos::composer::usable(app, ctx)
+            || app.selection.is_some()
+        {
+            return;
+        }
+        let Some(chat) = app.current_chat() else {
+            return;
+        };
+        let Some(conversation) = app.conversations.get(&chat.id) else {
+            return;
+        };
+        let divider = app
+            .unread_divider
+            .as_ref()
+            .filter(|divider| divider.chat == chat.id)
+            .and_then(|divider| {
+                crate::ui::conversation::unread_divider_message(
+                    &conversation.messages,
+                    divider.count,
+                )
+                .map(|message| (message.id.as_str(), divider.count))
+            });
+        let stars = app.stars.get(&chat.id);
+        let key = fingerprint(
+            &chat.id,
+            &conversation.messages,
+            stars,
+            divider,
+            chat.is_group(),
+            app.locale,
+        );
+        let rows = CACHE.with_borrow_mut(|cache| {
+            if cache.0 != key || cache.1.is_none() {
+                let name_of = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
+                let my_name = app.me_name.clone().unwrap_or_default();
+                let built = history_rows::build(
+                    &conversation.messages,
+                    &history_rows::Context {
+                        group: chat.is_group(),
+                        locale: app.locale,
+                        name_of: &name_of,
+                        my_name: &my_name,
+                        starred: stars,
+                        divider,
+                    },
+                );
+                *cache = (key, built);
+            }
+            cache.1.clone()
+        });
+        let Some(rows) = rows else {
+            // Unsupported content: egui draws this chat whole.
+            CACHE.with_borrow_mut(|cache| cache.1 = None);
+            return;
+        };
+        COVERING.set(true);
+        PLAN.with_borrow_mut(|plan| {
+            *plan = Some(Plan {
+                chat: chat.id.clone(),
+                rows,
+            });
+        });
+    }
+
+    /// A cheap hash of everything the rows show, so they are rebuilt only when it changes.
+    fn fingerprint(
+        chat: &str,
+        messages: &[crate::model::Message],
+        stars: Option<&HashSet<String>>,
+        divider: Option<(&str, u32)>,
+        group: bool,
+        locale: crate::i18n::Locale,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        chat.hash(&mut hasher);
+        messages.len().hash(&mut hasher);
+        for message in messages {
+            message.id.hash(&mut hasher);
+            message.timestamp.hash(&mut hasher);
+            (message.status as u8).hash(&mut hasher);
+            message.edited.hash(&mut hasher);
+            message.reactions.len().hash(&mut hasher);
+            if let crate::model::Content::Text { text, .. } = &message.content {
+                text.len().hash(&mut hasher);
+            }
+            stars
+                .is_some_and(|stars| stars.contains(&message.id))
+                .hash(&mut hasher);
+        }
+        divider.hash(&mut hasher);
+        group.hash(&mut hasher);
+        (locale as u8).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Whether the native history is switched on: by default, unless
+    /// `FS_WHATS_EGUI_HISTORY=1` asks for egui's.
+    fn wanted() -> bool {
+        if std::env::var_os("FS_WHATS_EGUI_HISTORY").is_some_and(|value| value == "1") {
+            return false;
+        }
+        super::DEFAULT_ON
+            || std::env::var_os("FS_WHATS_NATIVE_HISTORY").is_some_and(|value| value == "1")
+    }
+
     /// Turns what the native controls reported into the same actions egui's
     /// widgets push.
     fn drain_events(app: &mut App) {
         use crate::model::{Action, Dialog};
+        let Some(chat) = app.open_chat.clone() else {
+            EVENTS.with_borrow_mut(Vec::clear);
+            return;
+        };
+        let id_of = |key: i64| -> Option<String> {
+            STATE.with_borrow(|state| {
+                state
+                    .sent
+                    .iter()
+                    .find(|row| row.key == key as u64 && !row.id.is_empty())
+                    .map(|row| row.id.clone())
+            })
+        };
         for (kind, value) in EVENTS.with_borrow_mut(std::mem::take) {
             match kind {
+                1 => {
+                    let complete = app
+                        .conversations
+                        .get(&chat)
+                        .is_some_and(|conversation| conversation.complete);
+                    if !complete {
+                        app.actions.push(Action::LoadOlder {
+                            chat: chat.clone(),
+                            explicit: true,
+                        });
+                    }
+                }
                 2 => app.actions.push(Action::DismissToast(value as usize)),
                 3 => {
                     if let Some(toast) = app.toasts.get(value as usize) {
@@ -564,9 +770,26 @@ mod native {
                 }
                 4 => app.actions.push(Action::SetShortcutHints(false)),
                 5 => app.actions.push(Action::ShowDialog(Dialog::Shortcuts)),
-                // React, reply and forward act on a message of the chat; the
-                // spike's messages are synthetic and belong to no chat.
-                6..=8 => eprintln!("history-spike: hover button {kind} on paragraph {value}"),
+                // Reaction, reply and forward: the hover controls' actions.
+                6 => {
+                    if let Some(id) = id_of(value) {
+                        app.actions
+                            .push(crate::ui::conversation::open_reaction_picker_action(
+                                &chat, &id, false,
+                            ));
+                    }
+                }
+                7 | 10 => {
+                    if let Some(id) = id_of(value) {
+                        app.actions.push(Action::Reply(id));
+                    }
+                }
+                8 => {
+                    if let Some(id) = id_of(value) {
+                        app.actions
+                            .push(crate::ui::conversation::forward_action(&chat, &id));
+                    }
+                }
                 _ => {}
             }
         }
@@ -582,11 +805,11 @@ mod native {
     }
 }
 
-#[cfg(feature = "demo")]
-pub use native::{band, chip, close, covering, hint, note_field_bottom, note_under, sync, toasts};
+pub use native::{
+    band, chip, close, covering, decide, hint, note_field_bottom, note_under, observe, sync, toasts,
+};
 
 /// What the native title chip shows (plain data, egui points).
-#[cfg(feature = "demo")]
 pub struct Chip {
     pub glass: egui::Rect,
     pub avatar: egui::Rect,
@@ -604,7 +827,6 @@ pub struct Chip {
 }
 
 /// The hint row under the composer: egui lays it out, the history draws it.
-#[cfg(feature = "demo")]
 pub struct Hint {
     pub row: egui::Rect,
     pub close: egui::Rect,
@@ -613,15 +835,7 @@ pub struct Hint {
     pub color: egui::Color32,
 }
 
-/// Without the demo feature there is no spike.
-#[cfg(not(feature = "demo"))]
-pub fn sync(_app: &mut crate::app::App, _ctx: &egui::Context, _frame: &eframe::Frame) {}
-
-/// Without the demo feature there is no spike.
-#[cfg(not(feature = "demo"))]
-pub fn close() {}
-
-#[cfg(all(test, feature = "demo"))]
+#[cfg(test)]
 mod tests {
     use super::synthetic;
 

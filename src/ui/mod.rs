@@ -528,8 +528,7 @@ fn toasts(app: &mut App, ctx: &egui::Context) {
     if app.toasts.is_empty() {
         return;
     }
-    // The native history spike draws the toasts itself, above the messages.
-    #[cfg(feature = "demo")]
+    // The native history draws the toasts itself, above the messages.
     if crate::macos::history::covering() {
         let bottom = ctx
             .data(|data| data.get_temp::<egui::Rect>(composer_rect_id()))

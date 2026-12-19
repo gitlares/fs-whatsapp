@@ -84,12 +84,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let ease = HEADER_TAIL + bar.height() * HEADER_EASE;
                 // The native history frosts and veils the messages under the
                 // header itself, with the same band and ease.
-                #[cfg(feature = "demo")]
                 let native_band = crate::macos::history::covering();
-                #[cfg(not(feature = "demo"))]
-                let native_band = false;
                 if native_band {
-                    #[cfg(feature = "demo")]
                     crate::macos::history::band(
                         frosted,
                         ease,
@@ -565,7 +561,6 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     .scope(|ui| {
                         // The native history draws the title chip itself (glass over
                         // the messages): egui only lays it out.
-                        #[cfg(feature = "demo")]
                         if palette.vibrant() && crate::macos::history::covering() {
                             ui.set_invisible();
                         }
@@ -702,12 +697,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         pos2(text.center().x, avatar.center().y),
                         text.size() + 2.0 * padding,
                     );
-                    #[cfg(feature = "demo")]
                     let native = crate::macos::history::covering();
-                    #[cfg(not(feature = "demo"))]
-                    let native = false;
                     if native {
-                        #[cfg(feature = "demo")]
                         crate::macos::history::chip(crate::macos::history::Chip {
                             glass: glass_rect,
                             avatar,
@@ -2601,10 +2592,7 @@ fn composer(
                 ui.add_space(2.0);
                 // The native history draws this row itself (above the messages);
                 // egui only lays it out and keeps its widgets' places.
-                #[cfg(feature = "demo")]
                 let native_hint = crate::macos::history::covering();
-                #[cfg(not(feature = "demo"))]
-                let native_hint = false;
                 let hint_top = ui.cursor().top();
                 let mut close_rect = egui::Rect::NOTHING;
                 let mut keys_rect = egui::Rect::NOTHING;
@@ -2642,9 +2630,6 @@ fn composer(
                         }
                     });
                 });
-                #[cfg(not(feature = "demo"))]
-                let _ = (hint_top, close_rect, keys_rect);
-                #[cfg(feature = "demo")]
                 if native_hint {
                     crate::macos::history::hint(crate::macos::history::Hint {
                         row: egui::Rect::from_min_max(
@@ -3751,11 +3736,11 @@ struct TextSelectionRows {
 /// The conversation's messages. `under` is how much of the list's top lies
 /// beneath the header, which a vibrant window lays over it.
 fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bottom: Option<f32>) {
-    // The native history spike draws the bubbles over this rectangle: lay the
-    // list out (its rectangle is the spike's) but paint nothing, so the
+    // The native history draws the bubbles over this rectangle: lay the list
+    // out (its rectangle is the native view's) but paint nothing, so the
     // wallpaper shows through.
-    #[cfg(feature = "demo")]
     if crate::macos::history::covering() {
+        crate::macos::history::observe(app);
         crate::macos::history::note_under(under);
         crate::macos::history::note_field_bottom(field_bottom);
         ui.set_invisible();
@@ -5834,7 +5819,7 @@ struct RunPlace {
 /// from the end. Rows FS Whats filed for itself (a call entry, a timer notice)
 /// are never counted as unread, so counting one here would put the divider on
 /// the wrong row.
-fn unread_divider_message(messages: &[Message], count: u32) -> Option<&Message> {
+pub(crate) fn unread_divider_message(messages: &[Message], count: u32) -> Option<&Message> {
     messages
         .iter()
         .rev()
