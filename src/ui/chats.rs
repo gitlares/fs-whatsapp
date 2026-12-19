@@ -525,8 +525,8 @@ pub fn chat_row_id(chat: &str) -> egui::Id {
     egui::Id::unique(("chat-row", chat))
 }
 
-/// Stable id of the menu `App::open_chat_menu` keeps open, for tests.
-#[cfg(any(test, feature = "demo"))]
+/// Stable id of a row's context menu, shared by `App::open_chat_menu` and the
+/// native list's right click.
 pub fn chat_menu_id(chat: &str) -> egui::Id {
     egui::Id::unique(("chat-menu", chat))
 }
@@ -1088,6 +1088,9 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         widgets::empty_state(ui, &palette, Icon::MessageCircle, &title, &body);
         return;
     }
+    if native_list(app, ui, &order, to_top) {
+        return;
+    }
     // Rows touch: one clickable surface from top to bottom, no gaps or rules.
     ui.spacing_mut().item_spacing.y = 0.0;
     let row_height = theme::ROW_HEIGHT;
@@ -1096,6 +1099,10 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         .id_salt("chat-list")
         .auto_shrink([false, false]);
     let list_id = ui.make_persistent_id(egui::IdSalt::new("chat-list"));
+    // The rows start where AppKit's table was, after it drew them.
+    if let Some(offset) = crate::macos::chat_list::offset_for_egui() {
+        scroll_area = scroll_area.vertical_scroll_offset(offset);
+    }
     if let Some(offset) = widgets::take_scroll_offset(ui.ctx(), list_id) {
         scroll_area = scroll_area.vertical_scroll_offset(offset.y);
     }
@@ -1171,6 +1178,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     if !copy {
         ui.ctx()
             .data_mut(|data| data.insert_temp(shared_offset_id(), output.state.clamped_offset().y));
+        crate::macos::chat_list::remember_egui_offset(output.state.clamped_offset().y);
     }
     app.scroll_route
         .place(crate::app::ScrollPane::Chats, output.inner_rect);
@@ -1179,6 +1187,334 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         data.insert_temp(list_offset_id(), output.state.clamped_offset().y);
         data.insert_temp(list_offset_id().with("id"), output.id);
     });
+}
+
+/// The chat list drawn by AppKit's table, when this window can host it and
+/// nothing needs to draw over it. Returns whether it took the list: otherwise
+/// egui's rows draw it, from where the table was.
+fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) -> bool {
+    use crate::macos::chat_list as native;
+    let ctx = ui.ctx().clone();
+    if !native::hosted(&ctx) {
+        return false;
+    }
+    let list_id = native::focus_id();
+    // The arrows opened a chat: the list keeps the focus the chat asked for.
+    if native::keeping_focus(app.focus_composer) {
+        app.focus_composer = false;
+        ctx.memory_mut(|memory| memory.request_focus(list_id));
+    }
+    let rect = ui.available_rect_before_wrap();
+    let copy = ctx
+        .data(|data| data.get_temp::<bool>(slide_copy_id()))
+        .is_some();
+    let usable = ui.is_enabled()
+        && !copy
+        && rect.width() > 1.0
+        && rect.height() > 1.0
+        && ui.clip_rect().contains_rect(rect)
+        && app.dialog.is_none()
+        && !app.app_lock.is_locked();
+    if !usable {
+        return false;
+    }
+    let total = order.len();
+    let mut menu_asked = false;
+    for event in native::take_events() {
+        use native::ListEvent;
+        match event {
+            ListEvent::Open(chat) => {
+                app.actions.push(Action::OpenChat(chat.clone()));
+                if !app.show_archived {
+                    app.actions.push(Action::KeepUnread(chat));
+                }
+            }
+            ListEvent::Menu(chat, at) => {
+                native::request_menu(&chat, at);
+                menu_asked = true;
+            }
+            ListEvent::Enter => app.actions.push(Action::FocusComposer),
+            ListEvent::Text(text) => {
+                if app.open_chat.is_some() {
+                    app.actions.push(Action::FocusComposer);
+                    native::type_later(text);
+                }
+            }
+            ListEvent::Focus(true) => ctx.memory_mut(|memory| memory.request_focus(list_id)),
+            ListEvent::Focus(false) => ctx.memory_mut(|memory| {
+                if memory.has_focus(list_id) {
+                    memory.surrender_focus(list_id);
+                }
+            }),
+            ListEvent::Moved => {}
+            step @ (ListEvent::Step(_) | ListEvent::Home | ListEvent::End | ListEvent::Page(_)) => {
+                let (_, visible) = native::visible();
+                let chats: Vec<String> = order
+                    .iter()
+                    .map(|&index| app.chats[index].id.clone())
+                    .collect();
+                if let Some(next) = native::target(
+                    &chats,
+                    app.open_chat.as_deref(),
+                    &step,
+                    visible.saturating_sub(1),
+                ) {
+                    let chat = chats[next].clone();
+                    app.scroll_chat_into_view = Some(chat.clone());
+                    app.actions.push(Action::OpenChat(chat.clone()));
+                    if !app.show_archived {
+                        app.actions.push(Action::KeepUnread(chat));
+                    }
+                    native::keep_focus();
+                }
+            }
+        }
+    }
+    let popup = egui::Popup::is_any_open(&ctx);
+    let live = native::ready() && !popup && !menu_asked;
+    if popup || menu_asked {
+        return false;
+    }
+    let row_height = theme::ROW_HEIGHT;
+    let (first, count) = native::visible();
+    let count = if count == 0 {
+        (rect.height() / row_height).ceil() as usize + 1
+    } else {
+        count
+    };
+    let range = native::window(first, count, total);
+    let palette = app.palette;
+    let now = crate::util::now();
+    let rows: Vec<native::Row> = range
+        .clone()
+        .map(|index| {
+            let chat = app.chats[order[index]].clone();
+            native_row(app, &chat, now)
+        })
+        .collect();
+    let target = app.scroll_chat_into_view.as_ref().and_then(|target| {
+        order
+            .iter()
+            .position(|&index| app.chats[index].id == *target)
+    });
+    let mut offset = native::take_egui_offset();
+    if let Some(target) = target {
+        offset = Some(row_scroll_offset(
+            offset.unwrap_or_else(native::offset),
+            rect.height(),
+            target,
+            row_height,
+            0.0,
+        ));
+        app.scroll_chat_into_view = None;
+    } else if to_top && native::offset() <= row_height {
+        offset = Some(0.0);
+    }
+    let selected = app.open_chat.clone().unwrap_or_default();
+    let focus = ctx.memory(|memory| memory.has_focus(list_id));
+    native::submit(native::Frame {
+        rect,
+        hidden: !live,
+        focus,
+        offset,
+        rows,
+        start: range.start,
+        total,
+        selected,
+        style: native_style(&palette),
+        icons: [
+            Icon::Users.bytes(),
+            Icon::User.bytes(),
+            Icon::Timer.bytes(),
+            Icon::VolumeX.bytes(),
+            Icon::Pin.bytes(),
+        ],
+        label: crate::i18n::gettext(app.locale, "Chats").into_owned(),
+    });
+    if !live {
+        // The table is not up yet: egui draws this frame's rows.
+        return false;
+    }
+    native::mark_native();
+    let response = ui.interact(rect, list_id, Sense::focusable_noninteractive());
+    ui.advance_cursor_after_rect(rect);
+    response.tab_stop(Stop::ChatList);
+    true
+}
+
+fn native_style(palette: &Palette) -> crate::macos::chat_list::Style {
+    let rgba = |color: egui::Color32| color.to_srgba_unmultiplied();
+    let (selected, hover) = if palette.vibrant() {
+        (
+            palette.tint(theme::TINT_SELECTED),
+            palette.tint(theme::TINT_HOVER),
+        )
+    } else {
+        (palette.surface_active, palette.surface_hover)
+    };
+    crate::macos::chat_list::Style {
+        accent: rgba(palette.accent),
+        on_accent: rgba(palette.on_accent),
+        dim: rgba(palette.dim),
+        text: rgba(palette.text),
+        surface: rgba(palette.surface),
+        selected_fill: rgba(selected),
+        hover_fill: rgba(hover),
+        selected_edge: rgba(palette.raised_edge(palette.surface_active)),
+        hover_edge: rgba(palette.raised_edge(palette.surface_hover)),
+        shadow: rgba(palette.bubble_shadow().color.gamma_multiply(0.6)),
+        vibrant: u8::from(palette.vibrant()),
+    }
+}
+
+/// A chat row's contents for AppKit: what `row` and `paint_row_head` draw,
+/// in plain data.
+fn native_row(app: &mut App, chat: &Chat, now: i64) -> crate::macos::chat_list::Row {
+    use crate::macos::chat_list::{Row, Run, flag};
+    let palette = app.palette;
+    let locale = app.locale;
+    let rgba = |color: egui::Color32| color.to_srgba_unmultiplied();
+    let title = app.chat_title(chat);
+    let muted = chat.muted(now);
+    let unread = chat.looks_unread();
+    let picture = app.avatar(&chat.id);
+    let community = super::communities::chat_badge(app, chat);
+    let preview_color = if unread && !muted {
+        palette.secondary
+    } else {
+        palette.dim
+    };
+    let mut row = Row {
+        id: chat.id.clone(),
+        access: unread_announcement(locale, &title, chat),
+        picture: picture
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        avatar_fill: rgba(palette.avatar(crate::util::hue(&chat.id))),
+        name_rgba: rgba(palette.text),
+        stamp: if chat.last_activity > 0 {
+            crate::util::chat_stamp(locale, chat.last_activity)
+        } else {
+            String::new()
+        },
+        stamp_rgba: rgba(if unread && !muted {
+            palette.accent
+        } else {
+            palette.dim
+        }),
+        ..Default::default()
+    };
+    match widgets::placeholder(&title, &chat.id) {
+        widgets::Placeholder::Icon(Icon::Users) => row.placeholder = 1,
+        widgets::Placeholder::Icon(_) => row.placeholder = 2,
+        widgets::Placeholder::Initials(initials) => row.initials = initials,
+    }
+    row.title = title;
+    let mut flags = 0;
+    if chat.disappearing_timer().is_some() {
+        flags |= flag::DISAPPEARING;
+    }
+    if unread {
+        flags |= flag::NAME_BOLD;
+        if chat.unread > 0 {
+            row.badge = 1;
+            row.badge_text = if chat.unread > 99 {
+                "99+".to_owned()
+            } else {
+                chat.unread.to_string()
+            };
+        } else if chat.marked_unread {
+            row.badge = 2;
+        }
+    }
+    if muted {
+        flags |= flag::MUTED | flag::BADGE_MUTED;
+    }
+    // A mention calls even in a muted chat, as on WhatsApp.
+    if chat.unread > 0 && chat.unread_mention.is_some() {
+        flags |= flag::MENTION;
+    }
+    if chat.pinned {
+        flags |= flag::PINNED;
+    }
+    if let Some((name, color)) = community {
+        flags |= flag::COMMUNITY;
+        row.community = name;
+        row.community_rgba = rgba(color);
+    }
+    let run = |text: String, weight: u8, color: egui::Color32| Run {
+        text,
+        weight,
+        rgba: rgba(color),
+    };
+    let typing = app.typing_in(&chat.id);
+    if !typing.is_empty() {
+        let recording = typing[0].2 == ChatActivity::RecordingAudio;
+        let name = typing[0].1.trim_start_matches('~');
+        let who = if chat.is_group() && recording {
+            crate::i18n::gettext(locale, "{name} is recording audio…").replace("{name}", name)
+        } else if chat.is_group() {
+            crate::i18n::gettext(locale, "{name} is typing…").replace("{name}", name)
+        } else if recording {
+            crate::i18n::gettext(locale, "recording audio…").into_owned()
+        } else {
+            crate::i18n::gettext(locale, "typing…").into_owned()
+        };
+        row.runs.push(run(who, 1, palette.accent));
+    } else if let Some(draft) = app.draft_preview(&chat.id) {
+        // Unsent text waits here as in WhatsApp, marked in the accent.
+        let label = format!("{} ", crate::i18n::gettext(locale, "Draft:"));
+        row.runs.push(run(label, 1, palette.accent));
+        row.runs.push(run(clip_preview(&draft), 0, preview_color));
+    } else if let Some(last) = &chat.last {
+        let mut prefix = String::new();
+        if last.from_me {
+            flags |= flag::TICK_SLOT;
+            let status = super::conversation::display_delivery(
+                last.status,
+                last.from_me,
+                chat.kind,
+                app.account_receipts_off,
+            );
+            use fastframe_ui::MessageStatus as Mark;
+            row.tick = match widgets::tick_status(status) {
+                None => 0,
+                Some(Mark::Sending) => 1,
+                Some(Mark::Sent) => 2,
+                Some(Mark::Failed) => 4,
+                Some(_) => 3,
+            };
+            row.tick_rgba = rgba(match status {
+                crate::model::Delivery::Read | crate::model::Delivery::Played => palette.read,
+                crate::model::Delivery::Failed => palette.danger,
+                _ => palette.secondary,
+            });
+        } else if chat.is_group() {
+            let sender = app.display_name_or(&last.sender, last.sender_name.as_deref());
+            let first = app.short_name(&last.sender, &sender);
+            prefix = format!("{first}: ");
+            row.runs.push(run(prefix.clone(), 0, preview_color));
+        }
+        // The row runs the message's lines together, as WhatsApp and
+        // Telegram do, so a short first line reads on to an ellipsis.
+        let text = crate::markup::plain(&app.resolve_mention_tokens(&last.full_in(locale)), &[]);
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let long = words.chars().count() > 36;
+        row.runs.push(run(clip_preview(&words), 0, preview_color));
+        // The whole message, when the row cuts it short or runs its lines together.
+        if long || last.full.trim_end() != last.summary {
+            let full: String = last.full_in(locale).chars().take(2_000).collect();
+            let full = crate::markup::plain(&app.resolve_mention_tokens(&full), &[]);
+            row.tooltip = format!("{prefix}{}", full.trim_end());
+        }
+    }
+    row.flags = flags;
+    row
+}
+
+/// A preview line needs no more text than a row can show.
+fn clip_preview(text: &str) -> String {
+    text.chars().take(240).collect()
 }
 
 /// Whether the list scrolled by `salt` is near enough its top to follow a sent
@@ -1852,6 +2188,20 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         menu.id(id)
     } else {
         menu
+    };
+    // A right click on AppKit's row opens the same menu where it was made.
+    let menu = {
+        let id = chat_menu_id(&chat.id);
+        let open = egui::Popup::is_id_open(ui.ctx(), id);
+        match crate::macos::chat_list::menu_for(&chat.id, open) {
+            Some(request) => {
+                if !request.opened && !open {
+                    fastframe_ui::Menu::open_at(ui.ctx(), id, request.at);
+                }
+                menu.id(id)
+            }
+            None => menu,
+        }
     };
     menu.show_context(&response, |menu| context_menu(app, menu, chat));
     response
@@ -2955,6 +3305,107 @@ mod tests {
         );
     }
     /// An app with `count` chats, newest first, and a context to draw it in.
+    /// AppKit's row says what the egui row says: the same title, the same
+    /// VoiceOver text, the same marks and colours.
+    #[test]
+    fn the_native_row_carries_what_the_egui_row_paints() {
+        use crate::macos::chat_list::flag;
+        let (_directory, mut app, ids, _ctx) = chat_list_app(3);
+        let now = crate::util::now();
+        app.chats[0].unread = 120;
+        app.chats[0].unread_mention = Some("m1".into());
+        app.chats[0].pinned = true;
+        app.chats[1].marked_unread = true;
+        app.chats[1].muted_until = Some(0);
+        let palette = app.palette;
+        let rgba = |color: egui::Color32| color.to_srgba_unmultiplied();
+
+        let chat = app.chats[0].clone();
+        let row = native_row(&mut app, &chat, now);
+        assert_eq!(row.id, ids[0]);
+        assert_eq!(row.title, app.chat_title(&chat));
+        assert_eq!(
+            row.access,
+            unread_announcement(app.locale, &row.title, &chat)
+        );
+        assert_eq!((row.badge, row.badge_text.as_str()), (1, "99+"));
+        assert_ne!(row.flags & crate::macos::chat_list::flag::MENTION, 0);
+        assert_ne!(row.flags & flag::PINNED, 0);
+        assert_ne!(row.flags & flag::NAME_BOLD, 0);
+        assert_eq!(row.flags & flag::MUTED, 0);
+        assert_eq!(row.stamp_rgba, rgba(palette.accent));
+        assert_eq!(row.initials, "C0");
+
+        // Marked unread by hand: an empty dot, and a muted chat's dim ink.
+        let chat = app.chats[1].clone();
+        let row = native_row(&mut app, &chat, now);
+        assert_eq!(row.badge, 2);
+        assert!(row.badge_text.is_empty());
+        assert_ne!(row.flags & flag::MUTED, 0);
+        assert_ne!(row.flags & flag::BADGE_MUTED, 0);
+        assert_eq!(row.stamp_rgba, rgba(palette.dim));
+
+        // Nothing to say: no badge, regular name, no preview.
+        let chat = app.chats[2].clone();
+        let row = native_row(&mut app, &chat, now);
+        assert_eq!((row.badge, row.flags), (0, 0));
+        assert!(row.runs.is_empty() && row.tooltip.is_empty());
+    }
+
+    /// The preview line keeps its parts in the egui row's order and weights:
+    /// ticks for what we sent, the sender of a group's message, then the text
+    /// with its lines run together.
+    #[test]
+    fn the_native_preview_follows_the_egui_rows_parts() {
+        use crate::macos::chat_list::flag;
+        let (_directory, mut app, _ids, _ctx) = chat_list_app(2);
+        let now = crate::util::now();
+        let palette = app.palette;
+        app.chats[0].last = Some(crate::model::LastMessage {
+            from_me: true,
+            sender: String::new(),
+            sender_name: None,
+            summary: "one".into(),
+            full: "one\ntwo".into(),
+            labelled: false,
+            status: crate::model::Delivery::Read,
+        });
+        let chat = app.chats[0].clone();
+        let row = native_row(&mut app, &chat, now);
+        assert_ne!(row.flags & flag::TICK_SLOT, 0);
+        assert_eq!(row.tick, 3);
+        assert_eq!(row.tick_rgba, palette.read.to_srgba_unmultiplied());
+        assert_eq!(row.runs.len(), 1);
+        assert_eq!(row.runs[0].text, "one two");
+        assert_eq!(row.runs[0].weight, 0);
+        // The whole message is offered because the row ran its lines together.
+        assert_eq!(row.tooltip.trim_end(), "one\ntwo");
+
+        // A draft waits in the accent, as in the egui row.
+        let drafted = app.chats[1].id.clone();
+        app.drafts.insert(drafted, "hola".into());
+        let chat = app.chats[1].clone();
+        let row = native_row(&mut app, &chat, now);
+        let weights: Vec<_> = row.runs.iter().map(|run| run.weight).collect();
+        assert_eq!(weights, [1, 0]);
+        assert_eq!(row.runs[0].rgba, palette.accent.to_srgba_unmultiplied());
+        assert_eq!(row.runs[1].text, "hola");
+    }
+
+    /// Without a live window the egui rows draw the list: the headless
+    /// layouts and every test that finds a row by its id keep working.
+    #[test]
+    fn headless_windows_keep_the_egui_rows() {
+        let (_directory, mut app, ids, ctx) = chat_list_app(4);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(!crate::macos::chat_list::hosted(&ctx));
+        assert!(
+            ctx.data(|data| data.get_temp::<egui::Rect>(chat_row_id(&ids[0])))
+                .is_some()
+        );
+    }
+
     fn chat_list_app(count: usize) -> (tempfile::TempDir, App, Vec<String>, egui::Context) {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _events) =

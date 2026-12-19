@@ -451,7 +451,7 @@ pub fn paint_avatar(
 
 /// What an avatar without a picture shows on its coloured circle.
 #[derive(Debug, PartialEq)]
-enum Placeholder {
+pub(crate) enum Placeholder {
     Icon(Icon),
     Initials(String),
 }
@@ -459,7 +459,7 @@ enum Placeholder {
 /// A group gets the people icon. A person known only by their number gets
 /// the person icon: a number's first and last digits would read as a country
 /// code they are not (#1209). Everyone else gets their initials.
-fn placeholder(name: &str, id: &str) -> Placeholder {
+pub(crate) fn placeholder(name: &str, id: &str) -> Placeholder {
     if crate::model::ChatKind::from_id(id) == crate::model::ChatKind::Group {
         Placeholder::Icon(Icon::Users)
     } else if crate::model::is_number_only(name) {

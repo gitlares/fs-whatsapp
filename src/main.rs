@@ -611,10 +611,19 @@ impl Shell {
             .flat_map(|pixel| pixel.to_srgba_unmultiplied())
             .collect();
         match image::RgbaImage::from_raw(width, height, pixels) {
-            Some(buffer) => match buffer.save(&shot.path) {
-                Ok(()) => log::info!("wrote {}x{} to {}", width, height, shot.path.display()),
-                Err(error) => log::error!("could not write {}: {error}", shot.path.display()),
-            },
+            Some(mut buffer) => {
+                // The window's AppKit list and rail are not part of egui's frame.
+                if let Some((list, x, y)) = fs_whats::macos::chat_list::snapshot() {
+                    image::imageops::overlay(&mut buffer, &list, x, y);
+                }
+                if let Some((rail, x, y)) = fs_whats::macos::rail::snapshot() {
+                    image::imageops::overlay(&mut buffer, &rail, x, y);
+                }
+                match buffer.save(&shot.path) {
+                    Ok(()) => log::info!("wrote {}x{} to {}", width, height, shot.path.display()),
+                    Err(error) => log::error!("could not write {}: {error}", shot.path.display()),
+                }
+            }
             None => log::error!("the frame buffer did not match {width}x{height}"),
         }
         self.shot = None;
@@ -637,6 +646,7 @@ impl eframe::App for Shell {
         #[cfg(feature = "demo")]
         self.demo_input(_ctx, _input);
         fs_whats::macos::chat_search::input(&self.app, _input);
+        fs_whats::macos::chat_list::input(&self.app, _input);
     }
 
     /// Does not persist egui interaction state across windows. The zoom and
@@ -656,15 +666,21 @@ impl eframe::App for Shell {
         let mut stalls = std::mem::take(&mut self.stalls);
         fs_whats::macos::chat_search::begin(ui.ctx());
         fs_whats::macos::new_chat::begin(ui.ctx());
+        fs_whats::macos::chat_list::begin(ui.ctx());
+        fs_whats::macos::rail::begin(ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::chat_list::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::rail::sync(ui.ctx(), _frame);
         self.stalls = stalls;
     }
 
     /// Saves essential state before the window closes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         fs_whats::macos::chat_search::close();
+        fs_whats::macos::chat_list::close();
+        fs_whats::macos::rail::close();
         self.app.save_state();
     }
 }

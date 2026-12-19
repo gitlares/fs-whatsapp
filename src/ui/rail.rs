@@ -3,10 +3,11 @@
 //! Starred, Archived and Locked chats (while there are any), Settings and our
 //! own avatar (the account switcher) at the bottom.
 
-use egui::{Frame, Margin, Rect, Sense, Vec2, vec2};
+use egui::{Color32, Frame, Margin, Rect, Sense, Vec2, vec2};
 
 use crate::app::App;
 use crate::i18n::gettext;
+use crate::macos::rail as native;
 use crate::model::{Action, Page};
 use crate::theme::{self, Icon, Palette};
 
@@ -88,6 +89,30 @@ pub enum Destination {
 }
 
 impl Destination {
+    /// Every destination, top group first, in the order the rail draws them.
+    pub const TOP: [Self; 4] = [Self::Chats, Self::Calls, Self::Updates, Self::Communities];
+    /// The bottom group, above our avatar; each only while it is offered.
+    pub const BOTTOM: [Self; 5] = [
+        Self::AllUnread,
+        Self::Starred,
+        Self::Archived,
+        Self::Locked,
+        Self::Settings,
+    ];
+
+    /// The id AppKit's view reports a click under.
+    pub fn id(self) -> u8 {
+        self as u8
+    }
+
+    /// The destination a click's id names.
+    pub fn from_id(id: u8) -> Option<Self> {
+        Self::TOP
+            .into_iter()
+            .chain(Self::BOTTOM)
+            .find(|destination| destination.id() == id)
+    }
+
     /// Whether the window shows this destination now: its icon is lit.
     pub fn lit(self, app: &App) -> bool {
         let every = app.page == Page::Chats && app.show_all_unread;
@@ -209,6 +234,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 })
                 .inner_margin(Margin::ZERO),
         );
+    // A click AppKit's view took last frame, applied as an egui click is.
+    for id in native::take_clicks() {
+        if let Some(destination) = Destination::from_id(id).filter(|d| d.offered(app)) {
+            let actions = destination.actions(app);
+            app.actions.extend(actions);
+        }
+    }
+    let hosted = native::hosted(ui.ctx());
+    // The view draws the plates once it exists, and while nothing covers
+    // them: egui's popups and dialogs would show beneath it.
+    let live = native_live(
+        hosted,
+        native::ready(),
+        egui::Popup::is_any_open(ui.ctx()),
+        app.dialog.is_some(),
+    );
+    let mut items: Vec<native::Item> = Vec::new();
+    let mut native_rect = Rect::NOTHING;
     let response = panel.show(ui, |ui| {
         if title_bar {
             // Side by side, never one over the other: a translucent palette
@@ -228,24 +271,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         } else {
             ui.add_space(GAP);
         }
-        let bottom: Vec<Destination> = [
-            Destination::AllUnread,
-            Destination::Starred,
-            Destination::Archived,
-            Destination::Locked,
-            Destination::Settings,
-        ]
-        .into_iter()
-        .filter(|destination| destination.offered(app))
-        .collect();
-        let foot = bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
-        let top = [
-            Destination::Chats,
-            Destination::Calls,
-            Destination::Updates,
-            Destination::Communities,
-        ];
-        let minimum = top.len() as f32 * PLATE + (top.len() - 1) as f32 * GAP + foot;
+        let bottom: Vec<Destination> = Destination::BOTTOM
+            .into_iter()
+            .filter(|destination| destination.offered(app))
+            .collect();
+        let foot = foot_height(bottom.len());
+        let top = Destination::TOP;
+        let minimum = minimum_height(top.len(), bottom.len());
         // Only a window too short for the rail scrolls it. One that fits
         // holds it still, so a touchpad over it cannot nudge the top plate
         // under the edge.
@@ -259,6 +291,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if fits {
             area = area.vertical_scroll_offset(0.0);
         }
+        let mut paint = Paint {
+            hosted,
+            live,
+            items: &mut items,
+        };
         area.show(ui, |ui| {
             // Keep the usual spacing in a tall window. In a short one
             // the content keeps its minimum height and scrolls instead
@@ -268,20 +305,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if index > 0 {
                     ui.add_space(GAP);
                 }
-                destination_button(app, ui, &palette, destination, PLATE);
+                destination_button(app, ui, &palette, destination, &mut paint);
             }
             let rest = (ui.available_height() - foot).max(0.0);
             ui.add_space(rest);
             for destination in bottom {
                 ui.add_space(GAP);
-                destination_button(app, ui, &palette, destination, PLATE);
+                destination_button(app, ui, &palette, destination, &mut paint);
             }
             ui.add_space(GAP);
             ui.vertical_centered(|ui| {
                 super::accounts::avatar_button(app, ui, AVATAR).tab_stop(Stop::Profile);
             });
+            native_rect = ui.clip_rect();
         });
     });
+    if hosted {
+        native::submit(native::Frame {
+            rect: native_rect,
+            hidden: !live,
+            items,
+            style: native_style(&palette),
+        });
+    }
     let rect = response.response.rect;
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
 }
@@ -294,8 +340,9 @@ fn destination_button(
     ui: &mut egui::Ui,
     palette: &Palette,
     destination: Destination,
-    height: f32,
+    paint: &mut Paint,
 ) {
+    let height = PLATE;
     let lit = destination.lit(app);
     let mut badge = 0;
     let (icon, stop, label) = match destination {
@@ -382,19 +429,56 @@ fn destination_button(
     };
     let (cell, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plate = Rect::from_center_size(cell.center(), Vec2::splat(PLATE));
-    let response = ui
-        .interact(plate, destination_id(destination), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // While AppKit's view draws and answers the pointer, egui keeps only the
+    // keyboard: the tab stop, the focus and Enter or Space.
+    let egui_paints = !paint.live;
+    let mut response = ui.interact(plate, destination_id(destination), Sense::click());
+    if egui_paints {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     theme::reveal_focus(&response);
-    let spoken = if badge > 0 {
-        format!("{label}, {badge}")
-    } else {
-        label.clone()
-    };
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, spoken.as_str())
-    });
-    if ui.is_rect_visible(plate) {
+    let spoken = spoken(&label, badge);
+    if egui_paints {
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, spoken.as_str())
+        });
+    }
+    if paint.hosted {
+        let badge_info = (badge > 0).then(|| {
+            let text = badge_text(badge);
+            let width = ui
+                .painter()
+                .layout_no_wrap(text.clone(), theme::semibold(9.0), palette.on_accent)
+                .size()
+                .x;
+            let (pill, outer) = badge_geometry(
+                width,
+                Rect::from_center_size(plate.center(), Vec2::splat(ICON)),
+                cell.right() - BADGE_MARGIN,
+            );
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(badge_rect_id(destination), outer));
+            native::Badge {
+                text,
+                pill: native::pack(pill),
+                outer: native::pack(outer),
+                ring_rest: ring(palette.rail(), false),
+                ring_hover: ring(palette.surface_hover, palette.vibrant()),
+                ring_lit: ring(palette.surface_active, palette.vibrant()),
+            }
+        });
+        paint.items.push(native::Item {
+            id: destination.id(),
+            lit,
+            focus: response.has_focus(),
+            plate: native::pack(plate),
+            badge: badge_info,
+            tooltip: label.clone(),
+            access: spoken.clone(),
+            icon: icon.bytes(),
+        });
+    }
+    if egui_paints && ui.is_rect_visible(plate) {
         let hovered = response.hovered() || response.has_focus();
         if lit {
             widgets::highlight_card(ui, palette, plate, palette.surface_active);
@@ -438,10 +522,111 @@ fn destination_button(
                 .data_mut(|data| data.insert_temp(badge_rect_id(destination), drawn));
         }
     }
-    let response = response.on_hover_text(label).tab_stop(stop);
+    let response = if egui_paints {
+        response.on_hover_text(label)
+    } else {
+        response
+    };
+    let response = response.tab_stop(stop);
     if response.clicked() {
         let actions = destination.actions(app);
         app.actions.extend(actions);
+    }
+}
+
+/// How a frame draws the destinations: egui itself, or AppKit's view, which
+/// is handed each destination as plain data.
+struct Paint<'a> {
+    /// The window can host the view.
+    hosted: bool,
+    /// The view draws the plates now, not egui.
+    live: bool,
+    items: &'a mut Vec<native::Item>,
+}
+
+/// Whether AppKit's view draws the plates this frame: it exists, and no
+/// popup or dialog of egui's would be covered by it.
+fn native_live(hosted: bool, ready: bool, popup: bool, dialog: bool) -> bool {
+    hosted && ready && !popup && !dialog
+}
+
+/// What a screen reader says: the name, then the count when there is one.
+fn spoken(label: &str, badge: u32) -> String {
+    if badge > 0 {
+        format!("{label}, {badge}")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// A count as the badge writes it.
+fn badge_text(count: u32) -> String {
+    if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
+/// The room below the top plates: the bottom group, its gaps, the avatar.
+fn foot_height(bottom: usize) -> f32 {
+    bottom as f32 * (PLATE + GAP) + GAP + AVATAR + GAP
+}
+
+/// The least height that shows every plate and the avatar.
+fn minimum_height(top: usize, bottom: usize) -> f32 {
+    top as f32 * PLATE + (top.max(1) - 1) as f32 * GAP + foot_height(bottom)
+}
+
+/// A count's pill and the ring around it, on an icon's top-right corner, as
+/// `widgets::icon_badge` lays them out: `text_width` is the count's width. A
+/// wide count moves left rather than past `max_right`.
+fn badge_geometry(text_width: f32, icon: Rect, max_right: f32) -> (Rect, Rect) {
+    let size = vec2(
+        (text_width + 8.0).max(widgets::ICON_BADGE_HEIGHT),
+        widgets::ICON_BADGE_HEIGHT,
+    );
+    let mut center = egui::pos2(icon.right(), icon.top() - 1.0);
+    center.x = center
+        .x
+        .min(max_right - widgets::ICON_BADGE_RING - size.x / 2.0);
+    let pill = Rect::from_center_size(center, size);
+    (pill, pill.expand(widgets::ICON_BADGE_RING))
+}
+
+/// The ring colour over `behind`, none (zero alpha) where that colour cannot
+/// be painted twice: a translucent one, or a plate tint over vibrancy.
+fn ring(behind: Color32, vibrant_plate: bool) -> [u8; 4] {
+    if behind.is_opaque() && !vibrant_plate {
+        behind.to_srgba_unmultiplied()
+    } else {
+        [0; 4]
+    }
+}
+
+/// The colours AppKit's view paints with: what `highlight_card` and the
+/// icons use.
+fn native_style(palette: &Palette) -> native::Style {
+    let rgba = |color: Color32| color.to_srgba_unmultiplied();
+    let (selected, hover) = if palette.vibrant() {
+        (
+            palette.tint(theme::TINT_SELECTED),
+            palette.tint(theme::TINT_HOVER),
+        )
+    } else {
+        (palette.surface_active, palette.surface_hover)
+    };
+    native::Style {
+        text: rgba(palette.text),
+        secondary: rgba(palette.secondary),
+        accent: rgba(palette.accent),
+        on_accent: rgba(palette.on_accent),
+        selected_fill: rgba(selected),
+        hover_fill: rgba(hover),
+        selected_edge: rgba(palette.raised_edge(palette.surface_active)),
+        hover_edge: rgba(palette.raised_edge(palette.surface_hover)),
+        shadow: rgba(palette.bubble_shadow().color.gamma_multiply(0.6)),
+        vibrant: u8::from(palette.vibrant()),
     }
 }
 
@@ -578,5 +763,115 @@ mod tests {
             Destination::Chats.actions(&app).as_slice(),
             [Action::ShowArchived(false)]
         ));
+    }
+
+    #[test]
+    fn a_click_id_names_one_destination_and_only_that_one() {
+        let all: Vec<_> = Destination::TOP
+            .into_iter()
+            .chain(Destination::BOTTOM)
+            .collect();
+        assert_eq!(all.len(), 9);
+        for destination in &all {
+            assert_eq!(Destination::from_id(destination.id()), Some(*destination));
+        }
+        let mut ids: Vec<_> = all.iter().map(|d| d.id()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 9, "every destination has its own id");
+        assert_eq!(Destination::from_id(200), None);
+    }
+
+    #[test]
+    fn the_bottom_group_offers_only_what_exists_in_the_rails_order() {
+        let (_root, mut app) = app();
+        let offered = |app: &App| {
+            Destination::BOTTOM
+                .into_iter()
+                .filter(|d| d.offered(app))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered(&app), [Destination::Starred, Destination::Settings]);
+        let mut chat = crate::model::Chat::new("1@s.whatsapp.net".into(), "Ada".into());
+        chat.archived = true;
+        chat.last_activity = 1;
+        app.chats.push(chat);
+        assert_eq!(
+            offered(&app),
+            [
+                Destination::Starred,
+                Destination::Archived,
+                Destination::Settings
+            ]
+        );
+    }
+
+    #[test]
+    fn appkit_draws_only_when_it_exists_and_nothing_covers_it() {
+        assert!(native_live(true, true, false, false));
+        assert!(!native_live(false, true, false, false), "headless");
+        assert!(!native_live(true, false, false, false), "not created yet");
+        assert!(!native_live(true, true, true, false), "a popup is open");
+        assert!(!native_live(true, true, false, true), "a dialog is open");
+    }
+
+    #[test]
+    fn a_screen_reader_hears_the_name_then_the_count() {
+        assert_eq!(spoken("Archived", 0), "Archived");
+        assert_eq!(spoken("Archived", 3), "Archived, 3");
+        assert_eq!(badge_text(7), "7");
+        assert_eq!(badge_text(99), "99");
+        assert_eq!(badge_text(100), "99+");
+    }
+
+    #[test]
+    fn the_rail_needs_the_height_it_always_did() {
+        // Four top plates, three gaps, then the foot: a gap, each bottom
+        // plate and its gap, the avatar and a gap.
+        assert_eq!(
+            minimum_height(4, 0),
+            4.0 * 36.0 + 3.0 * 8.0 + 8.0 + 32.0 + 8.0
+        );
+        assert_eq!(
+            minimum_height(4, 5) - minimum_height(4, 0),
+            5.0 * (PLATE + GAP)
+        );
+    }
+
+    #[test]
+    fn a_wide_count_moves_left_and_stays_inside_the_rail() {
+        let icon = Rect::from_center_size(egui::pos2(26.0, 26.0), Vec2::splat(ICON));
+        let max_right = WIDTH - BADGE_MARGIN;
+        let (pill, outer) = badge_geometry(5.0, icon, max_right);
+        assert_eq!(pill.height(), widgets::ICON_BADGE_HEIGHT);
+        assert!(pill.width() >= pill.height());
+        assert_eq!(outer, pill.expand(widgets::ICON_BADGE_RING));
+        assert!(outer.right() <= max_right);
+        let (wide, outer) = badge_geometry(16.0, icon, max_right);
+        assert!(wide.width() > pill.width());
+        assert!(outer.right() <= max_right, "inside the rail however wide");
+        // A narrow count sits on the icon's corner.
+        assert_eq!(pill.center().y, icon.top() - 1.0);
+    }
+
+    #[test]
+    fn a_ring_is_only_painted_where_it_is_opaque_and_not_doubled() {
+        let solid = Color32::from_rgb(10, 20, 30);
+        assert_eq!(ring(solid, false), [10, 20, 30, 255]);
+        assert_eq!(ring(solid, true), [0; 4]);
+        assert_eq!(
+            ring(Color32::from_rgba_unmultiplied(10, 20, 30, 90), false)[3],
+            0
+        );
+    }
+
+    #[test]
+    fn the_native_colours_follow_the_palette() {
+        for palette in [Palette::light(), Palette::dark()] {
+            let style = native_style(&palette);
+            assert_eq!(style.text, palette.text.to_srgba_unmultiplied());
+            assert_eq!(style.secondary, palette.secondary.to_srgba_unmultiplied());
+            assert_eq!(style.vibrant, u8::from(palette.vibrant()));
+        }
     }
 }

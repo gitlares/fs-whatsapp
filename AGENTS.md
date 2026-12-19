@@ -163,6 +163,46 @@ files behind except explicitly requested deliverables.
   keyring key before moving it, and moves SQLite side files before their
   database. Removing an account deletes its folders after its backend has
   stopped, then its keyring entry.
+- The rail's plates, icons and counts are one AppKit view
+  (`src/macos/rail.rs`, `rail.m`), a single transparent `NSView` with no
+  view or layer per button. `ui::rail::show` still lays the rail out and
+  scrolls it as before and describes each offered destination as plain data
+  (`macos::rail::Item`: plate, lit, focus, count, tooltip, spoken text, the
+  SVG); the view draws plates, icons and counts with CoreGraphics (icon masks
+  cached by destination and size), answers the pointer (hover, press at 92%,
+  click), the pointing-hand cursor, the tooltips and VoiceOver (one button
+  per destination, selected while lit), and reports a click as the
+  destination's id. Rust applies `Destination::actions`, exactly the egui
+  click, next frame. The pointer is taken only over a plate (`hitTest`), so
+  the window's drag strip above and the account avatar below stay with egui;
+  egui keeps an invisible widget per plate for Tab order and Enter or Space
+  (`Stop::*`), and its focus is drawn as hover. The background is not drawn
+  by the view: egui paints the palette's rail tint over the window's own
+  system material (`macos::vibrancy`: `NSGlassEffectView` on macOS 26,
+  `NSVisualEffectView` sidebar material before it), so the system decides
+  blur, tint and the transparency and contrast settings, and no opacity is
+  set by hand. While a popup or dialog is open, or before the view exists,
+  egui draws the plates itself (`native_live`). The demo's
+  `FS_WHATS_EGUI_RAIL=1` keeps egui's rail, to compare it with AppKit's.
+- The main chat list (the rows `list()` draws for All, Unread, Private,
+  Favorites and the archive) is an AppKit table in a live window
+  (`src/macos/chat_list.rs`, `chat_list.m`): egui reserves the rectangle,
+  `native_row` describes the rows near the ones on screen (`chat_list::window`,
+  24 more each way) as plain data, and AppKit draws them in reused row views
+  and scrolls them itself. State, selection and actions stay in Rust: a click
+  is `OpenChat` (which focuses the message field) plus `KeepUnread`, the arrows
+  open the neighbouring chat and keep focus in the list (`chat_list::keep_focus`),
+  Enter focuses the message field, and a typed letter goes there with it
+  (`type_later`). Tab and Escape cross as egui key events, and `Stop::ChatList`
+  is the list's Tab stop. A right click asks egui for the same context menu at
+  the pointer (`request_menu`, read by `row`). Anything that must draw over the
+  list (a popup, a dialog, the app lock, the narrow window's slide) hides the
+  table and lets egui's own rows draw from the table's scroll offset
+  (`offset_for_egui`). Headless fixtures never host it, so the egui rows remain
+  the reference. Search results, starred messages, every account's unread
+  chats, the locked folder and Communities still draw in egui. Avatars decode
+  in AppKit at the size drawn into a cache bounded to 96 images. In the demo,
+  `FS_WHATS_EGUI_LIST=1` draws the egui rows for a comparison.
 - `src/archive.rs` is the SQLite store of chats, messages, contacts, and
   privacy-id mappings. The phone sends recent history at link time and can
   supply older history on request, but recovery is not guaranteed. Preserve

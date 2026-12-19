@@ -63,6 +63,9 @@ pub enum Stop {
     /// One chip in the label row, by its position among the labels.
     Label(u8),
     ManageLabels,
+    /// The main chat list, when AppKit's table draws it: the arrows walk the
+    /// chats, Enter and typing go to the message field.
+    ChatList,
     /// Interactive controls inside the Communities list and overview pane.
     CommunityBack,
     CommunityList(u16),

@@ -15,9 +15,14 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/video.m");
     println!("cargo:rerun-if-changed=src/macos/chat_search.m");
     println!("cargo:rerun-if-changed=src/macos/new_chat.m");
+    println!("cargo:rerun-if-changed=src/macos/chat_list.m");
+    println!("cargo:rerun-if-changed=src/macos/chat_list.h");
+    println!("cargo:rerun-if-changed=src/macos/rail.m");
     cc::Build::new()
         .file("src/macos/new_chat.m")
         .file("src/macos/chat_search.m")
+        .file("src/macos/chat_list.m")
+        .file("src/macos/rail.m")
         .file("src/macos/video.m")
         .file("src/macos/thumbnail.m")
         .file("src/macos/preview.m")
@@ -32,6 +37,7 @@ fn main() {
         "CoreVideo",
         "CoreMedia",
         "Accelerate",
+        "CoreText",
         "Metal",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
