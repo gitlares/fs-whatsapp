@@ -100,16 +100,7 @@ pub fn wait_after(failures: u32) -> Duration {
 /// Where the time comes from; tests replace it to move time forward.
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
-/// What a Settings form does with the password.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FormMode {
-    /// Turns the app lock on with a new password.
-    Set,
-    /// Replaces the password; the current one is asked first.
-    Change,
-    /// Turns the app lock off; the current password is asked first.
-    TurnOff,
-}
+pub use crate::model::FormMode;
 
 /// Why a Settings form was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

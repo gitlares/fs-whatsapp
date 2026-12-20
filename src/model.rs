@@ -12,6 +12,53 @@ use serde::{Deserialize, Serialize};
 /// Chat JID string: `<phone>@s.whatsapp.net`, `<id>@g.us`, or `<id>@lid`.
 pub type ChatId = String;
 
+/// Initial and incremental message-page size.
+pub const PAGE: usize = 60;
+
+/// What names a staged attachment. It is handed out when the attachment is
+/// staged and never changes afterwards, so work that finishes later can say
+/// which attachment it belongs to instead of which place in the strip it sat
+/// in when the work started.
+pub type AttachmentId = u64;
+
+/// A display-name mention selected in the composer and captured with a send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerMention {
+    pub id: String,
+    pub name: String,
+}
+
+/// A move of the cursor in a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListStep {
+    Previous,
+    Next,
+    First,
+    Last,
+    /// Up by about a page of rows.
+    PageUp(usize),
+    /// Down by about a page of rows.
+    PageDown(usize),
+}
+
+/// What a Settings form does with the password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormMode {
+    /// Turns the app lock on with a new password.
+    Set,
+    /// Replaces the password; the current one is asked first.
+    Change,
+    /// Turns the app lock off; the current password is asked first.
+    TurnOff,
+}
+
+/// Whether this file can be decoded and sent as a WhatsApp view-once photo.
+pub fn is_view_once_photo_file(path: &std::path::Path) -> bool {
+    mime_guess2::from_path(path)
+        .first_raw()
+        .is_some_and(|mime| matches!(mime, "image/jpeg" | "image/png" | "image/webp"))
+}
+
 /// Live activity another participant is performing in a chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatActivity {
@@ -2529,7 +2576,7 @@ pub enum PictureSource {
 pub struct PictureEdit {
     /// The staged attachment it replaces, named rather than numbered, so that
     /// removing another attachment cannot point it at a different picture.
-    pub target: crate::app::AttachmentId,
+    pub target: AttachmentId,
     pub source: PictureSource,
     /// The source picture's own size, before any turn.
     pub width: u32,
@@ -2541,12 +2588,7 @@ pub struct PictureEdit {
 
 impl PictureEdit {
     /// A whole, unturned picture from a staged attachment.
-    pub fn new(
-        target: crate::app::AttachmentId,
-        source: PictureSource,
-        width: u32,
-        height: u32,
-    ) -> Self {
+    pub fn new(target: AttachmentId, source: PictureSource, width: u32, height: u32) -> Self {
         Self {
             target,
             source,
@@ -3659,7 +3701,7 @@ pub enum Action {
     /// Scrolls the open chat by about a page, or to the top of its history.
     ScrollPage(Scroll),
     /// Moves the open chat's current message, from its focused message list.
-    MessageCursor(crate::ui::list_nav::Step),
+    MessageCursor(ListStep),
     /// Gives the open chat's message list keyboard focus.
     FocusMessages,
     /// Makes a clicked message the open chat's current message and gives
@@ -3785,7 +3827,7 @@ pub enum Action {
     /// password is forgotten, once WhatsApp has unlinked it.
     UnlinkLockedApp,
     /// Opens a password form in Settings, or closes it with `None`.
-    AppLockForm(Option<crate::app_lock::FormMode>),
+    AppLockForm(Option<FormMode>),
     /// Submits the Settings password form.
     SubmitAppLockForm,
     /// How long FS Whats may go unused before it locks.
@@ -3825,18 +3867,18 @@ pub enum Action {
         account: AccountId,
         chat: ChatId,
         caption: String,
-        mentions: Vec<crate::app::ComposerMention>,
+        mentions: Vec<ComposerMention>,
     },
     /// Removes one pending attachment.
     RemovePending(usize),
     /// Sends the one eligible staged photo as a WhatsApp view-once message.
     SetPendingViewOnce(bool),
     /// Annotate the viewed photo or the named staged picture.
-    MarkupPicture(Option<crate::app::AttachmentId>),
+    MarkupPicture(Option<AttachmentId>),
     /// Opens a file-backed attachment in the system preview.
-    PreviewAttachment(crate::app::AttachmentId),
+    PreviewAttachment(AttachmentId),
     /// Opens the cropper on a staged picture.
-    EditPicture(crate::app::AttachmentId),
+    EditPicture(AttachmentId),
     /// Keeps the crop and the turn, replacing the staged picture.
     ApplyPictureEdit,
     /// Closes the cropper, leaving the staged picture as it was.
