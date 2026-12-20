@@ -1,9 +1,9 @@
 //! Domain types of the account's runtime state: no egui, no window.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use crate::model::{Delivery, MediaState, Message, PAGE, Scroll};
+use crate::model::{Chat, ChatId, Contact, Delivery, Label, MediaState, Message, PAGE, Scroll};
 
 /// Loaded chat history and paging state.
 #[derive(Default)]
@@ -238,4 +238,52 @@ pub struct Presence {
 fn cubic_out(t: f32) -> f32 {
     let t = 1.0 - t;
     1.0 - t * t * t
+}
+
+/// One account's domain state: what the protocol and the archive say, with
+/// no window, no egui and no drawing cache. [`crate::account::Account`] holds
+/// one and dereferences to it, so readers keep writing `account.chats`.
+pub struct AccountCore {
+    pub chats: Vec<Chat>,
+    pub contacts: HashMap<String, Contact>,
+    pub conversations: HashMap<ChatId, Conversation>,
+    pub drafts: HashMap<ChatId, String>,
+    /// How far each downloading attachment has got, by chat and message, as
+    /// the worker last said.
+    pub download_progress: HashMap<ChatId, HashMap<String, u8>>,
+    /// Files going out, oldest first, for the strip above the composer.
+    pub uploads: Vec<crate::model::Upload>,
+    pub labels: Vec<Label>,
+    /// Starred messages, newest star first.
+    pub starred: Vec<crate::archive::Starred>,
+    /// Ids of the starred messages of each chat, for the mark in the
+    /// conversation. Filled when a chat opens and on every confirmed star.
+    pub stars: HashMap<ChatId, HashSet<String>>,
+    /// Ids of each chat's pinned messages, for its menu and its bubble mark.
+    pub pins: HashMap<ChatId, HashSet<String>>,
+    /// Active pins of each chat, for the line under its header.
+    pub chat_pins: HashMap<ChatId, Vec<crate::archive::Pinned>>,
+    /// Chats this account may pin; WhatsApp Plus raises it once known.
+    pub pin_limit: usize,
+    // FIELDS
+}
+
+impl AccountCore {
+    pub(crate) fn new() -> Self {
+        Self {
+            chats: Vec::new(),
+            contacts: HashMap::new(),
+            conversations: HashMap::new(),
+            drafts: HashMap::new(),
+            download_progress: HashMap::new(),
+            uploads: Vec::new(),
+            labels: Vec::new(),
+            starred: Vec::new(),
+            stars: HashMap::new(),
+            pins: HashMap::new(),
+            chat_pins: HashMap::new(),
+            pin_limit: crate::backend::PINNED_CHATS,
+            // INITS
+        }
+    }
 }

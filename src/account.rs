@@ -9,11 +9,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::app::{AttachmentDraft, ComposerMention, Conversation};
+use crate::app::{AttachmentDraft, ComposerMention};
 use crate::backend::{Backend, LinkStatus, Waker};
+use crate::domain::AccountCore;
 use crate::model::{
-    AccountId, Chat, ChatActivity, ChatFilter, ChatId, Contact, Label, Message, PollDraft,
-    StatusUpdate, StickerPack,
+    AccountId, ChatActivity, ChatFilter, ChatId, Message, PollDraft, StatusUpdate, StickerPack,
 };
 use crate::paths::{AccountDirs, AppDirs};
 use crate::settings::AccountSettings;
@@ -25,6 +25,8 @@ pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
 
 /// One WhatsApp account's runtime state.
 pub struct Account {
+    /// The domain state, free of any drawing type (see [`AccountCore`]).
+    pub(crate) core: AccountCore,
     pub id: AccountId,
     pub dirs: AccountDirs,
     pub settings: AccountSettings,
@@ -41,15 +43,11 @@ pub struct Account {
     pub me_about: Option<String>,
     /// The phone's "Disable link previews", for this account.
     pub link_previews_disabled: bool,
-    pub chats: Vec<Chat>,
-    pub contacts: HashMap<String, Contact>,
-    pub conversations: HashMap<ChatId, Conversation>,
     pub open_chat: Option<ChatId>,
     /// The background-history state last sent to this account's worker: the
     /// switch and the chat on screen.
     pub(crate) prefetch_sent: Option<(bool, Option<ChatId>)>,
     pub scroll_chat_into_view: Option<ChatId>,
-    pub drafts: HashMap<ChatId, String>,
     /// Whether the open chat had a draft when opened. Keep its list priority
     /// stable while the reader types, clears, or sends that draft.
     pub(crate) open_draft_priority: bool,
@@ -88,11 +86,6 @@ pub struct Account {
     /// chat again within `AVATAR_REVALIDATE` does not ask WhatsApp again.
     pub(crate) avatar_revalidations: HashMap<(String, bool), Instant>,
     pub(crate) played_told: HashSet<String>,
-    /// How far each downloading attachment has got, by chat and message, as
-    /// the worker last said.
-    pub download_progress: HashMap<ChatId, HashMap<String, u8>>,
-    /// Files going out, oldest first, for the strip above the composer.
-    pub uploads: Vec<crate::model::Upload>,
     pub stickers: Vec<PathBuf>,
     pub stickers_received: Vec<PathBuf>,
     pub stickers_saved: Vec<PathBuf>,
@@ -124,18 +117,7 @@ pub struct Account {
     pub chat_filter: ChatFilter,
     /// The chip the Calls page's history shows.
     pub call_filter: crate::model::CallFilter,
-    pub labels: Vec<Label>,
-    /// Starred messages, newest star first, and whether the left panel lists
-    /// them instead of the chats.
-    pub starred: Vec<crate::archive::Starred>,
     pub show_starred: bool,
-    /// Ids of the starred messages of each chat, for the mark in the
-    /// conversation. Filled when a chat opens and on every confirmed star.
-    pub stars: HashMap<ChatId, HashSet<String>>,
-    /// Ids of each chat's pinned messages, for its menu and its bubble mark.
-    pub pins: HashMap<ChatId, HashSet<String>>,
-    /// Active pins of each chat, for the line under its header.
-    pub chat_pins: HashMap<ChatId, Vec<crate::archive::Pinned>>,
     /// A starred row asked to reply: the quote starts once the message it
     /// points at is loaded, because the composer drops a quote whose message
     /// has not arrived yet.
@@ -148,8 +130,6 @@ pub struct Account {
     /// control stays disabled and the old timer stays visible until it lands.
     pub timer_saving: HashSet<ChatId>,
     pub(crate) reported_online: Option<bool>,
-    /// Chats this account may pin; WhatsApp Plus raises it once known.
-    pub pin_limit: usize,
     /// The call entries the Calls page lists, newest first, once read.
     pub call_log: Vec<Message>,
     pub call_log_loaded: bool,
@@ -198,6 +178,19 @@ pub struct Account {
     pub joining_subgroups: HashSet<ChatId>,
 }
 
+impl std::ops::Deref for Account {
+    type Target = AccountCore;
+    fn deref(&self) -> &AccountCore {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for Account {
+    fn deref_mut(&mut self) -> &mut AccountCore {
+        &mut self.core
+    }
+}
+
 /// A status draft as the composer holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusDraft {
@@ -243,6 +236,7 @@ impl Account {
         };
         let call_filter = crate::model::CallFilter::parse(settings.call_filter.as_deref());
         Self {
+            core: AccountCore::new(),
             id,
             dirs,
             settings,
@@ -258,13 +252,9 @@ impl Account {
             me_name: None,
             me_about: None,
             link_previews_disabled: false,
-            chats: Vec::new(),
-            contacts: HashMap::new(),
-            conversations: HashMap::new(),
             open_chat,
             prefetch_sent: None,
             scroll_chat_into_view: None,
-            drafts: HashMap::new(),
             open_draft_priority: false,
             storage_stats: None,
             storage_token: 0,
@@ -288,8 +278,6 @@ impl Account {
             avatar_full_requests: HashSet::new(),
             avatar_revalidations: HashMap::new(),
             played_told: HashSet::new(),
-            download_progress: HashMap::new(),
-            uploads: Vec::new(),
             stickers: Vec::new(),
             stickers_received: Vec::new(),
             stickers_saved: Vec::new(),
@@ -316,12 +304,7 @@ impl Account {
             show_archived: false,
             chat_filter,
             call_filter,
-            labels: Vec::new(),
-            starred: Vec::new(),
             show_starred: false,
-            stars: HashMap::new(),
-            pins: HashMap::new(),
-            chat_pins: HashMap::new(),
             reply_when_loaded: None,
             account_privacy: crate::privacy::Snapshot::default(),
             blocklist: Default::default(),
@@ -329,7 +312,6 @@ impl Account {
             group_saving: HashSet::new(),
             timer_saving: HashSet::new(),
             reported_online: None,
-            pin_limit: crate::backend::PINNED_CHATS,
             call_log: Vec::new(),
             call_log_loaded: false,
             picked_call: None,

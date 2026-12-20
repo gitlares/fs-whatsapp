@@ -6507,7 +6507,7 @@ impl App {
     /// requests never report a silent phone.
     pub fn fetch_older(&mut self, chat: &str, explicit: bool) {
         let account = &mut self.accounts[self.active];
-        let Some(conversation) = account.conversations.get_mut(chat) else {
+        let Some(conversation) = account.core.conversations.get_mut(chat) else {
             return;
         };
         if conversation.phone_exhausted {
@@ -7463,8 +7463,8 @@ impl App {
         // painting its mark and stops offering Unpin.
         let stamp = crate::util::now();
         let account = &mut **self;
-        for (chat, rows) in &account.chat_pins {
-            let Some(ids) = account.pins.get_mut(chat) else {
+        for (chat, rows) in &account.core.chat_pins {
+            let Some(ids) = account.core.pins.get_mut(chat) else {
                 continue;
             };
             ids.retain(|id| {
@@ -7596,7 +7596,7 @@ impl App {
             self.reply_to.as_ref().and_then(|reply| reply.chat.as_ref()),
         ];
         for (index, account) in self.accounts.iter_mut().enumerate() {
-            for (id, chat) in &mut account.conversations {
+            for (id, chat) in &mut account.core.conversations {
                 if account.open_chat.as_ref() == Some(id)
                     || (index == self.active && protected.contains(&Some(id)))
                 {
@@ -7604,8 +7604,8 @@ impl App {
                 }
                 chat.rows = HashMap::new();
                 if !account.backend.is_offline()
-                    && !account.download_progress.contains_key(id)
-                    && !account.uploads.iter().any(|upload| &upload.chat == id)
+                    && !account.core.download_progress.contains_key(id)
+                    && !account.core.uploads.iter().any(|upload| &upload.chat == id)
                     && !account.attachment_drafts.iter().any(|(dest, draft)| {
                         draft
                             .quoting
