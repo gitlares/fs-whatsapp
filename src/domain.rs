@@ -1,4 +1,5 @@
-//! Domain types of the account's runtime state: no egui, no window.
+//! Domain types of the account's runtime state: nothing here draws or
+//! knows about a window.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -22,7 +23,7 @@ pub struct Conversation {
     /// Whether a phone history request is active.
     pub fetching_phone: bool,
     /// Whether the active phone request is the reader's own (see
-    /// [`Command::FetchOlder`]).
+    /// [`crate::backend::Command::FetchOlder`]).
     pub phone_explicit: bool,
     /// Whether phone history is exhausted or unavailable.
     pub phone_exhausted: bool,
@@ -98,7 +99,7 @@ impl KeyScroll {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RowHeight {
     pub height: f32,
-    /// The egui pass the row was last laid out in; `None` for an estimate.
+    /// The frame pass the row was last laid out in; `None` for an estimate.
     pub pass: Option<u64>,
 }
 
@@ -239,14 +240,14 @@ pub struct Presence {
     pub last_seen: Option<i64>,
 }
 
-/// The cubic ease-out curve (the same one egui's `emath::easing` has).
+/// The cubic ease-out curve (the same curve the interface's toolkit uses).
 fn cubic_out(t: f32) -> f32 {
     let t = 1.0 - t;
     1.0 - t * t * t
 }
 
 /// One account's domain state: what the protocol and the archive say, with
-/// no window, no egui and no drawing cache. [`crate::account::Account`] holds
+/// no window and no drawing cache. [`crate::account::Account`] holds
 /// one and dereferences to it, so readers keep writing `account.chats`.
 pub struct AccountCore {
     pub chats: Vec<Chat>,
