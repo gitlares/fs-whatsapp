@@ -21412,6 +21412,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn picker_clears_the_whole_composer_in_the_sticker_demo() {
+        let mut app = app();
+        // Fill the scrolling grid without encoding animated WebPs for a layout test.
+        sticker_sample(&mut app, crate::model::StickerShelf::Recent, "");
+        app.stickers = app.stickers.iter().cycle().take(34).cloned().collect();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        for height in [781.0, 480.0, 781.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1096.0, height));
+            for _ in 0..4 {
+                accessible_nodes_in(&mut app, &ctx, screen, Vec::new());
+            }
+            let panel = ctx
+                .memory(|memory| memory.area_rect(egui::Id::unique("picker")))
+                .expect("sticker picker");
+            let bar = ctx
+                .data(|data| data.get_temp::<egui::Rect>(crate::ui::composer_rect_id()))
+                .expect("composer");
+            assert!(panel.bottom() <= bar.top() - 8.0, "{panel:?} vs {bar:?}");
+        }
+    }
+
     /// The confirmation opens over the sticker picker; answering it must not
     /// count as a click outside the picker.
     #[test]

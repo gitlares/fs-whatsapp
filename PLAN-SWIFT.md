@@ -55,4 +55,6 @@ Comparación con `31a44ee` en debug, con `--features demo` y ventana de 1096 × 
 | `photos` | 129,27 → 140,20 | 324,75 → 292,36 |
 | `sticker-animated` | 151,10 → 162,95 | 350,47 → 304,86 |
 
-Una ejecución por versión en esta ventana de medición. La memoria gráfica fluctuó y se detectó la pantalla bloqueada durante la comprobación visual posterior. Queda pendiente revisar la demo y repetir con la pantalla activa antes de atribuir un ahorro sostenido al cambio.
+Una ejecución por versión en esta ventana de medición. La memoria gráfica fluctuó y se detectó la pantalla bloqueada durante la comprobación visual posterior.
+
+En la repetición con pantalla activa, las medianas de `photos` pasaron de 115,64 a 116,25 MiB y las de `sticker-animated` de 130,03 a 151,11 MiB. Solo se pudo confirmar que la ventana estaba en primer plano en una de las cuatro ejecuciones. La actividad de CPU también difirió entre las dos muestras de stickers. No hay evidencia de ahorro sostenido. Para comparar de nuevo hay que mantener la demo visible y la misma actividad de animación en ambas versiones.
