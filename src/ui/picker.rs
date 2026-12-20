@@ -23,6 +23,20 @@ const WIDTH: f32 = 420.0;
 const HEIGHT: f32 = 400.0;
 /// Frame inner margin on each side. Placement uses the outer size.
 const FRAME_MARGIN: i8 = 10;
+const FRAME_INSET: f32 = FRAME_MARGIN as f32 + 1.0;
+
+/// The smile button follows the last line, while the glass covers the entire draft.
+fn composer_picker_rect(screen: Rect, left: f32, composer_top: f32) -> Rect {
+    let width = WIDTH + 2.0 * FRAME_INSET;
+    let x = left.clamp(
+        screen.left() + 8.0,
+        (screen.right() - width - 8.0).max(screen.left() + 8.0),
+    );
+    let bottom = composer_top - 10.0;
+    let height = (bottom - screen.top() - 8.0).clamp(0.0, HEIGHT + 2.0 * FRAME_INSET);
+    Rect::from_min_size(pos2(x, bottom - height), vec2(width, height))
+}
+
 /// Minimum emoji cell width. Columns expand to fill the grid.
 const CELL: f32 = 40.0;
 
@@ -85,29 +99,29 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(anchor) = app.picker_anchor else {
         return;
     };
-    let screen = ctx.content_rect();
-    let x = anchor
-        .left()
-        .clamp(screen.left() + 8.0, (screen.right() - WIDTH - 8.0).max(8.0));
-    let y = (anchor.top() - HEIGHT - 10.0).max(screen.top() + 8.0);
-    if tab == PickerTab::Emoji && native_emoji(app, ctx, pos2(x, y), anchor) {
+    let top = ctx
+        .data(|data| data.get_temp::<Rect>(super::composer_rect_id()))
+        .map_or(anchor.top(), |bar| bar.top().min(anchor.top()));
+    let rect = composer_picker_rect(ctx.content_rect(), anchor.left(), top);
+    let height = rect.height() - FRAME_INSET * 2.0;
+    if tab == PickerTab::Emoji && native_emoji(app, ctx, rect, anchor) {
         return;
     }
     let area = egui::Area::new(area_id())
-        .fixed_pos(pos2(x, y))
+        .fixed_pos(rect.min)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             Frame::new()
                 .fill(palette.overlay)
                 .stroke(Stroke::new(1.0, palette.outline))
                 .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-                .inner_margin(Margin::same(10))
+                .inner_margin(Margin::same(FRAME_MARGIN))
                 .shadow(palette.float_shadow())
                 .show(ui, |ui| {
                     ui.set_width(WIDTH);
-                    ui.set_height(HEIGHT);
+                    ui.set_height(height.max(0.0));
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    let body_height = HEIGHT - 44.0;
+                    let body_height = (height - 44.0).max(0.0);
                     ui.allocate_ui_with_layout(
                         vec2(WIDTH, body_height),
                         egui::Layout::top_down(egui::Align::Min),
@@ -136,7 +150,7 @@ const COLUMNS: usize = 10;
 /// headless fixtures and `FS_WHATS_EGUI_PICKER=1` do. The GIF and Sticker tabs
 /// stay in egui (their tiles stream animated textures), and the picker made for
 /// reacting to a message does too.
-fn native_emoji(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, anchor: Rect) -> bool {
+fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) -> bool {
     use crate::macos::emoji_panel as native;
     use native::{Event, Move};
     if !native::hosted(ctx)
@@ -148,13 +162,6 @@ fn native_emoji(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, anchor: Rec
     }
     let palette = app.palette;
     let locale = app.locale;
-    let rect = Rect::from_min_size(
-        pos,
-        vec2(
-            WIDTH + f32::from(FRAME_MARGIN) * 2.0,
-            HEIGHT + f32::from(FRAME_MARGIN) * 2.0,
-        ),
-    );
     let newly_opened = app.picker_focus;
     let events = native::take_events();
     let mut query_changed = false;
@@ -231,7 +238,7 @@ fn native_emoji(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, anchor: Rec
     }
     app.emoji_selected = app.emoji_selected.min(flat.len().saturating_sub(1));
     // The grid's scroll: a category's jump, a new query, or the selection's row.
-    let grid_height = HEIGHT - 44.0 - 40.0 - 34.0 - 6.0;
+    let grid_height = (rect.height() - FRAME_INSET * 2.0 - 44.0 - 40.0 - 34.0 - 6.0).max(0.0);
     let offset = native::offset();
     let jump = resolve_jump(app.emoji_jump.take(), &rows);
     let target = if let Some(row) = jump.and_then(|label| header_row(&rows, label)) {
@@ -1306,6 +1313,17 @@ mod emoji_tests {
             resolve_jump(Some("Frequently Used"), &with_recent),
             Some("Frequently Used")
         );
+    }
+
+    #[test]
+    fn picker_clears_the_whole_composer_even_when_the_draft_grows() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 540.0));
+        for top in [490.0, 390.0] {
+            let rect = composer_picker_rect(screen, 520.0, top);
+            assert_eq!(rect.bottom(), top - 10.0);
+            assert!(rect.top() >= 8.0 && rect.right() <= screen.right() - 8.0);
+            assert!(rect.height() >= 350.0);
+        }
     }
 
     #[test]
