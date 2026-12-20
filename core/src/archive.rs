@@ -665,8 +665,8 @@ impl Archive {
 
     /// An encrypted archive with a fixture key, for tests and benchmarks that
     /// must write what a real one writes.
-    #[cfg(test)]
-    pub(crate) fn open_encrypted_for_test(path: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_encrypted_for_test(path: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
         Self::open_with_key(path, key)
     }
 
@@ -3705,6 +3705,33 @@ fn status_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StatusUpdate> {
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_message(chat: &str, id: &str, timestamp: i64, from_me: bool) -> Message {
+    Message {
+        id: id.into(),
+        chat: chat.into(),
+        sender: if from_me { "me@s.whatsapp.net" } else { chat }.into(),
+        sender_name: None,
+        from_me,
+        timestamp,
+        content: Content::text(format!("message {id}")),
+        status: if from_me {
+            Delivery::Pending
+        } else {
+            Delivery::None
+        },
+        delivered_at: None,
+        read_at: None,
+        quoted: None,
+        reactions: Vec::new(),
+        history_order: None,
+        edited: false,
+        mentions: Vec::new(),
+        forwarded: false,
+        thumbnail: None,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     /// Makes filing the message `id` fail, as a full disk would.
@@ -4097,31 +4124,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn message(chat: &str, id: &str, timestamp: i64, from_me: bool) -> Message {
-        Message {
-            id: id.into(),
-            chat: chat.into(),
-            sender: if from_me { "me@s.whatsapp.net" } else { chat }.into(),
-            sender_name: None,
-            from_me,
-            timestamp,
-            content: Content::text(format!("message {id}")),
-            status: if from_me {
-                Delivery::Pending
-            } else {
-                Delivery::None
-            },
-            delivered_at: None,
-            read_at: None,
-            quoted: None,
-            reactions: Vec::new(),
-            history_order: None,
-            edited: false,
-            mentions: Vec::new(),
-            forwarded: false,
-            thumbnail: None,
-        }
-    }
+    pub(crate) use super::fixture_message as message;
 
     /// A disappearing-timer notice as the worker files it, under the prefix
     /// the archive's queries filter on, so a change to either fails a test.

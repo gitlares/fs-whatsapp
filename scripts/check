@@ -6,6 +6,14 @@ if [[ -z "${FS_WHATS_WORK:-}" ]]; then
 fi
 python3 -B scripts/test-build-policy.py
 cargo fmt --all --check
+# The shell enables extra features. Also compile the core by itself to catch
+# dependencies masked by Cargo's workspace feature unification.
+cargo check --locked -p fs-whats-core --lib
+cargo tree --locked -p fs-whats-core -e normal --prefix none >"$FS_WHATS_WORK/core-deps"
+if grep -E '^(eframe|egui|winit|wgpu|fastframe-shell|rfd) ' "$FS_WHATS_WORK/core-deps"; then
+    echo "The core must build without the window, graphics or dialog libraries." >&2
+    exit 1
+fi
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets

@@ -1,0 +1,104 @@
+[package]
+name = "fs-whats-core"
+version.workspace = true
+edition = "2024"
+rust-version = "1.98"
+publish = false
+license = "MIT"
+
+[features]
+demo = []
+test-support = ["demo"]
+
+[dependencies]
+libwebp-sys2 = { version = "0.2", features = ["1_2"] }
+bytemuck.workspace = true
+anyhow.workspace = true
+# Hashes saved stickers by content. Already included through wacore.
+sha2 = "0.11"
+ring.workspace = true
+# Decrypts Signal sticker packs. All four crates are already included through
+# wacore at these versions.
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+hkdf = "0.13"
+hmac = "0.13"
+# Reads .wastickers and WhatsApp Lottie (.was) archives.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tempfile.workspace = true
+# In-process Lottie rasterizer; no GIF encoder or native rendering dependency.
+rasterlottie = { version = "0.2.4", default-features = false, features = ["images", "text"] }
+serde.workspace = true
+serde_json.workspace = true
+phonenumber.workspace = true
+log.workspace = true
+directories.workspace = true
+image.workspace = true
+whatsapp-rust.workspace = true
+tokio.workspace = true
+# Queue between the call's audio streams and the engine.
+async-channel = "2.5"
+# Opens the WhatsApp WebSocket through a proxy. Both crates are already
+# included through the Tokio transport at these versions.
+tokio-websockets = { version = "0.13.3", default-features = false, features = ["client"] }
+http = "1"
+# Encodes HTTP proxy credentials. Already included through several crates.
+base64 = "0.23"
+# SQLCipher encrypts the archive; the device store shares the same library.
+# Bundle OpenSSL so all release platforms use the same encryption provider.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
+keyring-core = "1"
+getrandom = "0.4"
+zeroize = "1"
+rand.workspace = true
+reqwest.workspace = true
+# The TLS stack behind reqwest, ureq and the protocol, for its ring provider.
+# Already in the tree at this version.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Downloads profile pictures. The protocol library already includes this crate
+# and TLS stack.
+ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
+jiff.workspace = true
+unicode-segmentation.workspace = true
+icu_properties.workspace = true
+# Canonical decomposition for accent-insensitive chat/contact search.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+open.workspace = true
+mime_guess2.workspace = true
+emojis.workspace = true
+# Appends the hostname to the device name shown in WhatsApp's Linked Devices.
+gethostname = "1"
+openh264.workspace = true
+# The encoder option a call's camera uses to change its bitrate mid-stream,
+# which openh264 does not wrap. Already included through openh264.
+openh264-sys2 = { version = "0.9", default-features = false }
+mp4.workspace = true
+rodio.workspace = true
+# The ring a microphone's samples cross from the audio thread to the reader,
+# which never waits or allocates on the audio thread. Already in the tree.
+rtrb = "0.3"
+sonora.workspace = true
+# AEC3 itself, driven directly with a configuration for speakers in a room,
+# which sonora's pipeline does not take. Already included through sonora.
+sonora-aec3 = "0.2"
+opus = "0.4"
+ogg = "0.9"
+webp-animation.workspace = true
+# Bundled gettext catalogs: lookups and system language detection.
+fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-log.workspace = true
+fastframe-file.workspace = true
+fastframe-audio.workspace = true
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+objc2-foundation.workspace = true
+# The camera for video calls, through AVFoundation.
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-avfoundation"] }
+
+[build-dependencies]
+# Compiles the PO catalogs to Rust, leaving out unfinished entries. Ordinary
+# builds do not need gettext tools.
+fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0", features = ["build"] }
+
+
+[dev-dependencies]
+png = "0.18"

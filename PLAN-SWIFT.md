@@ -4,7 +4,7 @@
 
 - **Núcleo en Rust**, como librería (`fs-whats-core`): protocolo con whatsapp-rust, archivo, descargas, llamadas, estado y acciones.
 - **Interfaz en Swift**, 100% nativa (AppKit y Liquid Glass del sistema). `NSApplication` es dueña del bucle de eventos.
-- Al final desaparecen egui, winit y la ventana de Metal. Es la mayor ganancia de memoria posible.
+- Al final desaparecen egui, winit y la ventana de Metal. El ahorro de memoria se comprueba mediante mediciones comparables.
 - Puente: UniFFI. Si la firma o el empaquetado dan problemas, swift-bridge o una interfaz C escrita a mano.
 
 ## Regla para todo cambio
@@ -24,10 +24,11 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 - Paso 3. `AccountCore` reúne el estado de dominio por cuenta. `Account` conserva la selección, los filtros, las búsquedas y los formularios de la interfaz.
 - Paso 3b. Las preferencias, las menciones de borradores, los avatares, los stickers, las exportaciones y las solicitudes pendientes ya viven en el núcleo. Las vistas previas de adjuntos siguen en la interfaz mientras dependan de texturas.
 - Paso 4. Los decodificadores de fotos y animaciones entregan píxeles RGBA premultiplicados. La cámara y el vídeo por CPU usan el mismo formato para mostrar fotogramas. La interfaz crea las texturas y el vídeo nativo conserva la importación directa de superficies Metal. Una prueba comprueba que la conversión de un búfer propio a `ColorImage` reutiliza su asignación.
+- Paso 5. El paquete `fs-whats-core` compila por separado. En `core/src/` viven el modelo, el archivo, el backend, las llamadas, las rutas, las preferencias, los grupos y los decodificadores. El host conserva la geometría de ventana, la paleta, las texturas, los selectores de archivos y las pruebas de interfaz. `scripts/check` verifica el núcleo por separado y rechaza dependencias de egui, eframe, winit, wgpu, fastframe-shell y rfd.
+- El gestor de etiquetas en Swift usa una instantánea solo al abrir o al cambiar los datos. La demo procesa sus comandos en SQLite en memoria y descarta los cambios al salir.
 
 ## Pendiente, en orden
 
-5. **Crate `fs-whats-core`.** Mover `model`, `archive`, `backend`, la máquina de fases de `calls`, `paths`, `settings` y `group_admin`. La demo y las pruebas sin ventana dependen de egui y se quedan en la capa de interfaz.
 6. **Contrato hacia Swift.** Reducir `Action` (unas 300 variantes, con acciones de vista) a las de dominio. Definir `Snapshot` y `dispatch(Action)`. Los datos voluminosos (filas del historial, imágenes) cruzan en buffers compactos.
 7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se eliminan egui, winit y Metal.
@@ -39,7 +40,6 @@ Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas
 - `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
 - Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
 - Un test que detecte desfase entre `src/swift_bridge.rs` y `swift/Generated/`.
-- Actualizar `AGENTS.md` (todavía dice "Rust, egui") con el párrafo del puente Swift.
 - Historial nativo: ancla de scroll al cambiar de modo, enlaces, formato y menciones, y 27 MB más que egui en debug.
 
 ## Cómo se verifica cada paso
@@ -58,3 +58,15 @@ Comparación con `31a44ee` en debug, con `--features demo` y ventana de 1096 × 
 Una ejecución por versión en esta ventana de medición. La memoria gráfica fluctuó y se detectó la pantalla bloqueada durante la comprobación visual posterior.
 
 En la repetición con pantalla activa, las medianas de `photos` pasaron de 115,64 a 116,25 MiB y las de `sticker-animated` de 130,03 a 151,11 MiB. Solo se pudo confirmar que la ventana estaba en primer plano en una de las cuatro ejecuciones. La actividad de CPU también difirió entre las dos muestras de stickers. No hay evidencia de ahorro sostenido. Para comparar de nuevo hay que mantener la demo visible y la misma actividad de animación en ambas versiones.
+
+### Medición del paso 5
+
+Comparamos el commit `f938075` con el núcleo separado en el mismo Mac, en debug con `--features demo,swift`, `FS_WHATS_SWIFT_LABELS=1` y ventana de 1096 × 781. Cada proceso usó una carpeta privada y datos ficticios. Las seis ejecuciones tenían la demo en primer plano en los tres controles de visibilidad. La aplicación instalada siguió abierta.
+
+| Escena | Mediana antes → después (MiB) | Pico muestreado antes → después (MiB) |
+| --- | --- | --- |
+| Gestor de etiquetas Swift | 132,63 → 132,36 | 334,72 → 334,69 |
+| Fotos | 126,02 → 126,36 | 320,19 → 321,20 |
+| Stickers animados | 138,30 → 138,13 | 335,10 → 334,03 |
+
+`scripts/demo-memory.py` consulta `ri_phys_footprint` de macOS cada 250 ms aproximadamente. La mediana usa las últimas 24 muestras tras 80 de calentamiento. El pico incluye el arranque. Una pasada por versión y escena, con diferencias de mediana inferiores a 0,4 MiB. El resultado no demuestra un ahorro. Ambas compilaciones conservan el mismo motor de ventana y usan Swift para etiquetas. El impacto de retirar egui y el de una cuenta real quedan por medir.

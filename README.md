@@ -86,6 +86,20 @@ To look at the interface without a WhatsApp account:
 scripts/with-build cargo run --features demo -- --demo
 ```
 
+To test the Swift label manager with sample chats and temporary, in-memory edits, run
+
+```sh
+scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" FS_WHATS_SWIFT_LABELS=1 "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page labels-dialog'
+```
+
+To sample physical memory for the same demo scenes, run
+
+```sh
+scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && python3 -B scripts/demo-memory.py "$CARGO_TARGET_DIR/debug/fs-whats"'
+```
+
+Keep the display unlocked and the demo visible. The last column indicates whether the window was in front at all three checks. Pass two demo executables and `--rounds 2` to alternate the order of the builds.
+
 ## Signed Apple Silicon releases
 
 Run `packaging/macos/release.sh BUILD` to prepare the signed ZIP, `SHA256SUMS` and a candidate Sparkle feed under `dist/<version>/`. This leaves the live feed unchanged.
@@ -112,7 +126,9 @@ read what FS Whats has already stored.
 
 | Path | What lives there |
 |---|---|
-| `src/` | The client: `src/ui/` draws, `src/app.rs` applies actions, `src/backend/` talks to the protocol. |
+| `core/src/` | The Rust library `fs-whats-core` handles accounts, protocol, storage, media decoding and calls. |
+| `src/` | The window host draws the current interface, applies actions and adapts macOS services. |
+| `swift/` | Native Swift views and generated UniFFI bindings. The label manager is the first opt-in view. |
 | `assets/i18n/` | Gettext catalogs compiled at build time. |
 | `packaging/` | macOS bundle, release scripts and version notes. |
 | `docs/` | The documentation site sources (still branded as ZapFast, to be reworked). |

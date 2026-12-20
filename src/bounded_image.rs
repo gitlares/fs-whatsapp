@@ -49,7 +49,7 @@ mod decode;
 use decode::{Bound, PHOTO, Resize, THUMBNAIL};
 
 fn display_image(decoded: decode::Raster) -> ColorImage {
-    ColorImage::from(decoded.image).with_source_size(egui::Vec2::from(decoded.source))
+    crate::ui::pixels::display(decoded.image).with_source_size(egui::Vec2::from(decoded.source))
 }
 
 fn decode_into(
@@ -63,7 +63,7 @@ fn decode_into(
 }
 
 fn fit(image: &ColorImage, side: u32) -> ColorImage {
-    ColorImage::from(decode::fit(image.resolution(), image.as_raw(), side))
+    crate::ui::pixels::display(decode::fit(image.resolution(), image.as_raw(), side))
         .with_source_size(image.source_size())
 }
 

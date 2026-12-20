@@ -15,13 +15,13 @@ use crate::model::{
 };
 use crate::paths::AccountDirs;
 
-pub(crate) mod picture_edit;
+pub mod picture_edit;
 
 // Re-exported so the picker can detect pasted Signal pack links.
 mod read_sync;
-pub(crate) mod sticker_import;
+pub mod sticker_import;
 mod sticker_maker;
-pub(crate) mod sticker_store;
+pub mod sticker_store;
 mod worker;
 pub use worker::{PINNED_CHATS, PLUS_PINNED_CHATS, host_owned_presence};
 
@@ -60,7 +60,7 @@ impl LinkStatus {
     }
 
     /// Stable, non-sensitive description suitable for the desktop log.
-    pub(crate) fn log_label(&self) -> &'static str {
+    pub fn log_label(&self) -> &'static str {
         match self {
             Self::Starting => "starting",
             Self::Unlinked { .. } => "unlinked",
@@ -1923,7 +1923,24 @@ pub enum Unsent {
 }
 
 /// Cross-thread window wake handle: repaints whichever window exists.
-pub use fastframe_shell::Waker;
+#[derive(Clone, Default)]
+pub struct Waker(Arc<std::sync::RwLock<Option<Arc<WakeCallback>>>>);
+type WakeCallback = dyn Fn(Duration) + Send + Sync + 'static;
+impl Waker {
+    pub fn attach(&self, callback: impl Fn(Duration) + Send + Sync + 'static) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(callback));
+    }
+    pub fn wake(&self) {
+        self.wake_after(Duration::ZERO)
+    }
+    pub fn wake_after(&self, delay: Duration) {
+        // A callback can replace itself. Release the lock before invoking it.
+        let callback = self.0.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(callback) = callback {
+            callback(delay)
+        }
+    }
+}
 
 /// UI handle to the backend runtime.
 pub struct Backend {
@@ -2006,8 +2023,8 @@ impl Backend {
     }
 
     /// A detached backend whose startup permit the test can watch.
-    #[cfg(test)]
-    pub(crate) fn detached_with_startup() -> (Self, tokio::sync::oneshot::Receiver<()>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn detached_with_startup() -> (Self, tokio::sync::oneshot::Receiver<()>) {
         let (mut backend, _) = Self::detached();
         let (startup, started) = tokio::sync::oneshot::channel();
         backend.startup = Some(startup);
@@ -2015,15 +2032,15 @@ impl Backend {
     }
 
     /// Records commands without a runtime or network connection.
-    #[cfg(test)]
-    pub(crate) fn recording() -> (Self, mpsc::UnboundedReceiver<Command>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recording() -> (Self, mpsc::UnboundedReceiver<Command>) {
         let (backend, inbox, _) = Self::recording_with_events();
         (backend, inbox)
     }
 
     /// Records commands and lets a test deliver events.
-    #[cfg(test)]
-    pub(crate) fn recording_with_events() -> (
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recording_with_events() -> (
         Self,
         mpsc::UnboundedReceiver<Command>,
         std::sync::mpsc::Sender<Event>,
@@ -2084,19 +2101,19 @@ impl Backend {
 
     /// Wake an offline demo when its local preview worker finishes.
     #[cfg(any(test, feature = "demo"))]
-    pub(crate) fn attach_demo_window(&self, ctx: &egui::Context) {
+    pub fn attach_demo_window(&self, ctx: impl Fn(Duration) + Send + Sync + 'static) {
         self.demo_waker.attach(ctx);
     }
 
     /// Captures real UI commands for an offline demo's local responder.
     #[cfg(any(test, feature = "demo"))]
-    pub(crate) fn record_demo_commands(&mut self) {
+    pub fn record_demo_commands(&mut self) {
         assert!(self.offline && self.thread.is_none());
         self.demo_commands = Some(Default::default());
     }
 
     #[cfg(any(test, feature = "demo"))]
-    pub(crate) fn take_demo_commands(&self) -> Vec<Command> {
+    pub fn take_demo_commands(&self) -> Vec<Command> {
         self.demo_commands
             .as_ref()
             .map_or_else(Vec::new, |commands| {
@@ -2107,7 +2124,7 @@ impl Backend {
     /// Delivers `event` to the window as the worker would, for an offline
     /// demo playing the other side of a call.
     #[cfg(any(test, feature = "demo"))]
-    pub(crate) fn deliver_demo_event(&self, event: Event) {
+    pub fn deliver_demo_event(&self, event: Event) {
         if let Some(events) = &self.demo_events {
             let _ = events.send(event);
             self.demo_waker.wake();

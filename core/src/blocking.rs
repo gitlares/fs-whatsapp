@@ -25,7 +25,7 @@ impl Failure {
 }
 
 /// Translate known worker errors at the UI boundary; preserve library errors.
-pub(crate) fn localize_error(locale: crate::i18n::Locale, error: String) -> String {
+pub fn localize_error(locale: crate::i18n::Locale, error: String) -> String {
     match error.as_str() {
         "Unblock this contact to send messages." => {
             crate::i18n::gettext(locale, "Unblock this contact to send messages.").into_owned()
@@ -76,7 +76,7 @@ impl Blocklist {
 }
 
 /// Only a person, addressed by a phone number or privacy id, can be blocked.
-pub(crate) fn eligible(chat: &str, me: Option<&str>, me_lid: Option<&str>) -> bool {
+pub fn eligible(chat: &str, me: Option<&str>, me_lid: Option<&str>) -> bool {
     (chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid"))
         && Some(chat) != me
         && Some(chat) != me_lid

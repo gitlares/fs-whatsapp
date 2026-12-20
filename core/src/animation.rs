@@ -6,14 +6,14 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Longest side of an inline frame, in physical pixels.
-pub(super) const MAX_WIDTH: u32 = 256;
+pub const MAX_WIDTH: u32 = 256;
 /// Bound source pixels before either poster decoder allocates its full canvas.
 const MAX_IMAGE_SIDE: u32 = 4096;
 /// Encoded sources and each image decoder use at most this allocation allowance.
-pub(super) const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
-pub(super) struct Decoded {
-    pub(super) frames: Vec<(RgbaImage, Duration)>,
+pub struct Decoded {
+    pub frames: Vec<(RgbaImage, Duration)>,
 }
 
 /// Whether a WebP file's header announces an animation, without decoding it.
@@ -50,7 +50,7 @@ fn ffmpeg_present() -> bool {
 }
 
 /// Decodes up to `limit` frames.
-pub(super) fn decode(path: &Path, limit: usize) -> Option<Decoded> {
+pub fn decode(path: &Path, limit: usize) -> Option<Decoded> {
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -77,7 +77,7 @@ fn image_limits() -> image::Limits {
 }
 
 /// Read a bounded encoded source even if its file grows while it is being read.
-pub(super) fn image_source(path: &Path) -> Option<Vec<u8>> {
+pub fn image_source(path: &Path) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_IMAGE_BYTES {
         return None;
@@ -90,7 +90,7 @@ pub(super) fn image_source(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Header parsing enforces dimensions before the image or WebP canvas is allocated.
-pub(super) fn image_reader(bytes: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
+pub fn image_reader(bytes: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -99,7 +99,7 @@ pub(super) fn image_reader(bytes: &[u8]) -> Option<image::ImageReader<std::io::C
 }
 
 /// A downloaded photo's small poster, built on the decoder thread, never the UI thread.
-pub(super) fn decode_still(path: &Path) -> Option<Decoded> {
+pub fn decode_still(path: &Path) -> Option<Decoded> {
     use image::ImageDecoder;
     let bytes = image_source(path)?;
     let mut decoder = image_reader(&bytes)?.into_decoder().ok()?;
@@ -143,7 +143,7 @@ fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
 
 /// Decodes animated WebP with libwebp. It returns complete canvas frames,
 /// unlike the `image` decoder, which did not apply frame disposal correctly.
-pub(super) fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
+pub fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
     let bytes = image_source(path)?;
     let announced = webp_moves(&bytes);
     // libwebp allocates its canvas in Decoder::new, so inspect with the
@@ -181,7 +181,7 @@ pub(super) fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
     Some(Decoded { frames: decoded })
 }
 
-pub(super) fn inline_size(width: u32, height: u32) -> (u32, u32) {
+pub fn inline_size(width: u32, height: u32) -> (u32, u32) {
     let longest = width.max(height);
     if longest <= MAX_WIDTH {
         return (width, height);
@@ -205,13 +205,13 @@ fn inline_image<B: std::ops::Deref<Target = [u8]>>(
 }
 
 /// Decodes MP4 to scaled RGBA frames with `ffmpeg`.
-pub(super) fn decode_video(path: &Path, limit: usize) -> Option<Decoded> {
+pub fn decode_video(path: &Path, limit: usize) -> Option<Decoded> {
     // Decode WhatsApp's H.264 MP4s in-process and use ffmpeg for other codecs.
     decode_mp4(path, limit).or_else(|| decode_with_ffmpeg(path, limit))
 }
 
 /// Decodes an MP4 video track in-process.
-pub(super) fn decode_mp4(path: &Path, limit: usize) -> Option<Decoded> {
+pub fn decode_mp4(path: &Path, limit: usize) -> Option<Decoded> {
     let file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     decode_mp4_from(std::io::BufReader::new(file), size, limit)
@@ -314,7 +314,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
 
 /// What an MP4 says about itself, with a picture from its start: what the
 /// message sending it carries, so it shows as a video before it is downloaded.
-pub(crate) struct Poster {
+pub struct Poster {
     /// A frame about a second in (openings are often black), scaled down.
     /// `None` when the codec is not one decoded in-process.
     pub picture: Option<image::RgbImage>,
@@ -324,7 +324,7 @@ pub(crate) struct Poster {
 }
 
 /// Reads the size, length, and a poster frame of the MP4 in `bytes`.
-pub(crate) fn poster(bytes: &[u8]) -> Option<Poster> {
+pub fn poster(bytes: &[u8]) -> Option<Poster> {
     let size = bytes.len() as u64;
     let mp4 = mp4::Mp4Reader::read_header(std::io::Cursor::new(bytes), size).ok()?;
     let track = mp4
@@ -371,7 +371,7 @@ fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<RgbaImage> {
 }
 
 /// Media time an MP4's edit list starts showing from, in track time units.
-pub(crate) fn edit_shift(track: &mp4::Mp4Track) -> u64 {
+pub fn edit_shift(track: &mp4::Mp4Track) -> u64 {
     track
         .trak
         .edts
@@ -388,13 +388,13 @@ pub(crate) fn edit_shift(track: &mp4::Mp4Track) -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn push_annex_b(out: &mut Vec<u8>, nal: &[u8]) {
+pub fn push_annex_b(out: &mut Vec<u8>, nal: &[u8]) {
     out.extend_from_slice(&[0, 0, 0, 1]);
     out.extend_from_slice(nal);
 }
 
 /// Converts length-prefixed AVCC NAL units to Annex B start codes.
-pub(crate) fn avcc_to_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
+pub fn avcc_to_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
     let mut rest = sample;
     while rest.len() >= 4 {
         let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;

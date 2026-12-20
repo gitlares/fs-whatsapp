@@ -6,13 +6,52 @@ use crate::{
     model::{Content, LastMessage, Message, Quoted, Reaction},
 };
 
+// The demo pays for SQLite only when a local feature actually needs it.
+fn archive(app: &mut App) -> &crate::archive::Archive {
+    let account = app.account_mut();
+    account.demo_archive.get_or_insert_with(|| {
+        Box::new(crate::archive::Archive::demo_with_labels(&account.core.labels).unwrap())
+    })
+}
+
+fn publish_labels(app: &mut App) {
+    let labels = archive(app).labels().unwrap();
+    app.backend
+        .deliver_demo_event(crate::backend::Event::Labels(labels));
+}
+
 pub fn respond(app: &mut App) {
     for command in app.backend.take_demo_commands() {
         match command {
+            Command::CreateLabel { name, color_hex } => {
+                let db = archive(app);
+                db.create_label(&name, &color_hex, crate::util::now())
+                    .unwrap();
+                publish_labels(app);
+            }
+            Command::UpdateLabel {
+                id,
+                name,
+                color_hex,
+            } => {
+                archive(app).update_label(&id, &name, &color_hex).unwrap();
+                publish_labels(app);
+            }
+            Command::DeleteLabel(id) => {
+                archive(app).delete_label(&id).unwrap();
+                publish_labels(app);
+            }
+            Command::SetChatLabels { chat, labels } => {
+                if let Some(mut row) = app.chat(&chat).cloned() {
+                    let db = archive(app);
+                    db.set_chat_labels(&chat, &labels).unwrap();
+                    row.labels = db.chat_labels(&chat).unwrap();
+                    app.backend
+                        .deliver_demo_event(crate::backend::Event::ChatUpdated(Box::new(row)));
+                }
+            }
             Command::Notes { chat, request, op } => {
-                let db = app
-                    .demo_notes
-                    .get_or_insert_with(|| Box::new(crate::archive::Archive::in_memory().unwrap()));
+                let db = archive(app);
                 let result = db.notes(&chat, op).ok();
                 app.backend
                     .deliver_demo_event(crate::backend::Event::Notes {

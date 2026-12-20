@@ -3427,7 +3427,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         note.text = "Include this photo in the presentation".into();
                         let db = crate::archive::Archive::in_memory().unwrap();
                         db.notes(&chat, crate::model::NoteOp::Save(note)).unwrap();
-                        app.demo_notes = Some(Box::new(db));
+                        app.demo_archive = Some(Box::new(db));
                     }
                     app.actions.push(crate::model::Action::OpenNotes {
                         chat,
@@ -4047,7 +4047,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 // A stock picture stands in for the camera, as in calls.
                 app.camera_chat = app.camera_target();
                 app.camera = Some(if part == "camera" {
-                    crate::camera::Viewfinder::showing(camera_frame())
+                    crate::camera::Viewfinder::showing(crate::ui::pixels::decoded(camera_frame()))
                 } else {
                     crate::camera::Viewfinder::failed("no camera is connected")
                 });
@@ -14781,7 +14781,7 @@ mod tests {
             std::thread::spawn(move || crate::backend::picture_edit::preview(width, height, &rgba))
                 .join()
                 .unwrap()
-                .map(|image| std::sync::Arc::new(egui::ColorImage::from(image)));
+                .map(|image| std::sync::Arc::new(crate::ui::pixels::display(image)));
         assert_eq!(app.pending[0].id, target);
         render(&mut app, &ctx);
         let crate::app::Pending::Picture {
@@ -15904,11 +15904,65 @@ mod tests {
         press_labelled(&mut app, &ctx, "Save", egui::accesskit::Role::Button);
         crate::demo::tour::respond(&mut app);
         render(&mut app, &ctx);
-        let db = app.demo_notes.as_ref().unwrap();
+        let db = app.demo_archive.as_ref().unwrap();
         let rows = db.notes(&chat, NoteOp::List("tomorrow".into(), 0)).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].snapshot.contains("difference engine"));
         assert_eq!(rows[0].text, "Review tomorrow");
+    }
+
+    #[test]
+    fn demo_label_edits_round_trip_through_the_local_archive() {
+        use crate::backend::Command;
+        let mut app = app();
+        labels_sample(&mut app);
+        assert!(app.demo_archive.is_none());
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let send = |app: &mut App, command| {
+            app.backend.send(command);
+            crate::demo::tour::respond(app);
+            render(app, &ctx);
+        };
+        send(
+            &mut app,
+            Command::CreateLabel {
+                name: "Review".into(),
+                color_hex: "#007aff".into(),
+            },
+        );
+        let id = app
+            .labels
+            .iter()
+            .find(|l| l.name == "Review")
+            .unwrap()
+            .id
+            .clone();
+        let chat = app.open_chat.clone().unwrap();
+        send(
+            &mut app,
+            Command::SetChatLabels {
+                chat: chat.clone(),
+                labels: vec![id.clone()],
+            },
+        );
+        assert!(app.chat(&chat).unwrap().labels.contains(&id));
+        send(
+            &mut app,
+            Command::UpdateLabel {
+                id: id.clone(),
+                name: "Reviewed".into(),
+                color_hex: "#34c759".into(),
+            },
+        );
+        assert!(
+            app.labels
+                .iter()
+                .any(|l| l.id == id && l.name == "Reviewed")
+        );
+        send(&mut app, Command::DeleteLabel(id.clone()));
+        assert!(!app.chat(&chat).unwrap().labels.contains(&id));
+        assert_eq!(app.labels.len(), 5);
     }
 
     #[test]
@@ -22817,7 +22871,7 @@ mod tests {
         app.attach(&ctx);
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            egui::ColorImage::filled([4, 2], egui::Color32::RED),
+            crate::ui::pixels::decoded(egui::ColorImage::filled([4, 2], egui::Color32::RED)),
         ));
         render(&mut app, &ctx);
         ctx.data_mut(|data| {

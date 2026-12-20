@@ -84,6 +84,7 @@ fn the_shipped_code_ends_at_a_test_module_and_not_before_it() {
 fn every_source_that_translates_is_listed() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut paths = Vec::new();
+    sources(&root.join("core/src"), &mut paths);
     sources(&root.join("src"), &mut paths);
     let listed = listed();
     let missing: Vec<String> = paths

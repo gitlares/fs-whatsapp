@@ -511,8 +511,8 @@ impl Viewfinder {
     /// A viewfinder showing `frame`, with no camera behind it: tests and the
     /// demo never open a real one.
     #[cfg(any(test, feature = "demo"))]
-    pub fn showing(frame: impl Into<crate::model::RgbaImage>) -> Self {
-        let frame = std::sync::Arc::new(frame.into());
+    pub fn showing(frame: crate::model::RgbaImage) -> Self {
+        let frame = std::sync::Arc::new(frame);
         let shared = Shared::default();
         *locked(&shared.latest) = Some(Latest {
             preview: Some((*frame).clone()),

@@ -21,7 +21,7 @@ pub struct Account {
     /// The domain state, free of any drawing type (see [`AccountCore`]).
     pub(crate) core: AccountCore,
     #[cfg(any(test, feature = "demo"))]
-    pub(crate) demo_notes: Option<Box<crate::archive::Archive>>,
+    pub(crate) demo_archive: Option<Box<crate::archive::Archive>>,
     pub open_chat: Option<ChatId>,
     pub scroll_chat_into_view: Option<ChatId>,
     /// Whether the open chat had a draft when opened. Keep its list priority
@@ -141,7 +141,7 @@ impl Account {
         Self {
             core: AccountCore::new(id, dirs, settings, backend),
             #[cfg(any(test, feature = "demo"))]
-            demo_notes: None,
+            demo_archive: None,
             open_chat,
             scroll_chat_into_view: None,
             open_draft_priority: false,
@@ -199,7 +199,7 @@ impl Account {
             // Only `App::new` spawns account 1 (an added account is numbered
             // 2 or higher), before the window's thread is marked, so this
             // write may wait for the disk and still fail the start.
-            let migrated = AccountSettings::from_legacy(legacy);
+            let migrated = crate::settings::account_from_legacy(legacy);
             migrated.save(&path)?;
             migrated
         } else {

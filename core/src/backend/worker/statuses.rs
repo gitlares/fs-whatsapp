@@ -528,16 +528,7 @@ impl Worker {
         let waker = self.waker.clone();
         let locale = self.locale;
         tokio::task::spawn_blocking(move || {
-            let path = rfd::FileDialog::new()
-                .set_title(crate::i18n::gettext(
-                    locale,
-                    "Choose a picture for your status",
-                ))
-                .add_filter(
-                    crate::i18n::gettext(locale, "Images"),
-                    &["jpg", "jpeg", "png", "webp", "gif"],
-                )
-                .pick_file();
+            let path = crate::file_request::FileRequest::StatusPhoto.path(locale);
             let _ = events.send(Event::StatusImagePicked { token, path });
             waker.wake();
         });

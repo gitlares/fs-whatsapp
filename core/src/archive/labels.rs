@@ -33,6 +33,20 @@ pub const NAME_LIMIT: usize = 32;
 pub const DEFAULT_COLOR: &str = "#3b82f6";
 
 impl Archive {
+    /// Keep the demo's stable label IDs so the fixture chats still wear them.
+    /// The returned archive never opens a profile or a file on disk.
+    #[cfg(any(test, feature = "demo"))]
+    pub fn demo_with_labels(labels: &[Label]) -> Result<Self> {
+        let archive = Self::in_memory()?;
+        for label in labels {
+            archive.connection.execute(
+                "INSERT INTO local_labels (id, name, color, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![label.id, label.name, label.color_hex, label.created_at],
+            )?;
+        }
+        Ok(archive)
+    }
+
     /// Labels in the order they were created.
     pub fn labels(&self) -> Result<Vec<Label>> {
         let mut statement = self.connection.prepare(

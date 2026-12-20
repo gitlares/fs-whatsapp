@@ -37,24 +37,24 @@ pub struct Conversation {
     pub phone_delivered: bool,
     /// The height each row last took, keyed by message id, so the transcript
     /// can skip rows far from the viewport instead of laying them out.
-    pub(crate) rows: HashMap<String, RowHeight>,
+    pub rows: HashMap<String, RowHeight>,
     /// The keyboard page, Home, or End scroll under way in the message list.
-    pub(crate) key_scroll: Option<KeyScroll>,
+    pub key_scroll: Option<KeyScroll>,
     /// The message that was first when older history was asked for, so the
     /// transcript can keep it where the reader was looking when the page
     /// lands rather than jumping up to the new rows above it.
-    pub(crate) keep_place: Option<String>,
+    pub keep_place: Option<String>,
     /// Whether the reader moved the transcript themselves (wheel, trackpad,
     /// scroll bar, keys, a drag at its edge) since it last stuck to the end.
     /// Only then is reaching its top their ask for older messages: the unread
     /// divider also leaves the view near the top of a short chat (#1375).
-    pub(crate) reader_moved: bool,
+    pub reader_moved: bool,
 }
 
 /// A keyboard scroll the message list eases through, one instant step per
 /// frame.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct KeyScroll {
+pub struct KeyScroll {
     pub kind: Scroll,
     /// For PgUp/PgDn, the signed `scroll_with_delta` distance still to cover.
     pub remaining: f32,
@@ -99,14 +99,14 @@ impl KeyScroll {
 
 /// A transcript row's height as last laid out or estimated.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RowHeight {
+pub struct RowHeight {
     pub height: f32,
     /// The frame pass the row was last laid out in; `None` for an estimate.
     pub pass: Option<u64>,
 }
 
 impl Conversation {
-    pub(crate) fn merge(&mut self, incoming: Vec<Message>, older: bool) {
+    pub fn merge(&mut self, incoming: Vec<Message>, older: bool) {
         // Prepend new older rows, but refresh duplicates too: on-demand
         // history can supply edits and phone ordering absent from our archive.
         // Live delivery is usually a single message. Don't clone every
@@ -181,7 +181,7 @@ impl Conversation {
 
     /// Keep a full recent page so reopening is instant. Earlier rows can
     /// be paged back from the local archive using the first retained id.
-    pub(crate) fn trim_history(&mut self) {
+    pub fn trim_history(&mut self) {
         if !self.requested
             || self.loading_older
             || self.fetching_phone
@@ -222,7 +222,7 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn sort(&mut self) {
+    pub fn sort(&mut self) {
         self.messages
             .sort_by_key(|message| (message.timestamp, message.history_order.unwrap_or(i64::MAX)));
     }
@@ -251,7 +251,7 @@ fn cubic_out(t: f32) -> f32 {
 /// How old a remembered chat picture may be before opening the chat asks
 /// WhatsApp for it again. A picture changed on the phone then shows without
 /// waiting out the worker's day-long cache.
-pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
+pub const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
 
 /// A status draft as the composer holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,7 +263,7 @@ pub struct StatusDraft {
 }
 
 /// One account's domain state: what the protocol and the archive say, with
-/// no window and no drawing cache. [`crate::account::Account`] holds
+/// no window and no drawing cache. `Account` holds
 /// one and dereferences to it, so readers keep writing `account.chats`.
 pub struct AccountCore {
     pub chats: Vec<Chat>,
@@ -310,10 +310,10 @@ pub struct AccountCore {
     pub typing: HashMap<ChatId, Vec<(String, ChatActivity, Instant)>>,
     pub presence: HashMap<String, Presence>,
     pub account_receipts_off: bool,
-    pub(crate) played_told: HashSet<String>,
+    pub played_told: HashSet<String>,
     pub account_privacy: crate::privacy::Snapshot,
     pub blocklist: crate::blocking::Blocklist,
-    pub(crate) reported_online: Option<bool>,
+    pub reported_online: Option<bool>,
     pub poll_voting: HashSet<(ChatId, String)>,
     pub interactive_sending: HashSet<(ChatId, String)>,
     pub group_saving: HashSet<ChatId>,
@@ -336,21 +336,21 @@ pub struct AccountCore {
     /// Subgroups whose join request is currently in flight.
     pub joining_subgroups: HashSet<ChatId>,
     pub settings: AccountSettings,
-    pub(crate) settings_dirty: bool,
+    pub settings_dirty: bool,
     /// The background-history state last sent to this account's worker: the
     /// switch and the chat on screen.
-    pub(crate) prefetch_sent: Option<(bool, Option<ChatId>)>,
+    pub prefetch_sent: Option<(bool, Option<ChatId>)>,
     pub chat_export: Option<(u64, crate::archive::chat_export::Counts)>,
-    pub(crate) chat_export_sequence: u64,
-    pub(crate) chat_export_allowed_sent: Option<bool>,
-    pub(crate) draft_mentions: HashMap<ChatId, Vec<ComposerMention>>,
-    pub(crate) avatars: HashMap<String, Option<PathBuf>>,
-    pub(crate) avatar_requests: HashSet<String>,
-    pub(crate) avatars_full: HashMap<String, Option<PathBuf>>,
-    pub(crate) avatar_full_requests: HashSet<String>,
+    pub chat_export_sequence: u64,
+    pub chat_export_allowed_sent: Option<bool>,
+    pub draft_mentions: HashMap<ChatId, Vec<ComposerMention>>,
+    pub avatars: HashMap<String, Option<PathBuf>>,
+    pub avatar_requests: HashSet<String>,
+    pub avatars_full: HashMap<String, Option<PathBuf>>,
+    pub avatar_full_requests: HashSet<String>,
     /// When each picture was last revalidated, by id and size, so opening a
     /// chat again within `AVATAR_REVALIDATE` does not ask WhatsApp again.
-    pub(crate) avatar_revalidations: HashMap<(String, bool), Instant>,
+    pub avatar_revalidations: HashMap<(String, bool), Instant>,
     pub stickers: Vec<PathBuf>,
     pub stickers_received: Vec<PathBuf>,
     pub stickers_saved: Vec<PathBuf>,
@@ -359,11 +359,11 @@ pub struct AccountCore {
     pub sticker_import_pending: bool,
     pub poll_creating: bool,
     pub new_contact_pending: bool,
-    pub(crate) new_contact_sequence: u64,
-    pub(crate) new_contact_request: Option<u64>,
-    pub(crate) new_group_sequence: u64,
+    pub new_contact_sequence: u64,
+    pub new_contact_request: Option<u64>,
+    pub new_group_sequence: u64,
     /// Only the latest CreateGroup result can complete the pending request.
-    pub(crate) new_group_request: Option<u64>,
+    pub new_group_request: Option<u64>,
     /// The post in flight, by its attempt number, with the draft it carries:
     /// kept until its answer, so a failed post leaves the draft to retry and
     /// a late answer to an older attempt changes nothing.
@@ -373,7 +373,7 @@ pub struct AccountCore {
 }
 
 impl AccountCore {
-    pub(crate) fn new(
+    pub fn new(
         id: AccountId,
         dirs: AccountDirs,
         settings: AccountSettings,
@@ -477,7 +477,7 @@ impl AccountCore {
     }
 
     /// Drop vanished files in both sizes, keeping known missing pictures.
-    pub(crate) fn forget_missing_avatars(&mut self) {
+    pub fn forget_missing_avatars(&mut self) {
         for pictures in [&mut self.avatars, &mut self.avatars_full] {
             pictures.retain(|_, path| path.as_ref().is_none_or(|path| path.is_file()));
         }

@@ -146,19 +146,8 @@ impl Worker {
         let locale = self.locale;
 
         tokio::task::spawn_blocking(move || {
-            let extension = if include_media { "zip" } else { "txt" };
-            let target = rfd::FileDialog::new()
-                .set_title(crate::i18n::gettext(locale, "Export chat"))
-                .set_file_name(format!("Chat export.{extension}"))
-                .add_filter(
-                    if include_media {
-                        crate::i18n::gettext(locale, "Chat with attachments")
-                    } else {
-                        crate::i18n::gettext(locale, "Text file")
-                    },
-                    &[extension],
-                )
-                .save_file();
+            let target =
+                crate::file_request::FileRequest::ExportChat { include_media }.path(locale);
             let _ = commands.send(Command::ChatExportTarget {
                 request,
                 include_media,

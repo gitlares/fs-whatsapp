@@ -56,9 +56,7 @@ impl AppDirs {
             if let Some(old) = Self::of(name) {
                 self.adopt(&old)?;
             }
-            if let (Some(from), Some(to)) =
-                (eframe::storage_dir(name), eframe::storage_dir("fs-whats"))
-            {
+            if let (Some(from), Some(to)) = (storage_dir(name), storage_dir("fs-whats")) {
                 adopt_directory(&from, &to)?;
             }
         }
@@ -410,6 +408,10 @@ fn adopt_directory(from: &Path, to: &Path) -> std::io::Result<()> {
         std::fs::rename(from, to)?;
     }
     Ok(())
+}
+
+fn storage_dir(name: &str) -> Option<std::path::PathBuf> {
+    std::env::home_dir().map(|home| home.join("Library/Application Support").join(name))
 }
 
 #[cfg(test)]

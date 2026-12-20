@@ -4,7 +4,7 @@ use crate::model::{NOTE_PAGE, Note, NoteOp};
 use rusqlite::params;
 
 impl Archive {
-    pub(crate) fn notes(&self, chat: &str, op: NoteOp) -> Result<Vec<Note>> {
+    pub fn notes(&self, chat: &str, op: NoteOp) -> Result<Vec<Note>> {
         let (query, offset) = match op {
             NoteOp::List(query, offset) => (crate::util::search_key(query.trim()), offset),
             NoteOp::Save(note) => {

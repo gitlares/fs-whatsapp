@@ -24,14 +24,7 @@ impl Worker {
         let locale = self.locale;
 
         tokio::task::spawn_blocking(move || {
-            let Some(path) = rfd::FileDialog::new()
-                .set_title(crate::i18n::gettext(locale, "Choose a group photo"))
-                .add_filter(
-                    crate::i18n::gettext(locale, "Images"),
-                    &["jpg", "jpeg", "png", "webp", "gif"],
-                )
-                .pick_file()
-            else {
+            let Some(path) = crate::file_request::FileRequest::GroupPhoto.path(locale) else {
                 return;
             };
             let result = profile_picture_jpeg(&path).and_then(|jpeg| stage_picture(&dir, &jpeg));

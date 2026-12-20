@@ -10,20 +10,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod decode;
 #[cfg(test)]
 use crate::model::RgbaImage;
 use decode::{Decoded, decode};
 #[cfg(test)]
 use decode::{
     MAX_IMAGE_BYTES, MAX_WIDTH, decode_mp4, decode_still, decode_webp, image_reader, image_source,
-    inline_size,
+    inline_size, poster,
 };
-pub(crate) use decode::{avcc_to_annex_b, edit_shift, poster, push_annex_b};
+pub(crate) use decode::{avcc_to_annex_b, edit_shift, push_annex_b};
 pub use decode::{can_play_video, webp_moves};
 #[cfg(any(test, feature = "demo"))]
 use egui::ColorImage;
 use egui::{TextureHandle, TextureOptions};
+use fs_whats_core::animation as decode;
 #[cfg(test)]
 use std::process::Command;
 
@@ -194,7 +194,7 @@ fn frame_inner(
                         (
                             ctx.load_texture(
                                 name,
-                                egui::ColorImage::from(image),
+                                crate::ui::pixels::display(image),
                                 TextureOptions::LINEAR,
                             ),
                             delay,
@@ -436,7 +436,7 @@ pub(crate) fn video_frame(path: &Path, index: usize) -> Option<ColorImage> {
     decode::decode_video(path, index + 1)?
         .frames
         .pop()
-        .map(|(image, _)| ColorImage::from(image))
+        .map(|(image, _)| crate::ui::pixels::display(image))
 }
 
 /// Trims animations until the resident frames fit the budget, sparing the

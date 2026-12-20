@@ -18,10 +18,10 @@ pub struct Edited {
 }
 
 /// Largest side of a staged picture's review texture.
-pub(crate) const PREVIEW_SIDE: usize = 1024;
+pub const PREVIEW_SIDE: usize = 1024;
 
 /// Resize pasted pixels on a blocking worker, premultiplying transparent colours first.
-pub(crate) fn preview(width: usize, height: usize, rgba: &[u8]) -> Option<RgbaImage> {
+pub fn preview(width: usize, height: usize, rgba: &[u8]) -> Option<RgbaImage> {
     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
     if width == 0 || height == 0 {
         return None;

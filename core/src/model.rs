@@ -30,7 +30,7 @@ pub struct RgbaImage {
     pub size: [usize; 2],
     /// A word per pixel keeps the allocation four-byte aligned. Its native
     /// byte order in memory is always R, G, B, A.
-    pub(crate) words: Vec<u32>,
+    pub words: Vec<u32>,
 }
 
 impl RgbaImage {
@@ -46,18 +46,18 @@ impl RgbaImage {
         bytemuck::cast_slice(&self.words)
     }
 
-    pub(crate) fn pixels_mut(&mut self) -> &mut [[u8; 4]] {
+    pub fn pixels_mut(&mut self) -> &mut [[u8; 4]] {
         bytemuck::cast_slice_mut(&mut self.words)
     }
 
-    pub(crate) fn from_premultiplied(size: [usize; 2], bytes: &[u8]) -> Self {
+    pub fn from_premultiplied(size: [usize; 2], bytes: &[u8]) -> Self {
         let mut image = Self::filled(size, [0; 4]);
         image.pixels_mut().as_flattened_mut().copy_from_slice(bytes);
         image
     }
 
     /// Convert straight RGBA bytes directly into the final pixel buffer.
-    pub(crate) fn from_straight(size: [usize; 2], bytes: &[u8]) -> Self {
+    pub fn from_straight(size: [usize; 2], bytes: &[u8]) -> Self {
         let (pixels, tail) = bytes.as_chunks::<4>();
         assert!(tail.is_empty() && pixels.len() == size[0] * size[1]);
         Self {
@@ -1932,7 +1932,7 @@ impl Content {
 }
 
 /// The viewer kind of a file on disk, from its name alone.
-pub(crate) fn gallery_kind_for_path(path: &Path) -> Option<GalleryKind> {
+pub fn gallery_kind_for_path(path: &Path) -> Option<GalleryKind> {
     gallery_file(&path.file_name()?.to_string_lossy())
 }
 
@@ -2111,7 +2111,7 @@ fn with_caption(label: &str, caption: &Option<String>) -> String {
 }
 
 /// Maximum size of an attachment downloaded without the reader asking.
-pub(crate) const ATTACHMENT_DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024;
+pub const ATTACHMENT_DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Attachment metadata, download state, and optional local file. Download keys
 /// remain in the archive's raw message.
@@ -4012,6 +4012,13 @@ mod storage_tests {
         }
         assert_eq!(cached.media().unwrap().path, None);
         assert!(kept.media().unwrap().path.is_some());
+    }
+}
+
+impl Delivery {
+    /// Whether an outgoing message is still pending.
+    pub fn in_flight(self) -> bool {
+        matches!(self, Delivery::Pending)
     }
 }
 

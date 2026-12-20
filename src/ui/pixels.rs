@@ -12,26 +12,22 @@ use egui::ColorImage;
 
 use crate::model::RgbaImage;
 
-impl From<RgbaImage> for ColorImage {
-    fn from(image: RgbaImage) -> Self {
-        let pixels = bytemuck::allocation::cast_vec(image.words);
-        ColorImage::new(image.size, pixels)
-    }
+pub(crate) fn display(image: RgbaImage) -> ColorImage {
+    let pixels = bytemuck::allocation::cast_vec(image.words);
+    ColorImage::new(image.size, pixels)
 }
 
 /// A shared picture for the interface. The buffer moves when nothing else holds it, so an event
 /// that arrives unshared is converted without copying its pixels.
 pub(crate) fn shared(image: Arc<RgbaImage>) -> Arc<ColorImage> {
-    Arc::new(ColorImage::from(Arc::unwrap_or_clone(image)))
+    Arc::new(crate::ui::pixels::display(Arc::unwrap_or_clone(image)))
 }
 
 #[cfg(any(test, feature = "demo"))]
-impl From<ColorImage> for RgbaImage {
-    fn from(image: ColorImage) -> Self {
-        Self {
-            size: image.resolution(),
-            words: bytemuck::cast_slice(image.pixels()).to_vec(),
-        }
+pub(crate) fn decoded(image: ColorImage) -> RgbaImage {
+    RgbaImage {
+        size: image.resolution(),
+        words: bytemuck::cast_slice(image.pixels()).to_vec(),
     }
 }
 
@@ -61,7 +57,7 @@ mod tests {
             words: vec![u32::from_ne_bytes([10, 20, 30, 255]), 0],
         };
         let buffer = image.pixels().as_ptr().cast::<u8>();
-        let color = ColorImage::from(image);
+        let color = crate::ui::pixels::display(image);
         assert_eq!(
             color.as_raw().as_ptr(),
             buffer,

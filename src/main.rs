@@ -3,6 +3,8 @@
 use fs_whats::{app, backend, paths, settings, single_instance};
 
 use clap::Parser;
+use fs_whats::settings::WindowSettings;
+mod file_picker;
 
 /// A fast, native WhatsApp client.
 #[derive(Debug, Parser)]
@@ -209,7 +211,17 @@ fn run() -> eframe::Result<()> {
         eprintln!("FS Whats cannot read a phone number or group invite link from {argument}");
         std::process::exit(2);
     }
+    fs_whats_core::file_request::install(file_picker::present);
     let waker = backend::Waker::default();
+    let shell_waker = fastframe_shell::Waker::default();
+    let repaint = shell_waker.clone();
+    waker.attach(move |delay| {
+        if delay.is_zero() {
+            repaint.wake()
+        } else {
+            repaint.wake_after(delay)
+        }
+    });
     #[cfg(feature = "demo")]
     let demo = cli.demo || cli.demo_shot.is_some() || cli.demo_tour;
     #[cfg(not(feature = "demo"))]
@@ -381,7 +393,7 @@ fn run() -> eframe::Result<()> {
     // A link asked to be seen, so it overrides a hidden start: the chat it
     // named would otherwise open behind a tray nobody is looking at.
     let start_hidden = start_hidden(cli.start_hidden, target.is_some() || invite.is_some(), demo);
-    fastframe_shell::Shell::new(app, &waker)
+    fastframe_shell::Shell::new(app, &shell_waker)
         .start_hidden(start_hidden)
         .run(|lease| {
             // The latest geometry lives in the app waiting in the shell, so

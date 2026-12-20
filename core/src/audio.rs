@@ -767,8 +767,8 @@ impl Recorder {
     }
 
     /// Creates a completed synthetic recording without opening an audio device.
-    #[cfg(test)]
-    pub(crate) fn recorded_fixture(samples: Vec<f32>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recorded_fixture(samples: Vec<f32>) -> Self {
         let recorder = Self::rehearsal();
         *recorder.outcome.lock().unwrap_or_else(|p| p.into_inner()) = Some(Ok(samples));
         recorder
@@ -794,8 +794,8 @@ impl Recorder {
         self.stepped.store(stepped, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_stepped(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_stepped(&self) -> bool {
         self.stepped.load(Ordering::Relaxed)
     }
 
@@ -1056,21 +1056,17 @@ mod tests {
     /// window for frames of their own; unstepped, they ask again.
     #[test]
     fn a_stepped_recorder_records_without_asking_for_frames() {
-        let ctx = egui::Context::default();
+        let waker = Waker::default();
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&asked);
-        ctx.set_request_repaint_callback(move |_| {
+        waker.attach(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
         });
-        // Once egui asks for no frame, the next request calls back.
-        let settle = || crate::motion::tests::settle(&ctx);
-        let waker = Waker::default();
-        waker.attach(&ctx);
         let recorder = Recorder::simulated(waker);
         recorder.set_stepped(true);
         // Let a level already under way land first.
         std::thread::sleep(Duration::from_millis(80));
-        settle();
+
         asked.store(0, Ordering::SeqCst);
         let before = recorder.levels().len();
         // Busy machines oversleep, so wait for progress instead of a fixed time.
@@ -1632,7 +1628,7 @@ mod tests {
     fn an_m4a_with_its_index_after_the_audio_decodes() {
         let path = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/audio/index-at-end.m4a"
+            "/../tests/fixtures/audio/index-at-end.m4a"
         ));
         let bytes = std::fs::read(path).expect("fixture");
         let at = |atom: &[u8]| bytes.windows(4).position(|window| window == atom);

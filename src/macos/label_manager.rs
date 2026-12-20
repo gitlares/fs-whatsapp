@@ -98,6 +98,8 @@ struct State {
     ctx: Option<Context>,
     events: Vec<Event>,
     live: bool,
+    #[cfg(feature = "swift")]
+    swift_view: Option<(usize, u64)>,
 }
 
 thread_local! {
@@ -288,6 +290,21 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     rows.hash(&mut hasher);
     texts.hash(&mut hasher);
     full.hash(&mut hasher);
+    #[cfg(feature = "swift")]
+    if swift_sheet() {
+        // Only send a snapshot across UniFFI when something changed. Swift keeps the
+        // draft and focus locally. A newly opened sheet always gets its initial data.
+        app.label_color.hash(&mut hasher);
+        let signature = hasher.finish();
+        let key = (view as usize, signature);
+        if with(|state| state.live && state.swift_view == Some(key)) {
+            return;
+        }
+        let up = present_in_swift(view, &rows, &texts, full, app, signature);
+        with(|state| state.swift_view = up.then_some(key));
+        finish_sync(up, ctx);
+        return;
+    }
     let labels: Vec<FfiLabel> = rows
         .iter()
         .map(|(id, name, count, rgb)| FfiLabel {
@@ -300,12 +317,6 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     let mut strings = [FfiStr::of(""); TEXTS];
     for (slot, string) in strings.iter_mut().zip(&texts) {
         *slot = FfiStr::of(string);
-    }
-    #[cfg(feature = "swift")]
-    if swift_sheet() {
-        let up = present_in_swift(view, &rows, &texts, full, app, hasher.finish());
-        finish_sync(up, ctx);
-        return;
     }
     let state = FfiState {
         full: u8::from(full),

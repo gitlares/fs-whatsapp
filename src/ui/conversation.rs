@@ -14691,7 +14691,7 @@ END:VCARD"
             });
             output.textures_delta.clear();
         });
-        let mut message = crate::archive::tests::message("1@s.whatsapp.net", "reply", 0, false);
+        let mut message = crate::archive::fixture_message("1@s.whatsapp.net", "reply", 0, false);
         message.content = Content::Sticker {
             media: Media {
                 mime: "image/webp".into(),
@@ -14734,7 +14734,7 @@ END:VCARD"
                 ..Default::default()
             },
             |ui| {
-                let message = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false);
+                let message = crate::archive::fixture_message("1@s.whatsapp.net", "m1", 0, false);
                 clock = clock_width(ui, &message);
                 plain = footer_width(ui, crate::i18n::Locale::default(), &message, false, false);
                 pinned = footer_width(ui, crate::i18n::Locale::default(), &message, false, true);
@@ -14764,7 +14764,7 @@ END:VCARD"
         let ctx = egui::Context::default();
         with_still_view(|view| {
             let shapes = |pinned: bool| {
-                let message = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false);
+                let message = crate::archive::fixture_message("1@s.whatsapp.net", "m1", 0, false);
                 let mut output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
@@ -14818,8 +14818,8 @@ END:VCARD"
                 ..Default::default()
             },
             |ui| {
-                let from_them = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false);
-                let from_me = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, true);
+                let from_them = crate::archive::fixture_message("1@s.whatsapp.net", "m1", 0, false);
+                let from_me = crate::archive::fixture_message("1@s.whatsapp.net", "m1", 0, true);
                 clock = clock_width(ui, &from_them);
                 incoming =
                     footer_width(ui, crate::i18n::Locale::default(), &from_them, false, false);
@@ -15392,7 +15392,7 @@ END:VCARD"
         crate::theme::install(&ctx);
         with_still_view(|view| {
             let shapes = |starred: bool| {
-                let message = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false);
+                let message = crate::archive::fixture_message("1@s.whatsapp.net", "m1", 0, false);
                 let mut output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
@@ -15418,7 +15418,7 @@ END:VCARD"
         crate::theme::install(&ctx);
         with_still_view(|view| {
             let shapes = |starred: bool, pinned: bool| {
-                let message = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false);
+                let message = crate::archive::fixture_message("1@s.whatsapp.net", "m1", 0, false);
                 let picture = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 180.0));
                 let mut output = ctx.run_ui(
                     egui::RawInput {

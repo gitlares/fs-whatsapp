@@ -6,7 +6,7 @@ fn main() {
         Ok("aarch64-apple-darwin"),
         "FS Whats requires macOS on Apple Silicon"
     );
-    fastframe_i18n::build::compile_catalogs("assets/i18n");
+
     if std::env::var_os("CARGO_FEATURE_SWIFT").is_some() {
         swift();
     }

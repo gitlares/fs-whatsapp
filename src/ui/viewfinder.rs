@@ -69,7 +69,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 );
             };
             if let Some(frame) = frame {
-                let image = egui::ColorImage::from(frame);
+                let image = crate::ui::pixels::display(frame);
                 match &mut app.camera_texture {
                     Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
                     None => {

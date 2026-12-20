@@ -19,7 +19,7 @@ use crate::model::{
 };
 use crate::nav::{History, Location};
 use crate::paths::AppDirs;
-use crate::settings::{AccountRoster, NotificationSound, Settings, ThemeChoice};
+use crate::settings::{AccountRoster, NotificationSound, Settings, ThemeChoice, WindowSettings};
 use crate::single_instance::{ControlCommand, Guard};
 use crate::theme::{self, Palette};
 
@@ -1331,7 +1331,7 @@ impl App {
         let (account, events) = Account::detached(
             &dirs,
             AccountId::first(),
-            crate::settings::AccountSettings::from_legacy(&settings),
+            crate::settings::account_from_legacy(&settings),
         )
         .expect("test account folders");
         let roster = AccountRoster {
@@ -1369,7 +1369,7 @@ impl App {
                 Account::new(
                     id,
                     account_dirs,
-                    crate::settings::AccountSettings::from_legacy(&settings),
+                    crate::settings::account_from_legacy(&settings),
                     backend,
                 ),
                 (),
@@ -2497,7 +2497,10 @@ impl App {
         self.video.attach(ctx);
         #[cfg(any(test, feature = "demo"))]
         for account in &self.accounts {
-            account.backend.attach_demo_window(ctx);
+            let window = ctx.clone();
+            account
+                .backend
+                .attach_demo_window(move |delay| window.request_repaint_after(delay));
         }
         // A window is here, so a hidden start's wait for a panel is over.
         self.wants_focus = true;
@@ -5077,7 +5080,7 @@ impl App {
                 {
                     staged.preview = Some(std::sync::Arc::new(
                         image
-                            .map(egui::ColorImage::from)
+                            .map(crate::ui::pixels::display)
                             .unwrap_or_else(egui::ColorImage::example),
                     ));
                 }
@@ -9125,7 +9128,9 @@ impl App {
                     // picture stands in, as it does in calls.
                     #[cfg(any(test, feature = "demo"))]
                     let camera = if self.backend.is_offline() {
-                        crate::camera::Viewfinder::showing(crate::demo::camera_frame())
+                        crate::camera::Viewfinder::showing(crate::ui::pixels::decoded(
+                            crate::demo::camera_frame(),
+                        ))
                     } else {
                         crate::camera::Viewfinder::open(self.waker.clone())
                     };
@@ -13222,13 +13227,6 @@ fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), Strin
         .map_err(|error| error.to_string())
 }
 
-impl Delivery {
-    /// Whether an outgoing message is still pending.
-    pub fn in_flight(self) -> bool {
-        matches!(self, Delivery::Pending)
-    }
-}
-
 /// Whether an incoming message in this chat warrants a desktop notification.
 ///
 /// Archived chats stay silent, direct and group alike, and speak up again once
@@ -14088,7 +14086,9 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let mut app = App::headless(AppDirs::under(directory.path()), Settings::default()).0;
             let ctx = crate::motion::tests::reading(reader);
-            app.waker.attach(&ctx);
+            let window = ctx.clone();
+            app.waker
+                .attach(move |delay| window.request_repaint_after(delay));
             app.recording = Some(Recorder::rehearsal());
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.tick_audio(ui.ctx()));
             output.textures_delta.clear();
@@ -15687,10 +15687,8 @@ mod tests {
             from_list: true,
         });
         app.dialog = dialog.clone();
-        let state = crate::blocking::Blocklist {
-            ids: Some([chat.into()].into()),
-            ..Default::default()
-        };
+        let mut state = crate::blocking::Blocklist::default();
+        state.ids = Some([chat.into()].into());
         app.active = 1;
         app.events_hidden = true;
         app.apply_backend_event(
@@ -16244,7 +16242,9 @@ mod tests {
             answered: false,
         });
         let ctx = egui::Context::default();
-        app.waker.attach(&ctx);
+        let window = ctx.clone();
+        app.waker
+            .attach(move |delay| window.request_repaint_after(delay));
         // Quiet passes use up egui's own follow-up frames.
         for _ in 0..10 {
             if !ctx.has_requested_repaint() {
@@ -24509,10 +24509,12 @@ mod tests {
         app.open_chat = Some(chat.into());
         // Red on the left of the camera's frame, blue on the right.
         app.camera_chat = app.camera_target();
-        app.camera = Some(crate::camera::Viewfinder::showing(egui::ColorImage::new(
-            [2, 1],
-            vec![egui::Color32::RED, egui::Color32::BLUE],
-        )));
+        app.camera = Some(crate::camera::Viewfinder::showing(
+            crate::ui::pixels::decoded(egui::ColorImage::new(
+                [2, 1],
+                vec![egui::Color32::RED, egui::Color32::BLUE],
+            )),
+        ));
         app.apply(Action::TakePhoto, &ctx);
         assert!(app.camera.is_none(), "the camera closes");
         assert_eq!(app.pending.len(), 1);
@@ -24537,7 +24539,7 @@ mod tests {
         app.open_chat = Some(first.into());
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            egui::ColorImage::filled([4, 2], egui::Color32::RED),
+            crate::ui::pixels::decoded(egui::ColorImage::filled([4, 2], egui::Color32::RED)),
         ));
         app.apply(Action::OpenChat(second.into()), &ctx);
         assert!(app.camera.is_none());
@@ -24557,7 +24559,7 @@ mod tests {
         app.open_chat = Some(chat.into());
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            egui::ColorImage::filled([4, 2], egui::Color32::RED),
+            crate::ui::pixels::decoded(egui::ColorImage::filled([4, 2], egui::Color32::RED)),
         ));
         app.apply(Action::CloseChat, &ctx);
         app.apply(Action::TakePhoto, &ctx);
@@ -24577,7 +24579,7 @@ mod tests {
         app.open_chat = Some(chat.into());
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            egui::ColorImage::filled([4, 2], egui::Color32::RED),
+            crate::ui::pixels::decoded(egui::ColorImage::filled([4, 2], egui::Color32::RED)),
         ));
         app.apply(Action::CloseCamera, &ctx);
         assert!(app.camera.is_none());
@@ -29488,5 +29490,77 @@ mod app_lock_tests {
         assert!(!actions.contains(&Action::FocusComposer));
         let mut app = app_with(settings(None));
         assert!(!press(&mut app).contains(&Action::LockApp));
+    }
+}
+
+#[cfg(test)]
+mod mapped_lock_tests {
+    const PEER: &str = "15550002222@s.whatsapp.net";
+    #[test]
+    fn blocked_contact_mapping_never_exposes_a_locked_contact_between_events() {
+        for blocked in [false, true] {
+            let lid = "200000000000001@lid";
+            let mut state = crate::blocking::Blocklist::default();
+            state.ids = Some(if blocked {
+                [lid.into()].into()
+            } else {
+                Default::default()
+            });
+            let root = tempfile::tempdir().unwrap();
+            let (mut app, incoming) = crate::app::App::headless(
+                crate::paths::AppDirs::under(root.path()),
+                crate::settings::Settings::default(),
+            );
+            crate::demo::populate(&mut app);
+            let mut chat = crate::model::Chat::new(lid.into(), "Private fixture".into());
+            chat.locked = true;
+            app.chats = vec![chat];
+            app.blocklist = state.clone();
+            app.dialog = Some(crate::model::Dialog::ConfirmBlock {
+                chat: lid.into(),
+                blocked: !blocked,
+                from_list: blocked,
+            });
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            let mut mapped = app.chats[0].clone();
+            mapped.id = PEER.into();
+            state.ids = Some(if blocked {
+                [PEER.into()].into()
+            } else {
+                Default::default()
+            });
+            let event = crate::backend::Event::BlocklistMapped {
+                from: lid.into(),
+                to: PEER.into(),
+                chats: vec![mapped],
+                state,
+            };
+            {
+                incoming.send(event).unwrap();
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.background_frame(ui.ctx());
+                    app.frame_ui(ui);
+                });
+                output.textures_delta.clear();
+                for id in app.blocklist.ids.iter().flatten() {
+                    assert!(
+                        app.chat(id).is_some_and(|chat| chat.locked),
+                        "lost lock for {id}"
+                    );
+                }
+                if let Some(crate::model::Dialog::ConfirmBlock { chat, .. }) = &app.dialog {
+                    assert!(
+                        app.chat(chat).is_some_and(|chat| chat.locked),
+                        "lost confirmation lock"
+                    );
+                }
+            }
+            assert_eq!(app.blocklist.contains(PEER), blocked);
+            assert!(!app.blocklist.contains(lid));
+            assert!(
+                matches!(app.dialog, Some(crate::model::Dialog::ConfirmBlock { chat, .. }) if chat == PEER)
+            );
+        }
     }
 }

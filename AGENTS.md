@@ -156,11 +156,19 @@ coding agent access to anyone's chats or enable a live integration.
 
 ## Architecture
 
+- The workspace separates `fs-whats-core` in `core/` from the macOS host in
+  `src/`. Keep UI toolkits, native window handles, textures and file dialogs
+  out of the core. Use `backend::Waker` for repaint requests and
+  `file_request::FileRequest` for user-selected paths. The host still owns
+  egui and the event loop. Swift views use snapshots and events through
+  `src/swift_bridge.rs` and UniFFI. Follow `PLAN-SWIFT.md` for migration order
+  and compare one view at a time in the offline demo.
+
 - `src/ui/` draws views and pushes `model::Action`s; `src/app.rs` applies
   them after the frame. Never mutate application state from inside a view
   beyond the view's own fields (composer text, search text, flags).
-- `src/backend.rs` is the interface's handle to a tokio runtime on its own
-  thread; `src/backend/worker.rs` runs there. Each account owns one
+- `core/src/backend.rs` is the interface's handle to a tokio runtime on its own
+  thread; `core/src/backend/worker.rs` runs there. Each account owns one
   `Backend`. It owns the whatsapp-rust `Bot`, the message archive,
   downloads, and profile pictures. The two sides talk only through
   `Command` (interface to runtime) and `Event` (runtime to interface);
@@ -441,11 +449,11 @@ coding agent access to anyone's chats or enable a live integration.
   (`App::call_screen_up`) every other AppKit view (rail, list, chips, header,
   composer, pages, info column) steps aside, since a native subview would show
   through egui's surface. `FS_WHATS_EGUI_CALL=1` draws egui's controls in the demo.
-- `src/archive.rs` is the SQLite store of chats, messages, contacts, and
+- `core/src/archive.rs` is the SQLite store of chats, messages, contacts, and
   privacy-id mappings. The phone sends recent history at link time and can
   supply older history on request, but recovery is not guaranteed. Preserve
   the local archive. It keeps each message's raw protobuf because
-  the keys to fetch an attachment live in it. `src/archive/encryption.rs` opens
+  the keys to fetch an attachment live in it. `core/src/archive/encryption.rs` opens
   the archive with SQLCipher and a random key stored in the OS keyring. Plaintext
   migration checkpoints the old WAL and verifies an encrypted staging file before
   atomic replacement. A locked or missing key stops linking; never fall back to
@@ -461,7 +469,7 @@ coding agent access to anyone's chats or enable a live integration.
   `messages_incoming` index and reads only rows in `messages_mentioning`:
   reading the window's rows made a long catch-up quadratic.
   `catch_up_bench::catch_up_bench` (ignored) measures a catch-up.
-- `src/model.rs` holds the app's own types. Views never touch a protobuf;
+- `core/src/model.rs` holds the app's own types. Views never touch a protobuf;
   the worker translates in `classify()` and `parse_conversation()`.
 - A motion photo is a photo plus a short clip sent as a second message in an
   `associatedChildMessage` wrapper. The clip is never a message: its bare
@@ -510,7 +518,7 @@ coding agent access to anyone's chats or enable a live integration.
   families, source references, and live-test limits.
 - Calls use whatsapp-rust's `voip` feature (`Client::voip()`): signaling,
   keys, the relay transport and the codecs are the library's, never ours.
-  `src/calls.rs` is one call's phase machine, fed only by the protocol's own
+  `core/src/calls.rs` is one call's phase machine, fed only by the protocol's own
   stanzas and media events (a relay alone is not an answered call). The one
   local phase is `Placing`: the window draws it ("Connecting…") the moment a
   call button is pressed, under a generation it takes from
@@ -522,7 +530,7 @@ coding agent access to anyone's chats or enable a live integration.
   `src/call_tones.rs` synthesises the ETSI ringback (while `Ringing`) and
   the incoming ringtone (while the call's notification may sound) on the
   default output, and only tracks them in tests and demos;
-  `src/call_audio.rs` bridges the engine's 16 kHz frames to a
+  `core/src/call_audio.rs` bridges the engine's 16 kHz frames to a
   fastframe-audio microphone and a speaker output of the call's own behind
   stable channels, so a device change rebinds a stream instead of the call;
   its pickers list and open devices by the system's id (`DeviceId`).
@@ -643,10 +651,10 @@ coding agent access to anyone's chats or enable a live integration.
   open one menu each (`ui::call::device_menu`) and move the running call
   only, never Settings. The speaker button silences the call's playback here
   (`AudioOutput::set_muted`, the peer is not told); it lives in that call's
-  `AudioOutput`, so the next call starts with sound. Video: `src/camera.rs` reads
+  `AudioOutput`, so the next call starts with sound. Video: `core/src/camera.rs` reads
   cameras through nokhwa (AVFoundation), converts every layout to YUV 4:2:0, and the
   call's capture thread encodes it with openh264 (Constrained Baseline, 720p
-  at most, 25 fps) into the library's timed `VideoSource`. `src/video_rate.rs`
+  at most, 25 fps) into the library's timed `VideoSource`. `core/src/video_rate.rs`
   adapts the bitrate (from 700 kbit/s) and the step of size and frame rate
   (480p, 540p and 720p, all at 25 fps, preferring motion to size) to the peer's RTCP loss, its REMB, dropped video,
   queue delay (the round trip from its reports' LSR/DLSR above the call's
@@ -666,7 +674,7 @@ coding agent access to anyone's chats or enable a live integration.
   (`RateControl::on_fec_sent`, `MediaStats::video_fec_bytes_sent`) and the
   encoder's target leaves room for them. The
   call's heartbeat logs both directions' frame counts, keyframes and decode
-  failures, and the peer's H.264 profile (`src/call_diag.rs`);
+  failures, and the peer's H.264 profile (`core/src/call_diag.rs`);
   `FS_WHATS_CALL_VIDEO_DUMP=<folder>` writes both directions' access units as
   raw H.264 for offline analysis, never by default. The camera is thinned to every nth frame of its measured rate and
   stamped from capture time, never thinned by elapsed time; the peer's access
@@ -826,7 +834,7 @@ coding agent access to anyone's chats or enable a live integration.
   people picked but missing are reported by name. `group_created` files the
   chat named, with its members and our admin rights, before
   `Event::GroupCreated` opens it.
-- Group management lives in the info panel (`src/group_admin.rs`, the worker's
+- Group management lives in the info panel (`core/src/group_admin.rs`, the worker's
   `backend/worker/group_admin.rs`). The metadata's permissions and admins are
   filed as `chats.group_settings` (JSON, NULL until known; `Chat::group_settings`),
   read by `settings_of`: only an explicit `all_member_add`/`all_member_link`
@@ -850,7 +858,7 @@ coding agent access to anyone's chats or enable a live integration.
   group (`App::info_invite`). The library has no simple way to send an
   invite message, so people WhatsApp refuses are named and pointed to the link.
 - Mentioning everyone uses the visible body token `@all` and bit 1 of
-  `ContextInfo.non_jid_mentions` (`src/mentions.rs`). Localized words
+  `ContextInfo.non_jid_mentions` (`core/src/mentions.rs`). Localized words
   (`@todos` in Portuguese, and the one-word alias of each other language)
   are composer triggers only; `encode_composer_mentions` rewrites them to
   `@all` when `Chat::can_mention_everyone` allows it: the sender can post,
@@ -879,11 +887,11 @@ coding agent access to anyone's chats or enable a live integration.
   winit apps-0.30). Spotifast, RekordFlash and TonePush pin the same two
   revisions; move them together. Vsync stays on, and repaints are
   event-driven, so nothing spins.
-- `src/voice.rs` is the codec for voice messages: OGG/Opus in and out
+- `core/src/voice.rs` is the codec for voice messages: OGG/Opus in and out
   (the `ogg` crate for the container, `opus` with libopus bundled and
   built by cmake for the codec, so cmake is a build dependency), plus
   the 64-bar waveform WhatsApp draws and a mono/48 kHz resampler.
-  `src/audio.rs` is the sound. Every sound and recording goes through
+  `core/src/audio.rs` is the sound. Every sound and recording goes through
   fastframe-audio, never rodio's or cpal's own devices: rodio only decodes
   and mixes. `audio/output.rs` keeps one shared output on a thread of its
   own (`open_output` hands out its mixer, to connect rodio players to); it
@@ -919,7 +927,7 @@ coding agent access to anyone's chats or enable a live integration.
   both ways through `FavoriteStickerUpdate` and `schemas::FAVORITE_STICKER`;
   `backend/worker/stickers.rs` and `archive/stickers.rs` retain pending local
   changes and recover favourites synced before support was added.
-- `src/paths.rs` moves a setup left by the app's earlier name
+- `core/src/paths.rs` moves a setup left by the app's earlier name
   (`fastsapp`, then `fastwhatsapp`) over once, so the linked device survives
   the rename. Migration runs after the single-instance guard and outside demos;
   keep the guard's `fastsapp:` wire identity compatible with running old copies.
