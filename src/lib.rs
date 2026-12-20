@@ -22,6 +22,7 @@ pub mod camera;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 pub mod diagnostics;
+pub mod domain;
 pub mod emoji;
 pub mod geo;
 pub mod group_admin;
