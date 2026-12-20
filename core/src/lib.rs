@@ -13,6 +13,7 @@ pub mod domain;
 pub mod file_request;
 pub mod group_admin;
 pub mod i18n;
+pub mod labels;
 pub mod lottie;
 pub mod markup;
 pub mod mentions;

@@ -2888,18 +2888,6 @@ impl App {
         }
     }
 
-    /// Why a label name cannot be used, if it cannot. `except` is the label
-    /// being renamed, which may keep its own name.
-    fn label_name_refusal(&self, name: &str, except: Option<&str>) -> Option<String> {
-        let taken = self.labels.iter().any(|label| {
-            Some(label.id.as_str()) != except && label.name.to_lowercase() == name.to_lowercase()
-        });
-        taken.then(|| {
-            crate::i18n::gettext(self.locale, "A label named “{name}” already exists.")
-                .replace("{name}", name)
-        })
-    }
-
     /// Resolves an address-book, push, phone-number, or fallback name.
     pub fn display_name(&self, id: &str) -> String {
         self.display_name_or(id, None)
@@ -10122,54 +10110,29 @@ impl App {
                     });
                 }
             }
-            Action::SetChatLabels { chat, labels } => {
-                self.backend.send(Command::SetChatLabels { chat, labels });
-            }
-            Action::CreateLabel { name, color_hex } => {
-                let name = name.trim().to_owned();
-                if name.is_empty() {
-                    return;
-                }
-                if self.labels.len() >= crate::archive::LABEL_LIMIT {
-                    self.toast_error(
+            Action::Labels { account, action } => {
+                use fs_whats_core::labels::{self, Action as Edit, Refusal as LabelError};
+                let creating = matches!(action, Edit::Create { .. });
+                let deleting = matches!(action, Edit::Delete(_));
+                match labels::dispatch(&self.core, &account, action) {
+                    Ok(()) if creating => {
+                        self.label_name.clear();
+                        self.label_color = crate::archive::DEFAULT_COLOR.to_owned();
+                    }
+                    Ok(()) if deleting => self.label_editing = None,
+                    Ok(()) | Err(LabelError::ChangedAccount | LabelError::Empty) => {}
+                    Err(LabelError::Full) => self.toast_error(
                         crate::i18n::gettext(
                             self.locale,
                             "You have {limit} labels, the most FS Whats keeps.",
                         )
                         .replace("{limit}", &crate::archive::LABEL_LIMIT.to_string()),
-                    );
-                    return;
+                    ),
+                    Err(LabelError::Taken(name)) => self.toast_error(
+                        crate::i18n::gettext(self.locale, "A label named “{name}” already exists.")
+                            .replace("{name}", &name),
+                    ),
                 }
-                if let Some(refusal) = self.label_name_refusal(&name, None) {
-                    self.toast_error(refusal);
-                    return;
-                }
-                self.backend.send(Command::CreateLabel { name, color_hex });
-                self.label_name.clear();
-                self.label_color = crate::archive::DEFAULT_COLOR.to_owned();
-            }
-            Action::UpdateLabel {
-                id,
-                name,
-                color_hex,
-            } => {
-                let name = name.trim().to_owned();
-                if name.is_empty() {
-                    return;
-                }
-                if let Some(refusal) = self.label_name_refusal(&name, Some(&id)) {
-                    self.toast_error(refusal);
-                    return;
-                }
-                self.backend.send(Command::UpdateLabel {
-                    id,
-                    name,
-                    color_hex,
-                });
-            }
-            Action::DeleteLabel(id) => {
-                self.backend.send(Command::DeleteLabel(id));
-                self.label_editing = None;
             }
             // Reading a chat must not pull its row out from under the pointer.
             // Only the filtered list sends this: search results and
@@ -20256,9 +20219,12 @@ mod tests {
         app.labels = vec![label("label-1", "Work")];
         app.label_name = "work".into();
         app.apply(
-            Action::CreateLabel {
-                name: " work ".into(),
-                color_hex: "#3b82f6".into(),
+            Action::Labels {
+                account: app.core.id.clone(),
+                action: fs_whats_core::labels::Action::Create {
+                    name: " work ".into(),
+                    color_hex: "#3b82f6".into(),
+                },
             },
             &ctx,
         );

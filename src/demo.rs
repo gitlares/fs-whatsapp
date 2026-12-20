@@ -15911,23 +15911,55 @@ mod tests {
         assert_eq!(rows[0].text, "Review tomorrow");
     }
 
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_label_event_reaches_the_archive_and_updates_the_snapshot() {
+        use crate::swift_bridge::{LabelManagerEvent, label_manager_emit};
+        let mut app = app();
+        labels_sample(&mut app);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.dialog = Some(crate::model::Dialog::Labels);
+        label_manager_emit(LabelManagerEvent::Create {
+            name: "  Local review  ".into(),
+            hex: "007aff".into(),
+        });
+        render(&mut app, &ctx);
+        crate::demo::tour::respond(&mut app);
+        render(&mut app, &ctx);
+        let data = fs_whats_core::labels::snapshot(&app.core);
+        let created = data
+            .rows
+            .iter()
+            .find(|row| row.name == "Local review")
+            .unwrap();
+        assert_eq!(created.color_hex, "#007aff");
+        assert_eq!(created.chats, 0);
+        assert!(app.demo_archive.is_some());
+    }
+
     #[test]
     fn demo_label_edits_round_trip_through_the_local_archive() {
-        use crate::backend::Command;
+        use fs_whats_core::labels::{self, Action as Edit, Refusal};
         let mut app = app();
         labels_sample(&mut app);
         assert!(app.demo_archive.is_none());
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        let send = |app: &mut App, command| {
-            app.backend.send(command);
+        let other = crate::model::AccountId("different-account".into());
+        assert_eq!(
+            labels::dispatch(&app.core, &other, Edit::Delete(app.labels[0].id.clone())),
+            Err(Refusal::ChangedAccount)
+        );
+        let send = |app: &mut App, action| {
+            labels::dispatch(&app.core, &app.core.id, action).unwrap();
             crate::demo::tour::respond(app);
             render(app, &ctx);
         };
         send(
             &mut app,
-            Command::CreateLabel {
-                name: "Review".into(),
+            Edit::Create {
+                name: " Review ".into(),
                 color_hex: "#007aff".into(),
             },
         );
@@ -15941,15 +15973,20 @@ mod tests {
         let chat = app.open_chat.clone().unwrap();
         send(
             &mut app,
-            Command::SetChatLabels {
+            Edit::Assign {
                 chat: chat.clone(),
                 labels: vec![id.clone()],
             },
         );
         assert!(app.chat(&chat).unwrap().labels.contains(&id));
+        let snapshot = labels::snapshot(&app.core);
+        assert_eq!(
+            snapshot.rows.iter().find(|row| row.id == id).unwrap().chats,
+            1
+        );
         send(
             &mut app,
-            Command::UpdateLabel {
+            Edit::Update {
                 id: id.clone(),
                 name: "Reviewed".into(),
                 color_hex: "#34c759".into(),
@@ -15960,7 +15997,7 @@ mod tests {
                 .iter()
                 .any(|l| l.id == id && l.name == "Reviewed")
         );
-        send(&mut app, Command::DeleteLabel(id.clone()));
+        send(&mut app, Edit::Delete(id.clone()));
         assert!(!app.chat(&chat).unwrap().labels.contains(&id));
         assert_eq!(app.labels.len(), 5);
     }

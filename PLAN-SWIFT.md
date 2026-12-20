@@ -29,7 +29,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 
 ## Pendiente, en orden
 
-6. **Contrato hacia Swift.** Reducir `Action` (unas 300 variantes, con acciones de vista) a las de dominio. Definir `Snapshot` y `dispatch(Action)`. Los datos voluminosos (filas del historial, imágenes) cruzan en buffers compactos.
+6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. El siguiente candidato son los filtros de la lista de chats. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
 7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se eliminan egui, winit y Metal.
 

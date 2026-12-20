@@ -4,6 +4,7 @@
 //! wear them. They are not WhatsApp Business labels or WhatsApp lists, and
 //! nothing here reaches the phone or the protocol.
 
+use fs_whats_core::labels::Action as Edit;
 use std::borrow::Cow;
 
 use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
@@ -17,6 +18,11 @@ use crate::theme::{self, Icon, Palette};
 
 use super::focus::{Stop, TabStop};
 use super::widgets;
+
+fn queue(app: &mut App, action: Edit) {
+    let account = app.core.id.clone();
+    app.actions.push(Action::Labels { account, action });
+}
 
 /// Colours offered when a label is made or edited: the ones Finder offers its
 /// tags, as the system draws them in the light appearance. Anything else comes
@@ -284,11 +290,9 @@ pub fn apply_native(app: &mut App) {
     for choice in native::take_choices() {
         match choice {
             native::Choice::Toggle { chat, label } => {
-                if let Some(chat) = app.chat(&chat).cloned() {
-                    app.actions.push(Action::SetChatLabels {
-                        labels: toggled(&chat.labels, &label),
-                        chat: chat.id,
-                    });
+                if let Some(row) = app.chat(&chat) {
+                    let labels = toggled(&row.labels, &label);
+                    queue(app, Edit::Assign { chat, labels });
                 }
             }
             native::Choice::New | native::Choice::Manage => {
@@ -296,25 +300,31 @@ pub fn apply_native(app: &mut App) {
             }
         }
     }
-    for event in label_manager::take_events() {
+    for event in label_manager::take_events(&app.core.id) {
         match event {
             label_manager::Event::Create { name, hex } => {
                 app.label_color = format!("#{hex}");
-                app.actions.push(Action::CreateLabel {
-                    name,
-                    color_hex: format!("#{hex}"),
-                });
+                queue(
+                    app,
+                    Edit::Create {
+                        name,
+                        color_hex: format!("#{hex}"),
+                    },
+                );
             }
             label_manager::Event::Update { id, name, hex } => {
                 if app.labels.iter().any(|label| label.id == id) {
-                    app.actions.push(Action::UpdateLabel {
-                        id,
-                        name,
-                        color_hex: format!("#{hex}"),
-                    });
+                    queue(
+                        app,
+                        Edit::Update {
+                            id,
+                            name,
+                            color_hex: format!("#{hex}"),
+                        },
+                    );
                 }
             }
-            label_manager::Event::Delete(id) => app.actions.push(Action::DeleteLabel(id)),
+            label_manager::Event::Delete(id) => queue(app, Edit::Delete(id)),
             label_manager::Event::Close => {
                 if matches!(app.dialog, Some(Dialog::Labels)) {
                     app.actions.push(Action::CloseDialog);
@@ -341,11 +351,14 @@ pub fn apply_native(app: &mut App) {
                         .as_ref()
                         .filter(|(editing, draft)| editing == &id && !draft.trim().is_empty())
                         .map_or_else(|| label.name.clone(), |(_, draft)| draft.trim().to_owned());
-                    app.actions.push(Action::UpdateLabel {
-                        id,
-                        name,
-                        color_hex: hex,
-                    });
+                    queue(
+                        app,
+                        Edit::Update {
+                            id,
+                            name,
+                            color_hex: hex,
+                        },
+                    );
                 }
             }
         }
@@ -454,10 +467,13 @@ fn legacy_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
         for (id, name, worn) in labels {
             let icon = if worn { Some(Icon::Check) } else { None };
             if super::menu::item(ui, icon, &name) {
-                app.actions.push(Action::SetChatLabels {
-                    chat: chat.id.clone(),
-                    labels: toggled(&chat.labels, &id),
-                });
+                queue(
+                    app,
+                    Edit::Assign {
+                        chat: chat.id.clone(),
+                        labels: toggled(&chat.labels, &id),
+                    },
+                );
             }
         }
         if !app.labels.is_empty() {
@@ -803,14 +819,17 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         trash.on_hover_text(remove.as_ref());
     }
     if let Some((id, name, color_hex)) = save {
-        app.actions.push(Action::UpdateLabel {
-            id,
-            name,
-            color_hex,
-        });
+        queue(
+            app,
+            Edit::Update {
+                id,
+                name,
+                color_hex,
+            },
+        );
     }
     if let Some(id) = delete {
-        app.actions.push(Action::DeleteLabel(id));
+        queue(app, Edit::Delete(id));
     }
 }
 
@@ -826,7 +845,7 @@ fn create(app: &mut App) {
         return;
     }
     let color_hex = app.label_color.clone();
-    app.actions.push(Action::CreateLabel { name, color_hex });
+    queue(app, Edit::Create { name, color_hex });
 }
 
 /// The next preset colour after this one, so a click always changes something.
@@ -1078,16 +1097,25 @@ mod tests {
         assert_eq!(
             app.actions,
             vec![
-                Action::CreateLabel {
-                    name: "Home".into(),
-                    color_hex: "#ff3b30".into()
+                Action::Labels {
+                    account: app.core.id.clone(),
+                    action: Edit::Create {
+                        name: "Home".into(),
+                        color_hex: "#ff3b30".into()
+                    }
                 },
-                Action::UpdateLabel {
-                    id: "label-1".into(),
-                    name: "Office".into(),
-                    color_hex: "#007aff".into()
+                Action::Labels {
+                    account: app.core.id.clone(),
+                    action: Edit::Update {
+                        id: "label-1".into(),
+                        name: "Office".into(),
+                        color_hex: "#007aff".into()
+                    }
                 },
-                Action::DeleteLabel("label-1".into()),
+                Action::Labels {
+                    account: app.core.id.clone(),
+                    action: Edit::Delete("label-1".into())
+                },
                 Action::CloseDialog
             ],
             "a label that is gone is not updated"

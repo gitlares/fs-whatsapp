@@ -1,15 +1,13 @@
 //! The label manager as a sheet over the window (`label_manager.m`), with the
 //! system's own Liquid Glass behind it. Rust keeps the labels and applies every
-//! change as the egui dialog did (`Action::CreateLabel`, `UpdateLabel`,
-//! `DeleteLabel`, `CloseDialog`); the sheet owns its fields, the colour choice
-//! and the focus. A snapshot of the labels goes down each frame and is drawn
-//! only when it changed. Headless fixtures, the demo with `FS_WHATS_EGUI_LABELS`
-//! and any frame before the sheet exists keep the egui dialog, which stays the
-//! reference.
+//! change through the same account-scoped actions as the egui dialog. The
+//! sheet owns the fields, colour choice and focus. Swift receives a snapshot
+//! only on open or when the content changes. Headless fixtures and the demo
+//! with FS_WHATS_EGUI_LABELS keep the egui reference.
 use crate::{
     app::App,
     i18n::{gettext, ngettext},
-    model::Dialog,
+    model::{AccountId, Dialog},
 };
 use egui::Context;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -98,8 +96,8 @@ struct State {
     ctx: Option<Context>,
     events: Vec<Event>,
     live: bool,
-    #[cfg(feature = "swift")]
-    swift_view: Option<(usize, u64)>,
+    owner: Option<AccountId>,
+    presented: Option<(usize, u64)>,
 }
 
 thread_local! {
@@ -151,8 +149,13 @@ fn hide() {
     unsafe { fs_label_manager_hide() };
 }
 
-pub(crate) fn take_events() -> Vec<Event> {
-    with(|state| std::mem::take(&mut state.events))
+pub(crate) fn take_events(account: &AccountId) -> Vec<Event> {
+    with(|state| {
+        if state.owner.as_ref().is_some_and(|owner| owner != account) {
+            state.events.clear();
+        }
+        std::mem::take(&mut state.events)
+    })
 }
 
 fn text(ptr: *const u8, len: usize) -> String {
@@ -234,36 +237,36 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     let Some(view) = host(frame) else {
         return;
     };
-    if !wanted {
+    let changed_account = with(|state| state.owner.as_ref().is_some_and(|id| id != &app.core.id));
+    if !wanted || changed_account {
         if live() {
             hide();
-            with(|state| state.live = false);
         }
+        with(|state| {
+            state.live = false;
+            state.owner = None;
+            state.events.clear();
+        });
+        if !wanted {
+            return;
+        }
+    }
+    with(|state| {
+        state.owner.get_or_insert_with(|| app.core.id.clone());
+    });
+    let locale = app.locale;
+    let snapshot = fs_whats_core::labels::snapshot(&app.core);
+    let mut hasher = DefaultHasher::new();
+    snapshot.hash(&mut hasher);
+    std::mem::discriminant(&locale).hash(&mut hasher);
+    app.label_color.hash(&mut hasher);
+    let signature = hasher.finish();
+    let key = (view as usize, signature);
+    if with(|state| state.live && state.presented == Some(key)) {
         return;
     }
-    let locale = app.locale;
-    let rows: Vec<(String, String, String, [u8; 3])> = app
-        .labels
-        .iter()
-        .map(|label| {
-            let count = app
-                .chats
-                .iter()
-                .filter(|chat| app.chat_wears(chat, &label.id))
-                .count();
-            let worn = ngettext(locale, "{} chat", "{} chats", count as u32)
-                .replace("{}", &count.to_string());
-            (
-                label.id.clone(),
-                label.name.clone(),
-                worn,
-                rgb_of(&label.color_hex),
-            )
-        })
-        .collect();
-    let full = app.labels.len() >= crate::archive::LABEL_LIMIT;
     let colours = colour_names(locale);
-    let mut texts: Vec<String> = vec![
+    let texts = [
         gettext(locale, "Labels").into_owned(),
         gettext(
             locale,
@@ -284,59 +287,62 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
         gettext(locale, "Custom colour…").into_owned(),
         gettext(locale, "Close").into_owned(),
     ];
-    texts.extend(colours);
-    debug_assert_eq!(texts.len(), TEXTS);
-    let mut hasher = DefaultHasher::new();
-    rows.hash(&mut hasher);
-    texts.hash(&mut hasher);
-    full.hash(&mut hasher);
+    debug_assert_eq!(texts.len() + colours.len(), TEXTS);
     #[cfg(feature = "swift")]
     if swift_sheet() {
-        // Only send a snapshot across UniFFI when something changed. Swift keeps the
-        // draft and focus locally. A newly opened sheet always gets its initial data.
-        app.label_color.hash(&mut hasher);
-        let signature = hasher.finish();
-        let key = (view as usize, signature);
-        if with(|state| state.live && state.swift_view == Some(key)) {
-            return;
-        }
-        let up = present_in_swift(view, &rows, &texts, full, app, signature);
-        with(|state| state.swift_view = up.then_some(key));
-        finish_sync(up, ctx);
+        let data = swift_snapshot(
+            &snapshot,
+            locale,
+            &app.label_color,
+            texts,
+            colours,
+            signature,
+        );
+        let up = crate::swift_bridge::label_manager_host().present(view as u64, data);
+        finish_sync(up, key, ctx);
         return;
     }
-    let labels: Vec<FfiLabel> = rows
+    // The C adapter borrows these strings for the duration of fs_label_manager.
+    let counts: Vec<_> = snapshot
+        .rows
         .iter()
-        .map(|(id, name, count, rgb)| FfiLabel {
-            id: FfiStr::of(id),
-            name: FfiStr::of(name),
+        .map(|row| chat_count(locale, row.chats))
+        .collect();
+    let labels: Vec<FfiLabel> = snapshot
+        .rows
+        .iter()
+        .zip(&counts)
+        .map(|(row, count)| FfiLabel {
+            id: FfiStr::of(row.id),
+            name: FfiStr::of(row.name),
             count: FfiStr::of(count),
-            rgb: *rgb,
+            rgb: rgb_of(row.color_hex),
         })
         .collect();
     let mut strings = [FfiStr::of(""); TEXTS];
-    for (slot, string) in strings.iter_mut().zip(&texts) {
+    for (slot, string) in strings.iter_mut().zip(texts.iter().chain(&colours)) {
         *slot = FfiStr::of(string);
     }
     let state = FfiState {
-        full: u8::from(full),
+        full: u8::from(snapshot.full),
         new_rgb: rgb_of(&app.label_color),
         name_limit: crate::archive::NAME_LIMIT as u32,
         labels: labels.as_ptr(),
         count: labels.len(),
-        signature: hasher.finish(),
+        signature,
         text: strings,
     };
     // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
     // during the call and retains only the static callback.
     let up = unsafe { fs_label_manager(view, &raw const state, notify) };
-    finish_sync(up, ctx);
+    finish_sync(up, key, ctx);
 }
 
-fn finish_sync(up: bool, ctx: &Context) {
+fn finish_sync(up: bool, key: (usize, u64), ctx: &Context) {
     let created = with(|state| {
         let created = up && !state.live;
         state.live = up;
+        state.presented = up.then_some(key);
         created
     });
     if created {
@@ -345,48 +351,67 @@ fn finish_sync(up: bool, ctx: &Context) {
     }
 }
 
-/// The same snapshot for the Swift sheet, as the UniFFI contract's records.
+fn chat_count(locale: crate::i18n::Locale, count: usize) -> String {
+    ngettext(locale, "{} chat", "{} chats", count as u32).replace("{}", &count.to_string())
+}
+
+/// Only the flat snapshot and display strings reach Swift. No window or App
+/// reference is needed to format the rows.
 #[cfg(feature = "swift")]
-fn present_in_swift(
-    view: *mut c_void,
-    rows: &[(String, String, String, [u8; 3])],
-    texts: &[String],
-    full: bool,
-    app: &App,
+fn swift_snapshot(
+    data: &fs_whats_core::labels::Snapshot<'_>,
+    locale: crate::i18n::Locale,
+    new_color: &str,
+    texts: [String; 10],
+    colours: [String; 7],
     signature: u64,
-) -> bool {
+) -> crate::swift_bridge::LabelManagerSnapshot {
     use crate::swift_bridge::{LabelManagerSnapshot, LabelManagerTexts, LabelRow};
-    let hex = |rgb: [u8; 3]| format!("{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-    let words = |at: usize| texts[at].clone();
-    let snapshot = LabelManagerSnapshot {
+    let hex = |color: &str| {
+        let [r, g, b] = rgb_of(color);
+        format!("{r:02x}{g:02x}{b:02x}")
+    };
+    let [
+        title,
+        note,
         full,
-        new_hex: hex(rgb_of(&app.label_color)),
+        placeholder,
+        create,
+        empty,
+        rename,
+        delete,
+        custom,
+        close,
+    ] = texts;
+    LabelManagerSnapshot {
+        full: data.full,
+        new_hex: hex(new_color),
         name_limit: crate::archive::NAME_LIMIT as u32,
-        labels: rows
+        labels: data
+            .rows
             .iter()
-            .map(|(id, name, count, rgb)| LabelRow {
-                id: id.clone(),
-                name: name.clone(),
-                count: count.clone(),
-                hex: hex(*rgb),
+            .map(|row| LabelRow {
+                id: row.id.to_owned(),
+                name: row.name.to_owned(),
+                count: chat_count(locale, row.chats),
+                hex: hex(row.color_hex),
             })
             .collect(),
         signature,
         texts: LabelManagerTexts {
-            title: words(0),
-            note: words(1),
-            full: words(2),
-            placeholder: words(3),
-            create: words(4),
-            empty: words(5),
-            rename: words(6),
-            delete: words(7),
-            custom: words(8),
-            close: words(9),
-            colours: texts[10..].to_vec(),
+            title,
+            note,
+            full,
+            placeholder,
+            create,
+            empty,
+            rename,
+            delete,
+            custom,
+            close,
+            colours: colours.into(),
         },
-    };
-    crate::swift_bridge::label_manager_host().present(view as u64, snapshot)
+    }
 }
 
 /// Removes the sheet before the window goes.
@@ -488,7 +513,7 @@ mod tests {
             0,
         );
         assert_eq!(
-            take_events(),
+            take_events(&AccountId::first()),
             vec![
                 Event::Create {
                     name: "Work".into(),
@@ -503,7 +528,7 @@ mod tests {
                 Event::Close
             ]
         );
-        assert!(take_events().is_empty());
+        assert!(take_events(&AccountId::first()).is_empty());
         close();
     }
 
@@ -519,5 +544,15 @@ mod tests {
         let names = colour_names(crate::i18n::Locale::English);
         assert!(names.iter().all(|name| name != "Colour"), "{names:?}");
         assert_eq!(names.len(), 7);
+    }
+
+    #[test]
+    fn pending_sheet_edits_do_not_follow_an_account_switch() {
+        let owner = AccountId::first();
+        with(|state| state.owner = Some(owner.clone()));
+        inject(Event::Delete("label-1".into()));
+        assert!(take_events(&AccountId("second".into())).is_empty());
+        assert!(take_events(&owner).is_empty());
+        STATE.take();
     }
 }

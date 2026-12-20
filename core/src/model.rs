@@ -3677,24 +3677,11 @@ pub enum Action {
         community: ChatId,
         subgroup: ChatId,
     },
-    /// Replaces the labels worn by one chat.
-    SetChatLabels {
-        chat: ChatId,
-        labels: Vec<String>,
+    /// A local edit, scoped to the account which drew the control.
+    Labels {
+        account: AccountId,
+        action: crate::labels::Action,
     },
-    /// Creates a label from the name and colour in the manager dialog.
-    CreateLabel {
-        name: String,
-        color_hex: String,
-    },
-    /// Renames and recolours a label.
-    UpdateLabel {
-        id: String,
-        name: String,
-        color_hex: String,
-    },
-    /// Deletes a label and takes it off every chat.
-    DeleteLabel(String),
     /// Shows or leaves the archived chats.
     ShowArchived(bool),
     /// Shows or hides the starred messages in the left panel.

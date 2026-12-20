@@ -260,7 +260,10 @@ coding agent access to anyone's chats or enable a live integration.
   works over the window's material. The chat context menu's Labels row pops a native
   `NSMenu` at the pointer after the frame returns (a colour dot per label, a check on the
   ones the chat wears, New label, Manage labels) and its choice comes back as
-  `Action::SetChatLabels`. A chat row's native table draws up to three label dots then
+  `Action::Labels` with `labels::Action::Assign`. The sheet and menu share
+  `core/src/labels.rs`. Send edits through `labels::dispatch` with the account
+  that drew the control. A manager snapshot borrows label strings, counts
+  assignments locally and never passes chat identities to Swift. A chat row's native table draws up to three label dots then
   "+N" before the preview, with the label names as the row's tooltip by pointer position
   and "Labels: A, B" for VoiceOver; the egui row draws the same dots. The manager's colour
   choice offers Finder's seven tag colours and a swatch that opens the system
