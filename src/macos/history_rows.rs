@@ -1,12 +1,8 @@
 //! What the native history draws, as plain rows built from a chat's real
 //! messages, and the decision whether it may draw a chat at all.
 //!
-//! The native history supports a small part of the content: plain text
-//! (no links, mentions, markup or link preview), deleted messages, simple
-//! text quotes, reactions, and the footer with the time, ticks, "edited" and
-//! the star. A chat shows it only while every message it has loaded is
-//! supported; one image, link or poll sends the whole chat back to egui. The
-//! functions here are pure, so tests need no window.
+//! Swift can also draw parsed spans. Keep the old text-only gate in builds
+//! with the Objective-C renderer. Neither renderer handles media previews.
 use crate::model::{Content, Delivery, Message};
 use std::collections::HashSet;
 
@@ -45,6 +41,9 @@ pub struct Row {
     pub timestamp: i64,
     /// The body, or the pill's words.
     pub text: String,
+    /// Styled messages use these spans instead of a duplicate body string.
+    #[cfg(feature = "swift")]
+    pub spans: Box<[crate::markup::Span]>,
     /// The sender's name above an incoming group message.
     pub name: Option<String>,
     pub name_hue: f32,
@@ -65,6 +64,8 @@ pub struct Row {
 pub struct Context<'a> {
     pub group: bool,
     pub locale: crate::i18n::Locale,
+    #[cfg(feature = "swift")]
+    pub mention_name: &'a dyn Fn(&str) -> String,
     pub name_of: &'a dyn Fn(&str, Option<&str>) -> String,
     pub my_name: &'a str,
     pub starred: Option<&'a HashSet<String>>,
@@ -91,18 +92,22 @@ fn plain(text: &str) -> bool {
 
 /// Whether the native history can draw `message`.
 pub fn supported(message: &Message) -> bool {
-    if message.forwarded || message.thumbnail.is_some() || !message.mentions.is_empty() {
+    if message.forwarded
+        || message.thumbnail.is_some()
+        || (!cfg!(feature = "swift") && !message.mentions.is_empty())
+    {
         return false;
     }
     let quote_ok = message.quoted.as_ref().is_none_or(|quoted| {
         quoted.chat.is_none()
             && quoted.labelled == Some(false)
-            && quoted.mentions.is_empty()
-            && plain(&quoted.summary)
+            && (cfg!(feature = "swift") || (quoted.mentions.is_empty() && plain(&quoted.summary)))
     });
     quote_ok
         && match &message.content {
-            Content::Text { text, preview } => preview.is_none() && plain(text),
+            Content::Text { text, preview } => {
+                preview.is_none() && (cfg!(feature = "swift") || plain(text))
+            }
             Content::Revoked | Content::DisappearingTimer { .. } => true,
             _ => false,
         }
@@ -217,6 +222,40 @@ pub(crate) fn materialize(
         .collect()
 }
 
+#[cfg(feature = "swift")]
+fn mentions(
+    refs: &[crate::model::MentionRef],
+    context: &Context<'_>,
+) -> Vec<crate::markup::Mention> {
+    refs.iter()
+        .map(|m| crate::markup::Mention {
+            user: m.user.clone(),
+            name: (context.mention_name)(&m.id),
+        })
+        .collect()
+}
+
+#[cfg(feature = "swift")]
+fn styled_body(
+    text: &str,
+    message: &Message,
+    context: &Context<'_>,
+) -> (String, Box<[crate::markup::Span]>) {
+    let mut spans = crate::markup::parse(text, &mentions(&message.mentions, context));
+    if let [span] = spans.as_mut_slice()
+        && !span.bold
+        && !span.italic
+        && !span.strike
+        && !span.mono
+        && !span.mention
+        && span.link.is_none()
+        && !span.quote
+    {
+        return (std::mem::take(&mut span.text), Box::default());
+    }
+    (String::new(), spans.into_boxed_slice())
+}
+
 fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
     if slot.kind == Kind::Separator {
         return Row {
@@ -226,6 +265,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             own: false,
             timestamp: message.timestamp,
             text: crate::util::day_label(context.locale, message.timestamp),
+            #[cfg(feature = "swift")]
+            spans: Box::default(),
             name: None,
             name_hue: 0.0,
             quote: None,
@@ -252,6 +293,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
                 count,
             )
             .replace("{}", &count.to_string()),
+            #[cfg(feature = "swift")]
+            spans: Box::default(),
             name: None,
             name_hue: 0.0,
             quote: None,
@@ -282,6 +325,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             own: false,
             timestamp: message.timestamp,
             text: crate::util::disappearing_change(context.locale, &name, *seconds),
+            #[cfg(feature = "swift")]
+            spans: Box::default(),
             name: None,
             name_hue: 0.0,
             quote: None,
@@ -293,6 +338,15 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             copy_header: String::new(),
         };
     }
+    #[cfg(feature = "swift")]
+    let (text, spans) = match &message.content {
+        Content::Text { text, .. } => styled_body(text, message, context),
+        _ => (
+            crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
+            Box::default(),
+        ),
+    };
+    #[cfg(not(feature = "swift"))]
     let text = match &message.content {
         Content::Text { text, .. } => text.clone(),
         _ => crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
@@ -302,7 +356,11 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             .sender_name
             .clone()
             .unwrap_or_else(|| (context.name_of)(&quoted.sender, None));
-        let summary: String = quoted.summary.chars().take(120).collect();
+        #[cfg(feature = "swift")]
+        let summary = crate::markup::plain(&quoted.summary, &mentions(&quoted.mentions, context));
+        #[cfg(not(feature = "swift"))]
+        let summary = &quoted.summary;
+        let summary: String = summary.chars().take(120).collect();
         format!("{name}: {summary}")
     });
     Row {
@@ -312,6 +370,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
         own: message.from_me,
         timestamp: message.timestamp,
         text,
+        #[cfg(feature = "swift")]
+        spans,
         name: (context.group && !message.from_me).then(|| who.clone()),
         name_hue: crate::util::hue(&message.sender),
         quote,
@@ -502,6 +562,8 @@ pub(super) mod tests {
             group: false,
             locale: crate::i18n::Locale::English,
             name_of,
+            #[cfg(feature = "swift")]
+            mention_name: &|id| id.to_owned(),
             my_name: "Me",
             starred: None,
             divider,
@@ -531,9 +593,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn links_markup_mentions_forwards_and_media_are_not() {
-        assert!(!supported(&text("1", false, 1, "see https://example.com")));
-        assert!(!supported(&text("2", false, 1, "this is *bold*")));
+    fn only_swift_accepts_rich_text_and_neither_accepts_forwards_or_media() {
+        assert_eq!(
+            supported(&text("1", false, 1, "see https://example.com")),
+            cfg!(feature = "swift")
+        );
+        assert_eq!(
+            supported(&text("2", false, 1, "this is *bold*")),
+            cfg!(feature = "swift")
+        );
         let mut forwarded = text("3", false, 1, "hi");
         forwarded.forwarded = true;
         assert!(!supported(&forwarded));
@@ -542,7 +610,7 @@ pub(super) mod tests {
             user: "1234".into(),
             id: "1234@s.whatsapp.net".into(),
         });
-        assert!(!supported(&mentioned));
+        assert_eq!(supported(&mentioned), cfg!(feature = "swift"));
         let other = message("5", false, 1, Content::Unsupported { what: "x".into() });
         assert!(!supported(&other));
     }
@@ -552,7 +620,14 @@ pub(super) mod tests {
         let name = |id: &str, _: Option<&str>| id.to_owned();
         let mut rows = vec![text("1", false, 1, "a"), text("2", true, 2, "b")];
         assert!(build(&rows, &context(&name, None)).is_some());
-        rows.push(text("3", false, 3, "https://example.com"));
+        rows.push(message(
+            "3",
+            false,
+            3,
+            Content::Unsupported {
+                what: "media".into(),
+            },
+        ));
         assert!(build(&rows, &context(&name, None)).is_none());
         assert!(!chat_supported(&[]), "an empty chat has nothing to draw");
     }
@@ -707,6 +782,11 @@ pub(super) mod tests {
         messages.swap(0, 4999);
         assert!(materialize(tail, &messages, &ctx).is_none());
         messages[0].content = Content::text("https://example.org");
+        assert_eq!(
+            index(&messages, ctx.locale, None).is_some(),
+            cfg!(feature = "swift")
+        );
+        messages[0].forwarded = true;
         assert!(index(&messages, ctx.locale, None).is_none());
     }
 

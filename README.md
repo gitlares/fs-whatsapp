@@ -100,7 +100,7 @@ scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-w
 
 Keep the display unlocked and the demo visible. The last column indicates whether the window was in front at all three checks. Pass two demo executables and `--rounds 2` to alternate the order of the builds. Use `--page label-chips` to measure both rows together. For the native label menu, pass `--page label-menu` and leave the menu open while sampling.
 
-Try the experimental Swift transcript in an offline chat with 5,000 messages. Scroll back, resize the window, select text across messages or right-click a bubble. Use `history-date` instead of `history-spike` to test a jump to a message. The native view currently handles plain text chats. A link, rich formatting or a media attachment in the loaded history still switches the conversation to egui.
+Try the experimental Swift transcript in an offline chat with 5,000 messages. Scroll back, resize the window, select text across messages or right-click a bubble. Use `history-date` instead of `history-spike` to test a jump to a message. Use `history-rich` to try formatting, lists, mentions, web addresses, email and phone actions. A link preview card, a forwarded message or a media attachment in the loaded history still switches the conversation to egui.
 
 ```sh
 scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" FS_WHATS_NATIVE_HISTORY=1 "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page history-spike --demo-size 1096x781'

@@ -2471,6 +2471,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
         match part {
             "history-date" => history_date_sample(app),
             "history-spike" => history_spike_sample(app),
+            "history-rich" => history_rich_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {
                 app.blocklist.ids = Some(if part == "block-confirm" {
@@ -4903,6 +4904,31 @@ fn history_spike_sample(app: &mut App) {
     conversation.complete = true;
     app.open_chat = Some(chat.into());
     app.scroll_to_bottom = true;
+}
+
+/// Same long transcript with formatted messages at the tail, no preview requests.
+fn history_rich_sample(app: &mut App) {
+    history_spike_sample(app);
+    let messages = &mut app.conversations.get_mut(SAMPLES[0].id).unwrap().messages;
+    let examples = [
+        "¿Revisamos el *itinerario* de mañana?",
+        "Sí, la salida es a las ~09:00~ *10:30*.",
+        "> Punto de encuentro\nNos vemos en la _entrada principal_.",
+        "Llevo todo 👍\n- Agua\n- Cámara\n- Mapas",
+        "El código de reserva es `RUTA-42`.",
+        "Información en https://example.com/ruta y https://example.org/mapa",
+        "Puedes escribir a rutas@example.org o llamar al +1 202 555 0142.",
+        "¡Gracias, @491701111111! *Nos vemos mañana* 👋",
+    ];
+    let first = messages.len() - examples.len();
+    for (i, body) in examples.into_iter().enumerate() {
+        let row = &mut messages[first + i];
+        row.content = Content::text(body.to_owned());
+    }
+    messages.last_mut().unwrap().mentions = vec![MentionRef {
+        user: "491701111111".into(),
+        id: "491701111111@s.whatsapp.net".into(),
+    }];
 }
 
 fn history_date_sample(app: &mut App) {

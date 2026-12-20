@@ -4,12 +4,15 @@
 
 // Matches src/macos/history.rs. All input buffers are borrowed for one call.
 typedef struct { const uint8_t *ptr; size_t len; } FSHStr;
+// link is an opaque token resolved against the current Rust message window.
+typedef struct { FSHStr text; uint64_t link; uint8_t flags; } FSHSpan;
 typedef struct {
     uint64_t key;
     uint8_t kind, own, tick, flags;
     int64_t ts;
     FSHStr text, name, quote, reactions, footer, header;
     uint8_t name_rgba[4];
+    const FSHSpan *spans; size_t span_count;
 } FSHItem;
 typedef struct {
     uint8_t shown;
@@ -34,6 +37,7 @@ typedef struct {
     const FSHItem *items; size_t item_count;
     uint8_t scroll_bottom; uint64_t scroll_key; int8_t page;
     uint8_t background[4], bubble_in[4], bubble_out[4], text[4], dim[4], pill[4], pill_text[4];
+    uint8_t link[4], mention[4];
 } FSHFrame;
 typedef struct {
     double offset, max_offset;

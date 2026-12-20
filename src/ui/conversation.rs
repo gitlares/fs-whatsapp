@@ -9310,7 +9310,7 @@ fn right_clicked_link_id() -> egui::Id {
 
 /// The address copied by "Copy link". Phone links already have "Copy number";
 /// email links drop their `mailto:` scheme.
-fn copyable_link(url: &str) -> Option<&str> {
+pub(crate) fn copyable_link(url: &str) -> Option<&str> {
     if url.len() >= 4 && url[..4].eq_ignore_ascii_case("tel:") {
         None
     } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("mailto:") {

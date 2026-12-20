@@ -77,6 +77,9 @@ final class HistoryText: NSTextView {
         maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         usesFontPanel = false
         allowsUndo = false
+        isAutomaticLinkDetectionEnabled = false
+        displaysLinkToolTips = false
+        linkTextAttributes = [.cursor: NSCursor.pointingHand]
     }
 
     private func style(_ paragraph: NSAttributedString, outgoing: Bool) -> NSParagraphStyle {
@@ -110,9 +113,30 @@ final class HistoryText: NSTextView {
         }
     }
 
+    // Rust has already resolved WhatsApp markup, names and link destinations.
+    // Appending runs avoids translating UTF-8 offsets into UTF-16 glyph indices.
+    private func appendSpan(_ span: FSHSpan, to paragraph: NSMutableAttributedString,
+                            dim: NSColor, link: NSColor, accent: NSColor) {
+        let mention = span.flags & 16 != 0
+        let mono = span.flags & 8 != 0
+        var font = mono ? NSFont.monospacedSystemFont(ofSize: bodyFont.pointSize * 0.95, weight: .regular)
+                        : NSFont.systemFont(ofSize: bodyFont.pointSize, weight: mention || span.flags & 1 != 0 ? .bold : .regular)
+        if span.flags & 2 != 0 { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
+        let color = span.link != 0 ? link : mention ? accent : span.flags & 32 != 0 ? dim : ink
+        var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        if span.flags & 4 != 0 { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        if span.link != 0 {
+            attributes[.link] = String(span.link)
+            attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        }
+        paragraph.append(NSAttributedString(string: span.text.inline, attributes: attributes))
+    }
+
     func update(_ f: FSHFrame) {
         hideHover()
         let dim = historyColor(f.dim)
+        let link = historyColor(f.link)
+        let accent = historyColor(f.mention)
         ink = historyColor(f.text)
         fills = [historyColor(f.bubble_in), historyColor(f.bubble_out), historyColor(f.pill)]
         let chunk = NSMutableAttributedString()
@@ -137,7 +161,13 @@ final class HistoryText: NSTextView {
                 add("▎ " + item.quote.inline + "\u{2028}", .systemFont(ofSize: 12), dim)
             }
             let bodyStart = p.length
-            add(item.text.inline, bodyFont, ink)
+            if item.span_count == 0 {
+                add(item.text.inline, bodyFont, ink)
+            } else {
+                for span in UnsafeBufferPointer(start: item.spans, count: item.span_count) {
+                    appendSpan(span, to: p, dim: dim, link: link, accent: accent)
+                }
+            }
             p.addAttribute(.messageBody, value: true, range: NSRange(location: bodyStart, length: p.length - bodyStart))
             let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
             add((item.flags & 2 == 0 ? "  " : "  ★ ") + time, timeFont, dim)
@@ -258,8 +288,29 @@ final class HistoryText: NSTextView {
         return (key(at: row.location), rect, kind)
     }
 
+    // Never open an address through AppKit. Rust validates the active account,
+    // chat and token before invoking the same actions as the other transcript.
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        guard let id = link as? String, let token = UInt64(id), charIndex < document.length,
+              document.attribute(.link, at: charIndex, effectiveRange: nil) as? String == id else { return }
+        notify?(15, Int64(bitPattern: token))
+    }
+
+    func linkToken(at point: NSPoint) -> UInt64? {
+        let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        let glyph = layout.glyphIndex(for: local, in: textContainer!)
+        guard glyph < layout.numberOfGlyphs,
+              layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer!).contains(local),
+              let id = document.attribute(.link, at: layout.characterIndexForGlyph(at: glyph),
+                                          effectiveRange: nil) as? String else { return nil }
+        return UInt64(id)
+    }
+
     override func rightMouseDown(with event: NSEvent) {
-        if let (key, _, _) = hit(convert(event.locationInWindow, from: nil)) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let token = linkToken(at: point) {
+            notify?(16, Int64(bitPattern: token))
+        } else if let (key, _, _) = hit(point) {
             notify?(9, Int64(bitPattern: key))
         } else { super.rightMouseDown(with: event) }
     }

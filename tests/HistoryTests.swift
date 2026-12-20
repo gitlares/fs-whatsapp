@@ -11,6 +11,70 @@ struct HistoryTests {
         }
     }
 
+    private static var event: (Int32, Int64)?
+
+    // Exercise the bridge with UTF-16 surrogate pairs before two distinct links.
+    private static func richText(_ text: HistoryText, _ board: NSPasteboard) {
+        let words = ["😃 ", "bold", "italic", "strike", "code", "@Jonas", "▎ ", "first", "second"]
+        let flags: [UInt8] = [0, 1, 2, 4, 8, 16, 32, 0, 0]
+        let bytes = Array(words.joined().utf8)
+        bytes.withUnsafeBufferPointer { buffer in
+            var cursor = 0
+            let spans = words.enumerated().map { index, word -> FSHSpan in
+                let len = word.utf8.count
+                let part = FSHStr(ptr: buffer.baseAddress!.advanced(by: cursor), len: len)
+                cursor += len
+                return FSHSpan(text: part, link: index > 6 ? UInt64(index) : 0, flags: flags[index])
+            }
+            spans.withUnsafeBufferPointer { runs in
+                var item = FSHItem()
+                item.key = 1234
+                item.spans = runs.baseAddress
+                item.span_count = runs.count
+                withUnsafePointer(to: &item) { row in
+                    var frame = FSHFrame()
+                    frame.items = row
+                    frame.item_count = 1
+                    frame.mode = 1
+                    frame.mention = (0, 128, 100, 255)
+                    frame.link = (0, 140, 220, 255)
+                    text.update(frame)
+                }
+            }
+        }
+        text.layout.ensureLayout(for: text.textContainer!)
+        let content = text.document.mutableString
+        func index(_ word: String) -> Int { content.range(of: word).location }
+        func font(_ word: String) -> NSFont { text.document.attribute(.font, at: index(word), effectiveRange: nil) as! NSFont }
+        check(NSFontManager.shared.traits(of: font("bold")).contains(.boldFontMask))
+        check(NSFontManager.shared.traits(of: font("italic")).contains(.italicFontMask))
+        check(font("code").isFixedPitch)
+        check(text.document.attribute(.strikethroughStyle, at: index("strike"), effectiveRange: nil) != nil)
+        check(text.document.attribute(.foregroundColor, at: index("@Jonas"), effectiveRange: nil) as? NSColor ==
+              historyColor((0, 128, 100, 255)))
+        text.notify = { HistoryTests.event = ($0, $1) }
+        for (word, token) in [("first", 7), ("second", 8)] {
+            let start = index(word)
+            let rect = text.layout.boundingRect(forGlyphRange: NSRange(location: text.layout.glyphIndexForCharacter(at: start),
+                                                                       length: 1), in: text.textContainer!)
+            let point = NSPoint(x: rect.midX + text.textContainerOrigin.x, y: rect.midY + text.textContainerOrigin.y)
+            check(text.linkToken(at: point) == UInt64(token))
+            event = nil
+            text.clicked(onLink: "999", at: start)
+            check(event == nil)
+            text.clicked(onLink: String(token), at: start)
+            check(event?.0 == 15 && event?.1 == Int64(token))
+            let rightClick = NSEvent.mouseEvent(with: .rightMouseDown, location: text.convert(point, to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: text.window!.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1)!
+            text.rightMouseDown(with: rightClick)
+            check(event?.0 == 16 && event?.1 == Int64(token))
+        }
+        text.setSelectedRange(NSRange(location: 0, length: content.length))
+        check(text.writeSelection(to: board, types: [.string]))
+        check(board.string(forType: .string) == words.joined())
+    }
+
     static func main() {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
@@ -102,6 +166,7 @@ struct HistoryTests {
         check(syncHistory(view, nil, &state, { _, _ in }) && scroll.isHidden)
         sync(0, 0..<0)
         check(!scroll.isHidden && host.subviews.count == 2)
+        richText(text, board)
         removeHistory(view)
         check(host.subviews.isEmpty)
         print("History tests passed")

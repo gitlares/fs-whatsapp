@@ -107,6 +107,41 @@ mod native {
     use std::rc::Rc;
     use std::{cell::Cell, cell::RefCell, ffi::c_void};
 
+    // Borrowed strings live in State::sent through the synchronous call.
+    // The link token identifies a target within the current window, never a URL supplied by AppKit.
+    #[cfg(feature = "swift")]
+    #[repr(C)]
+    struct FfiSpan {
+        text: FfiStr,
+        link: u64,
+        flags: u8,
+    }
+
+    #[cfg(feature = "swift")]
+    fn link_token(row: u64, span: &crate::markup::Span) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let Some(url) = &span.link else {
+            return 0;
+        };
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (row, url, &span.text).hash(&mut hash);
+        hash.finish() | 1
+    }
+
+    #[cfg(feature = "swift")]
+    fn runs(row: &Row) -> impl Iterator<Item = FfiSpan> + '_ {
+        row.spans.iter().map(|span| FfiSpan {
+            text: FfiStr::of(&span.text),
+            link: link_token(row.key, span),
+            flags: u8::from(span.bold)
+                | (u8::from(span.italic) << 1)
+                | (u8::from(span.strike) << 2)
+                | (u8::from(span.mono) << 3)
+                | (u8::from(span.mention) << 4)
+                | (u8::from(span.quote && span.text.starts_with('▎')) << 5),
+        })
+    }
+
     #[repr(C)]
     struct FfiItem {
         key: u64,
@@ -122,6 +157,10 @@ mod native {
         footer: FfiStr,
         header: FfiStr,
         name_rgba: [u8; 4],
+        #[cfg(feature = "swift")]
+        spans: *const FfiSpan,
+        #[cfg(feature = "swift")]
+        span_count: usize,
     }
 
     #[repr(C)]
@@ -154,6 +193,10 @@ mod native {
         dim: [u8; 4],
         pill: [u8; 4],
         pill_text: [u8; 4],
+        #[cfg(feature = "swift")]
+        link: [u8; 4],
+        #[cfg(feature = "swift")]
+        mention: [u8; 4],
     }
 
     #[repr(C)]
@@ -285,6 +328,8 @@ mod native {
                     group: chat.is_group(),
                     locale: app.locale,
                     name_of: &name_of,
+                    #[cfg(feature = "swift")]
+                    mention_name: &|id| app.mention_name(id),
                     my_name: app.me_name.as_deref().unwrap_or_default(),
                     starred: app.stars.get(&self.chat),
                     divider: self
@@ -413,7 +458,7 @@ mod native {
 
     extern "C" fn notify(kind: i32, value: i64) {
         #[cfg(feature = "swift")]
-        if kind == 9 {
+        if matches!(kind, 9 | 15 | 16) {
             crate::swift_bridge::history_menu_host().remember_click();
         }
         EVENTS.with_borrow_mut(|events| events.push((kind, value)));
@@ -607,38 +652,49 @@ mod native {
         let sent = STATE.with_borrow(|state| state.sent.clone());
         let rows = &sent[send_from..send_to];
         let palette = &app.palette;
-        let hues: Vec<[u8; 4]> = rows
-            .iter()
-            .map(|row| rgba(palette.avatar(row.name_hue)))
-            .collect();
+        #[cfg(feature = "swift")]
+        let spans: Vec<_> = rows.iter().flat_map(runs).collect();
+        #[cfg(feature = "swift")]
+        let mut remaining = spans.as_slice();
         let items: Vec<FfiItem> = rows
             .iter()
-            .zip(&hues)
-            .map(|(row, hue)| FfiItem {
-                key: row.key,
-                kind: match row.kind {
-                    Kind::Message => 0,
-                    Kind::Separator => 1,
-                    Kind::Divider | Kind::Notice => 2,
-                },
-                own: u8::from(row.own),
-                tick: match row.tick {
-                    Tick::None => 0,
-                    Tick::Pending => 1,
-                    Tick::Sent => 2,
-                    Tick::Delivered => 3,
-                    Tick::Read => 4,
-                    Tick::Failed => 5,
-                },
-                flags: u8::from(row.edited) | (u8::from(row.starred) << 1),
-                timestamp: row.timestamp,
-                text: FfiStr::of(&row.text),
-                name: row.name.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
-                quote: row.quote.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
-                reactions: FfiStr::of(&row.reactions),
-                footer: FfiStr::of(&row.footer),
-                header: FfiStr::of(&row.copy_header),
-                name_rgba: *hue,
+            .map(|row| {
+                // One contiguous run buffer for the entire update. No allocation
+                // for plain messages, including the common no-change frame.
+                #[cfg(feature = "swift")]
+                let row_spans = remaining
+                    .split_off(..row.spans.len())
+                    .expect("one run per span");
+                FfiItem {
+                    key: row.key,
+                    kind: match row.kind {
+                        Kind::Message => 0,
+                        Kind::Separator => 1,
+                        Kind::Divider | Kind::Notice => 2,
+                    },
+                    own: u8::from(row.own),
+                    tick: match row.tick {
+                        Tick::None => 0,
+                        Tick::Pending => 1,
+                        Tick::Sent => 2,
+                        Tick::Delivered => 3,
+                        Tick::Read => 4,
+                        Tick::Failed => 5,
+                    },
+                    flags: u8::from(row.edited) | (u8::from(row.starred) << 1),
+                    timestamp: row.timestamp,
+                    text: FfiStr::of(&row.text),
+                    name: row.name.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+                    quote: row.quote.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+                    reactions: FfiStr::of(&row.reactions),
+                    footer: FfiStr::of(&row.footer),
+                    header: FfiStr::of(&row.copy_header),
+                    name_rgba: rgba(palette.avatar(row.name_hue)),
+                    #[cfg(feature = "swift")]
+                    spans: row_spans.as_ptr(),
+                    #[cfg(feature = "swift")]
+                    span_count: row_spans.len(),
+                }
             })
             .collect();
         let chip_data = CHIP.with_borrow_mut(Option::take);
@@ -785,6 +841,10 @@ mod native {
             dim: rgba(palette.secondary),
             pill: rgba(palette.surface),
             pill_text: rgba(palette.secondary),
+            #[cfg(feature = "swift")]
+            link: rgba(palette.link),
+            #[cfg(feature = "swift")]
+            mention: rgba(palette.accent),
         };
         let mut state = FfiState::default();
         // SAFETY: the pointers name locals that outlive the call, and the view
@@ -926,6 +986,15 @@ mod native {
         });
     }
 
+    fn hash_mentions(refs: &[crate::model::MentionRef], hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        refs.len().hash(hasher);
+        for mention in refs {
+            mention.id.hash(hasher);
+            mention.user.hash(hasher);
+        }
+    }
+
     /// A cheap hash of everything the rows show, so they are rebuilt only when it changes.
     fn fingerprint(
         chat: (&AccountId, &str, Option<&str>),
@@ -950,7 +1019,7 @@ mod native {
             message.from_me.hash(&mut hasher);
             message.forwarded.hash(&mut hasher);
             message.thumbnail.is_some().hash(&mut hasher);
-            message.mentions.is_empty().hash(&mut hasher);
+            hash_mentions(&message.mentions, &mut hasher);
             message.reactions.len().hash(&mut hasher);
             for reaction in &message.reactions {
                 reaction.emoji.hash(&mut hasher);
@@ -961,7 +1030,7 @@ mod native {
                 quote.sender_name.hash(&mut hasher);
                 quote.summary.hash(&mut hasher);
                 quote.chat.is_some().hash(&mut hasher);
-                quote.mentions.is_empty().hash(&mut hasher);
+                hash_mentions(&quote.mentions, &mut hasher);
                 quote.labelled.hash(&mut hasher);
             }
             std::mem::discriminant(&message.content).hash(&mut hasher);
@@ -1025,6 +1094,35 @@ mod native {
                 11 => app.scroll_to_bottom = false,
                 13 => EDGES.set((Some(value as u64), EDGES.get().1)),
                 14 => EDGES.set((EDGES.get().0, Some(value as u64))),
+                #[cfg(feature = "swift")]
+                15 | 16 => {
+                    let sent = STATE.with_borrow(|state| state.sent.clone());
+                    if let Some((row, span)) = clicked_span(&sent, value as u64)
+                        && let Some(url) = &span.link
+                    {
+                        if kind == 16 {
+                            if let Some(mut entries) = message_menu(app, &chat, &row.id) {
+                                if let Some(copy) = crate::ui::conversation::copyable_link(url) {
+                                    entries.insert(
+                                        0,
+                                        (
+                                            crate::i18n::gettext(app.locale, "Copy link")
+                                                .into_owned(),
+                                            Some(Action::CopyText(copy.to_owned())),
+                                        ),
+                                    );
+                                }
+                                MENU.with_borrow_mut(|menu| *menu = Some(entries));
+                            }
+                        } else if let Some(phone) = url.strip_prefix("tel:") {
+                            MENU.with_borrow_mut(|menu| {
+                                *menu = Some(phone_menu(app.locale, phone, &span.text))
+                            });
+                        } else {
+                            app.actions.push(Action::OpenUrl(url.clone()));
+                        }
+                    }
+                }
                 2 => app.actions.push(Action::DismissToast(value as usize)),
                 3 => {
                     if let Some(toast) = app.toasts.get(value as usize) {
@@ -1066,6 +1164,39 @@ mod native {
         }
     }
 
+    #[cfg(feature = "swift")]
+    fn clicked_span(rows: &[Row], token: u64) -> Option<(&Row, &crate::markup::Span)> {
+        if token == 0 {
+            return None;
+        }
+        rows.iter().find_map(|row| {
+            row.spans
+                .iter()
+                .find(|span| link_token(row.key, span) == token)
+                .map(|span| (row, span))
+        })
+    }
+
+    #[cfg(feature = "swift")]
+    fn phone_menu(locale: crate::i18n::Locale, phone: &str, label: &str) -> MenuEntries {
+        use crate::{i18n::gettext, model::Action};
+        vec![
+            (
+                gettext(locale, "Message").into_owned(),
+                Some(Action::NewContact {
+                    phone: phone.to_owned(),
+                    first: String::new(),
+                    last: String::new(),
+                    to_phone: None,
+                }),
+            ),
+            (
+                gettext(locale, "Copy number").into_owned(),
+                Some(Action::CopyText(label.to_owned())),
+            ),
+        ]
+    }
+
     /// The subset of egui's message menu the native history offers: an empty label is a separator,
     /// and an entry without an action is shown unavailable.
     fn message_menu(app: &App, chat: &str, id: &str) -> Option<MenuEntries> {
@@ -1086,8 +1217,10 @@ mod native {
         if crate::ui::conversation::can_reply(&message.content) {
             entries.push((label("Reply"), Some(Action::Reply(id.to_owned()))));
         }
-        if let Content::Text { text, .. } = &message.content {
-            entries.push((label("Copy text"), Some(Action::CopyText(text.clone()))));
+        if let Some(copy) =
+            crate::ui::conversation::copy_key_action(message, &|id| app.mention_name(id))
+        {
+            entries.push((label("Copy text"), Some(copy)));
         }
         if !revoked {
             entries.push((
@@ -1188,6 +1321,79 @@ mod native {
         // to its end before returning.
         let chosen = unsafe { fs_history_menu(view, items.as_ptr(), items.len()) };
         usize::try_from(chosen).ok()
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn rich_history_resolves_names_and_dispatches_only_current_links() {
+        use crate::model::Action;
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("history-rich"));
+        let chat = app.open_chat.clone().unwrap();
+        let slots =
+            history_rows::index(&app.conversations[&chat].messages, app.locale, None).unwrap();
+        let end = slots.len();
+        let plan = Plan {
+            account: app.core.id.clone(),
+            chat: chat.clone(),
+            revision: 1,
+            slots: Rc::new(slots),
+            divider: None,
+        };
+        let rows = plan.rows(&app, end - 12..end).unwrap();
+        let last = rows.last().unwrap();
+        assert!(last.spans.iter().any(|s| s.mention && s.text == "@Jonas"));
+        assert!(
+            last.spans
+                .iter()
+                .any(|s| s.bold && s.text == "Nos vemos mañana")
+        );
+        assert!(
+            rows.iter()
+                .flat_map(|r| &r.spans)
+                .any(|s| s.mono && s.text == "RUTA-42")
+        );
+        let tokens: Vec<_> = rows
+            .iter()
+            .flat_map(runs)
+            .map(|r| r.link)
+            .filter(|k| *k != 0)
+            .collect();
+        assert_eq!(tokens.len(), 4);
+        assert_ne!(tokens[0], tokens[1]);
+        assert!(clicked_span(&rows, 0).is_none());
+        assert!(clicked_span(&rows[..1], tokens[0]).is_none());
+        STATE.with_borrow_mut(|state| {
+            state.account = Some(app.core.id.clone());
+            state.chat.clone_from(&chat);
+            state.sent = Rc::new(rows);
+        });
+        let click = |app: &mut App, kind, token: u64| {
+            EVENTS.with_borrow_mut(|events| events.push((kind, token as i64)));
+            drain_events(app);
+        };
+        click(&mut app, 15, tokens[1]);
+        assert!(
+            matches!(app.actions.pop(),Some(Action::OpenUrl(url)) if url=="https://example.org/mapa")
+        );
+        click(&mut app, 16, tokens[2]);
+        let email = MENU.with_borrow_mut(Option::take).unwrap();
+        assert!(matches!(&email[0].1,Some(Action::CopyText(s)) if s=="rutas@example.org"));
+        click(&mut app, 15, tokens[3]);
+        let phone = MENU.with_borrow_mut(Option::take).unwrap();
+        assert!(matches!(&phone[0].1,Some(Action::NewContact{phone,..}) if phone=="+12025550142"));
+        assert!(matches!(&phone[1].1,Some(Action::CopyText(s)) if s=="+1 202 555 0142"));
+        STATE.with_borrow_mut(|state| state.account = None);
+        let count = app.actions.len();
+        click(&mut app, 15, tokens[0]);
+        assert_eq!(app.actions.len(), count);
+        close();
     }
 
     #[test]

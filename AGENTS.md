@@ -347,7 +347,7 @@ coding agent access to anyone's chats or enable a live integration.
   editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
 - The message history can be one AppKit text view (`src/macos/history.rs`,
   `history_rows.rs`), off unless `FS_WHATS_NATIVE_HISTORY=1` while
-  it lacks full menu parity, links and formatting, media rows and an
+  it lacks full menu parity, media rows and an
   anchor kept across a switch to egui (`FS_WHATS_EGUI_HISTORY=1` always keeps
   egui's list). `history::decide` indexes the loaded messages before layout.
   After scroll requests, `history::sync` formats just the requested window
@@ -362,8 +362,13 @@ coding agent access to anyone's chats or enable a live integration.
   as documented in `PLAN-SWIFT.md`.
   With the `swift` feature, `swift/HistoryMenu.swift` shows the text message
   menu using titles and availability. Rust resolves the selected index.
-  The native view draws the chat only when every loaded message is supported (plain text with
-  no link, mention or markup, deleted messages, simple text quotes; the footer
+  Swift consumes parsed runs from the shared Rust markup parser for the
+  active window. Keep destinations on the Rust side. Resolve clicks against
+  the current account, chat and rows. Phone links offer Message and Copy
+  number through the same actions as egui. Exercise them with the offline
+  `history-rich` demo. The Objective-C renderer still needs plain text.
+  The native view draws the chat only when every loaded message is supported
+  (text without preview cards, deleted messages, simple text quotes; the footer
   has time, ticks, edited, star; reactions and the unread divider and day
   pills are rows). Any other content, a headless fixture, a popup, dialog, call
   screen, app lock, a composer that is not native (`composer::usable`) or a
