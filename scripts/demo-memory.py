@@ -13,7 +13,7 @@ import time
 # Darwin's rusage_info_v2 starts with a 16-byte UUID, followed by 18 uint64s.
 LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
 LIBPROC.proc_pid_rusage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
-PAGES = ("chat", "labels-dialog", "photos", "sticker-animated")
+PAGES = ("chat", "label-chips", "labels-dialog", "photos", "sticker-animated")
 
 
 def footprint(pid):

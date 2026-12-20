@@ -611,5 +611,5 @@ nonisolated(unsafe) private var manager: SwiftLabelManager?
 public func fsSwiftInstall() {
     if manager == nil { manager = SwiftLabelManager() }
     registerLabelManager(host: manager!)
-    registerFilterRow(host: SwiftFilterRow())
+    registerFilterRows(filters: SwiftFilterRow(labels: false), labels: SwiftFilterRow(labels: true))
 }

@@ -7,7 +7,7 @@
 //! with the snapshot, and the view calls `label_manager_emit` for what the
 //! person did. Both sides run on the main thread. Regenerate the committed
 //! bindings with `scripts/swift-bindings` after changing anything here.
-use crate::macos::label_manager;
+use crate::macos::{label_manager, labels};
 use std::sync::{Arc, Mutex};
 
 /// One label as the manager lists it.
@@ -103,8 +103,8 @@ pub fn label_manager_emit(event: LabelManagerEvent) {
     label_manager::push(event.into());
 }
 
-/// A filter is already positioned by the scrolling chat list. The view
-/// receives no chats, only the text and state of the six buttons.
+/// One built-in filter, custom label or manage button. Only the chip's
+/// display data and identifier cross the bridge.
 #[derive(uniffi::Record)]
 pub struct FilterChip {
     pub id: String,
@@ -113,6 +113,10 @@ pub struct FilterChip {
     pub access: String,
     pub selected: bool,
     pub focused: bool,
+    pub dot: Option<u32>,
+    pub manage: bool,
+    pub tooltip: String,
+    pub icon: Vec<u8>,
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -130,6 +134,7 @@ pub struct FilterRowSnapshot {
     pub hidden: bool,
     pub fade_left: f64,
     pub fade_right: f64,
+    pub text: u32,
     pub secondary: u32,
     pub accent: u32,
     pub selected_fill: u32,
@@ -156,24 +161,29 @@ pub trait FilterRowHost: Send + Sync {
     fn capture(&self) -> Option<FilterBitmap>;
 }
 
-static FILTER_ROW: std::sync::OnceLock<Arc<dyn FilterRowHost>> = std::sync::OnceLock::new();
+type RowHost = Arc<dyn FilterRowHost>;
+static FILTER_ROWS: std::sync::OnceLock<[RowHost; 2]> = std::sync::OnceLock::new();
 
 #[uniffi::export]
-pub fn register_filter_row(host: Arc<dyn FilterRowHost>) {
-    let _ = FILTER_ROW.set(host);
+pub fn register_filter_rows(filters: Arc<dyn FilterRowHost>, labels: Arc<dyn FilterRowHost>) {
+    // Indexed by labels::Row. Each row has independent scroll and hover state.
+    let _ = FILTER_ROWS.set([labels, filters]);
 }
 
 #[uniffi::export]
 pub fn filter_row_select(id: String) {
-    crate::macos::labels::select_filter(id);
+    labels::push_click(labels::Click::Filter(id));
 }
 
-pub(crate) fn filter_row_host() -> &'static dyn FilterRowHost {
+/// A missing identifier is the plus button at the end of the label row.
+#[uniffi::export]
+pub fn label_row_select(id: Option<String>) {
+    labels::push_click(id.map_or(labels::Click::Manage, labels::Click::Chip));
+}
+
+pub(crate) fn filter_row_host(row: labels::Row) -> &'static dyn FilterRowHost {
     install();
-    FILTER_ROW
-        .get()
-        .expect("Swift registers the filter row")
-        .as_ref()
+    FILTER_ROWS.get().expect("Swift registers both chip rows")[row as usize].as_ref()
 }
 
 unsafe extern "C" {
@@ -183,7 +193,7 @@ unsafe extern "C" {
 
 fn install() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
-    // SAFETY: both hosts are installed together on AppKit's main thread.
+    // SAFETY: the hosts are installed together on AppKit's main thread.
     INSTALL.call_once(|| unsafe { fs_swift_install() });
 }
 

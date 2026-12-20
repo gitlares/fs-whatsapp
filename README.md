@@ -86,7 +86,7 @@ To look at the interface without a WhatsApp account:
 scripts/with-build cargo run --features demo -- --demo
 ```
 
-To test the Swift label manager with sample chats and temporary, in-memory edits, run the command below. Close the sheet to try the Swift chat filters.
+To test the Swift label manager with sample chats and temporary, in-memory edits, run the command below. Close the sheet to try the Swift chat filters and label chips.
 
 ```sh
 scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" FS_WHATS_SWIFT_LABELS=1 "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page labels-dialog'
@@ -98,7 +98,7 @@ To sample physical memory for the same demo scenes, run
 scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && python3 -B scripts/demo-memory.py "$CARGO_TARGET_DIR/debug/fs-whats"'
 ```
 
-Keep the display unlocked and the demo visible. The last column indicates whether the window was in front at all three checks. Pass two demo executables and `--rounds 2` to alternate the order of the builds.
+Keep the display unlocked and the demo visible. The last column indicates whether the window was in front at all three checks. Pass two demo executables and `--rounds 2` to alternate the order of the builds. Use `--page label-chips` to measure both rows together.
 
 ## Signed Apple Silicon releases
 
@@ -128,7 +128,7 @@ read what FS Whats has already stored.
 |---|---|
 | `core/src/` | The Rust library `fs-whats-core` handles accounts, protocol, storage, media decoding and calls. |
 | `src/` | The window host draws the current interface, applies actions and adapts macOS services. |
-| `swift/` | Native Swift views and generated UniFFI bindings. The `swift` feature enables chat filters. The label manager also needs `FS_WHATS_SWIFT_LABELS=1`. |
+| `swift/` | Native Swift views and generated UniFFI bindings. The `swift` feature enables both the chat filter and custom label rows. The label manager also needs `FS_WHATS_SWIFT_LABELS=1`. |
 | `assets/i18n/` | Gettext catalogs compiled at build time. |
 | `packaging/` | macOS bundle, release scripts and version notes. |
 | `docs/` | The documentation site sources (still branded as ZapFast, to be reworked). |

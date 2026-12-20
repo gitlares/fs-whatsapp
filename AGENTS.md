@@ -251,7 +251,7 @@ coding agent access to anyone's chats or enable a live integration.
   egui draws the buttons and their glass as before. The demo's
   `FS_WHATS_EGUI_HEADER=1` keeps egui's buttons, to compare them.
 - The label chips under the filters are one AppKit view too
-  (`src/macos/labels.rs`, `labels.m`), drawn like the rail's plates: `ui::labels::chip_row`
+  (`src/macos/labels.rs`, `swift/FilterRow.swift` or `labels.m`): `ui::labels::chip_row`
   still lays the row out, scrolls it and keeps one invisible egui widget per chip for Tab
   order and Enter, and describes each chip (name, colour dot, unread count, selection) as
   plain data; the view draws them, answers the pointer, cursor, tooltip and VoiceOver, and
@@ -270,10 +270,11 @@ coding agent access to anyone's chats or enable a live integration.
   `NSColorPanel` (colours stay `#rrggbb`). A popup or dialog, or a headless window, keeps
   egui's chips and submenu; the demo's `FS_WHATS_EGUI_LABELS=1` keeps them for comparison.
 - In builds with the `swift` feature, `swift/FilterRow.swift` draws the built-in
-  chat filters (All, Unread, Private, Favorites, Groups, Channels). The label
-  chips below them and the filters in builds without Swift use `labels.m`.
-  Both use `src/macos/labels.rs`. Rust computes all counts in one pass with
-  `ChatFilter::unread_counts`. Rust lays out and scrolls the row, hands each
+  chat filters and custom labels in separate views with independent scroll
+  positions. Builds without Swift use `labels.m`. Both use `src/macos/labels.rs`.
+  Each row takes one pass over the chats via `ChatFilter::unread_counts` or
+  `labels::unread_rows`. Label chips only count visible chats with new messages.
+  The manager counts all assignments. Rust lays out and scrolls each row, hands each
   chip over as plain data, and a click returns as the filter's or label's id
   for the same `SetChatFilter` or `SelectLabel`; egui keeps an invisible widget
   per chip for Tab, Enter, Space and the Channels chip's right click menu.

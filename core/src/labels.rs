@@ -32,7 +32,18 @@ pub fn snapshot(core: &AccountCore) -> Snapshot<'_> {
     }
 }
 
-fn rows<'a>(labels: &'a [Label], chats: &[Chat]) -> Vec<Row<'a>> {
+/// Counts for the sidebar chips. A manual unread dot without new messages
+/// does not increment these counters. The manager still counts all chats.
+pub fn unread_rows(core: &AccountCore) -> Vec<Row<'_>> {
+    rows(
+        &core.labels,
+        core.chats
+            .iter()
+            .filter(|chat| !chat.archived && !chat.locked && chat.unread > 0),
+    )
+}
+
+fn rows<'a, 'b>(labels: &'a [Label], chats: impl IntoIterator<Item = &'b Chat>) -> Vec<Row<'a>> {
     let mut rows: Vec<_> = labels
         .iter()
         .map(|label| Row {

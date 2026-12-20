@@ -2810,19 +2810,6 @@ impl App {
         chat.labels.iter().any(|worn| worn == label)
     }
 
-    /// Unread chats wearing a label, counted the way the other chips count.
-    ///
-    /// Archived and locked chats are left out, because the label's chip does
-    /// not list them.
-    pub fn label_unread(&self, id: &str) -> usize {
-        self.chats
-            .iter()
-            .filter(|chat| {
-                !chat.archived && !chat.locked && chat.unread > 0 && self.chat_wears(chat, id)
-            })
-            .count()
-    }
-
     /// Drops filters, edits and chat labels that point at labels which are
     /// gone, so a deleted label leaves the list before the chats reload.
     fn prune_labels(&mut self) {
@@ -20249,22 +20236,28 @@ mod tests {
     #[test]
     fn a_label_counts_its_unread_chats() {
         let mut app = app();
-        app.labels = vec![label("label-1", "Work")];
+        app.labels = vec![
+            label("label-1", "Work"),
+            label("label-2", "Home"),
+            label("label-3", "Other"),
+        ];
         let mut archived = labeled("3@s.whatsapp.net", 5, &["label-1"]);
         archived.archived = true;
         let mut locked = labeled("5@s.whatsapp.net", 4, &["label-1"]);
         locked.locked = true;
         app.chats = vec![
-            labeled("1@s.whatsapp.net", 3, &["label-1"]),
+            labeled("1@s.whatsapp.net", 3, &["label-1", "label-1", "gone"]),
             labeled("2@s.whatsapp.net", 2, &["label-1", "label-2"]),
             labeled("4@s.whatsapp.net", 7, &[]),
             labeled("6@s.whatsapp.net", 0, &["label-1"]),
             archived,
             locked,
         ];
+        app.chats[3].marked_unread = true;
+        let rows = fs_whats_core::labels::unread_rows(&app.core);
         assert_eq!(
-            app.label_unread("label-1"),
-            2,
+            rows.iter().map(|row| row.chats).collect::<Vec<_>>(),
+            [2, 1, 0],
             "unread chats, as the other chips count; archived and locked ones stay out"
         );
         assert!(app.chat_wears(&app.chats[1], "label-2"));

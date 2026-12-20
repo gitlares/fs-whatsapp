@@ -24,12 +24,12 @@ private final class FilterButton: NSAccessibilityElement {
     }
     override func accessibilityPerformPress() -> Bool {
         guard let row, !row.isHidden, let chip = row.chip(index) else { return false }
-        filterRowSelect(id: chip.id)
+        row.activate(chip)
         return true
     }
 }
 
-private final class FilterView: NSView {
+private final class FilterView: NSView, NSViewToolTipOwner {
     private var snapshot: FilterRowSnapshot?
     private var scale: CGFloat = 1
     private var buttons: [FilterButton] = []
@@ -37,6 +37,24 @@ private final class FilterView: NSView {
         didSet { if hovered != oldValue { needsDisplay = true } }
     }
     private var pressed: String?
+    var isLabelRow = false
+    private var plusMask: CGImage?
+    private var maskPixels: CGFloat = 0
+
+    func activate(_ chip: FilterChip) {
+        if isLabelRow {
+            labelRowSelect(id: chip.manage ? nil : chip.id)
+        } else {
+            filterRowSelect(id: chip.id)
+        }
+    }
+
+    func hide() {
+        isHidden = true
+        pressed = nil
+        hovered = nil
+        removeAllToolTips()
+    }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -53,7 +71,15 @@ private final class FilterView: NSView {
         snapshot = data
         if area != frame { frame = area }
         isHidden = data.hidden
-        if isHidden { pressed = nil }
+        if isHidden { hide() }
+        if isLabelRow && !isHidden {
+            removeAllToolTips()
+            for (i, chip) in data.chips.enumerated() where !chip.tooltip.isEmpty {
+                if let visible = rect(i)?.intersection(bounds), !visible.isEmpty {
+                    addToolTip(visible, owner: self, userData: nil)
+                }
+            }
+        }
         if buttons.count != data.chips.count {
             buttons = data.chips.indices.map { i in
                 let button = FilterButton()
@@ -66,6 +92,12 @@ private final class FilterView: NSView {
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
         NSAccessibility.post(element: self, notification: .layoutChanged)
+    }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
+              userData data: UnsafeMutableRawPointer?) -> String {
+        guard let i = index(at: point) else { return "" }
+        return chip(i)?.tooltip ?? ""
     }
 
     func chip(_ i: Int) -> FilterChip? {
@@ -85,7 +117,7 @@ private final class FilterView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         // Leave secondary clicks to the Channels context menu in the list.
-        if NSApp.currentEvent?.type == .rightMouseDown { return nil }
+        if !isLabelRow && NSApp.currentEvent?.type == .rightMouseDown { return nil }
         return index(at: convert(point, from: superview)) == nil ? nil : self
     }
 
@@ -120,9 +152,29 @@ private final class FilterView: NSView {
     override func mouseUp(with event: NSEvent) {
         defer { pressed = nil }
         if let pressed, let i = index(at: convert(event.locationInWindow, from: nil)),
-           chip(i)?.id == pressed {
-            filterRowSelect(id: pressed)
+           let chip = chip(i), chip.id == pressed {
+            activate(chip)
         }
+    }
+
+    // Only the manage button uses a glyph. Keep one mask at the current scale.
+    private func drawPlus(_ cg: CGContext, box: CGRect, icon: Data, scale: CGFloat, color: UInt32) {
+        let side: CGFloat = 15
+        let pixels = ceil(side * scale)
+        if pixels != maskPixels {
+            var rect = CGRect(x: 0, y: 0, width: pixels, height: pixels)
+            plusMask = NSImage(data: icon)?.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+            maskPixels = pixels
+        }
+        guard let plusMask else { return }
+        cg.saveGState()
+        cg.translateBy(x: box.midX - side / 2, y: box.midY + side / 2)
+        cg.scaleBy(x: 1, y: -1)
+        let rect = CGRect(x: 0, y: 0, width: side, height: side)
+        cg.clip(to: rect, mask: plusMask)
+        cg.setFillColor(ink(color).cgColor)
+        cg.fill(rect)
+        cg.restoreGState()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -137,6 +189,11 @@ private final class FilterView: NSView {
         let countFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         for (i, c) in data.chips.enumerated() {
             let box = CGRect(x: c.x, y: c.y, width: c.width, height: c.height)
+            if c.manage {
+                drawPlus(cg, box: box, icon: c.icon, scale: data.pixelsPerPoint,
+                         color: c.focused || i == hovered ? data.text : data.secondary)
+                continue
+            }
             func pill(_ r: CGRect) -> CGPath {
                 CGPath(roundedRect: r, cornerWidth: r.height / 2, cornerHeight: r.height / 2, transform: nil)
             }
@@ -158,7 +215,13 @@ private final class FilterView: NSView {
                 value.draw(at: CGPoint(x: x, y: box.midY - size.height / 2), withAttributes: attributes)
                 return x + size.width
             }
-            let end = drawText(c.name as NSString, nameFont, x: box.minX + 9)
+            var x = box.minX + 9
+            if let dot = c.dot {
+                cg.setFillColor(ink(dot).cgColor)
+                cg.fillEllipse(in: CGRect(x: x, y: box.midY - 4, width: 8, height: 8))
+                x += 13
+            }
+            let end = drawText(c.name as NSString, nameFont, x: x)
             if !c.count.isEmpty { _ = drawText(c.count as NSString, countFont, x: end + 5) }
         }
         if fading {
@@ -185,6 +248,9 @@ private final class FilterView: NSView {
 // AppKit thread and drops the view when the shell closes.
 final class SwiftFilterRow: FilterRowHost, @unchecked Sendable {
     private weak var row: FilterView?
+    private let labels: Bool
+
+    init(labels: Bool) { self.labels = labels }
 
     func present(window: UInt64, snapshot: FilterRowSnapshot) -> Bool {
         guard let bits = UInt(exactly: window), let p = UnsafeRawPointer(bitPattern: bits) else { return false }
@@ -196,6 +262,7 @@ final class SwiftFilterRow: FilterRowHost, @unchecked Sendable {
         } else {
             remove()
             view = FilterView(frame: .zero)
+            view.isLabelRow = labels
             view.clipsToBounds = true
             host.addSubview(view)
             row = view
@@ -204,7 +271,7 @@ final class SwiftFilterRow: FilterRowHost, @unchecked Sendable {
         return true
     }
 
-    func hide() { row?.isHidden = true }
+    func hide() { row?.hide() }
     func remove() { row?.removeFromSuperview(); row = nil }
 
     // Called only for --demo-shot. Match the existing compositor's premultiplied RGBA.

@@ -32,6 +32,7 @@ impl FfiStr {
         }
     }
 
+    #[cfg(not(feature = "swift"))]
     fn of_bytes(bytes: &'static [u8]) -> Self {
         Self {
             ptr: bytes.as_ptr(),
@@ -40,6 +41,7 @@ impl FfiStr {
     }
 }
 
+#[cfg(not(feature = "swift"))]
 #[repr(C)]
 struct FfiItem {
     kind: u8,
@@ -68,6 +70,7 @@ pub(crate) struct Style {
     pub edge: [u8; 4],
 }
 
+#[cfg(not(feature = "swift"))]
 #[repr(C)]
 struct FfiFrame {
     x: f64,
@@ -95,7 +98,9 @@ struct FfiMenuLabel {
 type Notify = extern "C" fn(i32, *const u8, usize, *const u8, usize);
 
 unsafe extern "C" {
+    #[cfg(not(feature = "swift"))]
     fn fs_labels(view: *mut c_void, slot: i32, frame: *const FfiFrame, notify: Notify) -> bool;
+    #[cfg(not(feature = "swift"))]
     fn fs_labels_remove(view: *mut c_void);
     fn fs_label_menu(
         chat: *const u8,
@@ -110,7 +115,7 @@ unsafe extern "C" {
     );
     fn fs_color_panel(target: *const u8, target_len: usize, rgb: *const u8, notify: Notify);
     fn fs_color_panel_close();
-    #[cfg(feature = "demo")]
+    #[cfg(all(feature = "demo", not(feature = "swift")))]
     fn fs_labels_snapshot(
         view: *mut c_void,
         slot: i32,
@@ -120,7 +125,7 @@ unsafe extern "C" {
         x: *mut i32,
         y: *mut i32,
     ) -> bool;
-    #[cfg(feature = "demo")]
+    #[cfg(all(feature = "demo", not(feature = "swift")))]
     fn fs_labels_free(rgba: *mut u8);
 }
 
@@ -233,7 +238,7 @@ struct State {
     pending: [Option<Frame>; 2],
     exists: [bool; 2],
     #[cfg(feature = "swift")]
-    filter_frame: Option<(usize, u64)>,
+    filter_frames: [Option<(usize, u64)>; 2],
     /// The demo draws the filters with egui, to compare them with AppKit's.
     egui_filters: bool,
     host: usize,
@@ -332,12 +337,12 @@ extern "C" fn notify(kind: i32, a: *const u8, alen: usize, b: *const u8, blen: u
     });
 }
 
-/// Swift sends only the stable filter identifier. As with the other native
-/// controls, the window processes the click on the next frame.
+/// Swift sends a filter or label id, or the manage action. Like other native
+/// controls, these clicks are processed on the next frame.
 #[cfg(feature = "swift")]
-pub(crate) fn select_filter(id: String) {
+pub(crate) fn push_click(click: Click) {
     with(|state| {
-        state.clicks.push(Click::Filter(id));
+        state.clicks.push(click);
         if let Some(ctx) = &state.ctx {
             ctx.request_repaint();
         }
@@ -373,14 +378,10 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
     }
 }
 
+#[cfg(not(feature = "swift"))]
 fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
     let slot = row as usize;
     let pending = with(|state| state.pending[slot].take());
-    #[cfg(feature = "swift")]
-    if row == Row::Filters {
-        sync_filters(ctx, view, pending);
-        return;
-    }
     let Some(pending) = pending else {
         if with(|state| state.exists[slot]) {
             // SAFETY: a null frame only hides the view.
@@ -476,6 +477,7 @@ fn filter_data(frame: Frame, ppp: f32) -> crate::swift_bridge::FilterRowSnapshot
         hidden: frame.hidden,
         fade_left: frame.fade_left.unwrap_or_default().into(),
         fade_right: frame.fade.unwrap_or_default().into(),
+        text: u32::from_be_bytes(style.text),
         secondary: u32::from_be_bytes(style.secondary),
         accent: u32::from_be_bytes(style.accent),
         selected_fill: u32::from_be_bytes(style.selected_fill),
@@ -493,6 +495,10 @@ fn filter_data(frame: Frame, ppp: f32) -> crate::swift_bridge::FilterRowSnapshot
                     access: item.access,
                     selected: item.selected,
                     focused: item.focus,
+                    dot: item.dot.map(u32::from_be_bytes),
+                    manage: item.manage,
+                    tooltip: item.tooltip,
+                    icon: item.icon.to_vec(),
                     x: left - x,
                     y: top - y,
                     width,
@@ -504,22 +510,25 @@ fn filter_data(frame: Frame, ppp: f32) -> crate::swift_bridge::FilterRowSnapshot
 }
 
 #[cfg(feature = "swift")]
-fn sync_filters(ctx: &Context, view: *mut c_void, pending: Option<Frame>) {
+fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
+    let slot = row as usize;
+    let pending = with(|state| state.pending[slot].take());
     let Some(frame) = pending else {
-        if with(|state| state.filter_frame.take().is_some()) {
-            crate::swift_bridge::filter_row_host().hide();
+        if with(|state| state.filter_frames[slot].take().is_some()) {
+            crate::swift_bridge::filter_row_host(row).hide();
         }
         return;
     };
     let ppp = ctx.pixels_per_point();
     let key = (view as usize, filter_key(&frame, ppp));
     // No new strings, records or cross-language calls on an unchanged frame.
-    if with(|state| state.filter_frame == Some(key)) {
+    if with(|state| state.filter_frames[slot] == Some(key)) {
         return;
     }
-    let ok = crate::swift_bridge::filter_row_host().present(view as u64, filter_data(frame, ppp));
-    with(|state| state.filter_frame = ok.then_some(key));
-    mark_ready(ctx, Row::Filters as usize, ok);
+    let ok =
+        crate::swift_bridge::filter_row_host(row).present(view as u64, filter_data(frame, ppp));
+    with(|state| state.filter_frames[slot] = ok.then_some(key));
+    mark_ready(ctx, slot, ok);
 }
 
 /// Release the old window's repaint handle and the view before the shell reopens.
@@ -527,11 +536,16 @@ pub fn close() {
     let host = with(|state| std::mem::take(&mut state.host));
     if host != 0 && objc2::MainThreadMarker::new().is_some() {
         #[cfg(feature = "swift")]
-        if with(|state| state.exists[Row::Filters as usize]) {
-            crate::swift_bridge::filter_row_host().remove();
+        for row in ROWS {
+            if with(|state| state.exists[row as usize]) {
+                crate::swift_bridge::filter_row_host(row).remove();
+            }
         }
+        #[cfg(not(feature = "swift"))]
         // SAFETY: the view lives as long as the window being closed.
-        unsafe { fs_labels_remove(host as *mut c_void) };
+        unsafe {
+            fs_labels_remove(host as *mut c_void)
+        };
     }
     close_color_panel();
     STATE.take();
@@ -591,21 +605,24 @@ pub(crate) fn close_color_panel() {
 /// their origin in the window's pixels. For the demo's screenshots only.
 #[cfg(feature = "demo")]
 pub fn snapshot() -> Vec<(image::RgbaImage, i64, i64)> {
-    ROWS.into_iter()
-        .filter_map(|row| snapshot_row(row as i32))
-        .collect()
+    ROWS.into_iter().filter_map(snapshot_row).collect()
 }
 
-#[cfg(feature = "demo")]
-fn snapshot_row(slot: i32) -> Option<(image::RgbaImage, i64, i64)> {
+#[cfg(all(feature = "demo", feature = "swift"))]
+fn snapshot_row(row: Row) -> Option<(image::RgbaImage, i64, i64)> {
+    if !with(|state| state.exists[row as usize]) {
+        return None;
+    }
+    let image = crate::swift_bridge::filter_row_host(row).capture()?;
+    screenshot(image.rgba, image.width, image.height, image.x, image.y)
+}
+
+#[cfg(all(feature = "demo", not(feature = "swift")))]
+fn snapshot_row(row: Row) -> Option<(image::RgbaImage, i64, i64)> {
+    let slot = row as i32;
     let host = with(|state| state.host);
     if host == 0 {
         return None;
-    }
-    #[cfg(feature = "swift")]
-    if slot == Row::Filters as i32 {
-        let image = crate::swift_bridge::filter_row_host().capture()?;
-        return screenshot(image.rgba, image.width, image.height, image.x, image.y);
     }
     let (mut pixels, mut width, mut height, mut x, mut y) = (std::ptr::null_mut(), 0, 0, 0, 0);
     // SAFETY: the pointers name locals; the buffer is freed below.
@@ -706,6 +723,35 @@ mod tests {
         );
         assert!(chip.selected && chip.focused);
         assert_eq!(chip.count, "12");
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_label_row_preserves_the_dot_and_manage_button() {
+        let mut manage = item(false);
+        manage.id.clear();
+        manage.manage = true;
+        manage.dot = None;
+        manage.tooltip = "Manage labels".into();
+        manage.icon = crate::theme::Icon::Plus.bytes();
+        let data = filter_data(
+            Frame {
+                row: Row::Labels,
+                rect: Rect::from_min_size(pos2(8.0, 8.0), vec2(160.0, 34.0)),
+                hidden: false,
+                fade: None,
+                fade_left: None,
+                items: vec![item(true), manage],
+                style: Style::default(),
+            },
+            2.0,
+        );
+        assert_eq!(data.chips[0].dot, Some(0x010203ff));
+        assert!(!data.chips[0].manage);
+        let plus = &data.chips[1];
+        assert!(plus.manage && plus.dot.is_none());
+        assert_eq!(plus.tooltip, "Manage labels");
+        assert_eq!(plus.icon, crate::theme::Icon::Plus.bytes());
     }
 
     #[test]

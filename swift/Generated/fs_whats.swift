@@ -1274,8 +1274,8 @@ public func FfiConverterTypeFilterBitmap_lift(_ buf: RustBuffer) throws -> Filte
 
 
 /**
- * A filter is already positioned by the scrolling chat list. The view
- * receives no chats, only the text and state of the six buttons.
+ * One built-in filter, custom label or manage button. Only the chip's
+ * display data and identifier cross the bridge.
  */
 public struct FilterChip: Equatable, Hashable {
     public var id: String
@@ -1284,6 +1284,10 @@ public struct FilterChip: Equatable, Hashable {
     public var access: String
     public var selected: Bool
     public var focused: Bool
+    public var dot: UInt32?
+    public var manage: Bool
+    public var tooltip: String
+    public var icon: Data
     public var x: Double
     public var y: Double
     public var width: Double
@@ -1291,13 +1295,17 @@ public struct FilterChip: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, count: String, access: String, selected: Bool, focused: Bool, x: Double, y: Double, width: Double, height: Double) {
+    public init(id: String, name: String, count: String, access: String, selected: Bool, focused: Bool, dot: UInt32?, manage: Bool, tooltip: String, icon: Data, x: Double, y: Double, width: Double, height: Double) {
         self.id = id
         self.name = name
         self.count = count
         self.access = access
         self.selected = selected
         self.focused = focused
+        self.dot = dot
+        self.manage = manage
+        self.tooltip = tooltip
+        self.icon = icon
         self.x = x
         self.y = y
         self.width = width
@@ -1326,6 +1334,10 @@ public struct FfiConverterTypeFilterChip: FfiConverterRustBuffer {
                 access: FfiConverterString.read(from: &buf),
                 selected: FfiConverterBool.read(from: &buf),
                 focused: FfiConverterBool.read(from: &buf),
+                dot: FfiConverterOptionUInt32.read(from: &buf),
+                manage: FfiConverterBool.read(from: &buf),
+                tooltip: FfiConverterString.read(from: &buf),
+                icon: FfiConverterData.read(from: &buf),
                 x: FfiConverterDouble.read(from: &buf),
                 y: FfiConverterDouble.read(from: &buf),
                 width: FfiConverterDouble.read(from: &buf),
@@ -1340,6 +1352,10 @@ public struct FfiConverterTypeFilterChip: FfiConverterRustBuffer {
         FfiConverterString.write(value.access, into: &buf)
         FfiConverterBool.write(value.selected, into: &buf)
         FfiConverterBool.write(value.focused, into: &buf)
+        FfiConverterOptionUInt32.write(value.dot, into: &buf)
+        FfiConverterBool.write(value.manage, into: &buf)
+        FfiConverterString.write(value.tooltip, into: &buf)
+        FfiConverterData.write(value.icon, into: &buf)
         FfiConverterDouble.write(value.x, into: &buf)
         FfiConverterDouble.write(value.y, into: &buf)
         FfiConverterDouble.write(value.width, into: &buf)
@@ -1375,6 +1391,7 @@ public struct FilterRowSnapshot: Equatable, Hashable {
     public var hidden: Bool
     public var fadeLeft: Double
     public var fadeRight: Double
+    public var text: UInt32
     public var secondary: UInt32
     public var accent: UInt32
     public var selectedFill: UInt32
@@ -1384,7 +1401,7 @@ public struct FilterRowSnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(x: Double, y: Double, width: Double, height: Double, pixelsPerPoint: Double, hidden: Bool, fadeLeft: Double, fadeRight: Double, secondary: UInt32, accent: UInt32, selectedFill: UInt32, hoverFill: UInt32, edge: UInt32, chips: [FilterChip]) {
+    public init(x: Double, y: Double, width: Double, height: Double, pixelsPerPoint: Double, hidden: Bool, fadeLeft: Double, fadeRight: Double, text: UInt32, secondary: UInt32, accent: UInt32, selectedFill: UInt32, hoverFill: UInt32, edge: UInt32, chips: [FilterChip]) {
         self.x = x
         self.y = y
         self.width = width
@@ -1393,6 +1410,7 @@ public struct FilterRowSnapshot: Equatable, Hashable {
         self.hidden = hidden
         self.fadeLeft = fadeLeft
         self.fadeRight = fadeRight
+        self.text = text
         self.secondary = secondary
         self.accent = accent
         self.selectedFill = selectedFill
@@ -1425,6 +1443,7 @@ public struct FfiConverterTypeFilterRowSnapshot: FfiConverterRustBuffer {
                 hidden: FfiConverterBool.read(from: &buf),
                 fadeLeft: FfiConverterDouble.read(from: &buf),
                 fadeRight: FfiConverterDouble.read(from: &buf),
+                text: FfiConverterUInt32.read(from: &buf),
                 secondary: FfiConverterUInt32.read(from: &buf),
                 accent: FfiConverterUInt32.read(from: &buf),
                 selectedFill: FfiConverterUInt32.read(from: &buf),
@@ -1443,6 +1462,7 @@ public struct FfiConverterTypeFilterRowSnapshot: FfiConverterRustBuffer {
         FfiConverterBool.write(value.hidden, into: &buf)
         FfiConverterDouble.write(value.fadeLeft, into: &buf)
         FfiConverterDouble.write(value.fadeRight, into: &buf)
+        FfiConverterUInt32.write(value.text, into: &buf)
         FfiConverterUInt32.write(value.secondary, into: &buf)
         FfiConverterUInt32.write(value.accent, into: &buf)
         FfiConverterUInt32.write(value.selectedFill, into: &buf)
@@ -1814,6 +1834,54 @@ public func FfiConverterTypeLabelManagerEvent_lift(_ buf: RustBuffer) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFilterBitmap: FfiConverterRustBuffer {
     typealias SwiftType = FilterBitmap?
 
@@ -1926,10 +1994,21 @@ public func labelManagerEmit(event: LabelManagerEvent)  {try! rustCall() {
     )
 }
 }
-public func registerFilterRow(host: FilterRowHost)  {try! rustCall() {
+/**
+ * A missing identifier is the plus button at the end of the label row.
+ */
+public func labelRowSelect(id: String?)  {try! rustCall() {
         uniffiCallStatus in
-    uniffi_fs_whats_fn_func_register_filter_row(
-        FfiConverterTypeFilterRowHost_lower(host),uniffiCallStatus
+    uniffi_fs_whats_fn_func_label_row_select(
+        FfiConverterOptionString.lower(id),uniffiCallStatus
+    )
+}
+}
+public func registerFilterRows(filters: FilterRowHost, labels: FilterRowHost)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_func_register_filter_rows(
+        FfiConverterTypeFilterRowHost_lower(filters),
+        FfiConverterTypeFilterRowHost_lower(labels),uniffiCallStatus
     )
 }
 }
@@ -1962,7 +2041,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_fs_whats_checksum_func_label_manager_emit() != 9888) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_fs_whats_checksum_func_register_filter_row() != 15842) {
+    if (uniffi_fs_whats_checksum_func_label_row_select() != 64418) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_fs_whats_checksum_func_register_filter_rows() != 63592) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_fs_whats_checksum_func_register_label_manager() != 26624) {

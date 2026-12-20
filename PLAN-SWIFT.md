@@ -29,8 +29,8 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 
 ## Pendiente, en orden
 
-6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros de chats ya reciben `FilterRowSnapshot` y devuelven el identificador pulsado. El núcleo calcula los contadores de toda la fila en un recorrido de los chats. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, la fila de filtros usa `swift/FilterRow.swift`. La fila inferior de etiquetas continúa en Objective-C. El desplazamiento, los atajos y el menú contextual aún dependen del host.
+6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El desplazamiento, los atajos y el menú contextual aún dependen del host.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se eliminan egui, winit y Metal.
 
 Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas, reacciones y menús, GIF, stickers y selector de reacciones, diálogos y páginas, visores, vídeo de las llamadas, bloqueo, acceso y atajos.
@@ -84,3 +84,9 @@ La demo con `--features demo,swift` usa la fila de filtros de AppKit escrita en 
 Mediciones del perfil de pruebas en el mismo Mac. Solo incluyen el cálculo en Rust. El tiempo de dibujo, la respuesta al pulsar y la velocidad de la aplicación completa quedan fuera de esta medición.
 
 En la ventana de 1096 × 781, la comparación con `170dd1b` dio cero píxeles diferentes en el recorte de los filtros (566 × 72 píxeles en las escenas `chat,light` y `chat,messages-dark`). La prueba de memoria con `scripts/demo-memory.py --page chat` alternó ambos binarios en dos rondas. Solo una muestra de referencia mantuvo el primer plano. No hubo un par válido para estimar el cambio en memoria.
+
+### Etiquetas personalizadas en Swift
+
+La comparación con `299fc95` usó las escenas `label-chips,light` y `label-filter,messages-dark` en una ventana de 1096 × 781 puntos. El recorte de 570 × 140 píxeles cubre ambas filas visibles, incluida una etiqueta seleccionada en oscuro y el desvanecimiento lateral. Hubo cero píxeles distintos en ambos casos. El botón «+» queda fuera del recorte. Las pruebas cubren el envío de su icono, texto de ayuda y acción al gestor.
+
+En una pareja de mediciones válidas de `scripts/demo-memory.py --page label-chips`, con datos ficticios y ambas ventanas en primer plano durante sus respectivas comprobaciones, la mediana de memoria física pasó de 131,17 a 131,66 MiB (+0,49 MiB). El pico muestreado pasó de 325,78 a 325,95 MiB. Una sola pareja no permite concluir que el coste sea estable. Se descartó una ejecución de referencia que perdió el foco.

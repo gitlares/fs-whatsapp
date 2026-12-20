@@ -377,9 +377,14 @@ void uniffi_fs_whats_fn_func_filter_row_select(RustBuffer id, RustCallStatus *_N
 void uniffi_fs_whats_fn_func_label_manager_emit(RustBuffer event, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROW
-#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROW
-void uniffi_fs_whats_fn_func_register_filter_row(uint64_t host, RustCallStatus *_Nonnull out_status
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_ROW_SELECT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_ROW_SELECT
+void uniffi_fs_whats_fn_func_label_row_select(RustBuffer id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROWS
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROWS
+void uniffi_fs_whats_fn_func_register_filter_rows(uint64_t filters, uint64_t labels, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_LABEL_MANAGER
@@ -659,9 +664,15 @@ uint16_t uniffi_fs_whats_checksum_func_label_manager_emit(void
 
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_FILTER_ROW
-#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_FILTER_ROW
-uint16_t uniffi_fs_whats_checksum_func_register_filter_row(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_LABEL_ROW_SELECT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_LABEL_ROW_SELECT
+uint16_t uniffi_fs_whats_checksum_func_label_row_select(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_FILTER_ROWS
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_FILTER_ROWS
+uint16_t uniffi_fs_whats_checksum_func_register_filter_rows(void
 
 );
 #endif

@@ -90,11 +90,11 @@ pub(crate) fn color_name(locale: Locale, hex: &str) -> Cow<'static, str> {
 
 /// The label the chip rows show as chosen. Chips read as unchosen in the
 /// archive and the locked folder, which the label filter does not reach.
-fn active_label(app: &App) -> Option<String> {
+fn active_label(app: &App) -> Option<&str> {
     if app.show_archived || app.locked_folder_open() {
         return None;
     }
-    app.label_filter.clone()
+    app.label_filter.as_deref()
 }
 
 /// Whether AppKit's view draws the chips now, not egui: it exists, and no
@@ -182,57 +182,48 @@ fn label_chips(
 ) {
     let hosted = native::hosted(ui.ctx());
     let active = active_label(app);
-    let rows: Vec<(String, String, usize, Color32)> = app
-        .labels
-        .iter()
-        .map(|label| {
-            (
-                label.id.clone(),
-                label.name.clone(),
-                app.label_unread(&label.id),
-                color_of(palette, &label.color_hex),
-            )
-        })
-        .collect();
+    let rows = fs_whats_core::labels::unread_rows(&app.core);
     let mut pick: Option<Option<String>> = None;
-    for (index, (id, name, count, color)) in rows.into_iter().enumerate() {
-        let selected = active.as_deref() == Some(id.as_str());
+    for (index, row) in rows.into_iter().enumerate() {
+        let (id, name, count) = (row.id, row.name, row.chats);
+        let color = color_of(palette, row.color_hex);
+        let selected = active == Some(id);
         let chip = widgets::unread_chip_painting(
             ui,
             app.locale,
             palette,
             Some(color),
-            &name,
+            name,
             count,
             selected,
             !live,
         )
         .tab_stop(Stop::Label(u8::try_from(index).unwrap_or(u8::MAX)));
         ui.ctx()
-            .data_mut(|data| data.insert_temp(chip_id(&id), chip.rect));
+            .data_mut(|data| data.insert_temp(chip_id(id), chip.rect));
         if hosted {
             items.push(native::Item {
-                id: id.clone(),
+                id: id.to_owned(),
                 manage: false,
                 selected,
                 focus: chip.has_focus(),
                 rect: native::pack(chip.rect),
                 dot: Some(color.to_srgba_unmultiplied()),
-                name: name.clone(),
+                name: name.to_owned(),
                 count: if count > 0 {
                     count.to_string()
                 } else {
                     String::new()
                 },
                 tooltip: String::new(),
-                access: widgets::unread_chats_label(app.locale, &name, count),
+                access: widgets::unread_chats_label(app.locale, name, count),
                 icon: &[],
             });
         }
         if chip.clicked() {
             // A second click on the active chip returns to every chat, the
             // way the other chips behave.
-            pick = Some((!selected).then_some(id));
+            pick = Some((!selected).then(|| id.to_owned()));
         }
     }
     let locale = app.locale;
@@ -278,7 +269,7 @@ pub fn apply_native(app: &mut App) {
         match click {
             native::Click::Chip(id) => {
                 if app.labels.iter().any(|label| label.id == id) {
-                    let selected = active_label(app).as_deref() == Some(id.as_str());
+                    let selected = active_label(app) == Some(id.as_str());
                     app.actions
                         .push(Action::SelectLabel((!selected).then_some(id)));
                 }
@@ -1016,6 +1007,34 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_label_clicks_toggle_ignore_removed_labels_and_open_the_manager() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        app.labels = vec![label("label-1", "Work")];
+        crate::swift_bridge::label_row_select(Some("label-1".into()));
+        apply_native(&mut app);
+        assert_eq!(
+            app.actions.pop(),
+            Some(Action::SelectLabel(Some("label-1".into())))
+        );
+
+        app.label_filter = Some("label-1".into());
+        crate::swift_bridge::label_row_select(Some("label-1".into()));
+        crate::swift_bridge::label_row_select(Some("removed".into()));
+        crate::swift_bridge::label_row_select(None);
+        apply_native(&mut app);
+        assert_eq!(
+            app.actions,
+            vec![
+                Action::SelectLabel(None),
+                Action::ShowDialog(Dialog::Labels)
+            ]
+        );
     }
 
     #[test]
