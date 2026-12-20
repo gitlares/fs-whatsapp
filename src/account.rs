@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 use crate::app::{AttachmentDraft, ComposerMention};
 use crate::backend::{Backend, LinkStatus, Waker};
 use crate::domain::AccountCore;
-use crate::model::{
-    AccountId, ChatActivity, ChatFilter, ChatId, Message, PollDraft, StatusUpdate, StickerPack,
-};
+use crate::model::{AccountId, ChatFilter, ChatId, Message, PollDraft, StatusUpdate, StickerPack};
 use crate::paths::{AccountDirs, AppDirs};
 use crate::settings::AccountSettings;
 
@@ -27,22 +25,10 @@ pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
 pub struct Account {
     /// The domain state, free of any drawing type (see [`AccountCore`]).
     pub(crate) core: AccountCore,
-    pub id: AccountId,
-    pub dirs: AccountDirs,
     pub settings: AccountSettings,
     pub(crate) settings_dirty: bool,
     #[cfg(any(test, feature = "demo"))]
     pub(crate) demo_notes: Option<Box<crate::archive::Archive>>,
-    pub backend: Backend,
-    pub link: LinkStatus,
-    pub syncing: bool,
-    pub sync_percent: Option<u32>,
-    pub me: Option<String>,
-    pub me_lid: Option<String>,
-    pub me_name: Option<String>,
-    pub me_about: Option<String>,
-    /// The phone's "Disable link previews", for this account.
-    pub link_previews_disabled: bool,
     pub open_chat: Option<ChatId>,
     /// The background-history state last sent to this account's worker: the
     /// switch and the chat on screen.
@@ -51,14 +37,6 @@ pub struct Account {
     /// Whether the open chat had a draft when opened. Keep its list priority
     /// stable while the reader types, clears, or sends that draft.
     pub(crate) open_draft_priority: bool,
-    /// This account's media cache as last measured, for Settings. `None`
-    /// until a measurement succeeds, so a failed one shows no numbers
-    /// rather than zeroes.
-    pub storage_stats: Option<crate::model::StorageStats>,
-    /// The measurement being waited for; an older answer is dropped.
-    pub storage_token: u64,
-    /// Whether the media cache is being emptied.
-    pub storage_clearing: bool,
     pub chat_export: Option<(u64, crate::archive::chat_export::Counts)>,
     pub(crate) chat_export_sequence: u64,
     pub(crate) chat_export_allowed_sent: Option<bool>,
@@ -75,9 +53,6 @@ pub struct Account {
     /// microseconds, and repeating it for every chat on every frame made the
     /// whole window slow for as long as the search was open.
     pub search_keys: RefCell<HashMap<String, String>>,
-    pub typing: HashMap<ChatId, Vec<(String, ChatActivity, Instant)>>,
-    pub presence: HashMap<String, crate::app::Presence>,
-    pub account_receipts_off: bool,
     pub(crate) avatars: HashMap<String, Option<PathBuf>>,
     pub(crate) avatar_requests: HashSet<String>,
     pub(crate) avatars_full: HashMap<String, Option<PathBuf>>,
@@ -85,7 +60,6 @@ pub struct Account {
     /// When each picture was last revalidated, by id and size, so opening a
     /// chat again within `AVATAR_REVALIDATE` does not ask WhatsApp again.
     pub(crate) avatar_revalidations: HashMap<(String, bool), Instant>,
-    pub(crate) played_told: HashSet<String>,
     pub stickers: Vec<PathBuf>,
     pub stickers_received: Vec<PathBuf>,
     pub stickers_saved: Vec<PathBuf>,
@@ -122,14 +96,11 @@ pub struct Account {
     /// points at is loaded, because the composer drops a quote whose message
     /// has not arrived yet.
     pub reply_when_loaded: Option<(ChatId, String)>,
-    pub account_privacy: crate::privacy::Snapshot,
-    pub blocklist: crate::blocking::Blocklist,
     pub interactive_sending: HashSet<(ChatId, String)>,
     pub group_saving: HashSet<ChatId>,
     /// Chats whose disappearing-timer change is on its way to WhatsApp. The
     /// control stays disabled and the old timer stays visible until it lands.
     pub timer_saving: HashSet<ChatId>,
-    pub(crate) reported_online: Option<bool>,
     /// The call entries the Calls page lists, newest first, once read.
     pub call_log: Vec<Message>,
     pub call_log_loaded: bool,
@@ -236,29 +207,15 @@ impl Account {
         };
         let call_filter = crate::model::CallFilter::parse(settings.call_filter.as_deref());
         Self {
-            core: AccountCore::new(),
-            id,
-            dirs,
+            core: AccountCore::new(id, dirs, backend),
             settings,
             settings_dirty: false,
             #[cfg(any(test, feature = "demo"))]
             demo_notes: None,
-            backend,
-            link: LinkStatus::Starting,
-            syncing: false,
-            sync_percent: None,
-            me: None,
-            me_lid: None,
-            me_name: None,
-            me_about: None,
-            link_previews_disabled: false,
             open_chat,
             prefetch_sent: None,
             scroll_chat_into_view: None,
             open_draft_priority: false,
-            storage_stats: None,
-            storage_token: 0,
-            storage_clearing: false,
             chat_export: None,
             chat_export_sequence: 0,
             chat_export_allowed_sent: None,
@@ -269,15 +226,11 @@ impl Account {
             search_hits: Vec::new(),
             search_due: None,
             search_keys: RefCell::new(HashMap::new()),
-            typing: HashMap::new(),
-            presence: HashMap::new(),
-            account_receipts_off: false,
             avatars: HashMap::new(),
             avatar_requests: HashSet::new(),
             avatars_full: HashMap::new(),
             avatar_full_requests: HashSet::new(),
             avatar_revalidations: HashMap::new(),
-            played_told: HashSet::new(),
             stickers: Vec::new(),
             stickers_received: Vec::new(),
             stickers_saved: Vec::new(),
@@ -306,12 +259,9 @@ impl Account {
             call_filter,
             show_starred: false,
             reply_when_loaded: None,
-            account_privacy: crate::privacy::Snapshot::default(),
-            blocklist: Default::default(),
             interactive_sending: HashSet::new(),
             group_saving: HashSet::new(),
             timer_saving: HashSet::new(),
-            reported_online: None,
             call_log: Vec::new(),
             call_log_loaded: false,
             picked_call: None,

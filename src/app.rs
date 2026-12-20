@@ -6526,7 +6526,7 @@ impl App {
             return;
         }
         // Back off after empty responses. Only a connected phone can answer.
-        if !matches!(account.link, LinkStatus::Connected) {
+        if !matches!(account.core.link, LinkStatus::Connected) {
             return;
         }
         let cooldown =
@@ -7603,7 +7603,7 @@ impl App {
                     continue;
                 }
                 chat.rows = HashMap::new();
-                if !account.backend.is_offline()
+                if !account.core.backend.is_offline()
                     && !account.core.download_progress.contains_key(id)
                     && !account.core.uploads.iter().any(|upload| &upload.chat == id)
                     && !account.attachment_drafts.iter().any(|(dest, draft)| {

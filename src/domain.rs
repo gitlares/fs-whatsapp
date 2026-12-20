@@ -3,7 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use crate::model::{Chat, ChatId, Contact, Delivery, Label, MediaState, Message, PAGE, Scroll};
+use crate::backend::{Backend, LinkStatus};
+use crate::model::{
+    AccountId, Chat, ChatActivity, ChatId, Contact, Delivery, Label, MediaState, Message, PAGE,
+    Scroll,
+};
+use crate::paths::AccountDirs;
 
 /// Loaded chat history and paging state.
 #[derive(Default)]
@@ -265,11 +270,38 @@ pub struct AccountCore {
     pub chat_pins: HashMap<ChatId, Vec<crate::archive::Pinned>>,
     /// Chats this account may pin; WhatsApp Plus raises it once known.
     pub pin_limit: usize,
+    pub id: AccountId,
+    pub dirs: AccountDirs,
+    pub backend: Backend,
+    pub link: LinkStatus,
+    pub syncing: bool,
+    pub sync_percent: Option<u32>,
+    pub me: Option<String>,
+    pub me_lid: Option<String>,
+    pub me_name: Option<String>,
+    pub me_about: Option<String>,
+    /// The phone's "Disable link previews", for this account.
+    pub link_previews_disabled: bool,
+    /// This account's media cache as last measured, for Settings. `None`
+    /// until a measurement succeeds, so a failed one shows no numbers
+    /// rather than zeroes.
+    pub storage_stats: Option<crate::model::StorageStats>,
+    /// The measurement being waited for; an older answer is dropped.
+    pub storage_token: u64,
+    /// Whether the media cache is being emptied.
+    pub storage_clearing: bool,
+    pub typing: HashMap<ChatId, Vec<(String, ChatActivity, Instant)>>,
+    pub presence: HashMap<String, Presence>,
+    pub account_receipts_off: bool,
+    pub(crate) played_told: HashSet<String>,
+    pub account_privacy: crate::privacy::Snapshot,
+    pub blocklist: crate::blocking::Blocklist,
+    pub(crate) reported_online: Option<bool>,
     // FIELDS
 }
 
 impl AccountCore {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(id: AccountId, dirs: AccountDirs, backend: Backend) -> Self {
         Self {
             chats: Vec::new(),
             contacts: HashMap::new(),
@@ -283,6 +315,27 @@ impl AccountCore {
             pins: HashMap::new(),
             chat_pins: HashMap::new(),
             pin_limit: crate::backend::PINNED_CHATS,
+            id,
+            dirs,
+            backend,
+            link: LinkStatus::Starting,
+            syncing: false,
+            sync_percent: None,
+            me: None,
+            me_lid: None,
+            me_name: None,
+            me_about: None,
+            link_previews_disabled: false,
+            storage_stats: None,
+            storage_token: 0,
+            storage_clearing: false,
+            typing: HashMap::new(),
+            presence: HashMap::new(),
+            account_receipts_off: false,
+            played_told: HashSet::new(),
+            account_privacy: crate::privacy::Snapshot::default(),
+            blocklist: Default::default(),
+            reported_online: None,
             // INITS
         }
     }
