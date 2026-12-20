@@ -326,23 +326,85 @@ mod native {
         page: i8,
     }
 
-    /// Called from the transcript before egui takes its scroll requests: the
-    /// native list honours the same ones.
-    pub fn observe(app: &App) {
+    /// Only AppKit lays out the native transcript. Keep the screen's clipping,
+    /// scroll routing and one-shot commands without constructing egui rows.
+    pub fn reserve(
+        app: &mut App,
+        ui: &mut egui::Ui,
+        chat: &str,
+        under: f32,
+        field_bottom: Option<f32>,
+    ) {
+        let list = ui.available_rect_before_wrap();
+        let visible = list
+            .with_min_y(list.top() + under)
+            .intersect(ui.clip_rect());
+        *app.selection_view.lock().unwrap_or_else(|p| p.into_inner()) = Some(visible);
+        ui.advance_cursor_after_rect(list);
+        app.scroll_route
+            .place(crate::app::ScrollPane::Messages, list);
+        UNDER.set(under);
+        FIELD_BOTTOM.set(field_bottom);
+        let Some(conversation) = app.conversations.get_mut(chat) else {
+            return;
+        };
+        // Heights from a previous egui pass (e.g. a selection) are obsolete.
+        if conversation.rows.capacity() != 0 {
+            conversation.rows = Default::default();
+        }
+        conversation.key_scroll = None;
+        let waiting = conversation.loading_older || conversation.fetching_phone;
+        if !waiting {
+            conversation.keep_place = None;
+        }
+        let anchor = app.scroll_anchor.as_deref().map(history_rows::key_of);
+        let loaded = anchor.is_some_and(|key| {
+            PLAN.with_borrow(|plan| {
+                plan.as_ref()
+                    .is_some_and(|p| p.slots.iter().any(|slot| slot.key == key))
+            })
+        });
+        if loaded || !waiting {
+            app.scroll_anchor = None;
+        }
+        if app
+            .jump_highlight
+            .as_ref()
+            .is_some_and(|jump| jump.chat == chat)
+            && app.scroll_anchor.is_none()
+        {
+            app.jump_highlight = None;
+        }
+        let forced = std::mem::take(&mut app.scroll_to_bottom_forced);
+        let page = app.scroll_page.take();
+        let divider = app
+            .unread_divider
+            .as_mut()
+            .filter(|d| d.chat == chat && !d.placed);
         REQUESTS.with_borrow_mut(|requests| {
-            // Only an explicit jump to the end: egui's own `scroll_to_bottom` is set again each
-            // frame by its (invisible) list, which never scrolls. Opening a chat starts at the
-            // end, and a message of ours at the end brings the view down.
-            requests.bottom |= app.scroll_to_bottom_forced;
-            if let Some(id) = app.scroll_anchor.as_deref() {
-                requests.key = history_rows::key_of(id);
+            use crate::model::Scroll;
+            // egui can discard a sizing pass. Keep the request until sync.
+            requests.bottom |= forced || matches!(page, Some(Scroll::Bottom));
+            if loaded {
+                requests.key = anchor.unwrap_or_default();
+            } else if divider.is_some() && !waiting && !requests.bottom && requests.key == 0 {
+                requests.key = PLAN.with_borrow(|plan| {
+                    plan.as_ref()
+                        .and_then(|p| p.slots.iter().find(|slot| slot.kind == Kind::Divider))
+                        .map_or(0, |slot| slot.key)
+                });
             }
-            if let Some(scroll) = app.scroll_page {
+            if (requests.key != 0 || requests.bottom)
+                && let Some(divider) = divider
+            {
+                divider.placed = true;
+            }
+            if let Some(scroll) = page {
                 requests.page = match scroll {
-                    crate::model::Scroll::PageUp => -1,
-                    crate::model::Scroll::PageDown => 1,
-                    crate::model::Scroll::Top => -2,
-                    crate::model::Scroll::Bottom => 2,
+                    Scroll::PageUp => -1,
+                    Scroll::PageDown => 1,
+                    Scroll::Top => -2,
+                    Scroll::Bottom => 2,
                 };
             }
         });
@@ -371,12 +433,6 @@ mod native {
         BAND.with_borrow_mut(|slot| *slot = Some((rect, ease, veil)));
     }
 
-    /// Where the composer's pill ends: the messages scroll down to there, as
-    /// they do in egui, and the hint row below stays clear of them.
-    pub fn note_field_bottom(bottom: Option<f32>) {
-        FIELD_BOTTOM.set(bottom);
-    }
-
     /// The hint row under the composer, drawn natively over the history.
     pub fn hint(hint: super::Hint) {
         HINT.with_borrow_mut(|slot| *slot = Some(hint));
@@ -386,11 +442,6 @@ mod native {
     /// them for the composer, drawn natively over the history.
     pub fn toasts(toasts: Vec<(String, bool)>, bottom: f32) {
         TOASTS.with_borrow_mut(|slot| *slot = (toasts, bottom));
-    }
-
-    /// The header's height, which the transcript scrolls under on a vibrant window.
-    pub fn note_under(height: f32) {
-        UNDER.set(height);
     }
 
     /// Whether the native history is drawing over the transcript this frame.
@@ -490,15 +541,7 @@ mod native {
         drain_events(app);
         // The native view holds only a window of rows around what is on screen: the
         // slice below, recentred when the reader nears its edge or jumps.
-        let mut requests = REQUESTS.with_borrow_mut(std::mem::take);
-        // A chat opened with unread messages starts at the divider, as egui's list does.
-        if let Some(plan) = &plan
-            && STATE.with_borrow(|state| !plan.matches(state))
-            && let Some(divider) = plan.slots.iter().find(|row| row.kind == Kind::Divider)
-        {
-            requests.key = divider.key;
-            requests.bottom = false;
-        }
+        let requests = REQUESTS.with_borrow_mut(std::mem::take);
         let (up_key, down_key) = EDGES.replace((None, None));
         let (edge_up, edge_down) = (up_key.is_some(), down_key.is_some());
         let update = match &plan {
@@ -509,8 +552,12 @@ mod native {
                     bottom: down_key.or(state.bottom),
                     edge_up,
                     edge_down,
-                    target: (requests.key != 0).then_some(requests.key),
-                    want_tail: requests.bottom || (new_chat && requests.key == 0),
+                    target: if requests.page == -2 {
+                        plan.slots.first().map(|slot| slot.key)
+                    } else {
+                        (requests.key != 0).then_some(requests.key)
+                    },
+                    want_tail: requests.bottom || (new_chat && requests.key == 0 && requests.page != -2),
                 };
                 let (first, last, held) = history_rows::window(
                     &plan.slots,
@@ -554,19 +601,6 @@ mod native {
             ctx.request_repaint();
             return;
         };
-        // The reader reached the first row of the whole chat: ask for older ones.
-        if ask_older
-            && let Some(chat) = app.open_chat.clone()
-            && app
-                .conversations
-                .get(&chat)
-                .is_some_and(|conversation| !conversation.complete)
-        {
-            app.actions.push(crate::model::Action::LoadOlder {
-                chat,
-                explicit: true,
-            });
-        }
         // AppKit can call back during the FFI call. Keep the same allocation
         // alive without holding a RefCell borrow or copying message strings.
         let sent = STATE.with_borrow(|state| state.sent.clone());
@@ -759,7 +793,52 @@ mod native {
             held.top = (state.top_key != 0).then_some(state.top_key);
             held.bottom = (state.bottom_key != 0).then_some(state.bottom_key);
         });
+        if let Some(plan) = plan
+            && state.exists != 0
+        {
+            let held = STATE.with_borrow(|s| s.held);
+            if let Some(held) = held {
+                let first = plan
+                    .slots
+                    .first()
+                    .is_some_and(|slot| slot.key == held.first);
+                let top = state.offset + f64::from(under) * f64::from(ctx.zoom_factor());
+                let fits = state.max_offset - state.offset <= 1.0 && top <= 1.0;
+                let end = held.tail && state.at_bottom != 0;
+                if app.scroll_anchor.is_none()
+                    && !app.scroll_to_bottom_forced
+                    && app.scroll_page.is_none()
+                {
+                    app.at_bottom = end;
+                    app.scroll_to_bottom = end;
+                }
+                // A local edge is only the start of the chat in its first window.
+                // A short chat may stay at the top while the phone is offline
+                // or in cooldown. Never drive a repaint loop in that state.
+                let moved = mode != 0 || requests.page != 0 || requests.key != 0;
+                if first && (ask_older || (moved && top < 80.0)) {
+                    let explicit = !fits && !end && (ask_older || requests.page < 0);
+                    if let Some(conversation) = app.conversations.get(&plan.chat)
+                        && should_load_older(conversation, explicit)
+                    {
+                        app.actions.push(crate::model::Action::LoadOlder {
+                            chat: plan.chat,
+                            explicit,
+                        });
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
         pop_menu(app, view);
+    }
+
+    fn should_load_older(conversation: &crate::app::Conversation, explicit: bool) -> bool {
+        if !conversation.complete {
+            return !conversation.loading_older;
+        }
+        !conversation.phone_exhausted
+            && (!conversation.fetching_phone || (explicit && !conversation.phone_explicit))
     }
 
     /// Hides the view without touching what it holds.
@@ -785,6 +864,11 @@ mod native {
             || egui::Popup::is_any_open(ctx)
             || !crate::macos::composer::usable(app, ctx)
             || app.selection.is_some()
+            || app.focus_messages
+            || app.messages_focused
+            || app.reveal_cursor
+            || app.list_focus_deferred.is_some()
+            || app.open_message_menu.is_some()
         {
             return;
         }
@@ -1106,6 +1190,105 @@ mod native {
     }
 
     #[test]
+    fn native_transcript_reserves_space_without_measuring_egui_rows() {
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("history-date"));
+        let ctx = Context::default();
+        app.attach(&ctx);
+        let chat = app.open_chat.clone().unwrap();
+        let render = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1096., 781.),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            output.textures_delta.clear();
+        };
+        let slots = history_rows::index(
+            &app.conversations[&chat].messages,
+            app.locale,
+            Some("history-date-30"),
+        )
+        .unwrap();
+        let plan = Plan {
+            account: app.core.id.clone(),
+            chat: chat.clone(),
+            revision: 1,
+            slots: Rc::new(slots),
+            divider: None,
+        };
+        PLAN.with_borrow_mut(|p| *p = Some(plan));
+        app.unread_divider = Some(crate::app::UnreadDivider {
+            chat: chat.clone(),
+            count: 30,
+            placed: false,
+        });
+        let conversation = app.conversations.get_mut(&chat).unwrap();
+        conversation.rows.insert(
+            "old".into(),
+            crate::app::RowHeight {
+                height: 32.,
+                pass: Some(1),
+            },
+        );
+        COVERING.set(true);
+        render(&mut app);
+        let rect = app.selection_view.lock().unwrap().unwrap();
+        assert!(rect.width() > 500. && rect.height() > 500.);
+        assert_eq!(app.conversations[&chat].rows.capacity(), 0);
+        assert_eq!(
+            REQUESTS.with_borrow_mut(std::mem::take).key,
+            history_rows::key_of("history-date-45")
+        );
+        assert!(app.scroll_anchor.is_none());
+        assert!(app.unread_divider.as_ref().unwrap().placed);
+        app.scroll_page = Some(crate::model::Scroll::PageUp);
+        render(&mut app);
+        let request = REQUESTS.with_borrow_mut(std::mem::take);
+        assert_eq!((request.key, request.page), (0, -1));
+        assert!(app.scroll_page.is_none());
+        app.conversations.get_mut(&chat).unwrap().loading_older = true;
+        app.scroll_anchor = Some("pending".into());
+        render(&mut app);
+        assert_eq!(app.scroll_anchor.as_deref(), Some("pending"));
+        assert_eq!(REQUESTS.with_borrow_mut(std::mem::take).key, 0);
+        app.conversations.get_mut(&chat).unwrap().loading_older = false;
+        render(&mut app);
+        assert!(app.scroll_anchor.is_none());
+        close();
+        render(&mut app);
+        assert!(!app.conversations[&chat].rows.is_empty());
+    }
+
+    #[test]
+    fn older_history_requests_respect_pending_pages_and_phone_exhaustion() {
+        let mut conversation = crate::app::Conversation::default();
+        assert!(should_load_older(&conversation, false));
+        conversation.loading_older = true;
+        assert!(!should_load_older(&conversation, true));
+        conversation.loading_older = false;
+        conversation.complete = true;
+        assert!(should_load_older(&conversation, false));
+        conversation.fetching_phone = true;
+        assert!(!should_load_older(&conversation, false));
+        assert!(should_load_older(&conversation, true));
+        conversation.phone_explicit = true;
+        assert!(!should_load_older(&conversation, true));
+        conversation.fetching_phone = false;
+        conversation.phone_exhausted = true;
+        assert!(!should_load_older(&conversation, true));
+    }
+
+    #[test]
     fn cache_detects_edits_of_equal_length_and_keeps_accounts_separate() {
         use crate::macos::history_rows::tests::text;
         let key = |account: &str, body: &str| {
@@ -1125,6 +1308,7 @@ mod native {
 
     /// Releases the view before the window goes.
     pub fn close() {
+        COVERING.set(false);
         CACHE.with_borrow_mut(|cache| *cache = IndexCache::default());
         PLAN.with_borrow_mut(Option::take);
         MENU.with_borrow_mut(Option::take);
@@ -1139,9 +1323,7 @@ mod native {
     }
 }
 
-pub use native::{
-    band, chip, close, covering, decide, hint, note_field_bottom, note_under, observe, sync, toasts,
-};
+pub use native::{band, chip, close, covering, decide, hint, reserve, sync, toasts};
 
 /// What the native title chip shows (plain data, egui points).
 pub struct Chip {

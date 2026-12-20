@@ -1,5 +1,10 @@
 # Plan: núcleo en Rust, interfaz en Swift
 
+## Prioridades
+
+1. **Completar la interfaz nativa.** Migrar cada control a Swift y AppKit con Liquid Glass del sistema, conservar el comportamiento y validar la paridad visual. Retirar el trabajo duplicado y eliminar egui, eframe y winit de la aplicación. Verificar que desaparecen del árbol de dependencias del ejecutable.
+2. **Optimizar la memoria del cliente nativo.** Comparar la aplicación ya separada con las mismas escenas y condiciones. Durante la transición se siguen registrando huella física, picos y CPU. Un aumento temporal con ambos motores activos se documenta y por sí solo no bloquea el siguiente paso.
+
 ## Objetivo
 
 - **Núcleo en Rust**, como librería (`fs-whats-core`): protocolo con whatsapp-rust, archivo, descargas, llamadas, estado y acciones.
@@ -34,7 +39,8 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
 7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial experimental usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El resto del historial sigue en AppKit con Objective-C y egui participa en el diseño de la pantalla.
-8. **Cambio de entrada.** `NSApplication` toma el bucle. Se eliminan egui, winit y Metal.
+8. **Cambio de entrada.** `NSApplication` toma el bucle. Se retiran egui, eframe, winit y el renderizador de la ventana anterior.
+9. **Memoria y rendimiento.** Medir el cliente completamente nativo en uso y en reposo. Priorizar las optimizaciones según el coste observado y repetir las mediciones con el mismo contenido.
 
 Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas, reacciones y menús, GIF, stickers y selector de reacciones, diálogos y páginas, visores, vídeo de las llamadas, bloqueo, acceso y atajos.
 
@@ -42,7 +48,7 @@ Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas
 
 - `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
 - Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
-- Historial nativo: ancla de scroll al cambiar de modo, enlaces, formato y menciones, y 27 MB más que egui en debug.
+- El historial nativo aún debe conservar la posición al cambiar de modo, admitir enlaces, formato y menciones y reducir la huella frente a egui.
 
 ## Cómo se verifica cada paso
 
@@ -118,3 +124,21 @@ Medianas de huella física en MiB con 5.000 mensajes ficticios, `--demo-page his
 La referencia egui midió 128,27 MiB en una pasada. Las dos rondas favorecen al cambio dentro del prototipo, con una variación amplia. La vista de referencia sigue consumiendo menos. En el ensayo de desplazamiento, AppKit mantuvo 300 filas tras 140 pasos. Al estrechar la ventana y restaurarla se conservó el final del chat. La tipografía, los márgenes y la forma de las burbujas todavía difieren de la referencia. El historial nativo sigue desactivado por defecto.
 
 El clic secundario sintético sobre el mismo mensaje abrió ocho entradas en ambas versiones. Con ↓ y Retorno, «Responder» mostró la misma cita. El recorte de la cita (1450 × 92 píxeles) coincidió píxel por píxel. Quedan pendientes la revisión visual del menú abierto, su posición con el ratón y VoiceOver.
+
+### Historial con un solo cálculo de las filas
+
+Con el historial experimental activado, egui reserva el espacio entre la cabecera y el campo de escritura. AppKit calcula las filas y comunica la posición. Al tomar el control, el historial nativo libera las alturas guardadas por egui. El resto de la ventana mantiene su implementación actual. El foco de teclado en la lista de mensajes, la selección por casillas y el contenido incompatible siguen usando egui.
+
+Comparación con `23720e0`, compilación de desarrollo con `demo,swift`, ventana de 1096 × 781 puntos y 5.000 mensajes sintéticos en `history-spike`. Se alternó el orden de los binarios. Para comparar la memoria en reposo se conservaron las parejas con la aplicación en primer plano en las tres comprobaciones de `scripts/demo-memory.py`, sin capturas simultáneas.
+
+| Vista | Mediana en reposo (MiB) | Pico con arranque (MiB) |
+| --- | ---: | ---: |
+| AppKit con cálculo duplicado | 148,74 | 339,92 |
+| AppKit sin cálculo duplicado | 147,08 | 359,52 |
+| egui con el binario nuevo | 113,88 | 317,35 |
+
+Solo una pareja nativa completa y una pasada de referencia cumplieron el criterio. La mediana nativa bajó 1,66 MiB y el pico subió 19,60 MiB. La variación entre ejecuciones impide afirmar que el ahorro sea estable. La referencia egui conserva la huella más baja. Son mediciones de la demo en desarrollo y no permiten comparar el consumo de la aplicación instalada con WhatsApp Desktop.
+
+Durante el recorrido de 140 desplazamientos, ambas versiones terminaron con 300 filas y la misma posición. El tiempo de CPU del proceso, medido con `ps -o time`, pasó de 5,29 a 5,38 s durante recorridos de 9,35 y 9,25 s. La huella física tras estabilizarse pasó de 158,55 a 154,13 MiB. Una pasada por versión resulta insuficiente para atribuir una mejora de CPU.
+
+Con `history-date` las capturas situaron el mensaje 46 en el mismo lugar. La prueba de cambio de tamaño conservó el final del chat y el menú Swift mostró ocho entradas. La prueba de interfaz sin ventana comprueba que el historial nativo deja vacía la caché de alturas y que egui la vuelve a crear al recuperar el control.

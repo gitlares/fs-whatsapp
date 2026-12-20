@@ -1,9 +1,9 @@
 # FS Whats agent guide
 
-FS Whats is a small native WhatsApp client: Rust, egui, and the
-[whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library for the
-protocol. This fork targets macOS only. These notes are for coding agents and
-new contributors.
+FS Whats targets Apple Silicon Macs. The Rust core uses
+[whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) for the protocol.
+The window currently combines egui and AppKit while the interface moves to
+Swift. These notes are for coding agents and new contributors.
 
 **Before any local work**, read and follow [LIMPIEZA.md](LIMPIEZA.md) and [Disk use](#disk-use).
 Use `scripts/check` or `scripts/with-build COMMAND ...`. Leave no generated
@@ -47,8 +47,8 @@ files behind except explicitly requested deliverables.
   trackpad scrolling, the Keychain, and the standard Mac shortcuts.
 - Behave like a good Mac app and stay light. The goal is a client that feels
   faster than the official one, looks better, and costs the Mac little:
-  memory, CPU, battery. Prefer the platform's own mechanism over a portable
-  substitute when it measurably helps: Metal for drawing and image work,
+  memory, CPU, battery. Prefer native macOS mechanisms such as Metal for
+  drawing and image work,
   system materials (vibrancy, blur) for depth, AVFoundation and VideoToolbox
   (hardware H.264 instead of software `openh264` where it is better), App Nap
   and energy assertions so a hidden or idle app sleeps, and the system's
@@ -139,6 +139,16 @@ coding agent access to anyone's chats or enable a live integration.
 
 ## Native UI migration
 
+- First finish the native Swift and AppKit interface with system Liquid
+  Glass and remove egui, eframe and winit from the app. Then optimize the
+  native client's memory footprint. Keep measuring memory and CPU throughout
+  the migration. Record temporary increases while the two toolkits coexist.
+  They alone are no reason to keep an egui implementation or delay a native
+  replacement. Preserve functionality, accessibility and visual review.
+- Once a control is approved, retire its redundant egui layout and rendering
+  on the native path. Keep fallbacks only for remaining gaps and document
+  what still needs them. Verify the final dependency tree and compare the
+  native app against the baseline under the same workload.
 - Keep the complete FS Whats interface as the reference. Replace one control
   at a time in its existing screen, with the same Rust state, actions and
   events. Do not build a second application shell or simulate missing actions.
@@ -350,9 +360,13 @@ coding agent access to anyone's chats or enable a live integration.
   has time, ticks, edited, star; reactions and the unread divider and day
   pills are rows). Any other content, a headless fixture, a popup, dialog, call
   screen, app lock, a composer that is not native (`composer::usable`) or a
-  selection with check boxes sends the whole chat to egui. egui still lays the
-  list out, invisibly (`covering()`), and keeps its scroll requests, which the
-  native view reads (`history::observe`); its rectangle is `App::selection_view`.
+  selection with check boxes sends the whole chat to egui. Keyboard focus
+  in the message list also keeps the egui navigation and accessibility nodes.
+  When `history::covering()` is true, `history::reserve` records the clipped
+  rectangle in `App::selection_view`, releases cached egui heights and takes
+  scroll commands. Return before building any egui transcript rows. AppKit
+  reports its position, and reaching the end of a window counts as reaching
+  the chat end only if that window contains the newest message.
   One `NSTextView` (TextKit 1, contiguous layout: estimated heights of lazy
   layout were off by a factor of two) inside an `NSScrollView` holds each windowed row
   as a paragraph, so selection and copy run across messages; a bubble is drawn
@@ -366,7 +380,8 @@ coding agent access to anyone's chats or enable a live integration.
   kernel (vImage) and refreshed from the clip view's bounds notification with
   animations off, not with compositor filters, which did not render reliably.
   Hover reaction, reply and forward and a double click beside a bubble push the
-  same `Action`s as egui's controls; reaching the top pushes `LoadOlder`.
+  same `Action`s as egui's controls. Reaching the first window can request
+  `LoadOlder`. Short chats may also request older messages automatically.
   `FS_WHATS_WINDOW_SHOT_ONLY=<png>` writes the system's image of the window
   after nine seconds, for looking at either mode.
 - The label manager (`Dialog::Labels`) is a native sheet over the window

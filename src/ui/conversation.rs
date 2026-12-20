@@ -3736,14 +3736,10 @@ struct TextSelectionRows {
 /// The conversation's messages. `under` is how much of the list's top lies
 /// beneath the header, which a vibrant window lays over it.
 fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bottom: Option<f32>) {
-    // The native history draws the bubbles over this rectangle: lay the list
-    // out (its rectangle is the native view's) but paint nothing, so the
-    // wallpaper shows through.
     if crate::macos::history::covering() {
-        crate::macos::history::observe(app);
-        crate::macos::history::note_under(under);
-        crate::macos::history::note_field_bottom(field_bottom);
-        ui.set_invisible();
+        // Reserve the same viewport without running a second transcript.
+        crate::macos::history::reserve(app, ui, &chat.id, under, field_bottom);
+        return;
     }
     let palette = app.palette;
     // Taken up front: `names_or` below borrows the rest of `app` for the
