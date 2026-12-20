@@ -7617,9 +7617,10 @@ impl App {
                         .as_ref()
                         .is_some_and(|item| &item.0 == id)
                     && !account
+                        .core
                         .poll_voting
                         .iter()
-                        .chain(&account.interactive_sending)
+                        .chain(&account.core.interactive_sending)
                         .any(|(chat, _)| chat == id)
                 {
                     chat.trim_history();

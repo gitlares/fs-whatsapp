@@ -6,7 +6,7 @@ use std::time::Instant;
 use crate::backend::{Backend, LinkStatus};
 use crate::model::{
     AccountId, Chat, ChatActivity, ChatId, Contact, Delivery, Label, MediaState, Message, PAGE,
-    Scroll,
+    Scroll, StatusUpdate,
 };
 use crate::paths::AccountDirs;
 
@@ -297,6 +297,27 @@ pub struct AccountCore {
     pub account_privacy: crate::privacy::Snapshot,
     pub blocklist: crate::blocking::Blocklist,
     pub(crate) reported_online: Option<bool>,
+    pub poll_voting: HashSet<(ChatId, String)>,
+    pub interactive_sending: HashSet<(ChatId, String)>,
+    pub group_saving: HashSet<ChatId>,
+    /// Chats whose disappearing-timer change is on its way to WhatsApp. The
+    /// control stays disabled and the old timer stays visible until it lands.
+    pub timer_saving: HashSet<ChatId>,
+    /// The call entries the Calls page lists, newest first, once read.
+    pub call_log: Vec<Message>,
+    pub call_log_loaded: bool,
+    /// The status updates the Updates page lists, newest first, once read.
+    pub statuses: Vec<StatusUpdate>,
+    pub statuses_loaded: bool,
+    /// The video statuses already asked for when the viewer reached them,
+    /// so a post drawn every frame asks once.
+    pub status_videos_asked: std::collections::HashSet<String>,
+    /// Participating WhatsApp Communities and their linked subgroups.
+    pub communities: Vec<crate::model::CommunityInfo>,
+    /// Whether a community refresh is currently in flight.
+    pub communities_loading: bool,
+    /// Subgroups whose join request is currently in flight.
+    pub joining_subgroups: HashSet<ChatId>,
     // FIELDS
 }
 
@@ -336,6 +357,18 @@ impl AccountCore {
             account_privacy: crate::privacy::Snapshot::default(),
             blocklist: Default::default(),
             reported_online: None,
+            poll_voting: HashSet::new(),
+            interactive_sending: HashSet::new(),
+            group_saving: HashSet::new(),
+            timer_saving: HashSet::new(),
+            call_log: Vec::new(),
+            call_log_loaded: false,
+            statuses: Vec::new(),
+            statuses_loaded: false,
+            status_videos_asked: std::collections::HashSet::new(),
+            communities: Vec::new(),
+            communities_loading: false,
+            joining_subgroups: HashSet::new(),
             // INITS
         }
     }

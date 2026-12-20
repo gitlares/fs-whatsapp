@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::app::{AttachmentDraft, ComposerMention};
 use crate::backend::{Backend, LinkStatus, Waker};
 use crate::domain::AccountCore;
-use crate::model::{AccountId, ChatFilter, ChatId, Message, PollDraft, StatusUpdate, StickerPack};
+use crate::model::{AccountId, ChatFilter, ChatId, Message, PollDraft, StickerPack};
 use crate::paths::{AccountDirs, AppDirs};
 use crate::settings::AccountSettings;
 
@@ -71,7 +71,6 @@ pub struct Account {
     /// What the location dialog has to read, cleared when it opens.
     pub location_draft: String,
     pub poll_creating: bool,
-    pub poll_voting: HashSet<(ChatId, String)>,
     pub contact_edit: Option<(String, String)>,
     pub new_contact_phone: String,
     pub new_contact_name: String,
@@ -96,14 +95,6 @@ pub struct Account {
     /// points at is loaded, because the composer drops a quote whose message
     /// has not arrived yet.
     pub reply_when_loaded: Option<(ChatId, String)>,
-    pub interactive_sending: HashSet<(ChatId, String)>,
-    pub group_saving: HashSet<ChatId>,
-    /// Chats whose disappearing-timer change is on its way to WhatsApp. The
-    /// control stays disabled and the old timer stays visible until it lands.
-    pub timer_saving: HashSet<ChatId>,
-    /// The call entries the Calls page lists, newest first, once read.
-    pub call_log: Vec<Message>,
-    pub call_log_loaded: bool,
     /// The call history row last picked on the Calls page, whose chat shows
     /// beside the list: its chat and its first call.
     pub picked_call: Option<(ChatId, String)>,
@@ -113,15 +104,9 @@ pub struct Account {
     pub calls_search: String,
     /// What the new-call list's search field holds.
     pub new_call_search: String,
-    /// The status updates the Updates page lists, newest first, once read.
-    pub statuses: Vec<StatusUpdate>,
-    pub statuses_loaded: bool,
     /// The poster whose statuses the viewer shows, and where in them it is.
     pub status_viewer: Option<ChatId>,
     pub status_index: usize,
-    /// The video statuses already asked for when the viewer reached them,
-    /// so a post drawn every frame asks once.
-    pub status_videos_asked: std::collections::HashSet<String>,
     /// Whether the composer for a new status is open, with its text,
     /// background, and picked picture and caption.
     pub status_composing: bool,
@@ -137,16 +122,10 @@ pub struct Account {
     pub status_attempt: u64,
     /// The picture pick asking now: only its answer fills the draft.
     pub status_pick_token: u64,
-    /// Participating WhatsApp Communities and their linked subgroups.
-    pub communities: Vec<crate::model::CommunityInfo>,
-    /// Whether a community refresh is currently in flight.
-    pub communities_loading: bool,
     /// The community currently selected in the Communities tab.
     pub selected_community: Option<ChatId>,
     /// Search text in the Communities tab.
     pub communities_search: String,
-    /// Subgroups whose join request is currently in flight.
-    pub joining_subgroups: HashSet<ChatId>,
 }
 
 impl std::ops::Deref for Account {
@@ -241,7 +220,6 @@ impl Account {
             poll_draft: Default::default(),
             location_draft: String::new(),
             poll_creating: false,
-            poll_voting: HashSet::new(),
             contact_edit: None,
             new_contact_phone: String::new(),
             new_contact_name: String::new(),
@@ -259,20 +237,12 @@ impl Account {
             call_filter,
             show_starred: false,
             reply_when_loaded: None,
-            interactive_sending: HashSet::new(),
-            group_saving: HashSet::new(),
-            timer_saving: HashSet::new(),
-            call_log: Vec::new(),
-            call_log_loaded: false,
             picked_call: None,
             new_call: false,
             calls_search: String::new(),
             new_call_search: String::new(),
-            statuses: Vec::new(),
-            statuses_loaded: false,
             status_viewer: None,
             status_index: 0,
-            status_videos_asked: std::collections::HashSet::new(),
             status_composing: false,
             status_text: String::new(),
             status_background: crate::ui::updates::BACKGROUNDS[0],
@@ -281,11 +251,8 @@ impl Account {
             status_posting: None,
             status_attempt: 0,
             status_pick_token: 0,
-            communities: Vec::new(),
-            communities_loading: false,
             selected_community: None,
             communities_search: String::new(),
-            joining_subgroups: HashSet::new(),
         }
     }
 
