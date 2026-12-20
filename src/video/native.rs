@@ -1,6 +1,6 @@
 //! Import display-sized AVFoundation buffers directly on the renderer's device.
 //! Downscaled clips and headless windows use the Accelerate conversion path.
-use super::{ColorImage, Duration, FRAME, Output, Path, Picture, fitted};
+use super::{Duration, FRAME, Output, Path, Picture, RgbaImage, fitted};
 use eframe::egui_wgpu::RenderState;
 use objc2::rc::Retained;
 use std::{ffi::c_void, os::unix::ffi::OsStrExt, ptr::NonNull, sync::Arc};
@@ -78,12 +78,19 @@ impl Surface {
         unsafe { [CVPixelBufferGetWidth(p), CVPixelBufferGetHeight(p)] }
     }
 
-    pub(super) fn image(&self, [w, h]: [usize; 2]) -> Option<ColorImage> {
-        let mut pixels = vec![egui::Color32::BLACK; w * h];
-        // SAFETY: Color32 is packed RGBA, the destination has w*h pixels
+    pub(super) fn image(&self, [w, h]: [usize; 2]) -> Option<RgbaImage> {
+        let mut image = RgbaImage::filled([w, h], [0, 0, 0, 255]);
+        // SAFETY: [u8; 4] is packed RGBA, the destination has w*h pixels
         // and the converter does not retain it.
-        unsafe { fs_video_convert(self.0.as_ptr(), pixels.as_mut_ptr().cast(), w, h) }
-            .then(|| ColorImage::new([w, h], pixels))
+        unsafe {
+            fs_video_convert(
+                self.0.as_ptr(),
+                image.pixels_mut().as_mut_ptr().cast(),
+                w,
+                h,
+            )
+        }
+        .then_some(image)
     }
 
     pub(super) fn import(self: &Arc<Self>, ctx: &egui::Context) -> Option<Imported> {

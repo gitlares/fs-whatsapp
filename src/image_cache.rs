@@ -212,39 +212,45 @@ pub(crate) fn trim(ctx: &egui::Context, budget: usize) {
     let stale: Vec<String> = {
         let registry = registry(ctx);
         let mut entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
-        let mut held = 0;
-        let mut stale = Vec::new();
-        for (uri, _) in entries.extract_if(|_, entry| {
-            if entry.frame < frame && entry.cost() >= LARGE {
-                true
-            } else {
-                held += entry.cost();
-                false
-            }
-        }) {
-            stale.push(uri);
-        }
-        if held > budget {
-            let mut idle: Vec<_> = entries
-                .iter()
-                .filter(|(_, entry)| entry.frame < frame)
-                .map(|(uri, entry)| (entry.frame, uri.clone(), entry.cost()))
-                .collect();
-            idle.sort_unstable();
-            for (_, uri, cost) in idle {
-                if held <= budget {
-                    break;
-                }
-                held -= cost;
-                entries.remove(&uri);
-                stale.push(uri);
-            }
-        }
-        stale
+        evict(&mut entries, frame, budget)
     };
     for uri in stale {
         ctx.forget_image(&uri);
     }
+}
+
+/// Choose displaced entries without a graphics context. Release the registry lock
+/// before asking the renderer to discard their textures.
+fn evict(entries: &mut HashMap<String, Entry>, frame: u64, budget: usize) -> Vec<String> {
+    let mut held = 0;
+    let mut stale = Vec::new();
+    for (uri, _) in entries.extract_if(|_, entry| {
+        if entry.frame < frame && entry.cost() >= LARGE {
+            true
+        } else {
+            held += entry.cost();
+            false
+        }
+    }) {
+        stale.push(uri);
+    }
+    if held > budget {
+        let mut idle: Vec<_> = entries
+            .iter()
+            .filter(|(_, entry)| entry.frame < frame)
+            .map(|(uri, entry)| (entry.frame, uri.clone(), entry.cost()))
+            .collect();
+        idle.sort_unstable();
+        for (_, uri, cost) in idle {
+            if held <= budget {
+                break;
+            }
+            held -= cost;
+            entries.remove(&uri);
+            stale.push(uri);
+        }
+    }
+    stale
 }
 
 #[cfg(test)]

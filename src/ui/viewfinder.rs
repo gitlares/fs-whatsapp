@@ -39,7 +39,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let error = camera.error();
-    let frame = camera.preview();
+    let frame = camera.take_preview();
     let palette = app.palette;
     let locale = app.locale;
     let screen = ctx.content_rect();
@@ -68,15 +68,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     palette.secondary,
                 );
             };
-            let texture = frame.as_ref().map(|frame| {
-                let id = super::call::call_texture(
-                    ui,
-                    &mut app.camera_texture,
-                    "camera-viewfinder",
-                    frame,
-                );
-                (id, frame.resolution())
-            });
+            if let Some(frame) = frame {
+                let image = egui::ColorImage::from(frame);
+                match &mut app.camera_texture {
+                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        app.camera_texture = Some(ui.ctx().load_texture(
+                            "camera-viewfinder",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ))
+                    }
+                }
+            }
+            let texture = app
+                .camera_texture
+                .as_ref()
+                .map(|texture| (texture.id(), texture.resolution()));
             match (&texture, &error) {
                 (_, Some(_)) => note(
                     ui,

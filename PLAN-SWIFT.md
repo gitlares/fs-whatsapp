@@ -23,10 +23,10 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 - Paso 2: `RgbaImage` sustituye a `egui::ColorImage` en `Command`, `Event` y llamadas. `Color32` sale de `settings.rs`.
 - Paso 3. `AccountCore` reúne el estado de dominio por cuenta. `Account` conserva la selección, los filtros, las búsquedas y los formularios de la interfaz.
 - Paso 3b. Las preferencias, las menciones de borradores, los avatares, los stickers, las exportaciones y las solicitudes pendientes ya viven en el núcleo. Las vistas previas de adjuntos siguen en la interfaz mientras dependan de texturas.
+- Paso 4. Los decodificadores de fotos y animaciones entregan píxeles RGBA premultiplicados. La cámara y el vídeo por CPU usan el mismo formato para mostrar fotogramas. La interfaz crea las texturas y el vídeo nativo conserva la importación directa de superficies Metal. Una prueba comprueba que la conversión de un búfer propio a `ColorImage` reutiliza su asignación.
 
 ## Pendiente, en orden
 
-4. **Decodificación sin textura.** Separar la decodificación de medios (`animation`, `video`, `image_cache`, `bounded_image`, `camera`) de la subida a textura. Medir la memoria antes y después.
 5. **Crate `fs-whats-core`.** Mover `model`, `archive`, `backend`, la máquina de fases de `calls`, `paths`, `settings` y `group_admin`. La demo y las pruebas sin ventana dependen de egui y se quedan en la capa de interfaz.
 6. **Contrato hacia Swift.** Reducir `Action` (unas 300 variantes, con acciones de vista) a las de dominio. Definir `Snapshot` y `dispatch(Action)`. Los datos voluminosos (filas del historial, imágenes) cruzan en buffers compactos.
 7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual.
@@ -45,3 +45,14 @@ Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas
 ## Cómo se verifica cada paso
 
 Mismo contenido, mismo tamaño de ventana y misma secuencia antes y después. `footprint <pid>` para la memoria, `scripts/check` en verde y revisión visual en una demo abierta antes de seguir.
+
+### Medición del paso 4
+
+Comparación con `31a44ee` en debug, con `--features demo` y ventana de 1096 × 781. Se midió la huella física del proceso cada 250 ms durante 6 s tras 20 s de espera. El pico incluye el arranque.
+
+| Escena | Mediana anterior → nueva (MiB) | Pico anterior → nuevo (MiB) |
+| --- | --- | --- |
+| `photos` | 129,27 → 140,20 | 324,75 → 292,36 |
+| `sticker-animated` | 151,10 → 162,95 | 350,47 → 304,86 |
+
+Una ejecución por versión en esta ventana de medición. La memoria gráfica fluctuó y se detectó la pantalla bloqueada durante la comprobación visual posterior. Queda pendiente revisar la demo y repetir con la pantalla activa antes de atribuir un ahorro sostenido al cambio.

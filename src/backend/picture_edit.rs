@@ -41,10 +41,10 @@ pub(crate) fn preview(width: usize, height: usize, rgba: &[u8]) -> Option<RgbaIm
         ((height as f32 * scale) as u32).max(1),
     );
     let small = image::imageops::resize(&picture, w, h, image::imageops::FilterType::Triangle);
-    Some(RgbaImage {
-        size: [w as usize, h as usize],
-        pixels: small.as_raw().as_chunks::<4>().0.to_vec(),
-    })
+    Some(RgbaImage::from_premultiplied(
+        [w as usize, h as usize],
+        small.as_raw(),
+    ))
 }
 
 /// A picture's size, read without keeping its pixels.
@@ -170,7 +170,7 @@ mod tests {
             let result = preview(width, height, &pixels).unwrap();
             assert_eq!(result.size, expected);
             assert_eq!(
-                result.pixels[0],
+                result.pixels()[0],
                 RgbaImage::premultiply([80, 120, 180, 100])
             );
             assert_eq!(&pixels[..4], &[80, 120, 180, 100]);
@@ -190,8 +190,8 @@ mod tests {
         };
         let blue = preview(2048, 1, &pixels([0, 0, 255, 0])).unwrap();
         let black = preview(2048, 1, &pixels([0, 0, 0, 0])).unwrap();
-        assert_eq!(blue.pixels, black.pixels);
-        for pixel in blue.pixels {
+        assert_eq!(blue.pixels(), black.pixels());
+        for &pixel in blue.pixels() {
             let [red, green, blue, alpha] = pixel;
             assert_eq!(red, alpha);
             assert_eq!((green, blue), (0, 0));

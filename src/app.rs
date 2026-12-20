@@ -637,7 +637,7 @@ pub struct App {
     /// photo goes to: a chat id means something only in its own account.
     pub camera_chat: Option<(AccountId, ChatId)>,
     /// The viewfinder's picture on the GPU.
-    pub camera_texture: Option<CallTexture>,
+    pub camera_texture: Option<egui::TextureHandle>,
     /// The staged picture being cropped, while the cropper is open.
     pub picture_edit: Option<crate::model::PictureEdit>,
     markup: Option<Box<crate::macos::markup::Session>>,
@@ -9127,10 +9127,10 @@ impl App {
                     let camera = if self.backend.is_offline() {
                         crate::camera::Viewfinder::showing(crate::demo::camera_frame())
                     } else {
-                        crate::camera::Viewfinder::open(ctx.clone())
+                        crate::camera::Viewfinder::open(self.waker.clone())
                     };
                     #[cfg(not(any(test, feature = "demo")))]
-                    let camera = crate::camera::Viewfinder::open(ctx.clone());
+                    let camera = crate::camera::Viewfinder::open(self.waker.clone());
                     self.camera = Some(camera);
                     self.camera_chat = self.camera_target();
                 }
@@ -9150,15 +9150,13 @@ impl App {
                     && self.camera_target() == self.camera_chat
                 {
                     self.camera = None;
-                    let [width, height] = frame.resolution();
-                    // Mirrored, as the viewfinder showed it. Camera frames
-                    // are opaque, so premultiplied is straight.
-                    let rgba = frame
-                        .pixels()
-                        .chunks_exact(width)
-                        .flat_map(|row| row.iter().rev())
-                        .flat_map(|pixel| pixel.to_array())
-                        .collect();
+                    let [width, height] = frame.size;
+                    // Camera pixels are opaque. Mirror in place and reuse the allocation.
+                    let mut pixels = frame.pixels;
+                    for row in pixels.chunks_exact_mut(width) {
+                        row.reverse();
+                    }
+                    let rgba = pixels.into_flattened();
                     let id = self.stage(Pending::Picture {
                         width,
                         height,

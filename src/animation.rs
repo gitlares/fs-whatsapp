@@ -6,16 +6,27 @@
 //! it plays.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{ColorImage, TextureHandle, TextureOptions};
+mod decode;
+#[cfg(test)]
+use crate::model::RgbaImage;
+use decode::{Decoded, decode};
+#[cfg(test)]
+use decode::{
+    MAX_IMAGE_BYTES, MAX_WIDTH, decode_mp4, decode_still, decode_webp, image_reader, image_source,
+    inline_size,
+};
+pub(crate) use decode::{avcc_to_annex_b, edit_shift, poster, push_annex_b};
+pub use decode::{can_play_video, webp_moves};
+#[cfg(any(test, feature = "demo"))]
+use egui::ColorImage;
+use egui::{TextureHandle, TextureOptions};
+#[cfg(test)]
+use std::process::Command;
 
-/// Longest side of an inline frame, in physical pixels.
-const MAX_WIDTH: u32 = 256;
 /// Maximum frames kept per animation.
 const MAX_FRAMES: usize = 150;
 /// Time an unseen animation remains decoded.
@@ -24,11 +35,6 @@ const IDLE: Duration = Duration::from_secs(8);
 const VISIBLE: Duration = Duration::from_millis(500);
 /// Maximum concurrent decoders.
 const MAX_DECODERS: usize = 2;
-/// Bound source pixels before either poster decoder allocates its full canvas.
-const MAX_IMAGE_SIDE: u32 = 4096;
-/// Encoded sources and each image decoder use at most this allocation allowance.
-const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Global texture-frame budget. Least-recently-used animations are removed first.
 const MAX_RESIDENT_FRAMES: usize = 450;
 /// Soft cap per cache. Visible playback can exceed it until the next sweep.
@@ -43,10 +49,6 @@ impl Drop for DecodeSlot {
     fn drop(&mut self) {
         DECODING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
-}
-
-struct Decoded {
-    frames: Vec<(ColorImage, Duration)>,
 }
 
 struct Playing {
@@ -189,7 +191,14 @@ fn frame_inner(
                     .map(|(index, (image, delay))| {
                         total += delay;
                         let name = format!("{}#{index}", arrived_path.display());
-                        (ctx.load_texture(name, image, TextureOptions::LINEAR), delay)
+                        (
+                            ctx.load_texture(
+                                name,
+                                egui::ColorImage::from(image),
+                                TextureOptions::LINEAR,
+                            ),
+                            delay,
+                        )
                     })
                     .collect();
                 let animating = complete && frames.len() > 1;
@@ -421,350 +430,13 @@ fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> S
     Start::Started
 }
 
-/// MP4 playback is always available because H.264 decodes in-process.
-/// Whether a WebP file's header announces an animation, without decoding it.
-/// The format requires an animated file to start with a VP8X chunk whose
-/// flags carry the animation bit; the ANIM chunk itself can come after a
-/// colour profile, far from the start.
-pub fn webp_moves(head: &[u8]) -> bool {
-    if head.len() < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WEBP" {
-        return false;
-    }
-    let flagged = head.len() >= 21 && &head[12..16] == b"VP8X" && head[20] & 0x02 != 0;
-    flagged
-        || head[..head.len().min(64)]
-            .windows(4)
-            .any(|window| window == b"ANIM")
-}
-
-pub fn can_play_video() -> bool {
-    true
-}
-
-/// Whether `ffmpeg` is available for other MP4 codecs.
-fn ffmpeg_present() -> bool {
-    static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KNOWN.get_or_init(|| {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    })
-}
-
-/// Decodes up to `limit` frames.
-fn decode(path: &Path, limit: usize) -> Option<Decoded> {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase())
-        .unwrap_or_default();
-    match extension.as_str() {
-        "jpg" | "jpeg" | "png" => decode_still(path),
-        "webp" if limit == 1 => {
-            decode_image(path, &extension, limit).or_else(|| decode_still(path))
-        }
-        "webp" | "gif" => decode_image(path, &extension, limit),
-        "was" => crate::lottie::decode(path, limit).map(|frames| Decoded { frames }),
-        _ => decode_video(path, limit),
-    }
-}
-
-/// Strict source dimensions plus a decoder allocation allowance, applied before decoding.
-fn image_limits() -> image::Limits {
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    limits.max_alloc = Some(MAX_IMAGE_BYTES);
-    limits
-}
-
-/// Read a bounded encoded source even if its file grows while it is being read.
-fn image_source(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > MAX_IMAGE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_IMAGE_BYTES).then_some(bytes)
-}
-
-/// Header parsing enforces dimensions before the image or WebP canvas is allocated.
-fn image_reader(bytes: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    reader.limits(image_limits());
-    Some(reader)
-}
-
-/// A downloaded photo's small poster, built on the decoder thread, never the UI thread.
-fn decode_still(path: &Path) -> Option<Decoded> {
-    use image::ImageDecoder;
-    let bytes = image_source(path)?;
-    let mut decoder = image_reader(&bytes)?.into_decoder().ok()?;
-    let orientation = decoder.orientation().ok()?;
-    let mut limits = image_limits();
-    limits.reserve(decoder.total_bytes()).ok()?;
-    decoder.set_limits(limits).ok()?;
-    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
-    if image.width() > MAX_WIDTH || image.height() > MAX_WIDTH {
-        image = image.thumbnail(MAX_WIDTH, MAX_WIDTH);
-    }
-    image.apply_orientation(orientation);
-    let image = image.to_rgba8();
-    Some(Decoded {
-        frames: vec![(to_color_image(&image), Duration::ZERO)],
-    })
-}
-
-/// Decodes animated GIF with the `image` crate.
-fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
-    use image::AnimationDecoder;
-    if extension != "gif" {
-        return decode_webp(path, limit);
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    use image::ImageDecoder;
-    let mut decoder = image::codecs::gif::GifDecoder::new(reader).ok()?;
-    decoder.set_limits(image_limits()).ok()?;
-    let frames = decoder.into_frames();
-    let mut decoded = Vec::new();
-    for frame in frames.take(limit) {
-        let frame = frame.ok()?;
-        let (numerator, denominator) = frame.delay().numer_denom_ms();
-        let delay = Duration::from_millis(u64::from(numerator / denominator.max(1)).max(20));
-        let image = frame.into_buffer();
-        decoded.push((to_color_image(&image), delay));
-    }
-    Some(Decoded { frames: decoded })
-}
-
-/// Decodes animated WebP with libwebp. It returns complete canvas frames,
-/// unlike the `image` decoder, which did not apply frame disposal correctly.
-fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
-    let bytes = image_source(path)?;
-    let announced = webp_moves(&bytes);
-    // libwebp allocates its canvas in Decoder::new, so inspect with the
-    // dimension-limited header reader first, including for animated files.
-    image_reader(&bytes)?.into_dimensions().ok()?;
-    let decoder = webp_animation::Decoder::new(&bytes).ok()?;
-    let (width, height) = decoder.dimensions();
-    let mut decoded = Vec::new();
-    let mut previous = 0i64;
-    // A second frame tells an animation from a still, even for a poster.
-    for frame in decoder.into_iter().take(limit.max(2)) {
-        let image = image::RgbaImage::from_raw(width, height, frame.data().to_vec())?;
-        let delay = (i64::from(frame.timestamp()) - previous).max(20) as u64;
-        previous = i64::from(frame.timestamp());
-        let image = if limit == 1 && (width > MAX_WIDTH || height > MAX_WIDTH) {
-            image::DynamicImage::ImageRgba8(image)
-                .thumbnail(MAX_WIDTH, MAX_WIDTH)
-                .to_rgba8()
-        } else {
-            image
-        };
-        decoded.push((to_color_image(&image), Duration::from_millis(delay)));
-    }
-    // A single frame is a still for the static-image path, unless the file
-    // announces an animation: callers draw such a file only through this
-    // path, so its one frame shows here.
-    if decoded.is_empty() || (decoded.len() < 2 && !announced) {
-        return None;
-    }
-    decoded.truncate(limit);
-    Some(Decoded { frames: decoded })
-}
-
-fn inline_size(width: u32, height: u32) -> (u32, u32) {
-    let longest = width.max(height);
-    if longest <= MAX_WIDTH {
-        return (width, height);
-    }
-    let scaled =
-        |side: u32| ((u64::from(side) * u64::from(MAX_WIDTH) / u64::from(longest)) as u32).max(1);
-    (scaled(width), scaled(height))
-}
-
-fn to_color_image(image: &image::RgbaImage) -> ColorImage {
-    let (width, height) = inline_size(image.width(), image.height());
-    let scaled;
-    let rgba = if (width, height) == image.dimensions() {
-        image
-    } else {
-        scaled =
-            image::imageops::resize(image, width, height, image::imageops::FilterType::Triangle);
-        &scaled
-    };
-    ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw())
-}
-
-/// Decodes MP4 to scaled RGBA frames with `ffmpeg`.
-fn decode_video(path: &Path, limit: usize) -> Option<Decoded> {
-    // Decode WhatsApp's H.264 MP4s in-process and use ffmpeg for other codecs.
-    decode_mp4(path, limit).or_else(|| decode_with_ffmpeg(path, limit))
-}
-
-/// Decodes an MP4 video track in-process.
-fn decode_mp4(path: &Path, limit: usize) -> Option<Decoded> {
-    let file = std::fs::File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    decode_mp4_from(std::io::BufReader::new(file), size, limit)
-}
-
-/// Decodes the video track of an MP4 of `size` bytes read from `reader`.
-fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
-    reader: R,
-    size: u64,
-    limit: usize,
-) -> Option<Decoded> {
-    let mut mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
-    let (track_id, timescale, shift, end, sps, pps, count) = {
-        let track = mp4
-            .tracks()
-            .values()
-            .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
-        (
-            track.track_id(),
-            u64::from(track.timescale().max(1)),
-            edit_shift(track) as i64,
-            track.duration(),
-            track.sequence_parameter_set().ok()?.to_vec(),
-            track.picture_parameter_set().ok()?.to_vec(),
-            track.sample_count(),
-        )
-    };
-    let end = (end.as_nanos() * u128::from(timescale) / 1_000_000_000) as i64;
-    // Flushing after every packet, the default, breaks streams with
-    // B-frames: the decoder then gives up at the first one. Reordered frames
-    // come out on their own and the rest with `flush_remaining`.
-    let mut decoder = openh264::decoder::Decoder::with_api_config(
-        openh264::OpenH264API::from_source(),
-        openh264::decoder::DecoderConfig::new()
-            .flush_after_decode(openh264::decoder::Flush::NoFlush),
-    )
-    .ok()?;
-    let mut images = Vec::new();
-    // Presentation times of the samples fed. H.264 returns frames in display
-    // order, so sorting these lines them up with the images.
-    let mut times: Vec<i64> = Vec::new();
-    // Send parameter sets and samples to the decoder in Annex B format.
-    let mut parameters = Vec::new();
-    push_annex_b(&mut parameters, &sps);
-    push_annex_b(&mut parameters, &pps);
-    let _ = decoder.decode(&parameters);
-    let mut truncated = false;
-    for sample_id in 1..=count {
-        if images.len() >= limit {
-            truncated = true;
-            break;
-        }
-        let Ok(Some(sample)) = mp4.read_sample(track_id, sample_id) else {
-            break;
-        };
-        times.push(sample.start_time as i64 + i64::from(sample.rendering_offset));
-        let mut annex_b = Vec::with_capacity(sample.bytes.len() + 16);
-        avcc_to_annex_b(&mut annex_b, &sample.bytes);
-        if let Ok(Some(yuv)) = decoder.decode(&annex_b)
-            && let Some(image) = frame_of(&yuv)
-        {
-            images.push(image);
-        }
-    }
-    if let Ok(rest) = decoder.flush_remaining() {
-        for yuv in &rest {
-            if images.len() >= limit {
-                truncated = true;
-                break;
-            }
-            if let Some(image) = frame_of(yuv) {
-                images.push(image);
-            }
-        }
-    }
-    if images.is_empty() {
-        return None;
-    }
-    times.sort_unstable();
-    let delay = |ticks: i64| {
-        Duration::from_millis(
-            (u64::try_from(ticks.max(0)).unwrap_or(0) * 1000 / timescale).clamp(20, 1000),
-        )
-    };
-    let mut frames = Vec::with_capacity(images.len());
-    for (index, image) in images.into_iter().enumerate() {
-        let delay = if let Some(next) = times.get(index + 1) {
-            delay(next - times[index])
-        } else if truncated {
-            frames
-                .last()
-                .map_or(Duration::from_millis(20), |(_, delay)| *delay)
-        } else {
-            delay(end - (times[index] - shift))
-        };
-        frames.push((image, delay));
-    }
-    Some(Decoded { frames })
-}
-
-/// What an MP4 says about itself, with a picture from its start: what the
-/// message sending it carries, so it shows as a video before it is downloaded.
-pub(crate) struct Poster {
-    /// A frame about a second in (openings are often black), scaled down.
-    /// `None` when the codec is not one decoded in-process.
-    pub picture: Option<image::RgbImage>,
-    pub width: u32,
-    pub height: u32,
-    pub seconds: u32,
-}
-
-/// Reads the size, length, and a poster frame of the MP4 in `bytes`.
-pub(crate) fn poster(bytes: &[u8]) -> Option<Poster> {
-    let size = bytes.len() as u64;
-    let mp4 = mp4::Mp4Reader::read_header(std::io::Cursor::new(bytes), size).ok()?;
-    let track = mp4
-        .tracks()
-        .values()
-        .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
-    let (width, height) = (u32::from(track.width()), u32::from(track.height()));
-    let seconds = mp4.duration().as_secs_f64().round() as u32;
-    // A second in, within what a sixty-frame clip costs to decode.
-    let frames = (track.frame_rate().round() as usize).clamp(1, 60);
-    let picture = decode_mp4_from(std::io::Cursor::new(bytes), size, frames)
-        .and_then(|decoded| decoded.frames.into_iter().last())
-        .and_then(|(frame, _)| {
-            let [frame_width, frame_height] = frame.resolution();
-            let rgb = frame
-                .pixels()
-                .iter()
-                .flat_map(|pixel| {
-                    let [r, g, b, _] = pixel.to_srgba_unmultiplied();
-                    [r, g, b]
-                })
-                .collect();
-            image::RgbImage::from_raw(frame_width as u32, frame_height as u32, rgb)
-        });
-    (width > 0 && height > 0).then_some(Poster {
-        picture,
-        width,
-        height,
-        seconds,
-    })
-}
-
 /// Frame `index` of a video (or its last, if shorter), for demo posters.
 #[cfg(any(test, feature = "demo"))]
 pub(crate) fn video_frame(path: &Path, index: usize) -> Option<ColorImage> {
-    decode_video(path, index + 1)?
+    decode::decode_video(path, index + 1)?
         .frames
         .pop()
-        .map(|(image, _)| image)
+        .map(|(image, _)| ColorImage::from(image))
 }
 
 /// Trims animations until the resident frames fit the budget, sparing the
@@ -828,123 +500,6 @@ fn enforce_budget(animations: &mut Animations, path: &Path, now: Instant) {
     }
 }
 
-/// Converts and scales one decoded frame.
-fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
-    use openh264::formats::YUVSource;
-
-    let (width, height) = yuv.dimensions();
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let mut rgba = vec![0u8; width * height * 4];
-    yuv.write_rgba8(&mut rgba);
-    let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
-    Some(to_color_image(&image))
-}
-
-/// Media time an MP4's edit list starts showing from, in track time units.
-pub(crate) fn edit_shift(track: &mp4::Mp4Track) -> u64 {
-    track
-        .trak
-        .edts
-        .as_ref()
-        .and_then(|edts| edts.elst.as_ref())
-        .and_then(|elst| {
-            // An empty edit, a delay before the track starts, has a
-            // media time of -1.
-            elst.entries
-                .iter()
-                .map(|entry| entry.media_time)
-                .find(|&time| time != u64::from(u32::MAX) && time != u64::MAX)
-        })
-        .unwrap_or(0)
-}
-
-pub(crate) fn push_annex_b(out: &mut Vec<u8>, nal: &[u8]) {
-    out.extend_from_slice(&[0, 0, 0, 1]);
-    out.extend_from_slice(nal);
-}
-
-/// Converts length-prefixed AVCC NAL units to Annex B start codes.
-pub(crate) fn avcc_to_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
-    let mut rest = sample;
-    while rest.len() >= 4 {
-        let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-        rest = &rest[4..];
-        if length == 0 || length > rest.len() {
-            break;
-        }
-        push_annex_b(out, &rest[..length]);
-        rest = &rest[length..];
-    }
-}
-
-fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
-    if !ffmpeg_present() {
-        return None;
-    }
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
-    let dimensions = String::from_utf8_lossy(&probe.stdout);
-    let mut parts = dimensions.trim().split(',');
-    let width: u32 = parts.next()?.trim().parse().ok()?;
-    let height: u32 = parts.next()?.trim().parse().ok()?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let (w, h) = inline_size(width, height);
-    let out_width = w.max(2) & !1;
-    let out_height = h.max(2) & !1;
-    let fps = 15u32;
-    let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args([
-            "-an",
-            "-vf",
-            &format!("fps={fps},scale={out_width}:{out_height}"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let frame_bytes = (out_width * out_height * 4) as usize;
-    let mut frames = Vec::new();
-    let delay = Duration::from_millis(1000 / u64::from(fps));
-    let mut buffer = vec![0u8; frame_bytes];
-    while frames.len() < limit {
-        if stdout.read_exact(&mut buffer).is_err() {
-            break;
-        }
-        frames.push((
-            ColorImage::from_rgba_unmultiplied([out_width as usize, out_height as usize], &buffer),
-            delay,
-        ));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    (!frames.is_empty()).then_some(Decoded { frames })
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -991,7 +546,7 @@ mod tests {
             image::RgbImage::from_pixel(64, 48, image::Rgb([80, 120, 180]))
                 .save(&path)
                 .unwrap();
-            assert_eq!(decode(&path, 1).unwrap().frames[0].0.resolution(), [64, 48]);
+            assert_eq!(decode(&path, 1).unwrap().frames[0].0.size, [64, 48]);
         }
         let path = dir.path().join("animated.webp");
         let mut encoder = webp_animation::Encoder::new((64, 48)).unwrap();
@@ -1000,7 +555,7 @@ mod tests {
             encoder.add_frame(&frame, index as i32 * 100).unwrap();
         }
         std::fs::write(&path, &*encoder.finalize(200).unwrap()).unwrap();
-        assert_eq!(decode(&path, 1).unwrap().frames[0].0.resolution(), [64, 48]);
+        assert_eq!(decode(&path, 1).unwrap().frames[0].0.size, [64, 48]);
     }
 
     /// Tall animations use the same bounded resolution for posters and playback.
@@ -1016,12 +571,12 @@ mod tests {
         std::fs::write(&path, &*encoder.finalize(200).unwrap()).unwrap();
         let poster = decode(&path, 1).unwrap();
         assert_eq!(poster.frames.len(), 1);
-        let size = poster.frames[0].0.resolution();
+        let size = poster.frames[0].0.size;
         assert!(size.into_iter().all(|side| side <= MAX_WIDTH as usize));
         assert!((size[0] as f32 / size[1] as f32 - 320.0 / 4096.0).abs() < 0.005);
         let playback = decode(&path, MAX_FRAMES).unwrap();
         assert_eq!(playback.frames.len(), 2);
-        assert_eq!(playback.frames[0].0.resolution(), size);
+        assert_eq!(playback.frames[0].0.size, size);
         assert_eq!(poster.frames[0].1, playback.frames[0].1);
     }
 
@@ -1053,12 +608,12 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let decoded = decode(&path, 1).unwrap();
         let poster = &decoded.frames[0].0;
-        assert_eq!(poster.resolution(), [128, 256]);
+        assert_eq!(poster.size, [128, 256]);
         let top = poster.pixels()[64 * 128 + 64];
         let bottom = poster.pixels()[192 * 128 + 64];
-        assert!(top.r() > 200 && top.b() < 30, "red rotates to the top");
+        assert!(top[0] > 200 && top[2] < 30, "red rotates to the top");
         assert!(
-            bottom.b() > 200 && bottom.r() < 30,
+            bottom[2] > 200 && bottom[0] < 30,
             "blue rotates to the bottom"
         );
     }
@@ -1221,10 +776,10 @@ mod tests {
         let decoded = decode(&path, MAX_FRAMES).expect("decodes");
         assert_eq!(decoded.frames.len(), 2);
         let second = &decoded.frames[1].0;
-        let old = second.pixels()[8 * second.width() + 8];
-        assert_eq!(old.a(), 0, "the first frame's square is gone: {old:?}");
-        let new = second.pixels()[48 * second.width() + 48];
-        assert!(new.a() > 200, "the second frame's square shows: {new:?}");
+        let old = second.pixels()[8 * second.size[0] + 8];
+        assert_eq!(old[3], 0, "the first frame's square is gone: {old:?}");
+        let new = second.pixels()[48 * second.size[0] + 48];
+        assert!(new[3] > 200, "the second frame's square shows: {new:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1301,7 +856,7 @@ mod tests {
             ]
         );
         assert_eq!(decoded.frames.len(), 15);
-        assert_eq!(decoded.frames[0].0.resolution(), [64, 48]);
+        assert_eq!(decoded.frames[0].0.size, [64, 48]);
         let total: Duration = decoded.frames.iter().map(|(_, delay)| *delay).sum();
         assert_eq!(total, Duration::from_millis(2800), "the whole loop plays");
         let _ = std::fs::remove_dir_all(dir);
@@ -1724,7 +1279,7 @@ mod tests {
                 frames: (0..count)
                     .map(|_| {
                         (
-                            ColorImage::new([1, 1], vec![egui::Color32::BLACK]),
+                            RgbaImage::filled([1, 1], [0, 0, 0, 255]),
                             Duration::from_millis(50),
                         )
                     })
@@ -1805,7 +1360,7 @@ mod tests {
                 frames: (0..count)
                     .map(|_| {
                         (
-                            ColorImage::new([1, 1], vec![egui::Color32::BLACK]),
+                            RgbaImage::filled([1, 1], [0, 0, 0, 255]),
                             Duration::from_millis(50),
                         )
                     })
@@ -1863,7 +1418,7 @@ mod tests {
         let default = egui::Id::unique("default");
         let decoded = || Decoded {
             frames: vec![(
-                ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+                RgbaImage::filled([1, 1], [255; 4]),
                 Duration::from_millis(50),
             )],
         };
@@ -2113,7 +1668,7 @@ mod tests {
     fn frames_arriving_after_a_restart_keep_time_from_the_restart() {
         let ctx = egui::Context::default();
         let path = PathBuf::from("sounding.webp");
-        let still = |color| ColorImage::new([1, 1], vec![color]);
+        let still = |color: egui::Color32| RgbaImage::filled([1, 1], color.to_array());
         let deliver = |frames, complete| {
             let delivery = (path.clone(), Some(Decoded { frames }), complete);
             inbox(&ctx).0.lock().unwrap().push(delivery);
@@ -2271,7 +1826,7 @@ mod probe {
         eprintln!(
             "{} frames of {:?}, first delay {:?}, in {:?}",
             decoded.frames.len(),
-            decoded.frames[0].0.resolution(),
+            decoded.frames[0].0.size,
             decoded.frames[0].1,
             started.elapsed()
         );

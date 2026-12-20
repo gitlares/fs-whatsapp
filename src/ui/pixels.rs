@@ -6,17 +6,15 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, ColorImage};
+#[cfg(test)]
+use egui::Color32;
+use egui::ColorImage;
 
 use crate::model::RgbaImage;
 
 impl From<RgbaImage> for ColorImage {
     fn from(image: RgbaImage) -> Self {
-        let pixels = image
-            .pixels
-            .into_iter()
-            .map(|[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a))
-            .collect();
+        let pixels = bytemuck::allocation::cast_vec(image.words);
         ColorImage::new(image.size, pixels)
     }
 }
@@ -25,6 +23,16 @@ impl From<RgbaImage> for ColorImage {
 /// that arrives unshared is converted without copying its pixels.
 pub(crate) fn shared(image: Arc<RgbaImage>) -> Arc<ColorImage> {
     Arc::new(ColorImage::from(Arc::unwrap_or_clone(image)))
+}
+
+#[cfg(any(test, feature = "demo"))]
+impl From<ColorImage> for RgbaImage {
+    fn from(image: ColorImage) -> Self {
+        Self {
+            size: image.resolution(),
+            words: bytemuck::cast_slice(image.pixels()).to_vec(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -50,9 +58,15 @@ mod tests {
     fn conversion_keeps_size_and_premultiplied_pixels() {
         let image = RgbaImage {
             size: [2, 1],
-            pixels: vec![[10, 20, 30, 255], [0, 0, 0, 0]],
+            words: vec![u32::from_ne_bytes([10, 20, 30, 255]), 0],
         };
+        let buffer = image.pixels().as_ptr().cast::<u8>();
         let color = ColorImage::from(image);
+        assert_eq!(
+            color.as_raw().as_ptr(),
+            buffer,
+            "upload reuses the pixel allocation"
+        );
         assert_eq!(color.resolution(), [2, 1]);
         assert_eq!(
             color.pixels(),

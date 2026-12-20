@@ -18,6 +18,7 @@ name = "fs-whats"
 path = "src/main.rs"
 
 [dependencies]
+bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
 anyhow = "1"
 # Hashes saved stickers by content. Already included through wacore.
 sha2 = "0.11"

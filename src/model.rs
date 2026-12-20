@@ -28,7 +28,9 @@ pub type AttachmentId = u64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbaImage {
     pub size: [usize; 2],
-    pub pixels: Vec<[u8; 4]>,
+    /// A word per pixel keeps the allocation four-byte aligned. Its native
+    /// byte order in memory is always R, G, B, A.
+    pub(crate) words: Vec<u32>,
 }
 
 impl RgbaImage {
@@ -36,7 +38,36 @@ impl RgbaImage {
     pub fn filled(size: [usize; 2], pixel: [u8; 4]) -> Self {
         Self {
             size,
-            pixels: vec![pixel; size[0] * size[1]],
+            words: vec![u32::from_ne_bytes(pixel); size[0] * size[1]],
+        }
+    }
+
+    pub fn pixels(&self) -> &[[u8; 4]] {
+        bytemuck::cast_slice(&self.words)
+    }
+
+    pub(crate) fn pixels_mut(&mut self) -> &mut [[u8; 4]] {
+        bytemuck::cast_slice_mut(&mut self.words)
+    }
+
+    pub(crate) fn from_premultiplied(size: [usize; 2], bytes: &[u8]) -> Self {
+        let mut image = Self::filled(size, [0; 4]);
+        image.pixels_mut().as_flattened_mut().copy_from_slice(bytes);
+        image
+    }
+
+    /// Convert straight RGBA bytes directly into the final pixel buffer.
+    pub(crate) fn from_straight(size: [usize; 2], bytes: &[u8]) -> Self {
+        let (pixels, tail) = bytes.as_chunks::<4>();
+        assert!(tail.is_empty() && pixels.len() == size[0] * size[1]);
+        Self {
+            size,
+            words: pixels
+                .iter()
+                .copied()
+                .map(Self::premultiply)
+                .map(u32::from_ne_bytes)
+                .collect(),
         }
     }
 

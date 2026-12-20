@@ -26,12 +26,12 @@ pub use native::install;
 pub(crate) use native::metal_bytes;
 
 enum Picture {
-    Cpu(ColorImage),
+    Cpu(RgbaImage),
     Native(Arc<native::Surface>),
 }
 
 impl Picture {
-    fn image(self) -> Option<ColorImage> {
+    fn image(self) -> Option<RgbaImage> {
         match self {
             Self::Cpu(image) => Some(image),
             Self::Native(surface) => surface.image(surface.size()),
@@ -722,7 +722,7 @@ impl Session {
         {
             self.imported = None;
         }
-        let image = Arc::new(image);
+        let image = Arc::new(ColorImage::from(image));
         match &mut self.texture {
             Some(texture) => texture.set(Arc::clone(&image), TextureOptions::LINEAR),
             None => {
@@ -1242,7 +1242,7 @@ impl Iterator for Frames {
         loop {
             match self.receiver.recv().ok()? {
                 Delivery::Length(length) => self.length = Some(length),
-                Delivery::Frame(at, image) => return Some((at, image.image()?)),
+                Delivery::Frame(at, image) => return Some((at, ColorImage::from(image.image()?))),
                 Delivery::End => return None,
                 Delivery::Unsupported(reason) => {
                     log::warn!("a demo call feed cannot play: {reason}");
@@ -1563,7 +1563,7 @@ pub(crate) fn orientation_turns(orientation: u8) -> u8 {
 
 /// Turns one decoded frame into an upright picture no larger than `side`
 /// on its longest side.
-fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Option<ColorImage> {
+fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Option<RgbaImage> {
     use openh264::formats::YUVSource;
 
     let (width, height) = yuv.dimensions();
@@ -1578,11 +1578,11 @@ fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Opt
         strides: yuv.strides(),
         size: (width, height),
     };
-    Some(ColorImage::from(convert(
+    Some(convert(
         &planes,
         (out_width as usize, out_height as usize),
         turns,
-    )))
+    ))
 }
 
 /// A YUV 4:2:0 picture as the decoder leaves it.
@@ -1600,15 +1600,49 @@ struct Planes<'a> {
 /// one; when scaling, luma is averaged over the first two by two source
 /// pixels each output pixel covers, which keeps downscaled edges smooth.
 fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> RgbaImage {
-    let (width, height) = planes.size;
     let (out_width, out_height) = out;
     let turned = if turns % 2 == 1 {
         [out_height, out_width]
     } else {
         [out_width, out_height]
     };
+    let mut image = RgbaImage::filled(turned, [0; 4]);
+    convert_into(planes, out, turns, image.pixels_mut());
+    image
+}
+
+/// Camera captures go to the attachment encoder, which owns a byte-aligned
+/// buffer. Write directly into it so mirroring needs no full-size copy.
+pub(crate) fn photo_pixels(planes: &[u8], size: (usize, usize)) -> Vec<[u8; 4]> {
+    let (w, h) = size;
+    let (y, uv) = planes.split_at(w * h);
+    let (u, v) = uv.split_at((w / 2) * (h / 2));
+    let mut pixels = vec![[0; 4]; w * h];
+    convert_into(
+        &Planes {
+            y,
+            u,
+            v,
+            strides: (w, w / 2, w / 2),
+            size,
+        },
+        size,
+        0,
+        &mut pixels,
+    );
+    pixels
+}
+
+fn convert_into(planes: &Planes<'_>, out: (usize, usize), turns: u8, pixels: &mut [[u8; 4]]) {
+    let (width, height) = planes.size;
+    let (out_width, out_height) = out;
+    let stride = if turns % 2 == 1 {
+        out_height
+    } else {
+        out_width
+    };
     let scaling = out != planes.size;
-    let mut pixels = vec![[0, 0, 0, 255]; out_width * out_height];
+
     for oy in 0..out_height {
         let sy = (oy * height / out_height).min(height - 1);
         let below = if scaling {
@@ -1635,12 +1669,8 @@ fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> RgbaImage {
                 3 => (oy, out_width - 1 - ox),
                 _ => (ox, oy),
             };
-            pixels[ty * turned[0] + tx] = rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
+            pixels[ty * stride + tx] = rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
         }
-    }
-    RgbaImage {
-        size: turned,
-        pixels,
     }
 }
 
@@ -1769,12 +1799,13 @@ mod tests {
         let mut player = Player::new(Waker::default());
         player.silence();
         player.toggle("clip", Path::new(SAMPLE));
-        let image = ColorImage::example();
+        let pixels = RgbaImage::filled([4, 3], [32, 64, 96, 255]);
+        let image = ColorImage::from(pixels.clone());
         player
             .session
             .as_mut()
             .unwrap()
-            .show(&old_ctx, Picture::Cpu(image.clone()));
+            .show(&old_ctx, Picture::Cpu(pixels));
         let new_ctx = egui::Context::default();
         player.attach(&new_ctx);
         let session = player.session.as_ref().unwrap();
@@ -2221,7 +2252,7 @@ mod tests {
         let Some(Delivery::Frame(_, image)) = deliveries.into_iter().nth(1) else {
             panic!("expected a frame");
         };
-        assert_eq!(image.image().unwrap().resolution(), [320, 180]);
+        assert_eq!(image.image().unwrap().size, [320, 180]);
     }
 
     #[test]
@@ -2450,8 +2481,8 @@ fn native_reader_scales_and_seeks_without_software_fallback() {
         panic!("expected a frame")
     };
     assert_eq!(*time, from);
-    assert_eq!(image.resolution(), [160, 90]);
-    assert!(image.pixels().iter().all(|p| p.a() == 255));
+    assert_eq!(image.size, [160, 90]);
+    assert!(image.pixels().iter().all(|p| p[3] == 255));
 
     // The reader has closed before the first texture is imported. Its
     // buffer must still be readable, including in a headless context.
@@ -2465,5 +2496,5 @@ fn native_reader_scales_and_seeks_without_software_fallback() {
     assert_eq!(surface.size(), [320, 180]);
     assert!(surface.import(&egui::Context::default()).is_none());
     let image = surface.image(surface.size()).unwrap();
-    assert!(image.pixels().iter().all(|p| p.a() == 255));
+    assert!(image.pixels().iter().all(|p| p[3] == 255));
 }

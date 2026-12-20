@@ -2684,6 +2684,7 @@ dependencies = [
  "arboard",
  "async-channel",
  "base64 0.23.1",
+ "bytemuck",
  "cbc",
  "cc",
  "clap",
