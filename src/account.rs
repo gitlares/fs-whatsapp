@@ -5,43 +5,30 @@
 //! thread, archive, and folders.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::app::{AttachmentDraft, ComposerMention};
-use crate::backend::{Backend, LinkStatus, Waker};
+use crate::app::AttachmentDraft;
+use crate::backend::{Backend, Waker};
 use crate::domain::AccountCore;
-use crate::model::{AccountId, ChatFilter, ChatId, Message, PollDraft, StickerPack};
+use crate::model::{AccountId, ChatFilter, ChatId, Message, PollDraft};
 use crate::paths::{AccountDirs, AppDirs};
 use crate::settings::AccountSettings;
-
-/// How old a remembered chat picture may be before opening the chat asks
-/// WhatsApp for it again. A picture changed on the phone then shows without
-/// waiting out the worker's day-long cache.
-pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
 
 /// One WhatsApp account's runtime state.
 pub struct Account {
     /// The domain state, free of any drawing type (see [`AccountCore`]).
     pub(crate) core: AccountCore,
-    pub settings: AccountSettings,
-    pub(crate) settings_dirty: bool,
     #[cfg(any(test, feature = "demo"))]
     pub(crate) demo_notes: Option<Box<crate::archive::Archive>>,
     pub open_chat: Option<ChatId>,
-    /// The background-history state last sent to this account's worker: the
-    /// switch and the chat on screen.
-    pub(crate) prefetch_sent: Option<(bool, Option<ChatId>)>,
     pub scroll_chat_into_view: Option<ChatId>,
     /// Whether the open chat had a draft when opened. Keep its list priority
     /// stable while the reader types, clears, or sends that draft.
     pub(crate) open_draft_priority: bool,
-    pub chat_export: Option<(u64, crate::archive::chat_export::Counts)>,
-    pub(crate) chat_export_sequence: u64,
-    pub(crate) chat_export_allowed_sent: Option<bool>,
+    /// The staged previews still own renderer textures.
     pub(crate) attachment_drafts: HashMap<ChatId, AttachmentDraft>,
-    pub(crate) draft_mentions: HashMap<ChatId, Vec<ComposerMention>>,
     pub search: String,
     pub search_selected: Option<ChatId>,
     pub search_hits: Vec<Message>,
@@ -53,38 +40,17 @@ pub struct Account {
     /// microseconds, and repeating it for every chat on every frame made the
     /// whole window slow for as long as the search was open.
     pub search_keys: RefCell<HashMap<String, String>>,
-    pub(crate) avatars: HashMap<String, Option<PathBuf>>,
-    pub(crate) avatar_requests: HashSet<String>,
-    pub(crate) avatars_full: HashMap<String, Option<PathBuf>>,
-    pub(crate) avatar_full_requests: HashSet<String>,
-    /// When each picture was last revalidated, by id and size, so opening a
-    /// chat again within `AVATAR_REVALIDATE` does not ask WhatsApp again.
-    pub(crate) avatar_revalidations: HashMap<(String, bool), Instant>,
-    pub stickers: Vec<PathBuf>,
-    pub stickers_received: Vec<PathBuf>,
-    pub stickers_saved: Vec<PathBuf>,
-    pub sticker_packs: Vec<StickerPack>,
-    pub stickers_pending: bool,
-    pub sticker_import_pending: bool,
     pub sticker_link: String,
     pub poll_draft: PollDraft,
     /// What the location dialog has to read, cleared when it opens.
     pub location_draft: String,
-    pub poll_creating: bool,
     pub contact_edit: Option<(String, String)>,
     pub new_contact_phone: String,
     pub new_contact_name: String,
     pub new_contact_last: String,
-    pub new_contact_pending: bool,
-    pub(crate) new_contact_sequence: u64,
-    pub(crate) new_contact_request: Option<u64>,
     pub(crate) new_contact_dialog_request: Option<u64>,
     /// The group being put together in the New chat dialog, if any.
     pub new_group: Option<crate::new_group::Draft>,
-    pub(crate) new_group_sequence: u64,
-    /// The `CreateGroup` the window waits for; an earlier one's answer files
-    /// its group and opens nothing.
-    pub(crate) new_group_request: Option<u64>,
     pub pair_phone: String,
     pub show_archived: bool,
     pub chat_filter: ChatFilter,
@@ -114,12 +80,6 @@ pub struct Account {
     pub status_background: u32,
     pub status_image: Option<PathBuf>,
     pub status_caption: String,
-    /// The post in flight, by its attempt number, with the draft it carries:
-    /// kept until its answer, so a failed post leaves the draft to retry and
-    /// a late answer to an older attempt changes nothing.
-    pub status_posting: Option<(u64, StatusDraft)>,
-    /// The last post attempt's number.
-    pub status_attempt: u64,
     /// The picture pick asking now: only its answer fills the draft.
     pub status_pick_token: u64,
     /// The community currently selected in the Communities tab.
@@ -141,14 +101,7 @@ impl std::ops::DerefMut for Account {
     }
 }
 
-/// A status draft as the composer holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatusDraft {
-    pub text: String,
-    pub background: u32,
-    pub image: Option<PathBuf>,
-    pub caption: String,
-}
+pub use crate::domain::StatusDraft;
 
 impl Account {
     /// The composer's status draft as it is now.
@@ -186,51 +139,27 @@ impl Account {
         };
         let call_filter = crate::model::CallFilter::parse(settings.call_filter.as_deref());
         Self {
-            core: AccountCore::new(id, dirs, backend),
-            settings,
-            settings_dirty: false,
+            core: AccountCore::new(id, dirs, settings, backend),
             #[cfg(any(test, feature = "demo"))]
             demo_notes: None,
             open_chat,
-            prefetch_sent: None,
             scroll_chat_into_view: None,
             open_draft_priority: false,
-            chat_export: None,
-            chat_export_sequence: 0,
-            chat_export_allowed_sent: None,
-            draft_mentions: HashMap::new(),
             attachment_drafts: HashMap::new(),
             search: String::new(),
             search_selected: None,
             search_hits: Vec::new(),
             search_due: None,
             search_keys: RefCell::new(HashMap::new()),
-            avatars: HashMap::new(),
-            avatar_requests: HashSet::new(),
-            avatars_full: HashMap::new(),
-            avatar_full_requests: HashSet::new(),
-            avatar_revalidations: HashMap::new(),
-            stickers: Vec::new(),
-            stickers_received: Vec::new(),
-            stickers_saved: Vec::new(),
-            sticker_packs: Vec::new(),
-            stickers_pending: false,
-            sticker_import_pending: false,
             sticker_link: String::new(),
             poll_draft: Default::default(),
             location_draft: String::new(),
-            poll_creating: false,
             contact_edit: None,
             new_contact_phone: String::new(),
             new_contact_name: String::new(),
             new_contact_last: String::new(),
-            new_contact_pending: false,
-            new_contact_sequence: 0,
-            new_contact_request: None,
             new_contact_dialog_request: None,
             new_group: None,
-            new_group_sequence: 0,
-            new_group_request: None,
             pair_phone: String::new(),
             show_archived: false,
             chat_filter,
@@ -248,8 +177,6 @@ impl Account {
             status_background: crate::ui::updates::BACKGROUNDS[0],
             status_image: None,
             status_caption: String::new(),
-            status_posting: None,
-            status_attempt: 0,
             status_pick_token: 0,
             selected_community: None,
             communities_search: String::new(),
@@ -297,28 +224,6 @@ impl Account {
         Ok((Self::new(id, dirs, settings, backend), events))
     }
 
-    /// Whether the device has linked data, including while offline.
-    pub fn is_linked(&self) -> bool {
-        matches!(
-            self.link,
-            LinkStatus::Connected | LinkStatus::Connecting | LinkStatus::Disconnected { .. }
-        ) || (!self.chats.is_empty() && !matches!(self.link, LinkStatus::LoggedOut))
-    }
-
-    /// The taskbar count: unarchived, unmuted, unlocked chats that look
-    /// unread. WhatsApp counts chats here, not the messages inside them.
-    pub fn unread_chat_count(&self) -> u32 {
-        let now = crate::util::now();
-        let chats = self
-            .chats
-            .iter()
-            .filter(|chat| {
-                !chat.archived && !chat.locked && !chat.muted(now) && chat.looks_unread()
-            })
-            .count();
-        u32::try_from(chats).unwrap_or(u32::MAX)
-    }
-
     /// The name the switcher shows: the profile name, else the number,
     /// else "Account" and its number here.
     pub fn display_label(&self, locale: crate::i18n::Locale) -> String {
@@ -335,77 +240,10 @@ impl Account {
         crate::i18n::gettext(locale, "Account {id}").replace("{id}", self.id.as_str())
     }
 
-    /// Returns or requests a cached profile picture from this account.
-    pub fn avatar(&mut self, id: &str) -> Option<PathBuf> {
-        if let Some(known) = self.avatars.get(id) {
-            return known.clone();
-        }
-        if self.avatar_requests.insert(id.to_owned()) {
-            self.backend.send(crate::backend::Command::FetchAvatar {
-                id: id.to_owned(),
-                full: false,
-                force: false,
-            });
-        }
-        None
-    }
-
-    /// Asks WhatsApp for a chat's picture again when the remembered copy is
-    /// old, so a picture changed on the phone shows without waiting out the
-    /// cache. A forced lookup shows the cached picture first, and opening the
-    /// chat again within `AVATAR_REVALIDATE` does not ask again (#1062).
-    pub fn revalidate_avatar(&mut self, id: &str, full: bool, now: Instant) {
-        let remembered = if full {
-            &self.avatars_full
-        } else {
-            &self.avatars
-        };
-        let age = remembered
-            .get(id)
-            .and_then(Option::as_ref)
-            .and_then(|path| path.metadata().ok())
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.elapsed().ok());
-        if age.is_some_and(|age| age < AVATAR_REVALIDATE) {
-            return;
-        }
-        if self
-            .avatar_revalidations
-            .get(&(id.to_owned(), full))
-            .is_some_and(|last| now.duration_since(*last) < AVATAR_REVALIDATE)
-        {
-            return;
-        }
-        self.avatar_revalidations.insert((id.to_owned(), full), now);
-        let requests = if full {
-            &mut self.avatar_full_requests
-        } else {
-            &mut self.avatar_requests
-        };
-        requests.insert(id.to_owned());
-        self.backend.send(crate::backend::Command::FetchAvatar {
-            id: id.to_owned(),
-            full,
-            force: true,
-        });
-    }
-
     /// Our phone number, formatted, once WhatsApp has told us.
     pub fn phone(&self) -> Option<String> {
         let me = self.me.as_deref()?;
         crate::model::phone_of(me).map(crate::util::phone)
-    }
-
-    pub fn mark_settings_dirty(&mut self) {
-        self.settings_dirty = true;
-    }
-
-    /// Hands the account's settings to the app's file writer.
-    pub fn save_settings(&mut self, files: &fastframe_file::Writer) {
-        self.settings_dirty = false;
-        if let Err(error) = self.settings.save_to(files, &self.dirs.settings_file()) {
-            log::warn!("could not save account settings: {error}");
-        }
     }
 }
 

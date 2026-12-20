@@ -21,10 +21,11 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 - Prueba de toolchain: Swift compilado desde `build.rs`, puente UniFFI y gestor de etiquetas en Swift (`FS_WHATS_SWIFT_LABELS=1`, feature `swift`). Coste: +0,74 MB de binario, sin librerías dinámicas nuevas.
 - Paso 1: los tipos planos que usan `Action` y el worker viven en `model.rs`.
 - Paso 2: `RgbaImage` sustituye a `egui::ColorImage` en `Command`, `Event` y llamadas. `Color32` sale de `settings.rs`.
+- Paso 3. `AccountCore` reúne el estado de dominio por cuenta. `Account` conserva la selección, los filtros, las búsquedas y los formularios de la interfaz.
+- Paso 3b. Las preferencias, las menciones de borradores, los avatares, los stickers, las exportaciones y las solicitudes pendientes ya viven en el núcleo. Las vistas previas de adjuntos siguen en la interfaz mientras dependan de texturas.
 
 ## Pendiente, en orden
 
-3. **`AccountCore`.** Separar en `Account` el estado de dominio del de vista. En curso.
 4. **Decodificación sin textura.** Separar la decodificación de medios (`animation`, `video`, `image_cache`, `bounded_image`, `camera`) de la subida a textura. Medir la memoria antes y después.
 5. **Crate `fs-whats-core`.** Mover `model`, `archive`, `backend`, la máquina de fases de `calls`, `paths`, `settings` y `group_admin`. La demo y las pruebas sin ventana dependen de egui y se quedan en la capa de interfaz.
 6. **Contrato hacia Swift.** Reducir `Action` (unas 300 variantes, con acciones de vista) a las de dominio. Definir `Snapshot` y `dispatch(Action)`. Los datos voluminosos (filas del historial, imágenes) cruzan en buffers compactos.

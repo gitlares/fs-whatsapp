@@ -2,14 +2,16 @@
 //! knows about a window.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, LinkStatus};
 use crate::model::{
-    AccountId, Chat, ChatActivity, ChatId, Contact, Delivery, Label, MediaState, Message, PAGE,
-    Scroll, StatusUpdate,
+    AccountId, Chat, ChatActivity, ChatId, ComposerMention, Contact, Delivery, Label, MediaState,
+    Message, PAGE, Scroll, StatusUpdate, StickerPack,
 };
 use crate::paths::AccountDirs;
+use crate::settings::AccountSettings;
 
 /// Loaded chat history and paging state.
 #[derive(Default)]
@@ -246,6 +248,20 @@ fn cubic_out(t: f32) -> f32 {
     1.0 - t * t * t
 }
 
+/// How old a remembered chat picture may be before opening the chat asks
+/// WhatsApp for it again. A picture changed on the phone then shows without
+/// waiting out the worker's day-long cache.
+pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
+
+/// A status draft as the composer holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusDraft {
+    pub text: String,
+    pub background: u32,
+    pub image: Option<PathBuf>,
+    pub caption: String,
+}
+
 /// One account's domain state: what the protocol and the archive say, with
 /// no window and no drawing cache. [`crate::account::Account`] holds
 /// one and dereferences to it, so readers keep writing `account.chats`.
@@ -319,11 +335,50 @@ pub struct AccountCore {
     pub communities_loading: bool,
     /// Subgroups whose join request is currently in flight.
     pub joining_subgroups: HashSet<ChatId>,
-    // FIELDS
+    pub settings: AccountSettings,
+    pub(crate) settings_dirty: bool,
+    /// The background-history state last sent to this account's worker: the
+    /// switch and the chat on screen.
+    pub(crate) prefetch_sent: Option<(bool, Option<ChatId>)>,
+    pub chat_export: Option<(u64, crate::archive::chat_export::Counts)>,
+    pub(crate) chat_export_sequence: u64,
+    pub(crate) chat_export_allowed_sent: Option<bool>,
+    pub(crate) draft_mentions: HashMap<ChatId, Vec<ComposerMention>>,
+    pub(crate) avatars: HashMap<String, Option<PathBuf>>,
+    pub(crate) avatar_requests: HashSet<String>,
+    pub(crate) avatars_full: HashMap<String, Option<PathBuf>>,
+    pub(crate) avatar_full_requests: HashSet<String>,
+    /// When each picture was last revalidated, by id and size, so opening a
+    /// chat again within `AVATAR_REVALIDATE` does not ask WhatsApp again.
+    pub(crate) avatar_revalidations: HashMap<(String, bool), Instant>,
+    pub stickers: Vec<PathBuf>,
+    pub stickers_received: Vec<PathBuf>,
+    pub stickers_saved: Vec<PathBuf>,
+    pub sticker_packs: Vec<StickerPack>,
+    pub stickers_pending: bool,
+    pub sticker_import_pending: bool,
+    pub poll_creating: bool,
+    pub new_contact_pending: bool,
+    pub(crate) new_contact_sequence: u64,
+    pub(crate) new_contact_request: Option<u64>,
+    pub(crate) new_group_sequence: u64,
+    /// Only the latest CreateGroup result can complete the pending request.
+    pub(crate) new_group_request: Option<u64>,
+    /// The post in flight, by its attempt number, with the draft it carries:
+    /// kept until its answer, so a failed post leaves the draft to retry and
+    /// a late answer to an older attempt changes nothing.
+    pub status_posting: Option<(u64, StatusDraft)>,
+    /// The last post attempt's number.
+    pub status_attempt: u64,
 }
 
 impl AccountCore {
-    pub(crate) fn new(id: AccountId, dirs: AccountDirs, backend: Backend) -> Self {
+    pub(crate) fn new(
+        id: AccountId,
+        dirs: AccountDirs,
+        settings: AccountSettings,
+        backend: Backend,
+    ) -> Self {
         Self {
             chats: Vec::new(),
             contacts: HashMap::new(),
@@ -370,7 +425,157 @@ impl AccountCore {
             communities: Vec::new(),
             communities_loading: false,
             joining_subgroups: HashSet::new(),
-            // INITS
+            settings,
+            settings_dirty: false,
+            prefetch_sent: None,
+            chat_export: None,
+            chat_export_sequence: 0,
+            chat_export_allowed_sent: None,
+            draft_mentions: HashMap::new(),
+            avatars: HashMap::new(),
+            avatar_requests: HashSet::new(),
+            avatars_full: HashMap::new(),
+            avatar_full_requests: HashSet::new(),
+            avatar_revalidations: HashMap::new(),
+            stickers: Vec::new(),
+            stickers_received: Vec::new(),
+            stickers_saved: Vec::new(),
+            sticker_packs: Vec::new(),
+            stickers_pending: false,
+            sticker_import_pending: false,
+            poll_creating: false,
+            new_contact_pending: false,
+            new_contact_sequence: 0,
+            new_contact_request: None,
+            new_group_sequence: 0,
+            new_group_request: None,
+            status_posting: None,
+            status_attempt: 0,
+        }
+    }
+
+    /// Whether the device has linked data, including while offline.
+    pub fn is_linked(&self) -> bool {
+        matches!(
+            self.link,
+            LinkStatus::Connected | LinkStatus::Connecting | LinkStatus::Disconnected { .. }
+        ) || (!self.chats.is_empty() && !matches!(self.link, LinkStatus::LoggedOut))
+    }
+
+    /// The unread count: unarchived, unmuted, unlocked chats that look
+    /// unread. WhatsApp counts chats here, not the messages inside them.
+    pub fn unread_chat_count(&self) -> u32 {
+        let now = crate::util::now();
+        let chats = self
+            .chats
+            .iter()
+            .filter(|chat| {
+                !chat.archived && !chat.locked && !chat.muted(now) && chat.looks_unread()
+            })
+            .count();
+        u32::try_from(chats).unwrap_or(u32::MAX)
+    }
+
+    /// Drop vanished files in both sizes, keeping known missing pictures.
+    pub(crate) fn forget_missing_avatars(&mut self) {
+        for pictures in [&mut self.avatars, &mut self.avatars_full] {
+            pictures.retain(|_, path| path.as_ref().is_none_or(|path| path.is_file()));
+        }
+    }
+
+    /// Returns or requests a cached profile picture from this account.
+    pub fn avatar(&mut self, id: &str) -> Option<PathBuf> {
+        if let Some(known) = self.avatars.get(id) {
+            return known.clone();
+        }
+        if self.avatar_requests.insert(id.to_owned()) {
+            self.backend.send(crate::backend::Command::FetchAvatar {
+                id: id.to_owned(),
+                full: false,
+                force: false,
+            });
+        }
+        None
+    }
+
+    /// Asks WhatsApp for a chat's picture again when the remembered copy is
+    /// old, so a picture changed on the phone shows without waiting out the
+    /// cache. A forced lookup shows the cached picture first, and opening the
+    /// chat again within `AVATAR_REVALIDATE` does not ask again (#1062).
+    pub fn revalidate_avatar(&mut self, id: &str, full: bool, now: Instant) {
+        let remembered = if full {
+            &self.avatars_full
+        } else {
+            &self.avatars
+        };
+        let age = remembered
+            .get(id)
+            .and_then(Option::as_ref)
+            .and_then(|path| path.metadata().ok())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok());
+        if age.is_some_and(|age| age < AVATAR_REVALIDATE) {
+            return;
+        }
+        if self
+            .avatar_revalidations
+            .get(&(id.to_owned(), full))
+            .is_some_and(|last| now.duration_since(*last) < AVATAR_REVALIDATE)
+        {
+            return;
+        }
+        self.avatar_revalidations.insert((id.to_owned(), full), now);
+        let requests = if full {
+            &mut self.avatar_full_requests
+        } else {
+            &mut self.avatar_requests
+        };
+        requests.insert(id.to_owned());
+        self.backend.send(crate::backend::Command::FetchAvatar {
+            id: id.to_owned(),
+            full,
+            force: true,
+        });
+    }
+
+    pub fn mark_settings_dirty(&mut self) {
+        self.settings_dirty = true;
+    }
+
+    /// Hands the account's settings to the app's file writer.
+    pub fn save_settings(&mut self, files: &fastframe_file::Writer) {
+        self.settings_dirty = false;
+        if let Err(error) = self.settings.save_to(files, &self.dirs.settings_file()) {
+            log::warn!("could not save account settings: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Command;
+
+    #[test]
+    fn avatar_requests_are_deduplicated_per_account_without_a_window() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::AppDirs::under(root.path());
+        for slot in ["1", "2"] {
+            let id = AccountId(slot.into());
+            let (backend, mut commands) = Backend::recording();
+            let mut core = AccountCore::new(
+                id.clone(),
+                dirs.account(&id),
+                AccountSettings::default(),
+                backend,
+            );
+            for _ in 0..2 {
+                assert_eq!(core.avatar("contact"), None);
+            }
+            assert!(matches!(commands.try_recv(), Ok(Command::FetchAvatar {
+                id, full: false, force: false
+            }) if id == "contact"));
+            assert!(commands.try_recv().is_err());
         }
     }
 }

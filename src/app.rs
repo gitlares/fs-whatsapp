@@ -1679,7 +1679,7 @@ impl App {
     }
 
     pub fn any_linked(&self) -> bool {
-        self.accounts.iter().any(Account::is_linked)
+        self.accounts.iter().any(|account| account.is_linked())
     }
 
     /// Whether more than one number is (or is being) linked here, so the
@@ -1694,7 +1694,7 @@ impl App {
         self.accounts
             .iter()
             .filter(|account| account.settings.notifications)
-            .map(Account::unread_chat_count)
+            .map(|account| account.unread_chat_count())
             .fold(0, u32::saturating_add)
     }
 
@@ -11375,9 +11375,7 @@ impl App {
         }
         self.pictures_checked = now;
         for account in &mut self.accounts {
-            for pictures in [&mut account.avatars, &mut account.avatars_full] {
-                pictures.retain(|_, path| path.as_ref().is_none_or(|path| path.is_file()));
-            }
+            account.core.forget_missing_avatars();
         }
     }
 
