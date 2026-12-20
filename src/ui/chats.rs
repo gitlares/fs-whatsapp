@@ -531,18 +531,16 @@ fn filter_selected(app: &App, filter: ChatFilter) -> bool {
 
 /// A click AppKit's chips took, applied as the egui chip applies its own.
 pub(super) fn apply_native_filter(app: &mut App, id: &str) {
-    let Some(filter) = ChatFilter::EVERY
-        .into_iter()
-        .find(|filter| (*filter as u8).to_string() == id)
+    let Some(filter) = id
+        .parse::<usize>()
+        .ok()
+        .and_then(|index| ChatFilter::EVERY.get(index))
+        .copied()
     else {
         return;
     };
     // A second click on the active chip returns to every chat.
-    let next = if filter_selected(app, filter) {
-        ChatFilter::All
-    } else {
-        filter
-    };
+    let next = filter.on_press(filter_selected(app, filter));
     app.actions.push(Action::SetChatFilter(next));
 }
 
@@ -562,13 +560,14 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     let live = hosted && labels::native_live(ui.ctx(), app, native::Row::Filters);
     let mut items: Vec<native::Item> = Vec::new();
     ui.add_space(8.0);
+    let counts = ChatFilter::unread_counts(&app.chats);
     let output = widgets::chip_scroll_row(ui, "chat-filters", |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
             for filter in ChatFilter::EVERY {
                 let count = match filter {
                     ChatFilter::All => 0,
-                    _ => app.unread_chats(filter),
+                    _ => counts[filter as usize],
                 };
                 let selected = filter_selected(app, filter);
                 let name = filter.label(app.locale);
@@ -642,7 +641,7 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                 };
                 if chip.clicked() {
                     // A second click on the active chip returns to every chat.
-                    let next = if selected { ChatFilter::All } else { filter };
+                    let next = filter.on_press(selected);
                     app.actions.push(Action::SetChatFilter(next));
                 }
             }
@@ -3278,6 +3277,30 @@ mod tests {
         assert!(app.actions.contains(&Action::OpenChat(ids[8].clone())));
         assert!(app.actions.contains(&Action::OpenChat(ids[0].clone())));
         assert!(app.scroll_chat_into_view.is_none(), "reveal was consumed");
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_filter_clicks_select_toggle_and_reject_unknown_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        for filter in ChatFilter::EVERY {
+            app.chat_filter = ChatFilter::All;
+            crate::swift_bridge::filter_row_select((filter as u8).to_string());
+            labels::apply_native(&mut app);
+            assert_eq!(app.actions.pop(), Some(Action::SetChatFilter(filter)));
+            app.chat_filter = filter;
+            crate::swift_bridge::filter_row_select((filter as u8).to_string());
+            labels::apply_native(&mut app);
+            assert_eq!(
+                app.actions.pop(),
+                Some(Action::SetChatFilter(ChatFilter::All))
+            );
+        }
+        crate::swift_bridge::filter_row_select("999".into());
+        labels::apply_native(&mut app);
+        assert!(app.actions.is_empty());
     }
 
     /// Both chip rows overflow in a narrow window (#444). Neither draws a

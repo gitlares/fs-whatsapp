@@ -232,6 +232,8 @@ struct State {
     colors: Vec<ColorEvent>,
     pending: [Option<Frame>; 2],
     exists: [bool; 2],
+    #[cfg(feature = "swift")]
+    filter_frame: Option<(usize, u64)>,
     /// The demo draws the filters with egui, to compare them with AppKit's.
     egui_filters: bool,
     host: usize,
@@ -330,6 +332,18 @@ extern "C" fn notify(kind: i32, a: *const u8, alen: usize, b: *const u8, blen: u
     });
 }
 
+/// Swift sends only the stable filter identifier. As with the other native
+/// controls, the window processes the click on the next frame.
+#[cfg(feature = "swift")]
+pub(crate) fn select_filter(id: String) {
+    with(|state| {
+        state.clicks.push(Click::Filter(id));
+        if let Some(ctx) = &state.ctx {
+            ctx.request_repaint();
+        }
+    });
+}
+
 fn signature(frame: &Frame) -> u64 {
     let mut hasher = DefaultHasher::new();
     frame.items.hash(&mut hasher);
@@ -362,6 +376,11 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
 fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
     let slot = row as usize;
     let pending = with(|state| state.pending[slot].take());
+    #[cfg(feature = "swift")]
+    if row == Row::Filters {
+        sync_filters(ctx, view, pending);
+        return;
+    }
     let Some(pending) = pending else {
         if with(|state| state.exists[slot]) {
             // SAFETY: a null frame only hides the view.
@@ -408,6 +427,10 @@ fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
     // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
     // during the call and retains only the static callback.
     let ok = unsafe { fs_labels(view, slot as i32, &raw const call, notify) };
+    mark_ready(ctx, slot, ok);
+}
+
+fn mark_ready(ctx: &Context, slot: usize, ok: bool) {
     let created = with(|state| {
         let created = ok && !state.exists[slot];
         state.exists[slot] = ok;
@@ -419,10 +442,94 @@ fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
     }
 }
 
+#[cfg(feature = "swift")]
+fn filter_key(frame: &Frame, ppp: f32) -> u64 {
+    let mut hash = DefaultHasher::new();
+    signature(frame).hash(&mut hash);
+    [
+        frame.rect.min.x,
+        frame.rect.min.y,
+        frame.rect.max.x,
+        frame.rect.max.y,
+        frame.fade.unwrap_or_default(),
+        frame.fade_left.unwrap_or_default(),
+        ppp,
+    ]
+    .map(f32::to_bits)
+    .hash(&mut hash);
+    frame.hidden.hash(&mut hash);
+    hash.finish()
+}
+
+#[cfg(feature = "swift")]
+fn filter_data(frame: Frame, ppp: f32) -> crate::swift_bridge::FilterRowSnapshot {
+    use crate::swift_bridge::{FilterChip, FilterRowSnapshot};
+    let x = f64::from(frame.rect.left());
+    let y = f64::from(frame.rect.top());
+    let style = frame.style;
+    FilterRowSnapshot {
+        x,
+        y,
+        width: frame.rect.width().into(),
+        height: frame.rect.height().into(),
+        pixels_per_point: ppp.into(),
+        hidden: frame.hidden,
+        fade_left: frame.fade_left.unwrap_or_default().into(),
+        fade_right: frame.fade.unwrap_or_default().into(),
+        secondary: u32::from_be_bytes(style.secondary),
+        accent: u32::from_be_bytes(style.accent),
+        selected_fill: u32::from_be_bytes(style.selected_fill),
+        hover_fill: u32::from_be_bytes(style.hover_fill),
+        edge: u32::from_be_bytes(style.edge),
+        chips: frame
+            .items
+            .into_iter()
+            .map(|item| {
+                let [left, top, width, height] = unpack(item.rect);
+                FilterChip {
+                    id: item.id,
+                    name: item.name,
+                    count: item.count,
+                    access: item.access,
+                    selected: item.selected,
+                    focused: item.focus,
+                    x: left - x,
+                    y: top - y,
+                    width,
+                    height,
+                }
+            })
+            .collect(),
+    }
+}
+
+#[cfg(feature = "swift")]
+fn sync_filters(ctx: &Context, view: *mut c_void, pending: Option<Frame>) {
+    let Some(frame) = pending else {
+        if with(|state| state.filter_frame.take().is_some()) {
+            crate::swift_bridge::filter_row_host().hide();
+        }
+        return;
+    };
+    let ppp = ctx.pixels_per_point();
+    let key = (view as usize, filter_key(&frame, ppp));
+    // No new strings, records or cross-language calls on an unchanged frame.
+    if with(|state| state.filter_frame == Some(key)) {
+        return;
+    }
+    let ok = crate::swift_bridge::filter_row_host().present(view as u64, filter_data(frame, ppp));
+    with(|state| state.filter_frame = ok.then_some(key));
+    mark_ready(ctx, Row::Filters as usize, ok);
+}
+
 /// Release the old window's repaint handle and the view before the shell reopens.
 pub fn close() {
     let host = with(|state| std::mem::take(&mut state.host));
     if host != 0 && objc2::MainThreadMarker::new().is_some() {
+        #[cfg(feature = "swift")]
+        if with(|state| state.exists[Row::Filters as usize]) {
+            crate::swift_bridge::filter_row_host().remove();
+        }
         // SAFETY: the view lives as long as the window being closed.
         unsafe { fs_labels_remove(host as *mut c_void) };
     }
@@ -495,6 +602,11 @@ fn snapshot_row(slot: i32) -> Option<(image::RgbaImage, i64, i64)> {
     if host == 0 {
         return None;
     }
+    #[cfg(feature = "swift")]
+    if slot == Row::Filters as i32 {
+        let image = crate::swift_bridge::filter_row_host().capture()?;
+        return screenshot(image.rgba, image.width, image.height, image.x, image.y);
+    }
     let (mut pixels, mut width, mut height, mut x, mut y) = (std::ptr::null_mut(), 0, 0, 0, 0);
     // SAFETY: the pointers name locals; the buffer is freed below.
     let drawn = unsafe {
@@ -512,11 +624,21 @@ fn snapshot_row(slot: i32) -> Option<(image::RgbaImage, i64, i64)> {
         return None;
     }
     // SAFETY: AppKit allocated width * height * 4 bytes.
-    let mut bytes =
-        unsafe { std::slice::from_raw_parts(pixels, width as usize * height as usize * 4) }
-            .to_vec();
+    let bytes = unsafe { std::slice::from_raw_parts(pixels, width as usize * height as usize * 4) }
+        .to_vec();
     // SAFETY: the buffer came from the call above.
     unsafe { fs_labels_free(pixels) };
+    screenshot(bytes, width as u32, height as u32, x, y)
+}
+
+#[cfg(feature = "demo")]
+fn screenshot(
+    mut bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+) -> Option<(image::RgbaImage, i64, i64)> {
     for pixel in bytes.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         if alpha != 0 && alpha != 255 {
@@ -525,7 +647,7 @@ fn snapshot_row(slot: i32) -> Option<(image::RgbaImage, i64, i64)> {
             }
         }
     }
-    let image = image::RgbaImage::from_raw(width as u32, height as u32, bytes)?;
+    let image = image::RgbaImage::from_raw(width, height, bytes)?;
     Some((image, i64::from(x), i64::from(y)))
 }
 
@@ -548,6 +670,42 @@ mod tests {
             access: "Work".into(),
             icon: &[],
         }
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_filter_layout_tracks_clipping_visibility_style_and_scale() {
+        let mut chip = item(true);
+        chip.rect = pack(Rect::from_min_size(pos2(-4.5, 20.0), vec2(80.0, 28.0)));
+        chip.count = "12".into();
+        chip.focus = true;
+        let mut row = Frame {
+            row: Row::Filters,
+            rect: Rect::from_min_size(pos2(8.0, 19.0), vec2(200.0, 30.0)),
+            hidden: false,
+            fade: Some(8.0),
+            fade_left: None,
+            items: vec![chip],
+            style: Style::default(),
+        };
+        let before = filter_key(&row, 2.0);
+        assert_ne!(before, filter_key(&row, 1.0));
+        row.hidden = true;
+        assert_ne!(before, filter_key(&row, 2.0));
+        row.hidden = false;
+        row.fade_left = Some(12.0);
+        assert_ne!(before, filter_key(&row, 2.0));
+        row.style.selected_fill = [22, 70, 10, 48];
+        let data = filter_data(row, 2.0);
+        assert_eq!(data.selected_fill, 0x16460a30);
+        assert_eq!((data.fade_left, data.fade_right), (12.0, 8.0));
+        let chip = &data.chips[0];
+        assert_eq!(
+            (chip.x, chip.y, chip.width, chip.height),
+            (-12.5, 1.0, 80.0, 28.0)
+        );
+        assert!(chip.selected && chip.focused);
+        assert_eq!(chip.count, "12");
     }
 
     #[test]

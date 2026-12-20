@@ -243,18 +243,58 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureRes
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD0
+typedef void (*UniffiCallbackInterfaceFilterRowHostMethod0)(uint64_t, uint64_t, RustBuffer, int8_t* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD1
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD1
+typedef void (*UniffiCallbackInterfaceFilterRowHostMethod1)(uint64_t, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD2
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD2
+typedef void (*UniffiCallbackInterfaceFilterRowHostMethod2)(uint64_t, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD3
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD3
+typedef void (*UniffiCallbackInterfaceFilterRowHostMethod3)(uint64_t, RustBuffer* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LABEL_MANAGER_HOST_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LABEL_MANAGER_HOST_METHOD0
-typedef void (*UniffiCallbackInterfaceLabelManagerHostMethod0)(uint64_t, uint64_t, RustBuffer, int8_t* _Nonnull, 
+typedef void (*UniffiCallbackInterfaceLabelManagerHostMethod0)(uint64_t, uint64_t, RustBuffer, int8_t* _Nonnull,
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LABEL_MANAGER_HOST_METHOD1
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LABEL_MANAGER_HOST_METHOD1
-typedef void (*UniffiCallbackInterfaceLabelManagerHostMethod1)(uint64_t, void* _Nonnull, 
+typedef void (*UniffiCallbackInterfaceLabelManagerHostMethod1)(uint64_t, void* _Nonnull,
         RustCallStatus *_Nonnull uniffiCallStatus
     );
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FILTER_ROW_HOST
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FILTER_ROW_HOST
+typedef struct UniffiVTableCallbackInterfaceFilterRowHost {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceFilterRowHostMethod0 _Nonnull present;
+    UniffiCallbackInterfaceFilterRowHostMethod1 _Nonnull hide;
+    UniffiCallbackInterfaceFilterRowHostMethod2 _Nonnull remove;
+    UniffiCallbackInterfaceFilterRowHostMethod3 _Nonnull capture;
+} UniffiVTableCallbackInterfaceFilterRowHost;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LABEL_MANAGER_HOST
@@ -266,6 +306,41 @@ typedef struct UniffiVTableCallbackInterfaceLabelManagerHost {
     UniffiCallbackInterfaceLabelManagerHostMethod1 _Nonnull dismiss;
 } UniffiVTableCallbackInterfaceLabelManagerHost;
 
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_FILTERROWHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_FILTERROWHOST
+uint64_t uniffi_fs_whats_fn_clone_filterrowhost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FREE_FILTERROWHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FREE_FILTERROWHOST
+void uniffi_fs_whats_fn_free_filterrowhost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_INIT_CALLBACK_VTABLE_FILTERROWHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_INIT_CALLBACK_VTABLE_FILTERROWHOST
+void uniffi_fs_whats_fn_init_callback_vtable_filterrowhost(const UniffiVTableCallbackInterfaceFilterRowHost* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_PRESENT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_PRESENT
+int8_t uniffi_fs_whats_fn_method_filterrowhost_present(uint64_t ptr, uint64_t window, RustBuffer snapshot, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_HIDE
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_HIDE
+void uniffi_fs_whats_fn_method_filterrowhost_hide(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_REMOVE
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_REMOVE
+void uniffi_fs_whats_fn_method_filterrowhost_remove(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_CAPTURE
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_CAPTURE
+RustBuffer uniffi_fs_whats_fn_method_filterrowhost_capture(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_LABELMANAGERHOST
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_LABELMANAGERHOST
@@ -292,9 +367,19 @@ int8_t uniffi_fs_whats_fn_method_labelmanagerhost_present(uint64_t ptr, uint64_t
 void uniffi_fs_whats_fn_method_labelmanagerhost_dismiss(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_FILTER_ROW_SELECT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_FILTER_ROW_SELECT
+void uniffi_fs_whats_fn_func_filter_row_select(RustBuffer id, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_MANAGER_EMIT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_MANAGER_EMIT
 void uniffi_fs_whats_fn_func_label_manager_emit(RustBuffer event, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROW
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROW
+void uniffi_fs_whats_fn_func_register_filter_row(uint64_t host, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_LABEL_MANAGER
@@ -562,34 +647,70 @@ void ffi_fs_whats_rust_future_free_void(uint64_t handle
 void ffi_fs_whats_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_FILTER_ROW_SELECT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_FILTER_ROW_SELECT
+uint16_t uniffi_fs_whats_checksum_func_filter_row_select(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_LABEL_MANAGER_EMIT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_LABEL_MANAGER_EMIT
 uint16_t uniffi_fs_whats_checksum_func_label_manager_emit(void
-    
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_FILTER_ROW
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_FILTER_ROW
+uint16_t uniffi_fs_whats_checksum_func_register_filter_row(void
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MANAGER
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MANAGER
 uint16_t uniffi_fs_whats_checksum_func_register_label_manager(void
-    
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_PRESENT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_PRESENT
+uint16_t uniffi_fs_whats_checksum_method_filterrowhost_present(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_HIDE
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_HIDE
+uint16_t uniffi_fs_whats_checksum_method_filterrowhost_hide(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_REMOVE
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_REMOVE
+uint16_t uniffi_fs_whats_checksum_method_filterrowhost_remove(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_CAPTURE
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_CAPTURE
+uint16_t uniffi_fs_whats_checksum_method_filterrowhost_capture(void
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_LABELMANAGERHOST_PRESENT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_LABELMANAGERHOST_PRESENT
 uint16_t uniffi_fs_whats_checksum_method_labelmanagerhost_present(void
-    
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_LABELMANAGERHOST_DISMISS
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_LABELMANAGERHOST_DISMISS
 uint16_t uniffi_fs_whats_checksum_method_labelmanagerhost_dismiss(void
-    
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_FS_WHATS_UNIFFI_CONTRACT_VERSION
 #define UNIFFI_FFIDEF_FFI_FS_WHATS_UNIFFI_CONTRACT_VERSION
 uint32_t ffi_fs_whats_uniffi_contract_version(void
-    
+
 );
 #endif
 

@@ -420,7 +420,7 @@ private func uniffiTraitInterfaceCallWithError<T, E>(
         callStatus.pointee.errorBuf = FfiConverterString.lower(String(describing: error))
     }
 }
-// Initial value and increment amount for handles. 
+// Initial value and increment amount for handles.
 // These ensure that SWIFT handles always have the lowest bit set
 fileprivate let UNIFFI_HANDLEMAP_INITIAL: UInt64 = 1
 fileprivate let UNIFFI_HANDLEMAP_DELTA: UInt64 = 2
@@ -509,6 +509,22 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
+    typealias FfiType = Int32
+    typealias SwiftType = Int32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int32, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -519,6 +535,22 @@ fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
         writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
+    typealias FfiType = Double
+    typealias SwiftType = Double
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Double {
+        return try lift(readDouble(&buf))
+    }
+
+    public static func write(_ value: Double, into buf: inout [UInt8]) {
+        writeDouble(&buf, lower(value))
     }
 }
 
@@ -592,6 +624,328 @@ fileprivate struct FfiConverterString: FfiConverter {
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterData: FfiConverterRustBuffer {
+    typealias SwiftType = Data
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        let len: Int32 = try readInt(&buf)
+        return Data(try readBytes(&buf, count: Int(len)))
+    }
+
+    public static func write(_ value: Data, into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        writeBytes(&buf, value)
+    }
+}
+
+
+
+
+public protocol FilterRowHost: AnyObject, Sendable {
+
+    func present(window: UInt64, snapshot: FilterRowSnapshot)  -> Bool
+
+    func hide()
+
+    func remove()
+
+    func capture()  -> FilterBitmap?
+
+}
+open class FilterRowHostImpl: FilterRowHost, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_fs_whats_fn_clone_filterrowhost(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_fs_whats_fn_free_filterrowhost(handle, $0) }
+    }
+
+
+
+
+open func present(window: UInt64, snapshot: FilterRowSnapshot) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_method_filterrowhost_present(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(window),
+        FfiConverterTypeFilterRowSnapshot_lower(snapshot),uniffiCallStatus
+    )
+})
+}
+
+open func hide()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_method_filterrowhost_hide(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+
+open func remove()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_method_filterrowhost_remove(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+
+open func capture() -> FilterBitmap?  {
+    return try!  FfiConverterOptionTypeFilterBitmap.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_method_filterrowhost_capture(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+
+
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceFilterRowHost {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceFilterRowHost = UniffiVTableCallbackInterfaceFilterRowHost(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeFilterRowHost.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface FilterRowHost: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeFilterRowHost.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface FilterRowHost: handle missing in uniffiClone")
+            }
+        },
+        present: { (
+            uniffiHandle: UInt64,
+            window: UInt64,
+            snapshot: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let snapshot = snapshot
+
+            let makeCall: @Sendable () throws -> Bool = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypeFilterRowHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.present(
+                     window: try FfiConverterUInt64.lift(window),
+                     snapshot: try FfiConverterTypeFilterRowSnapshot_lift(snapshot)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        hide: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeFilterRowHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.hide(
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        remove: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeFilterRowHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.remove(
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        capture: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+
+            let makeCall: @Sendable () throws -> FilterBitmap? = {
+                () throws -> FilterBitmap? in
+                guard let uniffiObj = try? FfiConverterTypeFilterRowHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.capture(
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionTypeFilterBitmap.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceFilterRowHost> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceFilterRowHost>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitFilterRowHost() {
+    uniffi_fs_whats_fn_init_callback_vtable_filterrowhost(UniffiCallbackInterfaceFilterRowHost.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFilterRowHost: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<FilterRowHost>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = FilterRowHost
+
+    public static func lift(_ handle: UInt64) throws -> FilterRowHost {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return FilterRowHostImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: FilterRowHost) -> UInt64 {
+         if let rustImpl = value as? FilterRowHostImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FilterRowHost {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: FilterRowHost, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFilterRowHost_lift(_ handle: UInt64) throws -> FilterRowHost {
+    return try FfiConverterTypeFilterRowHost.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFilterRowHost_lower(_ value: FilterRowHost) -> UInt64 {
+    return FfiConverterTypeFilterRowHost.lower(value)
+}
+
+
+
 
 
 
@@ -599,18 +953,18 @@ fileprivate struct FfiConverterString: FfiConverter {
  * The Swift label manager, implemented on the other side.
  */
 public protocol LabelManagerHost: AnyObject, Sendable {
-    
+
     /**
      * Shows or updates the sheet on the window of the `NSView` at `window`.
      * Says whether it is up.
      */
     func present(window: UInt64, snapshot: LabelManagerSnapshot)  -> Bool
-    
+
     /**
      * Takes the sheet down, if it is up.
      */
-    func dismiss() 
-    
+    func dismiss()
+
 }
 /**
  * The Swift label manager, implemented on the other side.
@@ -665,9 +1019,9 @@ open class LabelManagerHostImpl: LabelManagerHost, @unchecked Sendable {
         try! rustCall { uniffi_fs_whats_fn_free_labelmanagerhost(handle, $0) }
     }
 
-    
 
-    
+
+
     /**
      * Shows or updates the sheet on the window of the `NSView` at `window`.
      * Says whether it is up.
@@ -682,7 +1036,7 @@ open func present(window: UInt64, snapshot: LabelManagerSnapshot) -> Bool  {
     )
 })
 }
-    
+
     /**
      * Takes the sheet down, if it is up.
      */
@@ -693,9 +1047,9 @@ open func dismiss()  {try! rustCall() {
     )
 }
 }
-    
 
-    
+
+
 }
 
 
@@ -742,7 +1096,7 @@ fileprivate struct UniffiCallbackInterfaceLabelManagerHost {
                 )
             }
 
-            
+
             let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
             uniffiTraitInterfaceCall(
                 callStatus: uniffiCallStatus,
@@ -765,7 +1119,7 @@ fileprivate struct UniffiCallbackInterfaceLabelManagerHost {
                 )
             }
 
-            
+
             let writeReturn = { () }
             uniffiTraitInterfaceCall(
                 callStatus: uniffiCallStatus,
@@ -851,6 +1205,270 @@ public func FfiConverterTypeLabelManagerHost_lift(_ handle: UInt64) throws -> La
 
 
 /**
+ * The filter row alone, for the existing offline demo screenshot compositor.
+ */
+public struct FilterBitmap: Equatable, Hashable {
+    public var x: Int32
+    public var y: Int32
+    public var width: UInt32
+    public var height: UInt32
+    public var rgba: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(x: Int32, y: Int32, width: UInt32, height: UInt32, rgba: Data) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rgba = rgba
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FilterBitmap: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFilterBitmap: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FilterBitmap {
+        return
+            try FilterBitmap(
+                x: FfiConverterInt32.read(from: &buf),
+                y: FfiConverterInt32.read(from: &buf),
+                width: FfiConverterUInt32.read(from: &buf),
+                height: FfiConverterUInt32.read(from: &buf),
+                rgba: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FilterBitmap, into buf: inout [UInt8]) {
+        FfiConverterInt32.write(value.x, into: &buf)
+        FfiConverterInt32.write(value.y, into: &buf)
+        FfiConverterUInt32.write(value.width, into: &buf)
+        FfiConverterUInt32.write(value.height, into: &buf)
+        FfiConverterData.write(value.rgba, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFilterBitmap_lift(_ buf: RustBuffer) throws -> FilterBitmap {
+    return try FfiConverterTypeFilterBitmap.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFilterBitmap_lower(_ value: FilterBitmap) -> RustBuffer {
+    return FfiConverterTypeFilterBitmap.lower(value)
+}
+
+
+/**
+ * A filter is already positioned by the scrolling chat list. The view
+ * receives no chats, only the text and state of the six buttons.
+ */
+public struct FilterChip: Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var count: String
+    public var access: String
+    public var selected: Bool
+    public var focused: Bool
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String, count: String, access: String, selected: Bool, focused: Bool, x: Double, y: Double, width: Double, height: Double) {
+        self.id = id
+        self.name = name
+        self.count = count
+        self.access = access
+        self.selected = selected
+        self.focused = focused
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FilterChip: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFilterChip: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FilterChip {
+        return
+            try FilterChip(
+                id: FfiConverterString.read(from: &buf),
+                name: FfiConverterString.read(from: &buf),
+                count: FfiConverterString.read(from: &buf),
+                access: FfiConverterString.read(from: &buf),
+                selected: FfiConverterBool.read(from: &buf),
+                focused: FfiConverterBool.read(from: &buf),
+                x: FfiConverterDouble.read(from: &buf),
+                y: FfiConverterDouble.read(from: &buf),
+                width: FfiConverterDouble.read(from: &buf),
+                height: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FilterChip, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.count, into: &buf)
+        FfiConverterString.write(value.access, into: &buf)
+        FfiConverterBool.write(value.selected, into: &buf)
+        FfiConverterBool.write(value.focused, into: &buf)
+        FfiConverterDouble.write(value.x, into: &buf)
+        FfiConverterDouble.write(value.y, into: &buf)
+        FfiConverterDouble.write(value.width, into: &buf)
+        FfiConverterDouble.write(value.height, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFilterChip_lift(_ buf: RustBuffer) throws -> FilterChip {
+    return try FfiConverterTypeFilterChip.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFilterChip_lower(_ value: FilterChip) -> RustBuffer {
+    return FfiConverterTypeFilterChip.lower(value)
+}
+
+
+/**
+ * Positions are logical points relative to the row. Colours are 0xRRGGBBAA.
+ */
+public struct FilterRowSnapshot: Equatable, Hashable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+    public var pixelsPerPoint: Double
+    public var hidden: Bool
+    public var fadeLeft: Double
+    public var fadeRight: Double
+    public var secondary: UInt32
+    public var accent: UInt32
+    public var selectedFill: UInt32
+    public var hoverFill: UInt32
+    public var edge: UInt32
+    public var chips: [FilterChip]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(x: Double, y: Double, width: Double, height: Double, pixelsPerPoint: Double, hidden: Bool, fadeLeft: Double, fadeRight: Double, secondary: UInt32, accent: UInt32, selectedFill: UInt32, hoverFill: UInt32, edge: UInt32, chips: [FilterChip]) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.pixelsPerPoint = pixelsPerPoint
+        self.hidden = hidden
+        self.fadeLeft = fadeLeft
+        self.fadeRight = fadeRight
+        self.secondary = secondary
+        self.accent = accent
+        self.selectedFill = selectedFill
+        self.hoverFill = hoverFill
+        self.edge = edge
+        self.chips = chips
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FilterRowSnapshot: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFilterRowSnapshot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FilterRowSnapshot {
+        return
+            try FilterRowSnapshot(
+                x: FfiConverterDouble.read(from: &buf),
+                y: FfiConverterDouble.read(from: &buf),
+                width: FfiConverterDouble.read(from: &buf),
+                height: FfiConverterDouble.read(from: &buf),
+                pixelsPerPoint: FfiConverterDouble.read(from: &buf),
+                hidden: FfiConverterBool.read(from: &buf),
+                fadeLeft: FfiConverterDouble.read(from: &buf),
+                fadeRight: FfiConverterDouble.read(from: &buf),
+                secondary: FfiConverterUInt32.read(from: &buf),
+                accent: FfiConverterUInt32.read(from: &buf),
+                selectedFill: FfiConverterUInt32.read(from: &buf),
+                hoverFill: FfiConverterUInt32.read(from: &buf),
+                edge: FfiConverterUInt32.read(from: &buf),
+                chips: FfiConverterSequenceTypeFilterChip.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FilterRowSnapshot, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.x, into: &buf)
+        FfiConverterDouble.write(value.y, into: &buf)
+        FfiConverterDouble.write(value.width, into: &buf)
+        FfiConverterDouble.write(value.height, into: &buf)
+        FfiConverterDouble.write(value.pixelsPerPoint, into: &buf)
+        FfiConverterBool.write(value.hidden, into: &buf)
+        FfiConverterDouble.write(value.fadeLeft, into: &buf)
+        FfiConverterDouble.write(value.fadeRight, into: &buf)
+        FfiConverterUInt32.write(value.secondary, into: &buf)
+        FfiConverterUInt32.write(value.accent, into: &buf)
+        FfiConverterUInt32.write(value.selectedFill, into: &buf)
+        FfiConverterUInt32.write(value.hoverFill, into: &buf)
+        FfiConverterUInt32.write(value.edge, into: &buf)
+        FfiConverterSequenceTypeFilterChip.write(value.chips, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFilterRowSnapshot_lift(_ buf: RustBuffer) throws -> FilterRowSnapshot {
+    return try FfiConverterTypeFilterRowSnapshot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFilterRowSnapshot_lower(_ value: FilterRowSnapshot) -> RustBuffer {
+    return FfiConverterTypeFilterRowSnapshot.lower(value)
+}
+
+
+/**
  * What the sheet draws. It is redrawn only when `signature` changes.
  */
 public struct LabelManagerSnapshot: Equatable, Hashable {
@@ -872,9 +1490,9 @@ public struct LabelManagerSnapshot: Equatable, Hashable {
         self.texts = texts
     }
 
-    
 
-    
+
+
 }
 
 #if compiler(>=6)
@@ -888,11 +1506,11 @@ public struct FfiConverterTypeLabelManagerSnapshot: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LabelManagerSnapshot {
         return
             try LabelManagerSnapshot(
-                full: FfiConverterBool.read(from: &buf), 
-                newHex: FfiConverterString.read(from: &buf), 
-                nameLimit: FfiConverterUInt32.read(from: &buf), 
-                labels: FfiConverterSequenceTypeLabelRow.read(from: &buf), 
-                signature: FfiConverterUInt64.read(from: &buf), 
+                full: FfiConverterBool.read(from: &buf),
+                newHex: FfiConverterString.read(from: &buf),
+                nameLimit: FfiConverterUInt32.read(from: &buf),
+                labels: FfiConverterSequenceTypeLabelRow.read(from: &buf),
+                signature: FfiConverterUInt64.read(from: &buf),
                 texts: FfiConverterTypeLabelManagerTexts.read(from: &buf)
         )
     }
@@ -944,7 +1562,7 @@ public struct LabelManagerTexts: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(title: String, note: String, full: String, placeholder: String, create: String, empty: String, rename: String, delete: String, custom: String, close: String, 
+    public init(title: String, note: String, full: String, placeholder: String, create: String, empty: String, rename: String, delete: String, custom: String, close: String,
         /**
          * The seven preset colours' spoken names, in the order the sheet draws them.
          */colours: [String]) {
@@ -961,9 +1579,9 @@ public struct LabelManagerTexts: Equatable, Hashable {
         self.colours = colours
     }
 
-    
 
-    
+
+
 }
 
 #if compiler(>=6)
@@ -977,16 +1595,16 @@ public struct FfiConverterTypeLabelManagerTexts: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LabelManagerTexts {
         return
             try LabelManagerTexts(
-                title: FfiConverterString.read(from: &buf), 
-                note: FfiConverterString.read(from: &buf), 
-                full: FfiConverterString.read(from: &buf), 
-                placeholder: FfiConverterString.read(from: &buf), 
-                create: FfiConverterString.read(from: &buf), 
-                empty: FfiConverterString.read(from: &buf), 
-                rename: FfiConverterString.read(from: &buf), 
-                delete: FfiConverterString.read(from: &buf), 
-                custom: FfiConverterString.read(from: &buf), 
-                close: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf),
+                note: FfiConverterString.read(from: &buf),
+                full: FfiConverterString.read(from: &buf),
+                placeholder: FfiConverterString.read(from: &buf),
+                create: FfiConverterString.read(from: &buf),
+                empty: FfiConverterString.read(from: &buf),
+                rename: FfiConverterString.read(from: &buf),
+                delete: FfiConverterString.read(from: &buf),
+                custom: FfiConverterString.read(from: &buf),
+                close: FfiConverterString.read(from: &buf),
                 colours: FfiConverterSequenceString.read(from: &buf)
         )
     }
@@ -1039,10 +1657,10 @@ public struct LabelRow: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, 
+    public init(id: String, name: String,
         /**
          * "3 chats", already worded for the language.
-         */count: String, 
+         */count: String,
         /**
          * `rrggbb`, no hash.
          */hex: String) {
@@ -1052,9 +1670,9 @@ public struct LabelRow: Equatable, Hashable {
         self.hex = hex
     }
 
-    
 
-    
+
+
 }
 
 #if compiler(>=6)
@@ -1068,9 +1686,9 @@ public struct FfiConverterTypeLabelRow: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LabelRow {
         return
             try LabelRow(
-                id: FfiConverterString.read(from: &buf), 
-                name: FfiConverterString.read(from: &buf), 
-                count: FfiConverterString.read(from: &buf), 
+                id: FfiConverterString.read(from: &buf),
+                name: FfiConverterString.read(from: &buf),
+                count: FfiConverterString.read(from: &buf),
                 hex: FfiConverterString.read(from: &buf)
         )
     }
@@ -1104,7 +1722,7 @@ public func FfiConverterTypeLabelRow_lift(_ buf: RustBuffer) throws -> LabelRow 
  */
 
 public enum LabelManagerEvent: Equatable, Hashable {
-    
+
     case create(name: String, hex: String
     )
     case update(id: String, name: String, hex: String
@@ -1132,47 +1750,47 @@ public struct FfiConverterTypeLabelManagerEvent: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LabelManagerEvent {
         let variant: Int32 = try readInt(&buf)
         switch variant {
-        
+
         case 1: return .create(name: try FfiConverterString.read(from: &buf), hex: try FfiConverterString.read(from: &buf)
         )
-        
+
         case 2: return .update(id: try FfiConverterString.read(from: &buf), name: try FfiConverterString.read(from: &buf), hex: try FfiConverterString.read(from: &buf)
         )
-        
+
         case 3: return .delete(id: try FfiConverterString.read(from: &buf)
         )
-        
+
         case 4: return .close
-        
+
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
     public static func write(_ value: LabelManagerEvent, into buf: inout [UInt8]) {
         switch value {
-        
-        
+
+
         case let .create(name,hex):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(name, into: &buf)
             FfiConverterString.write(hex, into: &buf)
-            
-        
+
+
         case let .update(id,name,hex):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(id, into: &buf)
             FfiConverterString.write(name, into: &buf)
             FfiConverterString.write(hex, into: &buf)
-            
-        
+
+
         case let .delete(id):
             writeInt(&buf, Int32(3))
             FfiConverterString.write(id, into: &buf)
-            
-        
+
+
         case .close:
             writeInt(&buf, Int32(4))
-        
+
         }
     }
 }
@@ -1192,6 +1810,30 @@ public func FfiConverterTypeLabelManagerEvent_lift(_ buf: RustBuffer) throws -> 
     return FfiConverterTypeLabelManagerEvent.lower(value)
 }
 
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFilterBitmap: FfiConverterRustBuffer {
+    typealias SwiftType = FilterBitmap?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFilterBitmap.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFilterBitmap.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1221,6 +1863,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFilterChip: FfiConverterRustBuffer {
+    typealias SwiftType = [FilterChip]
+
+    public static func write(_ value: [FilterChip], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFilterChip.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FilterChip] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FilterChip]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFilterChip.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeLabelRow: FfiConverterRustBuffer {
     typealias SwiftType = [LabelRow]
 
@@ -1242,6 +1909,13 @@ fileprivate struct FfiConverterSequenceTypeLabelRow: FfiConverterRustBuffer {
         return seq
     }
 }
+public func filterRowSelect(id: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_func_filter_row_select(
+        FfiConverterString.lower(id),uniffiCallStatus
+    )
+}
+}
 /**
  * Reports what the person did in the Swift sheet; the app applies it next frame.
  */
@@ -1249,6 +1923,13 @@ public func labelManagerEmit(event: LabelManagerEvent)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_fs_whats_fn_func_label_manager_emit(
         FfiConverterTypeLabelManagerEvent_lower(event),uniffiCallStatus
+    )
+}
+}
+public func registerFilterRow(host: FilterRowHost)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_func_register_filter_row(
+        FfiConverterTypeFilterRowHost_lower(host),uniffiCallStatus
     )
 }
 }
@@ -1275,10 +1956,28 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_fs_whats_checksum_func_filter_row_select() != 36259) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_fs_whats_checksum_func_label_manager_emit() != 9888) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_fs_whats_checksum_func_register_filter_row() != 15842) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_fs_whats_checksum_func_register_label_manager() != 26624) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_fs_whats_checksum_method_filterrowhost_present() != 15988) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_fs_whats_checksum_method_filterrowhost_hide() != 13532) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_fs_whats_checksum_method_filterrowhost_remove() != 46691) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_fs_whats_checksum_method_filterrowhost_capture() != 50708) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_fs_whats_checksum_method_labelmanagerhost_present() != 48312) {
@@ -1288,6 +1987,7 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitFilterRowHost()
     uniffiCallbackInitLabelManagerHost()
     return InitializationResult.ok
 }()

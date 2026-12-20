@@ -606,9 +606,10 @@ final class SwiftLabelManager: NSObject, LabelManagerHost, NSTextFieldDelegate, 
 
 nonisolated(unsafe) private var manager: SwiftLabelManager?
 
-/// Called once from Rust (`swift_bridge::install`): hands Rust the label manager.
+/// Install the native views once on the AppKit thread.
 @_cdecl("fs_swift_install")
 public func fsSwiftInstall() {
     if manager == nil { manager = SwiftLabelManager() }
     registerLabelManager(host: manager!)
+    registerFilterRow(host: SwiftFilterRow())
 }

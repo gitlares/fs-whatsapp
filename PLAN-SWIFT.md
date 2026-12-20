@@ -29,8 +29,8 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 
 ## Pendiente, en orden
 
-6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. El siguiente candidato son los filtros de la lista de chats. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual.
+6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros de chats ya reciben `FilterRowSnapshot` y devuelven el identificador pulsado. El núcleo calcula los contadores de toda la fila en un recorrido de los chats. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, la fila de filtros usa `swift/FilterRow.swift`. La fila inferior de etiquetas continúa en Objective-C. El desplazamiento, los atajos y el menú contextual aún dependen del host.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se eliminan egui, winit y Metal.
 
 Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas, reacciones y menús, GIF, stickers y selector de reacciones, diálogos y páginas, visores, vídeo de las llamadas, bloqueo, acceso y atajos.
@@ -70,3 +70,17 @@ Comparamos el commit `f938075` con el núcleo separado en el mismo Mac, en debug
 | Stickers animados | 138,30 → 138,13 | 335,10 → 334,03 |
 
 `scripts/demo-memory.py` consulta `ri_phys_footprint` de macOS cada 250 ms aproximadamente. La mediana usa las últimas 24 muestras tras 80 de calentamiento. El pico incluye el arranque. Una pasada por versión y escena, con diferencias de mediana inferiores a 0,4 MiB. El resultado no demuestra un ahorro. Ambas compilaciones conservan el mismo motor de ventana y usan Swift para etiquetas. El impacto de retirar egui y el de una cuenta real quedan por medir.
+
+### Paso 6, filtros de chats
+
+La demo con `--features demo,swift` usa la fila de filtros de AppKit escrita en Swift. Para reproducir la medición del cálculo de los contadores con chats ficticios se usa `scripts/with-build cargo test --locked --workspace --features demo,swift --lib filter_counts_bench -- --ignored --nocapture`. La prueba compara el resultado con el cálculo anterior y alterna el orden de los dos métodos en 11 rondas.
+
+| Chats | Mediana anterior | Mediana nueva |
+| ---: | ---: | ---: |
+| 100 | 5,60 µs | 0,59 µs |
+| 1.000 | 56,08 µs | 6,42 µs |
+| 10.000 | 645,23 µs | 79,36 µs |
+
+Mediciones del perfil de pruebas en el mismo Mac. Solo incluyen el cálculo en Rust. El tiempo de dibujo, la respuesta al pulsar y la velocidad de la aplicación completa quedan fuera de esta medición.
+
+En la ventana de 1096 × 781, la comparación con `170dd1b` dio cero píxeles diferentes en el recorte de los filtros (566 × 72 píxeles en las escenas `chat,light` y `chat,messages-dark`). La prueba de memoria con `scripts/demo-memory.py --page chat` alternó ambos binarios en dos rondas. Solo una muestra de referencia mantuvo el primer plano. No hubo un par válido para estimar el cambio en memoria.

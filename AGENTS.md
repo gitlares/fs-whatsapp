@@ -269,10 +269,11 @@ coding agent access to anyone's chats or enable a live integration.
   choice offers Finder's seven tag colours and a swatch that opens the system
   `NSColorPanel` (colours stay `#rrggbb`). A popup or dialog, or a headless window, keeps
   egui's chips and submenu; the demo's `FS_WHATS_EGUI_LABELS=1` keeps them for comparison.
-- The chat list's chip rows share one AppKit view type (`src/macos/labels.rs`,
-  `labels.m`), one instance per `labels::Row`: the built-in filters (All,
-  Unread, Private, Favorites, Groups, Channels; `ui::chats::filter_chips`) and
-  the label chips under them. Rust lays out and scrolls the row, hands each
+- In builds with the `swift` feature, `swift/FilterRow.swift` draws the built-in
+  chat filters (All, Unread, Private, Favorites, Groups, Channels). The label
+  chips below them and the filters in builds without Swift use `labels.m`.
+  Both use `src/macos/labels.rs`. Rust computes all counts in one pass with
+  `ChatFilter::unread_counts`. Rust lays out and scrolls the row, hands each
   chip over as plain data, and a click returns as the filter's or label's id
   for the same `SetChatFilter` or `SelectLabel`; egui keeps an invisible widget
   per chip for Tab, Enter, Space and the Channels chip's right click menu.

@@ -353,6 +353,35 @@ impl ChatFilter {
         }
     }
 
+    /// The six filter counters in display order. Count a conversation once
+    /// per matching filter, irrespective of its number of unread messages.
+    pub fn unread_counts(chats: &[Chat]) -> [usize; Self::EVERY.len()] {
+        let mut counts = [0; Self::EVERY.len()];
+        for chat in chats {
+            if chat.archived || chat.locked || !chat.looks_unread() {
+                continue;
+            }
+            if chat.is_channel() {
+                counts[Self::Channels as usize] += 1;
+            } else {
+                counts[Self::Unread as usize] += 1;
+                counts[Self::Favorites as usize] += usize::from(chat.favorite);
+            }
+            match chat.kind {
+                ChatKind::Direct => counts[Self::Private as usize] += 1,
+                ChatKind::Group => counts[Self::Groups as usize] += 1,
+                ChatKind::Broadcast => {}
+            }
+        }
+        counts[Self::All as usize] = counts[Self::Unread as usize];
+        counts
+    }
+
+    /// Pressing the selected filter again returns to the complete list.
+    pub fn on_press(self, selected: bool) -> Self {
+        if selected { Self::All } else { self }
+    }
+
     pub fn matches(self, chat: &Chat) -> bool {
         match self {
             Self::All => !chat.is_channel(),
@@ -4374,6 +4403,93 @@ mod tests {
     }
 
     use super::*;
+
+    fn filter_chats(n: usize) -> Vec<super::Chat> {
+        (0..n)
+            .map(|i| {
+                let domain = ["s.whatsapp.net", "g.us", "broadcast", "newsletter"][i % 4];
+                let mut chat = super::Chat::new(format!("{i}@{domain}"), String::new());
+                chat.unread = if i % 5 == 0 { 3 } else { 0 };
+                chat.marked_unread = i % 13 == 0;
+                chat.favorite = i % 7 == 0;
+                chat.archived = i % 11 == 0;
+                chat.locked = i % 17 == 0;
+                chat
+            })
+            .collect()
+    }
+
+    fn old_filter_counts(chats: &[super::Chat]) -> [usize; 6] {
+        use super::ChatFilter;
+        let mut counts = ChatFilter::EVERY.map(|filter| {
+            if filter == ChatFilter::All {
+                return 0;
+            }
+            chats
+                .iter()
+                .filter(|chat| {
+                    !chat.archived && !chat.locked && chat.looks_unread() && filter.matches(chat)
+                })
+                .count()
+        });
+        counts[ChatFilter::All as usize] = counts[ChatFilter::Unread as usize];
+        counts
+    }
+
+    #[test]
+    fn filter_badges_match_the_individual_filters() {
+        use super::ChatFilter;
+        let chats = filter_chats(512);
+        for (i, filter) in ChatFilter::EVERY.iter().enumerate() {
+            assert_eq!(i, *filter as usize);
+            assert_eq!(filter.on_press(true), ChatFilter::All);
+            assert_eq!(filter.on_press(false), *filter);
+        }
+        for n in [0, 1, 17, 68, 512] {
+            assert_eq!(
+                ChatFilter::unread_counts(&chats[..n]),
+                old_filter_counts(&chats[..n])
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "Local timing comparison using synthetic chats"]
+    fn filter_counts_bench() {
+        use std::{hint::black_box, time::Instant};
+        for n in [100, 1_000, 10_000] {
+            let chats = filter_chats(n);
+            let runs = 200_000 / n;
+            assert_eq!(
+                super::ChatFilter::unread_counts(&chats),
+                old_filter_counts(&chats)
+            );
+            let measure = |count: fn(&[super::Chat]) -> [usize; 6]| {
+                let start = Instant::now();
+                for _ in 0..runs {
+                    black_box(count(black_box(&chats)));
+                }
+                start.elapsed().as_nanos() / runs as u128
+            };
+            let mut before = [0; 11];
+            let mut after = [0; 11];
+            for (i, (old, new)) in before.iter_mut().zip(&mut after).enumerate() {
+                if i % 2 == 0 {
+                    *old = measure(old_filter_counts);
+                    *new = measure(super::ChatFilter::unread_counts);
+                } else {
+                    *new = measure(super::ChatFilter::unread_counts);
+                    *old = measure(old_filter_counts);
+                }
+            }
+            before.sort_unstable();
+            after.sort_unstable();
+            println!(
+                "{n} chats, median ns per row: before {}, after {}",
+                before[5], after[5]
+            );
+        }
+    }
 
     #[test]
     fn list_filters_survive_their_stored_form() {

@@ -14,5 +14,8 @@ mkdir -p "$out"
 "$CARGO_TARGET_DIR/debug/uniffi-bindgen" generate --language swift --no-format \
     --library "$CARGO_TARGET_DIR/debug/libfs_whats.rlib" --out-dir "$out"
 mkdir -p swift/Generated
-cp "$out"/fs_whats.swift "$out"/fs_whatsFFI.h swift/Generated/
+# UniFFI emits padding on blank lines and declarations.
+for file in fs_whats.swift fs_whatsFFI.h; do
+    sed 's/[[:blank:]]*$//' "$out/$file" >"swift/Generated/$file"
+done
 cp "$out"/fs_whatsFFI.modulemap swift/Generated/

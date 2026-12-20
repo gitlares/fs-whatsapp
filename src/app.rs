@@ -3550,12 +3550,7 @@ impl App {
 
     /// Unarchived chats with unread messages that a filter would list.
     pub fn unread_chats(&self, filter: ChatFilter) -> usize {
-        self.chats
-            .iter()
-            .filter(|chat| {
-                !chat.archived && !chat.locked && chat.looks_unread() && filter.matches(chat)
-            })
-            .count()
+        ChatFilter::unread_counts(&self.chats)[filter as usize]
     }
 
     /// The taskbar count: unarchived, unmuted, unlocked chats that look

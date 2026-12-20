@@ -103,25 +103,97 @@ pub fn label_manager_emit(event: LabelManagerEvent) {
     label_manager::push(event.into());
 }
 
+/// A filter is already positioned by the scrolling chat list. The view
+/// receives no chats, only the text and state of the six buttons.
+#[derive(uniffi::Record)]
+pub struct FilterChip {
+    pub id: String,
+    pub name: String,
+    pub count: String,
+    pub access: String,
+    pub selected: bool,
+    pub focused: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Positions are logical points relative to the row. Colours are 0xRRGGBBAA.
+#[derive(uniffi::Record)]
+pub struct FilterRowSnapshot {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub pixels_per_point: f64,
+    pub hidden: bool,
+    pub fade_left: f64,
+    pub fade_right: f64,
+    pub secondary: u32,
+    pub accent: u32,
+    pub selected_fill: u32,
+    pub hover_fill: u32,
+    pub edge: u32,
+    pub chips: Vec<FilterChip>,
+}
+
+/// The filter row alone, for the existing offline demo screenshot compositor.
+#[derive(uniffi::Record)]
+pub struct FilterBitmap {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FilterRowHost: Send + Sync {
+    fn present(&self, window: u64, snapshot: FilterRowSnapshot) -> bool;
+    fn hide(&self);
+    fn remove(&self);
+    fn capture(&self) -> Option<FilterBitmap>;
+}
+
+static FILTER_ROW: std::sync::OnceLock<Arc<dyn FilterRowHost>> = std::sync::OnceLock::new();
+
+#[uniffi::export]
+pub fn register_filter_row(host: Arc<dyn FilterRowHost>) {
+    let _ = FILTER_ROW.set(host);
+}
+
+#[uniffi::export]
+pub fn filter_row_select(id: String) {
+    crate::macos::labels::select_filter(id);
+}
+
+pub(crate) fn filter_row_host() -> &'static dyn FilterRowHost {
+    install();
+    FILTER_ROW
+        .get()
+        .expect("Swift registers the filter row")
+        .as_ref()
+}
+
 unsafe extern "C" {
     /// Defined in `swift/LabelManager.swift`: registers the Swift hosts.
     fn fs_swift_install();
 }
 
-/// The registered label manager, installing the Swift side on first use.
+fn install() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    // SAFETY: both hosts are installed together on AppKit's main thread.
+    INSTALL.call_once(|| unsafe { fs_swift_install() });
+}
+
 pub(crate) fn label_manager_host() -> Arc<dyn LabelManagerHost> {
-    let held = || {
-        LABEL_MANAGER
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    };
-    if let Some(host) = held() {
-        return host;
-    }
-    // SAFETY: a plain C function that registers the host through the bridge.
-    unsafe { fs_swift_install() };
-    held().expect("fs_swift_install registers the label manager")
+    install();
+    LABEL_MANAGER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .expect("Swift registers the label manager")
 }
 
 #[cfg(test)]
