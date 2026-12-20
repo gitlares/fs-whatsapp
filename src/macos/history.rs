@@ -1,5 +1,6 @@
-//! The message history as one AppKit text view (`history.m`). egui lays the
-//! screen out and reserves the transcript's rectangle (the one
+//! One AppKit text view (`swift/History.swift` with the Swift feature,
+//! `history.m` otherwise). egui lays out the screen and reserves the
+//! transcript's rectangle (the one
 //! `App::selection_view` tracks); AppKit draws the bubbles, scrolls anchored at
 //! the bottom, selects across rows and frosts the header and composer bands.
 //! The rows are plain data built from the open chat's real messages

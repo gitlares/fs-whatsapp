@@ -346,13 +346,20 @@ coding agent access to anyone's chats or enable a live integration.
   lock or the recorder may draw over it, and in headless fixtures, the egui
   editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
 - The message history can be one AppKit text view (`src/macos/history.rs`,
-  `history.m`, `history_rows.rs`), off unless `FS_WHATS_NATIVE_HISTORY=1` while
+  `history_rows.rs`), off unless `FS_WHATS_NATIVE_HISTORY=1` while
   it lacks full menu parity, links and formatting, media rows and an
   anchor kept across a switch to egui (`FS_WHATS_EGUI_HISTORY=1` always keeps
   egui's list). `history::decide` indexes the loaded messages before layout.
   After scroll requests, `history::sync` formats just the requested window
   (300 rows, up to 600 while appending). Keep the index free of message
   bodies and the window scoped to the originating account and chat.
+  With the `swift` feature, `swift/History.swift` owns the scroll view,
+  `HistoryText.swift` draws and selects the rows, and `HistoryOverlay.swift`
+  and `HistoryFrost.swift` place controls and blur the two edge strips.
+  Keep `swift/HistoryABI.h` in sync with the repr(C) frame in `history.rs`.
+  All row and string pointers expire on return. Build `history.m` only for
+  the non-Swift path or the bindings generator. Test with `tests/HistoryTests.swift`
+  as documented in `PLAN-SWIFT.md`.
   With the `swift` feature, `swift/HistoryMenu.swift` shows the text message
   menu using titles and availability. Rust resolves the selected index.
   The native view draws the chat only when every loaded message is supported (plain text with

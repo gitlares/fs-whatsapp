@@ -1,0 +1,314 @@
+import AppKit
+
+extension FSHStr {
+    // Newlines embedded in a message or a quoted preview are not row boundaries.
+    var inline: String {
+        let value = string
+        guard value.contains(where: { $0.isNewline }) else { return value }
+        return String(value.map { $0.isNewline ? "\u{2028}" : $0 })
+    }
+
+    var string: String {
+        guard let ptr else { return "" }
+        return String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
+    }
+}
+
+typealias HistoryRGBA = (UInt8, UInt8, UInt8, UInt8)
+
+func historyColor(_ c: HistoryRGBA) -> NSColor {
+    NSColor(srgbRed: CGFloat(c.0) / 255, green: CGFloat(c.1) / 255,
+            blue: CGFloat(c.2) / 255, alpha: CGFloat(c.3) / 255)
+}
+
+private extension NSAttributedString.Key {
+    static let rowKey = Self("FSHKey")
+    static let rowKind = Self("FSHKind")
+    static let copyHeader = Self("FSHHeader")
+    static let messageBody = Self("FSHBody")
+}
+
+// One TextKit 1 document for the bounded window Rust supplies. Each row owns
+// one paragraph, including the newline. Line separators stay inside the row.
+final class HistoryText: NSTextView {
+    var notify: FSHNotify?
+    private var fills: [NSColor] = [.white, .green, .gray]
+    private var ink = NSColor.labelColor
+    private var tracking: NSTrackingArea?
+    private var hover: NSView?
+    private var hoverKey: UInt64 = 0
+    private var styles: [Int: NSParagraphStyle] = [:]
+    private let bodyFont = NSFont.systemFont(ofSize: 14)
+    private let timeFont = NSFont.systemFont(ofSize: 10.5)
+    private let centered: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.alignment = .center
+        p.paragraphSpacingBefore = 22
+        p.paragraphSpacing = 4
+        return p
+    }()
+
+    // NSTextView does not own an externally supplied TextKit stack.
+    private(set) var document: NSTextStorage!
+    var layout: NSLayoutManager { layoutManager! }
+    private var all: NSRange { NSRange(location: 0, length: document.length) }
+    override var isOpaque: Bool { false }
+
+    convenience init() {
+        let storage = NSTextStorage()
+        let manager = NSLayoutManager()
+        manager.allowsNonContiguousLayout = false
+        storage.addLayoutManager(manager)
+        let container = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        container.lineFragmentPadding = 0
+        manager.addTextContainer(container)
+        self.init(frame: NSRect(x: 0, y: 0, width: 400, height: 100), textContainer: container)
+        document = storage
+        isEditable = false
+        isSelectable = true
+        isRichText = true
+        drawsBackground = false
+        textContainerInset = NSSize(width: 0, height: 12)
+        isVerticallyResizable = true
+        isHorizontallyResizable = false
+        autoresizingMask = .width
+        minSize = .zero
+        maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        usesFontPanel = false
+        allowsUndo = false
+    }
+
+    private func style(_ paragraph: NSAttributedString, outgoing: Bool) -> NSParagraphStyle {
+        let limit = max(1, min(floor(bounds.width * 0.75), 560) - 24)
+        let box = paragraph.boundingRect(with: NSSize(width: limit, height: CGFloat.greatestFiniteMagnitude),
+                                         options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let tight = min(ceil(box.width) + 1, limit)
+        let key = Int(tight) * 2 + (outgoing ? 1 : 0)
+        if let cached = styles[key] { return cached }
+        let p = NSMutableParagraphStyle()
+        p.paragraphSpacingBefore = 15
+        p.lineBreakMode = .byWordWrapping
+        let free = max(0, bounds.width - 24 - tight)
+        p.headIndent = outgoing ? free : 24
+        p.firstLineHeadIndent = p.headIndent
+        p.tailIndent = outgoing ? -24 : -free
+        styles[key] = p
+        return p
+    }
+
+    func rewrap() {
+        styles.removeAll(keepingCapacity: true)
+        document.beginEditing()
+        defer { document.endEditing() }
+        paragraphs(in: all) { range, kind in
+            guard kind != 2 else { return }
+            let part = NSMutableAttributedString(attributedString: document.attributedSubstring(
+                from: NSRange(location: range.location, length: range.length - 1)))
+            part.removeAttribute(.paragraphStyle, range: NSRange(location: 0, length: part.length))
+            document.addAttribute(.paragraphStyle, value: style(part, outgoing: kind == 1), range: range)
+        }
+    }
+
+    func update(_ f: FSHFrame) {
+        hideHover()
+        let dim = historyColor(f.dim)
+        ink = historyColor(f.text)
+        fills = [historyColor(f.bubble_in), historyColor(f.bubble_out), historyColor(f.pill)]
+        let chunk = NSMutableAttributedString()
+        for item in UnsafeBufferPointer(start: f.items, count: f.item_count) {
+            let key = NSNumber(value: item.key)
+            if item.kind != 0 {
+                chunk.append(NSAttributedString(string: item.text.inline + "\n", attributes: [
+                    .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                    .foregroundColor: historyColor(f.pill_text), .paragraphStyle: centered,
+                    .rowKey: key, .rowKind: 2]))
+                continue
+            }
+            let p = NSMutableAttributedString()
+            func add(_ value: String, _ font: NSFont, _ color: NSColor) {
+                p.append(NSAttributedString(string: value, attributes: [.font: font, .foregroundColor: color]))
+            }
+            if item.name.len > 0 {
+                add(item.name.inline + "\u{2028}", .systemFont(ofSize: 12, weight: .semibold),
+                    historyColor(item.name_rgba))
+            }
+            if item.quote.len > 0 {
+                add("▎ " + item.quote.inline + "\u{2028}", .systemFont(ofSize: 12), dim)
+            }
+            let bodyStart = p.length
+            add(item.text.inline, bodyFont, ink)
+            p.addAttribute(.messageBody, value: true, range: NSRange(location: bodyStart, length: p.length - bodyStart))
+            let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
+            add((item.flags & 2 == 0 ? "  " : "  ★ ") + time, timeFont, dim)
+            let ticks = ["", "◷", "✓", "✓✓", "✓✓", "!"]
+            if item.own != 0, item.tick > 0, Int(item.tick) < ticks.count {
+                add("\u{a0}" + ticks[Int(item.tick)], timeFont,
+                    item.tick == 4 ? .systemBlue : item.tick == 5 ? .systemRed : dim)
+            }
+            if item.reactions.len > 0 { add("\u{2028}" + item.reactions.string, .systemFont(ofSize: 13), ink) }
+            let wrap = style(p, outgoing: item.own != 0)
+            add("\n", bodyFont, ink)
+            p.addAttributes([.rowKind: Int(item.own), .rowKey: key, .paragraphStyle: wrap,
+                             .copyHeader: item.header.string], range: NSRange(location: 0, length: p.length))
+            chunk.append(p)
+        }
+        switch f.mode {
+        case 2: document.append(chunk)
+        case 3: document.insert(chunk, at: 0)
+        default:
+            setSelectedRange(NSRange(location: 0, length: 0))
+            document.setAttributedString(chunk)
+        }
+    }
+
+    private func paragraphs(in range: NSRange, _ visit: (NSRange, Int) -> Void) {
+        let string = document.mutableString
+        var at = range.location
+        while at < NSMaxRange(range), at < string.length {
+            let row = string.paragraphRange(for: NSRange(location: at, length: 0))
+            if row.length > 1, let kind = document.attribute(.rowKind, at: at, effectiveRange: nil) as? Int {
+                visit(row, kind)
+            }
+            at = max(at + 1, NSMaxRange(row))
+        }
+    }
+
+    func key(at index: Int) -> UInt64 {
+        guard index < document.length else { return 0 }
+        return (document.attribute(.rowKey, at: index, effectiveRange: nil) as? NSNumber)?.uint64Value ?? 0
+    }
+
+    func start(of key: UInt64) -> Int? {
+        var result: Int?
+        document.enumerateAttribute(.rowKey, in: all) { value, range, stop in
+            if (value as? NSNumber)?.uint64Value == key {
+                result = range.location
+                stop.pointee = true
+            }
+        }
+        return result
+    }
+
+    func row(at point: NSPoint) -> NSRange? {
+        guard document.length > 0, layout.numberOfGlyphs > 0 else { return nil }
+        let local = NSPoint(x: point.x - textContainerOrigin.x, y: max(0, point.y - textContainerOrigin.y))
+        let glyph = layout.glyphIndex(for: local, in: textContainer!)
+        let index = layout.characterIndexForGlyph(at: min(glyph, layout.numberOfGlyphs - 1))
+        return document.mutableString.paragraphRange(for: NSRange(location: min(index, document.length - 1), length: 0))
+    }
+
+    func lineY(_ start: Int) -> CGFloat {
+        let glyph = layout.glyphIndexForCharacter(at: start)
+        return layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + textContainerOrigin.y
+    }
+
+    // Drawing and all mouse actions share exactly the same line fragment bounds.
+    private func bubble(_ row: NSRange, kind: Int) -> NSRect {
+        let content = NSRange(location: row.location, length: row.length - 1)
+        let glyphs = layout.glyphRange(forCharacterRange: content, actualCharacterRange: nil)
+        var used = NSRect.null
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { _, rect, _, _, _ in used = used.union(rect) }
+        return used.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+            .insetBy(dx: kind == 2 ? -10 : -12, dy: kind == 2 ? -3 : -6)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let local = dirtyRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+        let glyphs = layout.glyphRange(forBoundingRect: local.insetBy(dx: 0, dy: -40), in: textContainer!)
+        paragraphs(in: layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)) { row, kind in
+            let rect = bubble(row, kind: kind)
+            guard rect.intersects(dirtyRect) else { return }
+            fills[kind].setFill()
+            let radius: CGFloat = kind == 2 ? rect.height / 2 : 16
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        }
+        super.draw(dirtyRect)
+    }
+
+    override func writeSelection(to board: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+        let selected = selectedRange()
+        var bodies = [String]()
+        var lines = [String]()
+        if types.contains(.string) {
+            paragraphs(in: selected) { row, _ in
+                var body = ""
+                document.enumerateAttribute(.messageBody, in: NSIntersectionRange(selected, row)) { flag, part, _ in
+                    if flag != nil { body += self.document.mutableString.substring(with: part) }
+                }
+                guard !body.isEmpty else { return }
+                body = body.replacingOccurrences(of: "\u{2028}", with: "\n")
+                bodies.append(body)
+                let header = document.attribute(.copyHeader, at: row.location, effectiveRange: nil) as? String ?? ""
+                lines.append(header + body)
+            }
+        }
+        guard let first = bodies.first else { return super.writeSelection(to: board, types: types) }
+        board.declareTypes([.string], owner: nil)
+        return board.setString(bodies.count == 1 ? first : lines.joined(separator: "\n"), forType: .string)
+    }
+
+    func hit(_ point: NSPoint, beside: Bool = false) -> (UInt64, NSRect, Int)? {
+        let probe = beside ? NSPoint(x: bounds.midX, y: point.y) : point
+        guard let row = row(at: probe), row.length > 1,
+              let kind = document.attribute(.rowKind, at: row.location, effectiveRange: nil) as? Int,
+              kind != 2 else { return nil }
+        let rect = bubble(row, kind: kind)
+        guard point.y >= rect.minY, point.y <= rect.maxY, rect.contains(point) != beside else { return nil }
+        return (key(at: row.location), rect, kind)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let (key, _, _) = hit(convert(event.locationInWindow, from: nil)) {
+            notify?(9, Int64(bitPattern: key))
+        } else { super.rightMouseDown(with: event) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2, let (key, _, _) = hit(convert(event.locationInWindow, from: nil), beside: true) {
+            notify?(10, Int64(bitPattern: key))
+        } else { super.mouseDown(with: event) }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited,
+            .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    @objc private func action(_ button: NSButton) { notify?(Int32(button.tag), Int64(bitPattern: hoverKey)) }
+    func hideHover() { hover?.isHidden = true }
+    override func mouseExited(with event: NSEvent) { hideHover() }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        guard #available(macOS 26, *) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if let hover, !hover.isHidden, hover.frame.insetBy(dx: -8, dy: -8).contains(point) { return }
+        guard let (key, bubble, kind) = hit(point) else { hideHover(); return }
+        if hover == nil {
+            let bar = NSGlassEffectContainerView(frame: NSRect(x: 0, y: 0, width: 96, height: 28))
+            bar.spacing = 0
+            let holder = NSView(frame: bar.bounds)
+            let actions = [("face.smiling", "Reaccionar"), ("arrowshape.turn.up.left", "Responder"),
+                           ("arrowshape.turn.up.right", "Reenviar")]
+            for (index, (symbol, name)) in actions.enumerated() {
+                let glass = NSGlassEffectView(frame: NSRect(x: index * 34, y: 0, width: 28, height: 28))
+                glass.cornerRadius = 14
+                let button = historyButton(symbol, name, target: self, action: #selector(action(_:)), tag: 6 + index)
+                button.contentTintColor = ink
+                glass.contentView = button
+                holder.addSubview(glass)
+            }
+            bar.contentView = holder
+            addSubview(bar)
+            hover = bar
+        }
+        hoverKey = key
+        hover?.setFrameOrigin(NSPoint(x: kind == 0 ? bubble.maxX + 8 : bubble.minX - 104, y: bubble.midY - 14))
+        hover?.isHidden = false
+    }
+}

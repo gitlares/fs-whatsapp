@@ -1,0 +1,44 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+// Matches src/macos/history.rs. All input buffers are borrowed for one call.
+typedef struct { const uint8_t *ptr; size_t len; } FSHStr;
+typedef struct {
+    uint64_t key;
+    uint8_t kind, own, tick, flags;
+    int64_t ts;
+    FSHStr text, name, quote, reactions, footer, header;
+    uint8_t name_rgba[4];
+} FSHItem;
+typedef struct {
+    uint8_t shown;
+    double glass[4], avatar[4], radius;
+    FSHStr title, subtitle, picture, initials;
+    uint8_t fill[4], text[4], sub[4], on_avatar[4];
+    uint8_t badge;
+    uint8_t dots[3][4];
+    size_t dot_count;
+} FSHChip;
+typedef struct { uint8_t shown; double rect[4], ease; uint8_t veil[4]; } FSHBand;
+typedef struct { uint8_t shown; double row[4], close[4], keys[4]; FSHStr text; uint8_t color[4]; } FSHHint;
+typedef struct { FSHStr text; uint8_t error; } FSHToast;
+typedef struct {
+    double x, y, w, h, ppp, inset_top, inset_bottom;
+    uint8_t hidden;
+    FSHChip chip;
+    FSHBand band, bottom_band;
+    FSHHint hint;
+    const FSHToast *toasts; size_t toast_count; double toast_bottom;
+    uint8_t mode;
+    const FSHItem *items; size_t item_count;
+    uint8_t scroll_bottom; uint64_t scroll_key; int8_t page;
+    uint8_t background[4], bubble_in[4], bubble_out[4], text[4], dim[4], pill[4], pill_text[4];
+} FSHFrame;
+typedef struct {
+    double offset, max_offset;
+    int64_t messages;
+    uint8_t at_bottom, exists;
+    uint64_t top_key, bottom_key;
+} FSHState;
+typedef void (*FSHNotify)(int32_t kind, int64_t value);

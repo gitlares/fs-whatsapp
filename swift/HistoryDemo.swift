@@ -1,0 +1,61 @@
+import AppKit
+
+@_cdecl("fs_history_window_shot_after")
+public func historyShot(_ raw: UnsafeMutableRawPointer, _ path: UnsafePointer<CChar>, _ seconds: Double) {
+    #if FS_WHATS_DEMO
+    let host = Unmanaged<NSView>.fromOpaque(raw).takeUnretainedValue()
+    let url = URL(fileURLWithPath: String(cString: path))
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak host] in
+        typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let window = host?.window,
+              let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return }
+        let capture = unsafeBitCast(symbol, to: Capture.self)
+        guard let image = capture(.null, 8, UInt32(window.windowNumber), 1)?.takeRetainedValue() else { return }
+        let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        try? data?.write(to: url, options: .atomic)
+    }
+    #endif
+}
+
+#if FS_WHATS_DEMO
+extension HistoryController {
+    func startProbe() {
+        driving = true
+        guard let mode = ProcessInfo.processInfo.environment["FS_WHATS_NATIVE_HISTORY_TEST"] else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, let window = self.scroll.window else { return }
+            switch mode {
+            case "scroll":
+                self.step(140)
+            case "resize":
+                let size = window.contentLayoutRect.size
+                window.setContentSize(NSSize(width: size.width - 140, height: size.height))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak window] in window?.setContentSize(size) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                    if let self { NSLog("history: resize bottom=%d", Int(self.state.at_bottom)) }
+                }
+            case "menu":
+                let rect = self.text.visibleRect
+                for y in stride(from: rect.maxY - 40, through: rect.minY, by: -8) {
+                    for x in [CGFloat(120), rect.width - 120] {
+                        if let (key, _, _) = self.text.hit(NSPoint(x: x, y: y)) {
+                            self.text.notify?(9, Int64(bitPattern: key))
+                            return
+                        }
+                    }
+                }
+            default: break
+            }
+        }
+    }
+
+    private func step(_ count: Int) {
+        guard count > 0, scroll.window != nil else {
+            NSLog("history: scroll done rows=%lld offset=%.1f bottom=%d", state.messages, offset, Int(state.at_bottom))
+            return
+        }
+        jump(offset - 1200)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.step(count - 1) }
+    }
+}
+#endif

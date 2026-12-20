@@ -31,13 +31,18 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/sheet.m");
     println!("cargo:rerun-if-changed=src/macos/info_column.m");
     println!("cargo:rerun-if-changed=src/macos/emoji_panel.m");
-    cc::Build::new()
+    let mut native = cc::Build::new();
+    if std::env::var_os("CARGO_FEATURE_SWIFT").is_none()
+        || std::env::var_os("FS_WHATS_SKIP_SWIFT").is_some()
+    {
+        native.file("src/macos/history.m");
+    }
+    native
         .file("src/macos/new_chat.m")
         .file("src/macos/chat_search.m")
         .file("src/macos/chat_list.m")
         .file("src/macos/rail.m")
         .file("src/macos/header.m")
-        .file("src/macos/history.m")
         .file("src/macos/call_controls.m")
         .file("src/macos/labels.m")
         .file("src/macos/composer.m")
@@ -97,6 +102,12 @@ fn swift() {
         .args(["-emit-library", "-static", "-parse-as-library"])
         .args(["-module-name", "FsWhatsSwift", "-swift-version", "5"])
         .args(["-target", target])
+        .args(["-import-objc-header", "swift/HistoryABI.h"])
+        .args(if std::env::var_os("CARGO_FEATURE_DEMO").is_some() {
+            vec!["-D", "FS_WHATS_DEMO"]
+        } else {
+            vec![]
+        })
         .arg(if debug { "-Onone" } else { "-O" })
         .args(if debug { vec!["-g"] } else { vec![] })
         .arg("-module-cache-path")

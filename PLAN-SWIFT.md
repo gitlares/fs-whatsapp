@@ -38,7 +38,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 ## Pendiente, en orden
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial experimental usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El resto del historial sigue en AppKit con Objective-C y egui participa en el diseño de la pantalla.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial experimental usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. Con `swift` y `FS_WHATS_NATIVE_HISTORY=1` el historial de texto simple también está en Swift. La ventana y la distribución general siguen en egui. Las conversaciones con contenido aún incompatible vuelven completas a egui.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se retiran egui, eframe, winit y el renderizador de la ventana anterior.
 9. **Memoria y rendimiento.** Medir el cliente completamente nativo en uso y en reposo. Priorizar las optimizaciones según el coste observado y repetir las mediciones con el mismo contenido.
 
@@ -142,3 +142,34 @@ Solo una pareja nativa completa y una pasada de referencia cumplieron el criteri
 Durante el recorrido de 140 desplazamientos, ambas versiones terminaron con 300 filas y la misma posición. El tiempo de CPU del proceso, medido con `ps -o time`, pasó de 5,29 a 5,38 s durante recorridos de 9,35 y 9,25 s. La huella física tras estabilizarse pasó de 158,55 a 154,13 MiB. Una pasada por versión resulta insuficiente para atribuir una mejora de CPU.
 
 Con `history-date` las capturas situaron el mensaje 46 en el mismo lugar. La prueba de cambio de tamaño conservó el final del chat y el menú Swift mostró ocho entradas. La prueba de interfaz sin ventana comprueba que el historial nativo deja vacía la caché de alturas y que egui la vuelve a crear al recuperar el control.
+
+### Historial de texto en Swift y AppKit
+
+El binario con `swift` utiliza un único `NSTextView` para la ventana de mensajes de Rust. `swift/HistoryABI.h` describe los datos que se prestan durante cada llamada. El texto, la selección, la copia, los gestos y el desplazamiento pertenecen a Swift. Los controles flotantes usan el material del sistema en macOS 26. El difuminado de los extremos se calcula sobre dos franjas con Accelerate. El binario sin Swift conserva `history.m`.
+
+El siguiente paso es admitir formato, enlaces y menciones y mantener el punto de lectura al pasar entre ambas vistas. Los adjuntos, la selección con casillas y la navegación de mensajes con teclado aún requieren egui. La activación sigue siendo experimental hasta la revisión visual.
+
+Para comprobar el contrato sin abrir una ventana visible, usar el siguiente ensayo con datos ficticios y un portapapeles privado.
+
+```sh
+scripts/with-build sh -ec '
+  swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
+    -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryText.swift \
+    swift/HistoryOverlay.swift swift/HistoryFrost.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
+  HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/ht"
+'
+```
+
+El ensayo cubre copia entre mensajes, emojis, saltos de línea, los límites de las burbujas, saltos a mensajes y por página, cambios de ancho, carga de filas anteriores, cambio de ventana de mensajes, llegada de mensajes y retirada de la vista. Para probar la demo del README, usar `FS_WHATS_NATIVE_HISTORY_TEST` con `scroll`, `resize` o `menu`.
+
+En `history-date`, las capturas de ambas vistas situaron el mensaje 46 a la misma altura. En `history-spike` el menú mostró ocho opciones y la vista permaneció al final al estrechar y restaurar la ventana. Durante el ensayo de 140 desplazamientos ambas vistas mantuvieron 300 filas. La huella física tras estabilizarse fue de 151,69 MiB en Objective-C y 152,70 MiB en Swift. Se registraron 4,64 y 5,49 s de CPU de proceso respectivamente. Swift aún estaba arrancando al tomar la primera muestra y el desplazamiento automático terminó en ventanas de mensajes distintas. Estos tiempos no permiten concluir cuál consume menos CPU.
+
+La ronda final de `scripts/demo-memory.py` usó la demo en primer plano, 5.000 mensajes, 1096 × 781 puntos, perfil de desarrollo con `demo,swift` y sin capturas simultáneas.
+
+| Historial | Mediana en reposo (MiB) | Pico con arranque (MiB) |
+| --- | ---: | ---: |
+| AppKit en Objective-C (`5b75399`) | 131,10 | 332,05 |
+| AppKit en Swift | 141,10 | 334,10 |
+| egui con el binario nuevo | 124,80 | 319,44 |
+
+En esa ronda Swift usó 16,30 MiB más que egui. En dos rondas previas sin capturas, antes del último ajuste de saltos de línea y liberación de objetos temporales, Objective-C midió 145,03 y 144,86 MiB y Swift midió 141,31 y 141,20 MiB. La diferencia cambia de signo entre pasadas. Falta medir el cliente cuando desaparezca el motor de interfaz anterior.
