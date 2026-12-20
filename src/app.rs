@@ -2316,7 +2316,7 @@ impl App {
     /// wallpaper preview alike.
     pub fn wallpaper(&self) -> crate::wallpaper::Look {
         crate::wallpaper::Look {
-            color: self.settings.wallpaper_background(&self.palette),
+            color: crate::ui::wallpaper_background(&self.settings, &self.palette),
             doodles: self.settings.show_wallpaper,
             image: self
                 .account()
@@ -4149,7 +4149,11 @@ impl App {
                 local,
                 remote,
                 from,
-            } => self.handle_call_video(local, remote, from),
+            } => self.handle_call_video(
+                local.map(crate::ui::pixels::shared),
+                remote.map(crate::ui::pixels::shared),
+                from,
+            ),
             Event::CallLog(entries) => {
                 self.call_log = entries;
                 self.call_log_loaded = true;
@@ -5298,7 +5302,9 @@ impl App {
                     && matches!(staged.item, Pending::Picture { .. })
                 {
                     staged.preview = Some(std::sync::Arc::new(
-                        image.unwrap_or_else(egui::ColorImage::example),
+                        image
+                            .map(egui::ColorImage::from)
+                            .unwrap_or_else(egui::ColorImage::example),
                     ));
                 }
             }
@@ -14882,7 +14888,7 @@ mod tests {
         app.apply_backend_event(
             Event::PicturePreviewReady {
                 target,
-                image: Some(egui::ColorImage::example()),
+                image: Some(crate::model::RgbaImage::filled([1, 1], [0, 0, 0, 255])),
             },
             false,
         );
@@ -14901,7 +14907,7 @@ mod tests {
         app.apply_backend_event(
             Event::PicturePreviewReady {
                 target,
-                image: Some(egui::ColorImage::example()),
+                image: Some(crate::model::RgbaImage::filled([1, 1], [0, 0, 0, 255])),
             },
             false,
         );

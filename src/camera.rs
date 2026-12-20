@@ -463,7 +463,7 @@ impl Full {
             Self::Yuv { planes, size } => {
                 let (width, height) = *size;
                 let (luma, chroma) = (width * height, (width / 2) * (height / 2));
-                crate::video::rgb_image(
+                egui::ColorImage::from(crate::video::rgb_image(
                     &planes[..luma],
                     &planes[luma..luma + chroma],
                     &planes[luma + chroma..luma + 2 * chroma],
@@ -471,7 +471,7 @@ impl Full {
                     *size,
                     *size,
                     0,
-                )
+                ))
             }
             #[cfg(any(test, feature = "demo"))]
             Self::Image(image) => (**image).clone(),
@@ -584,7 +584,7 @@ fn view(shared: &Shared, repaint: &egui::Context) {
                 break;
             }
         }
-        let image = crate::video::rgb_image(
+        let image = egui::ColorImage::from(crate::video::rgb_image(
             &planes[..luma],
             &planes[luma..luma + chroma],
             &planes[luma + chroma..],
@@ -592,7 +592,7 @@ fn view(shared: &Shared, repaint: &egui::Context) {
             size,
             preview,
             0,
-        );
+        ));
         *locked(&shared.latest) = Some(Latest {
             preview: std::sync::Arc::new(image),
             full: Full::Yuv {

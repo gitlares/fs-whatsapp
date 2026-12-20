@@ -320,15 +320,6 @@ impl WallpaperColor {
             Self::MaireTwo => [35, 35, 31],
         })
     }
-
-    /// The colour drawn under `palette`: [`Self::Theme`] is its chat colour,
-    /// read at draw time so a theme switch or Omarchy reload shows at once.
-    pub fn color32(self, palette: &crate::theme::Palette) -> egui::Color32 {
-        match self.rgb() {
-            Some([r, g, b]) => egui::Color32::from_rgb(r, g, b),
-            None => palette.chat,
-        }
-    }
 }
 
 /// How long FS Whats may go without input before the app lock locks it:
@@ -439,7 +430,7 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub custom_theme_cache: Option<crate::theme::CustomTheme>,
-    /// egui zoom factor.
+    /// Interface zoom factor.
     pub zoom: f32,
     pub sidebar_width: f32,
     /// Width of the search pane beside the open chat.
@@ -734,11 +725,6 @@ impl Settings {
         } else {
             self.wallpaper_color
         }
-    }
-
-    /// The wallpaper colour for `palette`, with Theme resolved against it.
-    pub fn wallpaper_background(&self, palette: &crate::theme::Palette) -> egui::Color32 {
-        self.wallpaper_color_for(palette.dark).color32(palette)
     }
 
     pub(crate) fn cached_palette(&self) -> Option<crate::theme::Palette> {
@@ -1516,31 +1502,6 @@ mod tests {
         assert_eq!(WallpaperColor::Beige.rgb(), Some([245, 241, 235]));
         assert_eq!(WallpaperColor::Black.rgb(), Some([22, 23, 23]));
         assert_eq!(WallpaperColor::WillowBrook.label(), "Willow Brook");
-    }
-
-    #[test]
-    fn the_theme_wallpaper_is_the_palettes_chat_colour() {
-        use crate::theme::Palette;
-        let settings = Settings::default();
-        assert_eq!(settings.wallpaper_color, WallpaperColor::Theme);
-        assert_eq!(settings.dark_wallpaper_color, WallpaperColor::Theme);
-        let light = Palette::light();
-        let dark = Palette::dark();
-        assert_eq!(settings.wallpaper_background(&light), light.chat);
-        assert_eq!(settings.wallpaper_background(&dark), dark.chat);
-        let mut custom = Palette::dark();
-        custom.chat = egui::Color32::from_rgb(30, 30, 46);
-        assert_eq!(settings.wallpaper_background(&custom), custom.chat);
-        // A fixed colour ignores the palette.
-        let chosen = Settings {
-            dark_wallpaper_color: WallpaperColor::Nordic,
-            ..Settings::default()
-        };
-        assert_eq!(
-            chosen.wallpaper_background(&custom),
-            egui::Color32::from_rgb(15, 36, 36)
-        );
-        assert_eq!(chosen.wallpaper_background(&light), light.chat);
     }
 
     /// Saves handed to the file writer write the same files `save` does,

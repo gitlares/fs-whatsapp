@@ -1840,7 +1840,7 @@ fn wallpaper_color_button(
     color: WallpaperColor,
     selected: WallpaperColor,
 ) -> bool {
-    let fill = color.color32(palette);
+    let fill = crate::ui::wallpaper_color(color, palette);
     let label = wallpaper_label(locale, color);
     // Theme follows the palette, so its swatch names itself.
     let text = if color == WallpaperColor::Theme {

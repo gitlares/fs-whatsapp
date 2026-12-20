@@ -21,6 +21,41 @@ pub const PAGE: usize = 60;
 /// in when the work started.
 pub type AttachmentId = u64;
 
+/// A picture as plain pixels: `size` is `[width, height]` in pixels and `pixels` runs row by
+/// row from the top. Each pixel is premultiplied RGBA8, the layout the interface uploads as a
+/// texture, so the conversion to the UI's image type moves the buffer without touching it
+/// (`ui::pixels`). The runtime builds and sends these without naming the UI toolkit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbaImage {
+    pub size: [usize; 2],
+    pub pixels: Vec<[u8; 4]>,
+}
+
+impl RgbaImage {
+    /// An image of `size` where every pixel is `pixel`.
+    pub fn filled(size: [usize; 2], pixel: [u8; 4]) -> Self {
+        Self {
+            size,
+            pixels: vec![pixel; size[0] * size[1]],
+        }
+    }
+
+    /// Premultiplies one unmultiplied RGBA pixel with the same rounding the UI's colour type uses,
+    /// so a picture converted here matches one the UI built from unmultiplied bytes.
+    pub fn premultiply([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+        // 0 and 255 need no arithmetic; every other alpha rounds each channel to nearest.
+        fn mul(value: u8, alpha: u8) -> u8 {
+            let p = u16::from(value) * u16::from(alpha) + 128;
+            ((p + (p >> 8)) >> 8) as u8
+        }
+        match a {
+            0 => [0, 0, 0, 0],
+            255 => [r, g, b, 255],
+            a => [mul(r, a), mul(g, a), mul(b, a), a],
+        }
+    }
+}
+
 /// A display-name mention selected in the composer and captured with a send.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposerMention {

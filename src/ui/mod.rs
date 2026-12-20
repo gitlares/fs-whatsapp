@@ -30,6 +30,7 @@ pub mod new_group;
 pub(crate) mod overlay;
 pub mod pane;
 pub mod picker;
+pub mod pixels;
 pub mod polls;
 pub mod rail;
 pub mod settings;
@@ -44,6 +45,27 @@ use crate::app::App;
 use crate::backend::LinkStatus;
 use crate::model::{Action, Page, ToastKind};
 use crate::theme::{self, Icon};
+
+/// The colour a wallpaper choice draws under `palette`: a fixed colour as chosen, or the
+/// palette's chat colour for [`WallpaperColor::Theme`], read at draw time so a theme switch or
+/// Omarchy reload shows at once.
+pub(crate) fn wallpaper_color(
+    choice: crate::settings::WallpaperColor,
+    palette: &crate::theme::Palette,
+) -> egui::Color32 {
+    match choice.rgb() {
+        Some([r, g, b]) => egui::Color32::from_rgb(r, g, b),
+        None => palette.chat,
+    }
+}
+
+/// The wallpaper colour for `palette`, with Theme resolved against it.
+pub(crate) fn wallpaper_background(
+    settings: &crate::settings::Settings,
+    palette: &crate::theme::Palette,
+) -> egui::Color32 {
+    wallpaper_color(settings.wallpaper_color_for(palette.dark), palette)
+}
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -188,7 +210,7 @@ fn central_background(app: &App) -> egui::Color32 {
         // The conversation paints its own translucent background.
         egui::Color32::TRANSPARENT
     } else if conversation {
-        app.settings.wallpaper_background(&app.palette)
+        wallpaper_background(&app.settings, &app.palette)
     } else if chats {
         // No chat is open: the theme's own chat colour, not a wallpaper
         // colour picked for conversations (#829).
@@ -759,7 +781,7 @@ mod idle_tests {
         app.chats.push(chat);
         assert_eq!(
             central_background(&app),
-            crate::settings::WallpaperColor::Nordic.color32(&app.palette),
+            wallpaper_color(crate::settings::WallpaperColor::Nordic, &app.palette),
             "an open chat keeps its wallpaper colour"
         );
     }
@@ -1167,5 +1189,36 @@ mod idle_tests {
             !shown.iter().any(|text| text == "Message 0"),
             "the oldest never flashes: {shown:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wallpaper_tests {
+    use super::*;
+
+    #[test]
+    fn the_theme_wallpaper_is_the_palettes_chat_colour() {
+        use crate::settings::{Settings, WallpaperColor};
+        use crate::theme::Palette;
+        let settings = Settings::default();
+        assert_eq!(settings.wallpaper_color, WallpaperColor::Theme);
+        assert_eq!(settings.dark_wallpaper_color, WallpaperColor::Theme);
+        let light = Palette::light();
+        let dark = Palette::dark();
+        assert_eq!(wallpaper_background(&settings, &light), light.chat);
+        assert_eq!(wallpaper_background(&settings, &dark), dark.chat);
+        let mut custom = Palette::dark();
+        custom.chat = egui::Color32::from_rgb(30, 30, 46);
+        assert_eq!(wallpaper_background(&settings, &custom), custom.chat);
+        // A fixed colour ignores the palette.
+        let chosen = Settings {
+            dark_wallpaper_color: WallpaperColor::Nordic,
+            ..Settings::default()
+        };
+        assert_eq!(
+            wallpaper_background(&chosen, &custom),
+            egui::Color32::from_rgb(15, 36, 36)
+        );
+        assert_eq!(wallpaper_background(&chosen, &light), light.chat);
     }
 }

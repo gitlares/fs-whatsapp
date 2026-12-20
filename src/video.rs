@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
 use crate::backend::Waker;
+use crate::model::RgbaImage;
 
 mod native;
 pub use native::install;
@@ -1530,7 +1531,7 @@ pub(crate) fn rgb_image(
     size: (usize, usize),
     out: (usize, usize),
     turns: u8,
-) -> ColorImage {
+) -> RgbaImage {
     convert(
         &Planes {
             y,
@@ -1577,11 +1578,11 @@ fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Opt
         strides: yuv.strides(),
         size: (width, height),
     };
-    Some(convert(
+    Some(ColorImage::from(convert(
         &planes,
         (out_width as usize, out_height as usize),
         turns,
-    ))
+    )))
 }
 
 /// A YUV 4:2:0 picture as the decoder leaves it.
@@ -1598,7 +1599,7 @@ struct Planes<'a> {
 /// sample per output pixel, so a large video costs about as much as a small
 /// one; when scaling, luma is averaged over the first two by two source
 /// pixels each output pixel covers, which keeps downscaled edges smooth.
-fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
+fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> RgbaImage {
     let (width, height) = planes.size;
     let (out_width, out_height) = out;
     let turned = if turns % 2 == 1 {
@@ -1607,7 +1608,7 @@ fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
         [out_width, out_height]
     };
     let scaling = out != planes.size;
-    let mut pixels = vec![egui::Color32::BLACK; out_width * out_height];
+    let mut pixels = vec![[0, 0, 0, 255]; out_width * out_height];
     for oy in 0..out_height {
         let sy = (oy * height / out_height).min(height - 1);
         let below = if scaling {
@@ -1637,23 +1638,32 @@ fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
             pixels[ty * turned[0] + tx] = rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
         }
     }
-    ColorImage::new(turned, pixels)
+    RgbaImage {
+        size: turned,
+        pixels,
+    }
 }
 
 /// One limited-range BT.601 pixel in RGB.
-fn rgb(y: i32, u: i32, v: i32) -> egui::Color32 {
+fn rgb(y: i32, u: i32, v: i32) -> [u8; 4] {
     let (c, d, e) = (298 * (y - 16), u - 128, v - 128);
     let channel = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
-    egui::Color32::from_rgb(
+    [
         channel(c + 409 * e),
         channel(c - 100 * d - 208 * e),
         channel(c + 516 * d),
-    )
+        255,
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conversion as the interface draws it, for the assertions below.
+    fn colors(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
+        ColorImage::from(convert(planes, out, turns))
+    }
 
     const SAMPLE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -2248,18 +2258,18 @@ mod tests {
         };
         let black = egui::Color32::from_rgb(0, 0, 0);
         let white = egui::Color32::from_rgb(255, 255, 255);
-        let full = convert(&planes, (4, 2), 0);
+        let full = colors(&planes, (4, 2), 0);
         assert_eq!(full.resolution(), [4, 2]);
         assert_eq!(full.pixels()[..4], [black, black, white, white]);
-        let half = convert(&planes, (2, 1), 0);
+        let half = colors(&planes, (2, 1), 0);
         assert_eq!(half.pixels(), [black, white]);
         // A quarter turn clockwise puts the left half on top.
-        let turned = convert(&planes, (2, 1), 1);
+        let turned = colors(&planes, (2, 1), 1);
         assert_eq!(turned.resolution(), [1, 2]);
         assert_eq!(turned.pixels(), [black, white]);
-        let upside_down = convert(&planes, (2, 1), 2);
+        let upside_down = colors(&planes, (2, 1), 2);
         assert_eq!(upside_down.pixels(), [white, black]);
-        let back = convert(&planes, (2, 1), 3);
+        let back = colors(&planes, (2, 1), 3);
         assert_eq!(back.pixels(), [white, black]);
     }
 
@@ -2287,7 +2297,7 @@ mod tests {
         };
         let black = egui::Color32::from_rgb(0, 0, 0);
         let white = egui::Color32::from_rgb(255, 255, 255);
-        let upright = convert(&planes, (4, 2), orientation_turns(1));
+        let upright = colors(&planes, (4, 2), orientation_turns(1));
         assert_eq!(
             upright.resolution(),
             [2, 4],
@@ -2298,18 +2308,18 @@ mod tests {
             [white, white, white, white, black, black, black, black]
         );
         // An upright frame is left alone, and a half turn swaps the halves without reshaping.
-        let alone = convert(&planes, (4, 2), orientation_turns(0));
+        let alone = colors(&planes, (4, 2), orientation_turns(0));
         assert_eq!(alone.resolution(), [4, 2]);
         assert_eq!(alone.pixels()[..4], [black, black, white, white]);
-        let halves = convert(&planes, (4, 2), orientation_turns(2));
+        let halves = colors(&planes, (4, 2), orientation_turns(2));
         assert_eq!(halves.resolution(), [4, 2]);
         assert_eq!(halves.pixels()[..4], [white, white, black, black]);
     }
 
     #[test]
     fn primaries_convert_to_their_colours() {
-        let near = |a: egui::Color32, b: [u8; 3]| {
-            a.r().abs_diff(b[0]) <= 2 && a.g().abs_diff(b[1]) <= 2 && a.b().abs_diff(b[2]) <= 2
+        let near = |a: [u8; 4], b: [u8; 3]| {
+            a[0].abs_diff(b[0]) <= 2 && a[1].abs_diff(b[1]) <= 2 && a[2].abs_diff(b[2]) <= 2
         };
         // Limited-range BT.601 red, green, and blue.
         assert!(near(rgb(81, 90, 240), [255, 0, 0]));
