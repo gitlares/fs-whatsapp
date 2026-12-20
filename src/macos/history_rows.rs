@@ -152,135 +152,192 @@ fn reaction_line(message: &Message) -> String {
         .join("  ")
 }
 
-/// The rows of a chat, with its day pills and unread divider, or `None` when
-/// any message is not supported.
-pub fn build(messages: &[Message], context: &Context<'_>) -> Option<Vec<Row>> {
+/// One position in the transcript. Never retain a second copy of the
+/// message body, quote, sender or formatted timestamp outside the window.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Slot {
+    pub key: u64,
+    source: usize,
+    pub kind: Kind,
+}
+
+pub(crate) fn index(
+    messages: &[Message],
+    locale: crate::i18n::Locale,
+    divider: Option<&str>,
+) -> Option<Vec<Slot>> {
     if !chat_supported(messages) {
         return None;
     }
-    let mut rows = Vec::with_capacity(messages.len() + 8);
+    let mut slots = Vec::with_capacity(messages.len() + 8);
     let mut day = None;
-    for message in messages {
-        let label = crate::util::day_label(context.locale, message.timestamp);
-        if day.as_ref() != Some(&label) {
-            rows.push(Row {
+    for (source, message) in messages.iter().enumerate() {
+        let date = crate::util::day_key(message.timestamp);
+        if day != Some(date) {
+            let label = crate::util::day_label(locale, message.timestamp);
+            slots.push(Slot {
                 key: key_of(&format!("day:{label}:{}", message.id)),
+                source,
                 kind: Kind::Separator,
-                id: String::new(),
-                own: false,
-                timestamp: message.timestamp,
-                text: label.clone(),
-                name: None,
-                name_hue: 0.0,
-                quote: None,
-                reactions: String::new(),
-                edited: false,
-                starred: false,
-                footer: String::new(),
-                tick: Tick::None,
-                copy_header: String::new(),
             });
-            day = Some(label);
+            day = Some(date);
         }
-        if let Some((id, count)) = context.divider
-            && id == message.id
-        {
-            rows.push(Row {
-                key: key_of(&format!("divider:{id}")),
+        if divider == Some(message.id.as_str()) {
+            slots.push(Slot {
+                key: key_of(&format!("divider:{}", message.id)),
+                source,
                 kind: Kind::Divider,
-                id: String::new(),
-                own: false,
-                timestamp: message.timestamp,
-                text: crate::i18n::ngettext(
-                    context.locale,
-                    "{} unread message",
-                    "{} unread messages",
-                    count,
-                )
-                .replace("{}", &count.to_string()),
-                name: None,
-                name_hue: 0.0,
-                quote: None,
-                reactions: String::new(),
-                edited: false,
-                starred: false,
-                footer: String::new(),
-                tick: Tick::None,
-                copy_header: String::new(),
             });
         }
-        let who = if message.from_me {
-            context.my_name.to_owned()
-        } else {
-            (context.name_of)(&message.sender, message.sender_name.as_deref())
-        };
-        if let Content::DisappearingTimer { seconds } = &message.content {
-            // The notice names who changed the timer, as egui's chip does.
-            let name = if message.from_me {
-                crate::i18n::gettext(context.locale, "You").into_owned()
-            } else {
-                who.clone()
-            };
-            rows.push(Row {
-                key: key_of(&message.id),
-                kind: Kind::Notice,
-                id: String::new(),
-                own: false,
-                timestamp: message.timestamp,
-                text: crate::util::disappearing_change(context.locale, &name, *seconds),
-                name: None,
-                name_hue: 0.0,
-                quote: None,
-                reactions: String::new(),
-                edited: false,
-                starred: false,
-                footer: String::new(),
-                tick: Tick::None,
-                copy_header: String::new(),
-            });
-            continue;
-        }
-        let text = match &message.content {
-            Content::Text { text, .. } => text.clone(),
-            _ => crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
-        };
-        let quote = message.quoted.as_ref().map(|quoted| {
-            let name = quoted
-                .sender_name
-                .clone()
-                .unwrap_or_else(|| (context.name_of)(&quoted.sender, None));
-            let summary: String = quoted.summary.chars().take(120).collect();
-            format!("{name}: {summary}")
-        });
-        rows.push(Row {
+        slots.push(Slot {
             key: key_of(&message.id),
+            source,
             kind: Kind::Message,
-            id: message.id.clone(),
-            own: message.from_me,
-            timestamp: message.timestamp,
-            text,
-            name: (context.group && !message.from_me).then(|| who.clone()),
-            name_hue: crate::util::hue(&message.sender),
-            quote,
-            reactions: reaction_line(message),
-            edited: message.edited,
-            footer: if message.edited {
-                format!(
-                    "{} {}",
-                    crate::i18n::gettext(context.locale, "edited"),
-                    crate::util::clock(message.timestamp)
-                )
-            } else {
-                crate::util::clock(message.timestamp)
-            },
-            starred: context
-                .starred
-                .is_some_and(|starred| starred.contains(&message.id)),
-            tick: tick_of(message),
-            copy_header: format!("[{}] {}: ", crate::util::copy_stamp(message.timestamp), who),
         });
     }
-    Some(rows)
+    Some(slots)
+}
+
+/// Resolve just the requested range. Layout may have changed the active
+/// conversation since the index was built, so reject an obsolete range.
+pub(crate) fn materialize(
+    slots: &[Slot],
+    messages: &[Message],
+    context: &Context<'_>,
+) -> Option<Vec<Row>> {
+    slots
+        .iter()
+        .map(|slot| {
+            let message = messages.get(slot.source)?;
+            if slot.kind == Kind::Message && slot.key != key_of(&message.id) {
+                return None;
+            }
+            Some(row(slot, message, context))
+        })
+        .collect()
+}
+
+fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
+    if slot.kind == Kind::Separator {
+        return Row {
+            key: slot.key,
+            kind: Kind::Separator,
+            id: String::new(),
+            own: false,
+            timestamp: message.timestamp,
+            text: crate::util::day_label(context.locale, message.timestamp),
+            name: None,
+            name_hue: 0.0,
+            quote: None,
+            reactions: String::new(),
+            edited: false,
+            starred: false,
+            footer: String::new(),
+            tick: Tick::None,
+            copy_header: String::new(),
+        };
+    }
+    if slot.kind == Kind::Divider {
+        let count = context.divider.map_or(0, |(_, count)| count);
+        return Row {
+            key: slot.key,
+            kind: Kind::Divider,
+            id: String::new(),
+            own: false,
+            timestamp: message.timestamp,
+            text: crate::i18n::ngettext(
+                context.locale,
+                "{} unread message",
+                "{} unread messages",
+                count,
+            )
+            .replace("{}", &count.to_string()),
+            name: None,
+            name_hue: 0.0,
+            quote: None,
+            reactions: String::new(),
+            edited: false,
+            starred: false,
+            footer: String::new(),
+            tick: Tick::None,
+            copy_header: String::new(),
+        };
+    }
+    let who = if message.from_me {
+        context.my_name.to_owned()
+    } else {
+        (context.name_of)(&message.sender, message.sender_name.as_deref())
+    };
+    if let Content::DisappearingTimer { seconds } = &message.content {
+        // The notice names who changed the timer, as egui's chip does.
+        let name = if message.from_me {
+            crate::i18n::gettext(context.locale, "You").into_owned()
+        } else {
+            who.clone()
+        };
+        return Row {
+            key: slot.key,
+            kind: Kind::Notice,
+            id: String::new(),
+            own: false,
+            timestamp: message.timestamp,
+            text: crate::util::disappearing_change(context.locale, &name, *seconds),
+            name: None,
+            name_hue: 0.0,
+            quote: None,
+            reactions: String::new(),
+            edited: false,
+            starred: false,
+            footer: String::new(),
+            tick: Tick::None,
+            copy_header: String::new(),
+        };
+    }
+    let text = match &message.content {
+        Content::Text { text, .. } => text.clone(),
+        _ => crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
+    };
+    let quote = message.quoted.as_ref().map(|quoted| {
+        let name = quoted
+            .sender_name
+            .clone()
+            .unwrap_or_else(|| (context.name_of)(&quoted.sender, None));
+        let summary: String = quoted.summary.chars().take(120).collect();
+        format!("{name}: {summary}")
+    });
+    Row {
+        key: slot.key,
+        kind: Kind::Message,
+        id: message.id.clone(),
+        own: message.from_me,
+        timestamp: message.timestamp,
+        text,
+        name: (context.group && !message.from_me).then(|| who.clone()),
+        name_hue: crate::util::hue(&message.sender),
+        quote,
+        reactions: reaction_line(message),
+        edited: message.edited,
+        footer: if message.edited {
+            format!(
+                "{} {}",
+                crate::i18n::gettext(context.locale, "edited"),
+                crate::util::clock(message.timestamp)
+            )
+        } else {
+            crate::util::clock(message.timestamp)
+        },
+        starred: context
+            .starred
+            .is_some_and(|starred| starred.contains(&message.id)),
+        tick: tick_of(message),
+        copy_header: format!("[{}] {}: ", crate::util::copy_stamp(message.timestamp), who),
+    }
+}
+
+#[cfg(test)]
+fn build(messages: &[Message], context: &Context<'_>) -> Option<Vec<Row>> {
+    let slots = index(messages, context.locale, context.divider.map(|(id, _)| id))?;
+    materialize(&slots, messages, context)
 }
 
 /// How two row lists differ, for the cheapest update of the native view.
@@ -337,11 +394,11 @@ pub struct Look {
     pub want_tail: bool,
 }
 
-fn index_of(rows: &[Row], key: u64) -> Option<usize> {
+fn index_of(rows: &[Slot], key: u64) -> Option<usize> {
     rows.iter().position(|row| row.key == key)
 }
 
-fn around(rows: &[Row], at: usize) -> (usize, usize) {
+fn around(rows: &[Slot], at: usize) -> (usize, usize) {
     let first = at
         .saturating_sub(WINDOW / 2)
         .min(rows.len().saturating_sub(WINDOW));
@@ -351,7 +408,7 @@ fn around(rows: &[Row], at: usize) -> (usize, usize) {
 /// The slice of `rows` the native view should hold: the newest rows when there
 /// is no window yet, the window it had while the reader stays inside it, and a
 /// window centred on the reader when they come near its edge or jump.
-pub fn window(rows: &[Row], held: Option<Held>, look: Look) -> (usize, usize, Held) {
+pub(crate) fn window(rows: &[Slot], held: Option<Held>, look: Look) -> (usize, usize, Held) {
     let total = rows.len();
     let make = |first: usize, last: usize| {
         (
@@ -373,7 +430,7 @@ pub fn window(rows: &[Row], held: Option<Held>, look: Look) -> (usize, usize, He
         let first = index_of(rows, held.first);
         let last = index_of(rows, held.last);
         match (first, last) {
-            (Some(first), Some(last)) => {
+            (Some(first), Some(last)) if first <= last => {
                 let last = if held.tail { total } else { last + 1 };
                 let visible = look.top.and_then(|key| index_of(rows, key));
                 if look.edge_up
@@ -384,10 +441,13 @@ pub fn window(rows: &[Row], held: Option<Held>, look: Look) -> (usize, usize, He
                     && let Some(at) = look.bottom.and_then(|key| index_of(rows, key))
                 {
                     around(rows, at)
-                } else if held.tail && last - first > 2 * WINDOW {
-                    newest
+                } else if last - first > 2 * WINDOW {
+                    if held.tail {
+                        newest
+                    } else {
+                        around(rows, visible.unwrap_or(first))
+                    }
                 } else {
-                    let _ = visible;
                     (first, last)
                 }
             }
@@ -400,7 +460,7 @@ pub fn window(rows: &[Row], held: Option<Held>, look: Look) -> (usize, usize, He
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::model::{Quoted, Reaction};
 
@@ -430,7 +490,7 @@ mod tests {
         }
     }
 
-    fn text(id: &str, from_me: bool, timestamp: i64, body: &str) -> Message {
+    pub(crate) fn text(id: &str, from_me: bool, timestamp: i64, body: &str) -> Message {
         message(id, from_me, timestamp, Content::text(body.to_owned()))
     }
 
@@ -607,15 +667,67 @@ mod tests {
         assert_ne!(key_of(""), 0);
     }
 
-    fn numbered(count: usize) -> Vec<Row> {
-        let name = |id: &str, _: Option<&str>| id.to_owned();
+    fn numbered(count: usize) -> Vec<Slot> {
         let messages: Vec<Message> = (0..count)
             .map(|i| text(&i.to_string(), i % 2 == 0, 100 + i as i64, "x"))
             .collect();
-        let rows = build(&messages, &context(&name, None)).unwrap();
+        let rows = index(&messages, crate::i18n::Locale::English, None).unwrap();
         rows.into_iter()
             .filter(|row| row.kind == Kind::Message)
             .collect()
+    }
+
+    #[test]
+    fn only_the_requested_rows_are_formatted_and_stale_ranges_are_rejected() {
+        let mut messages: Vec<_> = (0..5000)
+            .map(|i| text(&i.to_string(), false, 100 + i, "hello"))
+            .collect();
+        let calls = std::cell::Cell::new(0);
+        let name = |id: &str, _: Option<&str>| {
+            calls.set(calls.get() + 1);
+            id.to_owned()
+        };
+        let ctx = context(&name, Some(("2499", 42)));
+        let slots = index(&messages, ctx.locale, Some("2499")).unwrap();
+        let (first, last, _) = window(&slots, None, Look::default());
+        let tail = &slots[first..last];
+        let rows = materialize(tail, &messages, &ctx).unwrap();
+        assert_eq!(calls.get(), WINDOW);
+        assert_eq!(rows.len(), WINDOW);
+        assert_eq!(rows[0].id, "4700");
+        assert!(size_of::<Slot>() <= 24);
+        let look = Look {
+            target: Some(key_of("2499")),
+            ..Look::default()
+        };
+        let (first, last, _) = window(&slots, None, look);
+        let middle = materialize(&slots[first..last], &messages, &ctx).unwrap();
+        assert_eq!(middle[WINDOW / 2 - 1].kind, Kind::Divider);
+        assert_eq!(middle[WINDOW / 2].id, "2499");
+        messages.swap(0, 4999);
+        assert!(materialize(tail, &messages, &ctx).is_none());
+        messages[0].content = Content::text("https://example.org");
+        assert!(index(&messages, ctx.locale, None).is_none());
+    }
+
+    #[test]
+    fn inserting_or_reordering_messages_keeps_the_window_bounded() {
+        let rows = numbered(2000);
+        let mut held = Held {
+            first: rows[20].key,
+            last: rows[1500].key,
+            tail: false,
+        };
+        let look = Look {
+            top: Some(rows[520].key),
+            ..Look::default()
+        };
+        let (first, last, _) = window(&rows, Some(held), look);
+        assert_eq!(last - first, WINDOW);
+        assert!((first..last).contains(&520));
+        std::mem::swap(&mut held.first, &mut held.last);
+        let (first, last, _) = window(&rows, Some(held), Look::default());
+        assert_eq!((first, last), (rows.len() - WINDOW, rows.len()));
     }
 
     #[test]

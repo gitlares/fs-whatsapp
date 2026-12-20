@@ -337,11 +337,15 @@ coding agent access to anyone's chats or enable a live integration.
   editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
 - The message history can be one AppKit text view (`src/macos/history.rs`,
   `history.m`, `history_rows.rs`), off unless `FS_WHATS_NATIVE_HISTORY=1` while
-  it lacks the message context menu, links and formatting, media rows and an
+  it lacks full menu parity, links and formatting, media rows and an
   anchor kept across a switch to egui (`FS_WHATS_EGUI_HISTORY=1` always keeps
-  egui's list). `history::decide` runs before the screen is laid out: it builds
-  `history_rows::Row`s from the open chat's loaded messages and the native view
-  draws the chat only when every loaded message is supported (plain text with
+  egui's list). `history::decide` indexes the loaded messages before layout.
+  After scroll requests, `history::sync` formats just the requested window
+  (300 rows, up to 600 while appending). Keep the index free of message
+  bodies and the window scoped to the originating account and chat.
+  With the `swift` feature, `swift/HistoryMenu.swift` shows the text message
+  menu using titles and availability. Rust resolves the selected index.
+  The native view draws the chat only when every loaded message is supported (plain text with
   no link, mention or markup, deleted messages, simple text quotes; the footer
   has time, ticks, edited, star; reactions and the unread divider and day
   pills are rows). Any other content, a headless fixture, a popup, dialog, call
@@ -350,7 +354,7 @@ coding agent access to anyone's chats or enable a live integration.
   list out, invisibly (`covering()`), and keeps its scroll requests, which the
   native view reads (`history::observe`); its rectangle is `App::selection_view`.
   One `NSTextView` (TextKit 1, contiguous layout: estimated heights of lazy
-  layout were off by a factor of two) inside an `NSScrollView` holds every row
+  layout were off by a factor of two) inside an `NSScrollView` holds each windowed row
   as a paragraph, so selection and copy run across messages; a bubble is drawn
   behind its lines by the view and shrink-wrapped with paragraph indents, and
   copy builds the phone's `[time, date] Name:` lines. Row updates are the

@@ -271,6 +271,20 @@ typedef void (*UniffiCallbackInterfaceFilterRowHostMethod3)(uint64_t, RustBuffer
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_HISTORY_MENU_HOST_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_HISTORY_MENU_HOST_METHOD0
+typedef void (*UniffiCallbackInterfaceHistoryMenuHostMethod0)(uint64_t, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_HISTORY_MENU_HOST_METHOD1
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_HISTORY_MENU_HOST_METHOD1
+typedef void (*UniffiCallbackInterfaceHistoryMenuHostMethod1)(uint64_t, RustBuffer, int8_t, RustBuffer* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LABEL_MANAGER_HOST_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LABEL_MANAGER_HOST_METHOD0
 typedef void (*UniffiCallbackInterfaceLabelManagerHostMethod0)(uint64_t, uint64_t, RustBuffer, int8_t* _Nonnull,
@@ -302,6 +316,16 @@ typedef struct UniffiVTableCallbackInterfaceFilterRowHost {
     UniffiCallbackInterfaceFilterRowHostMethod2 _Nonnull remove;
     UniffiCallbackInterfaceFilterRowHostMethod3 _Nonnull capture;
 } UniffiVTableCallbackInterfaceFilterRowHost;
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_HISTORY_MENU_HOST
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_HISTORY_MENU_HOST
+typedef struct UniffiVTableCallbackInterfaceHistoryMenuHost {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceHistoryMenuHostMethod0 _Nonnull rememberClick;
+    UniffiCallbackInterfaceHistoryMenuHostMethod1 _Nonnull choose;
+} UniffiVTableCallbackInterfaceHistoryMenuHost;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LABEL_MANAGER_HOST
@@ -356,6 +380,31 @@ void uniffi_fs_whats_fn_method_filterrowhost_remove(uint64_t ptr, RustCallStatus
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_CAPTURE
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_FILTERROWHOST_CAPTURE
 RustBuffer uniffi_fs_whats_fn_method_filterrowhost_capture(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_HISTORYMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_HISTORYMENUHOST
+uint64_t uniffi_fs_whats_fn_clone_historymenuhost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FREE_HISTORYMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FREE_HISTORYMENUHOST
+void uniffi_fs_whats_fn_free_historymenuhost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_INIT_CALLBACK_VTABLE_HISTORYMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_INIT_CALLBACK_VTABLE_HISTORYMENUHOST
+void uniffi_fs_whats_fn_init_callback_vtable_historymenuhost(const UniffiVTableCallbackInterfaceHistoryMenuHost* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_HISTORYMENUHOST_REMEMBER_CLICK
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_HISTORYMENUHOST_REMEMBER_CLICK
+void uniffi_fs_whats_fn_method_historymenuhost_remember_click(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_HISTORYMENUHOST_CHOOSE
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_HISTORYMENUHOST_CHOOSE
+RustBuffer uniffi_fs_whats_fn_method_historymenuhost_choose(uint64_t ptr, RustBuffer items, int8_t probe, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_LABELMANAGERHOST
@@ -426,6 +475,11 @@ void uniffi_fs_whats_fn_func_label_row_select(RustBuffer id, RustCallStatus *_No
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROWS
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROWS
 void uniffi_fs_whats_fn_func_register_filter_rows(uint64_t filters, uint64_t labels, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_HISTORY_MENU
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_HISTORY_MENU
+void uniffi_fs_whats_fn_func_register_history_menu(uint64_t host, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_LABEL_MANAGER
@@ -728,6 +782,12 @@ uint16_t uniffi_fs_whats_checksum_func_register_filter_rows(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_HISTORY_MENU
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_HISTORY_MENU
+uint16_t uniffi_fs_whats_checksum_func_register_history_menu(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MANAGER
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MANAGER
 uint16_t uniffi_fs_whats_checksum_func_register_label_manager(void
@@ -761,6 +821,18 @@ uint16_t uniffi_fs_whats_checksum_method_filterrowhost_remove(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_CAPTURE
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_FILTERROWHOST_CAPTURE
 uint16_t uniffi_fs_whats_checksum_method_filterrowhost_capture(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_HISTORYMENUHOST_REMEMBER_CLICK
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_HISTORYMENUHOST_REMEMBER_CLICK
+uint16_t uniffi_fs_whats_checksum_method_historymenuhost_remember_click(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_HISTORYMENUHOST_CHOOSE
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_HISTORYMENUHOST_CHOOSE
+uint16_t uniffi_fs_whats_checksum_method_historymenuhost_choose(void
 
 );
 #endif

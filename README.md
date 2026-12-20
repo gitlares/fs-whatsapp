@@ -100,6 +100,14 @@ scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-w
 
 Keep the display unlocked and the demo visible. The last column indicates whether the window was in front at all three checks. Pass two demo executables and `--rounds 2` to alternate the order of the builds. Use `--page label-chips` to measure both rows together. For the native label menu, pass `--page label-menu` and leave the menu open while sampling.
 
+To try the experimental Swift context menu, right-click a message in the offline 5,000-message text chat. The transcript still uses the AppKit prototype. Other conversations fall back to egui when they contain unsupported content.
+
+```sh
+scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" FS_WHATS_NATIVE_HISTORY=1 "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page history-spike --demo-size 1096x781'
+```
+
+Set `FS_WHATS_NATIVE_HISTORY=1` with `scripts/demo-memory.py --page history-spike` for the native measurement. Use `FS_WHATS_EGUI_HISTORY=1` for the reference.
+
 ## Signed Apple Silicon releases
 
 Run `packaging/macos/release.sh BUILD` to prepare the signed ZIP, `SHA256SUMS` and a candidate Sparkle feed under `dist/<version>/`. This leaves the live feed unchanged.
@@ -128,7 +136,7 @@ read what FS Whats has already stored.
 |---|---|
 | `core/src/` | The Rust library `fs-whats-core` handles accounts, protocol, storage, media decoding and calls. |
 | `src/` | The window host draws the current interface, applies actions and adapts macOS services. |
-| `swift/` | Native Swift views and generated UniFFI bindings. The `swift` feature enables the chat filters, custom label row and chat label menu. The label manager also needs `FS_WHATS_SWIFT_LABELS=1`. |
+| `swift/` | Native Swift views and generated UniFFI bindings. The `swift` feature enables the chat filters, custom label row, chat label menu and experimental native history menu. The label manager also needs `FS_WHATS_SWIFT_LABELS=1`. |
 | `assets/i18n/` | Gettext catalogs compiled at build time. |
 | `packaging/` | macOS bundle, release scripts and version notes. |
 | `docs/` | The documentation site sources (still branded as ZapFast, to be reworked). |

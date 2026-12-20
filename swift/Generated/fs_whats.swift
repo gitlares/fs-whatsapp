@@ -949,6 +949,243 @@ public func FfiConverterTypeFilterRowHost_lift(_ handle: UInt64) throws -> Filte
 
 
 
+public protocol HistoryMenuHost: AnyObject, Sendable {
+
+    func rememberClick()
+
+    func choose(items: [HistoryMenuItem], probe: Bool)  -> UInt32?
+
+}
+open class HistoryMenuHostImpl: HistoryMenuHost, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_fs_whats_fn_clone_historymenuhost(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_fs_whats_fn_free_historymenuhost(handle, $0) }
+    }
+
+
+
+
+open func rememberClick()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_method_historymenuhost_remember_click(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+
+open func choose(items: [HistoryMenuItem], probe: Bool) -> UInt32?  {
+    return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_method_historymenuhost_choose(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeHistoryMenuItem.lower(items),
+        FfiConverterBool.lower(probe),uniffiCallStatus
+    )
+})
+}
+
+
+
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceHistoryMenuHost {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceHistoryMenuHost = UniffiVTableCallbackInterfaceHistoryMenuHost(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeHistoryMenuHost.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface HistoryMenuHost: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeHistoryMenuHost.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface HistoryMenuHost: handle missing in uniffiClone")
+            }
+        },
+        rememberClick: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeHistoryMenuHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.rememberClick(
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        choose: { (
+            uniffiHandle: UInt64,
+            items: RustBuffer,
+            probe: Int8,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let items = items
+
+            let makeCall: @Sendable () throws -> UInt32? = {
+                () throws -> UInt32? in
+                guard let uniffiObj = try? FfiConverterTypeHistoryMenuHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.choose(
+                     items: try FfiConverterSequenceTypeHistoryMenuItem.lift(items),
+                     probe: try FfiConverterBool.lift(probe)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionUInt32.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceHistoryMenuHost> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceHistoryMenuHost>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitHistoryMenuHost() {
+    uniffi_fs_whats_fn_init_callback_vtable_historymenuhost(UniffiCallbackInterfaceHistoryMenuHost.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeHistoryMenuHost: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<HistoryMenuHost>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = HistoryMenuHost
+
+    public static func lift(_ handle: UInt64) throws -> HistoryMenuHost {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return HistoryMenuHostImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: HistoryMenuHost) -> UInt64 {
+         if let rustImpl = value as? HistoryMenuHostImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HistoryMenuHost {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: HistoryMenuHost, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHistoryMenuHost_lift(_ handle: UInt64) throws -> HistoryMenuHost {
+    return try FfiConverterTypeHistoryMenuHost.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeHistoryMenuHost_lower(_ value: HistoryMenuHost) -> UInt64 {
+    return FfiConverterTypeHistoryMenuHost.lower(value)
+}
+
+
+
+
+
+
 /**
  * The Swift label manager, implemented on the other side.
  */
@@ -1708,6 +1945,64 @@ public func FfiConverterTypeFilterRowSnapshot_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * The actions, message body and identifiers stay in Rust. An empty title
+ * represents a separator and still occupies its slot in the action list.
+ */
+public struct HistoryMenuItem: Equatable, Hashable {
+    public var title: String
+    public var enabled: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(title: String, enabled: Bool) {
+        self.title = title
+        self.enabled = enabled
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension HistoryMenuItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeHistoryMenuItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HistoryMenuItem {
+        return
+            try HistoryMenuItem(
+                title: FfiConverterString.read(from: &buf),
+                enabled: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: HistoryMenuItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHistoryMenuItem_lift(_ buf: RustBuffer) throws -> HistoryMenuItem {
+    return try FfiConverterTypeHistoryMenuItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeHistoryMenuItem_lower(_ value: HistoryMenuItem) -> RustBuffer {
+    return FfiConverterTypeHistoryMenuItem.lower(value)
+}
+
+
+/**
  * What the sheet draws. It is redrawn only when `signature` changes.
  */
 public struct LabelManagerSnapshot: Equatable, Hashable {
@@ -2343,6 +2638,31 @@ fileprivate struct FfiConverterSequenceTypeFilterChip: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeHistoryMenuItem: FfiConverterRustBuffer {
+    typealias SwiftType = [HistoryMenuItem]
+
+    public static func write(_ value: [HistoryMenuItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeHistoryMenuItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [HistoryMenuItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [HistoryMenuItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeHistoryMenuItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeLabelMenuItem: FfiConverterRustBuffer {
     typealias SwiftType = [LabelMenuItem]
 
@@ -2432,6 +2752,13 @@ public func registerFilterRows(filters: FilterRowHost, labels: FilterRowHost)  {
     )
 }
 }
+public func registerHistoryMenu(host: HistoryMenuHost)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_func_register_history_menu(
+        FfiConverterTypeHistoryMenuHost_lower(host),uniffiCallStatus
+    )
+}
+}
 public func registerLabelManager(host: LabelManagerHost)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_fs_whats_fn_func_register_label_manager(
@@ -2477,6 +2804,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_fs_whats_checksum_func_register_filter_rows() != 63592) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_fs_whats_checksum_func_register_history_menu() != 48097) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_fs_whats_checksum_func_register_label_manager() != 26624) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2495,6 +2825,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_fs_whats_checksum_method_filterrowhost_capture() != 50708) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_fs_whats_checksum_method_historymenuhost_remember_click() != 1607) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_fs_whats_checksum_method_historymenuhost_choose() != 17571) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_fs_whats_checksum_method_labelmanagerhost_present() != 48312) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2506,6 +2842,7 @@ private let initializationResult: InitializationResult = {
     }
 
     uniffiCallbackInitFilterRowHost()
+    uniffiCallbackInitHistoryMenuHost()
     uniffiCallbackInitLabelManagerHost()
     uniffiCallbackInitLabelMenuHost()
     return InitializationResult.ok

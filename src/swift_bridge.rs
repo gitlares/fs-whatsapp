@@ -136,6 +136,35 @@ pub fn label_menu_emit(token: u64, choice: Option<labels::LabelMenuChoice>) {
     labels::finish_menu(token, choice);
 }
 
+/// The actions, message body and identifiers stay in Rust. An empty title
+/// represents a separator and still occupies its slot in the action list.
+#[derive(uniffi::Record)]
+pub struct HistoryMenuItem {
+    pub title: String,
+    pub enabled: bool,
+}
+
+#[uniffi::export(with_foreign)]
+pub trait HistoryMenuHost: Send + Sync {
+    fn remember_click(&self);
+    fn choose(&self, items: Vec<HistoryMenuItem>, probe: bool) -> Option<u32>;
+}
+
+static HISTORY_MENU: std::sync::OnceLock<Arc<dyn HistoryMenuHost>> = std::sync::OnceLock::new();
+
+#[uniffi::export]
+pub fn register_history_menu(host: Arc<dyn HistoryMenuHost>) {
+    let _ = HISTORY_MENU.set(host);
+}
+
+pub(crate) fn history_menu_host() -> &'static dyn HistoryMenuHost {
+    install();
+    HISTORY_MENU
+        .get()
+        .expect("Swift registers the history menu")
+        .as_ref()
+}
+
 /// One built-in filter, custom label or manage button. Only the chip's
 /// display data and identifier cross the bridge.
 #[derive(uniffi::Record)]

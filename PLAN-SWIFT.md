@@ -33,7 +33,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 ## Pendiente, en orden
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual general, el desplazamiento y los atajos aún dependen del host.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial experimental usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El resto del historial sigue en AppKit con Objective-C y egui participa en el diseño de la pantalla.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se eliminan egui, winit y Metal.
 
 Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas, reacciones y menús, GIF, stickers y selector de reacciones, diálogos y páginas, visores, vídeo de las llamadas, bloqueo, acceso y atajos.
@@ -103,3 +103,18 @@ Se añadió la escena sin conexión `--demo-page label-menu` antes de sustituir 
 | Swift, Objective-C | 135,22 | 135,56 | +0,34 |
 
 Medianas de huella física en desarrollo, con el menú abierto y la ventana en primer plano en las tres comprobaciones de cada ejecución. Las diferencias cambian de signo. No hay un ahorro reproducible. Para repetir la prueba con ambos binarios que incluyen la escena, usar `scripts/demo-memory.py --page label-menu --rounds 2` dentro de `scripts/with-build`.
+
+### Historial de texto y menú contextual
+
+Con `FS_WHATS_NATIVE_HISTORY=1`, Rust mantiene un índice de posiciones y prepara los textos, nombres y horas de la ventana solicitada tras calcular el desplazamiento. Son 300 filas al abrir y hasta 600 durante inserciones. Con la característica `swift`, el menú contextual recibe únicamente títulos y disponibilidad. Sin ella sigue disponible el menú anterior.
+
+Medianas de huella física en MiB con 5.000 mensajes ficticios, `--demo-page history-spike`, ventana de 1096 × 781 puntos y compilación de desarrollo con `demo,swift`. Se midió con el menú cerrado y la ventana en primer plano. La comparación incluye tanto la preparación de filas como la migración del menú.
+
+| Orden | Nativo anterior | Nativo con ventana en Rust | Diferencia |
+| --- | ---: | ---: | ---: |
+| Anterior, nuevo | 152,30 | 140,78 | −11,52 |
+| Nuevo, anterior | 154,83 | 151,92 | −2,91 |
+
+La referencia egui midió 128,27 MiB en una pasada. Las dos rondas favorecen al cambio dentro del prototipo, con una variación amplia. La vista de referencia sigue consumiendo menos. En el ensayo de desplazamiento, AppKit mantuvo 300 filas tras 140 pasos. Al estrechar la ventana y restaurarla se conservó el final del chat. La tipografía, los márgenes y la forma de las burbujas todavía difieren de la referencia. El historial nativo sigue desactivado por defecto.
+
+El clic secundario sintético sobre el mismo mensaje abrió ocho entradas en ambas versiones. Con ↓ y Retorno, «Responder» mostró la misma cita. El recorte de la cita (1450 × 92 píxeles) coincidió píxel por píxel. Quedan pendientes la revisión visual del menú abierto, su posición con el ratón y VoiceOver.

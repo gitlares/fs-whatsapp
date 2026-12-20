@@ -99,7 +99,7 @@ mod native {
     use crate::app::App;
     use crate::macos::chat_list::FfiStr;
     use crate::macos::history_rows::{self, Change, Held, Kind, Look, Row, Tick};
-    use crate::model::Page;
+    use crate::model::{AccountId, Page};
     use egui::{Color32, Context};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::collections::HashSet;
@@ -210,6 +210,7 @@ mod native {
         bottom_key: u64,
     }
 
+    #[cfg(not(feature = "swift"))]
     #[repr(C)]
     struct FfiMenuItem {
         label: FfiStr,
@@ -230,6 +231,7 @@ mod native {
             notify: Notify,
         ) -> bool;
         fn fs_history_remove(view: *mut c_void);
+        #[cfg(not(feature = "swift"))]
         fn fs_history_menu(view: *mut c_void, items: *const FfiMenuItem, count: usize) -> i32;
         fn fs_history_window_shot_after(
             view: *mut c_void,
@@ -244,17 +246,59 @@ mod native {
         ctx: Option<Context>,
         /// The chat and the rows (only the window's) the native view holds now.
         chat: String,
-        sent: Vec<Row>,
+        account: Option<AccountId>,
+        revision: u64,
+        sent: Rc<Vec<Row>>,
         held: Option<Held>,
         /// What the view reported last: the rows at its top and bottom, and whether it is at the end.
         top: Option<u64>,
         bottom: Option<u64>,
     }
 
-    /// The rows for the open chat this frame, decided before the screen is laid out.
+    /// Compact positions only. Resolve the window after layout, once the
+    /// transcript has supplied this frame's scroll requests.
     struct Plan {
+        account: AccountId,
         chat: String,
-        rows: Rc<Vec<Row>>,
+        revision: u64,
+        slots: Rc<Vec<history_rows::Slot>>,
+        divider: Option<(String, u32)>,
+    }
+
+    impl Plan {
+        fn matches(&self, state: &State) -> bool {
+            state.account.as_ref() == Some(&self.account) && state.chat == self.chat
+        }
+
+        fn rows(&self, app: &App, range: std::ops::Range<usize>) -> Option<Vec<Row>> {
+            let chat = app.current_chat()?;
+            if self.account != app.core.id || self.chat != chat.id {
+                return None;
+            }
+            let messages = &app.conversations.get(&self.chat)?.messages;
+            let name_of = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
+            history_rows::materialize(
+                &self.slots[range],
+                messages,
+                &history_rows::Context {
+                    group: chat.is_group(),
+                    locale: app.locale,
+                    name_of: &name_of,
+                    my_name: app.me_name.as_deref().unwrap_or_default(),
+                    starred: app.stars.get(&self.chat),
+                    divider: self
+                        .divider
+                        .as_ref()
+                        .map(|(id, count)| (id.as_str(), *count)),
+                },
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct IndexCache {
+        revision: Option<u64>,
+        slots: Option<Rc<Vec<history_rows::Slot>>>,
     }
 
     thread_local! {
@@ -268,7 +312,7 @@ mod native {
         static UNDER: Cell<f32> = const { Cell::new(0.0) };
         static COVERING: Cell<bool> = const { Cell::new(false) };
         static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
-        static CACHE: RefCell<(u64, Option<Rc<Vec<Row>>>)> = const { RefCell::new((0, None)) };
+        static CACHE: RefCell<IndexCache> = RefCell::new(IndexCache::default());
         static MENU: RefCell<Option<MenuEntries>> = const { RefCell::new(None) };
         static EDGES: Cell<(Option<u64>, Option<u64>)> = const { Cell::new((None, None)) };
         static REQUESTS: RefCell<Requests> = RefCell::new(Requests::default());
@@ -305,6 +349,10 @@ mod native {
     }
 
     extern "C" fn notify(kind: i32, value: i64) {
+        #[cfg(feature = "swift")]
+        if kind == 9 {
+            crate::swift_bridge::history_menu_host().remember_click();
+        }
         EVENTS.with_borrow_mut(|events| events.push((kind, value)));
         if let Some(ctx) = STATE.with_borrow(|state| state.ctx.clone()) {
             ctx.request_repaint();
@@ -396,8 +444,35 @@ mod native {
                 state.ctx = Some(ctx.clone());
             }
         });
-        let plan = PLAN.with_borrow_mut(Option::take);
+        let plan = PLAN.with_borrow_mut(Option::take).filter(|plan| {
+            app.accounts.get(app.active).is_some()
+                && plan.account == app.core.id
+                && app.open_chat.as_deref() == Some(&plan.chat)
+                && !app.app_lock.is_locked()
+        });
         let available = plan.is_some() && rect.is_some();
+        // Discard queued actions before hiding or changing accounts. A
+        // temporary popup in the same chat can reuse the current text rows.
+        if !available {
+            EVENTS.with_borrow_mut(Vec::clear);
+            MENU.with_borrow_mut(Option::take);
+            EDGES.set((None, None));
+            REQUESTS.with_borrow_mut(std::mem::take);
+            STATE.with_borrow_mut(|state| {
+                if state.account.is_some()
+                    && (app.app_lock.is_locked()
+                        || app.accounts.get(app.active).is_none()
+                        || state.account.as_ref() != Some(&app.core.id)
+                        || app.open_chat.as_ref() != Some(&state.chat))
+                {
+                    state.account = None;
+                    state.chat.clear();
+                    state.held = None;
+                    state.sent = Rc::default();
+                    CACHE.with_borrow_mut(|cache| *cache = IndexCache::default());
+                }
+            });
+        }
         let Some(rect) = rect else {
             hide(view);
             return;
@@ -418,17 +493,17 @@ mod native {
         let mut requests = REQUESTS.with_borrow_mut(std::mem::take);
         // A chat opened with unread messages starts at the divider, as egui's list does.
         if let Some(plan) = &plan
-            && STATE.with_borrow(|state| state.chat != plan.chat)
-            && let Some(divider) = plan.rows.iter().find(|row| row.kind == Kind::Divider)
+            && STATE.with_borrow(|state| !plan.matches(state))
+            && let Some(divider) = plan.slots.iter().find(|row| row.kind == Kind::Divider)
         {
             requests.key = divider.key;
             requests.bottom = false;
         }
         let (up_key, down_key) = EDGES.replace((None, None));
         let (edge_up, edge_down) = (up_key.is_some(), down_key.is_some());
-        let (mode, send_from, send_to, first, ask_older) = match &plan {
+        let update = match &plan {
             Some(plan) => STATE.with_borrow_mut(|state| {
-                let new_chat = state.chat != plan.chat;
+                let new_chat = !plan.matches(state);
                 let look = Look {
                     top: up_key.or(state.top),
                     bottom: down_key.or(state.bottom),
@@ -438,19 +513,24 @@ mod native {
                     want_tail: requests.bottom || (new_chat && requests.key == 0),
                 };
                 let (first, last, held) = history_rows::window(
-                    &plan.rows,
+                    &plan.slots,
                     if new_chat { None } else { state.held },
                     look,
                 );
-                state.held = Some(held);
-                if std::env::var_os("FS_WHATS_NATIVE_HISTORY_TEST").is_some() {
-                    eprintln!("history: window {first}..{last} of {}, edges {edge_up} {edge_down}, top {:?}", plan.rows.len(), look.top.and_then(|key| plan.rows.iter().position(|row| row.key == key)));
+                let ask_older = edge_up && first == 0;
+                if !new_chat && state.revision == plan.revision && state.held == Some(held) {
+                    return Some((0, 0, 0, ask_older));
                 }
-                let slice = &plan.rows[first..last];
+                if std::env::var_os("FS_WHATS_NATIVE_HISTORY_TEST").is_some() {
+                    eprintln!("history: window {first}..{last} of {}, edges {edge_up} {edge_down}, top {:?}", plan.slots.len(), look.top.and_then(|key| plan.slots.iter().position(|row| row.key == key)));
+                }
+                let slice = plan.rows(app, first..last)?;
+                state.held = Some(held);
+                state.revision = plan.revision;
                 let change = if new_chat {
                     Change::Reset
                 } else {
-                    history_rows::diff(&state.sent, slice)
+                    history_rows::diff(&state.sent, &slice)
                 };
                 let total = slice.len();
                 let result = match change {
@@ -461,12 +541,18 @@ mod native {
                 };
                 if !matches!(change, Change::Same) {
                     state.chat.clone_from(&plan.chat);
-                    state.sent.clear();
-                    state.sent.extend_from_slice(slice);
+                    state.account = Some(plan.account.clone());
+                    state.sent = Rc::new(slice);
                 }
-                (result.0, result.1, result.2, first, edge_up && first == 0)
+                Some((result.0, result.1, result.2, ask_older))
             }),
-            None => (0, 0, 0, 0, false),
+            None => Some((0, 0, 0, false)),
+        };
+        let Some((mode, send_from, send_to, ask_older)) = update else {
+            MENU.with_borrow_mut(Option::take);
+            hide(view);
+            ctx.request_repaint();
+            return;
         };
         // The reader reached the first row of the whole chat: ask for older ones.
         if ask_older
@@ -481,9 +567,10 @@ mod native {
                 explicit: true,
             });
         }
-        let rows: &[Row] = plan.as_ref().map_or(&[][..], |plan| {
-            &plan.rows[first + send_from..first + send_to]
-        });
+        // AppKit can call back during the FFI call. Keep the same allocation
+        // alive without holding a RefCell borrow or copying message strings.
+        let sent = STATE.with_borrow(|state| state.sent.clone());
+        let rows = &sent[send_from..send_to];
         let palette = &app.palette;
         let hues: Vec<[u8; 4]> = rows
             .iter()
@@ -683,7 +770,7 @@ mod native {
     }
 
     /// Decides, before the screen is laid out, whether the native history
-    /// draws the open chat this frame, and builds its rows. Everything that
+    /// draws the open chat this frame, and indexes its rows. Everything that
     /// can make egui draw the transcript is checked here.
     pub fn decide(app: &App, ctx: &Context) {
         COVERING.set(false);
@@ -720,49 +807,43 @@ mod native {
             });
         let stars = app.stars.get(&chat.id);
         let key = fingerprint(
-            &chat.id,
+            (&app.core.id, &chat.id, app.me_name.as_deref()),
             &conversation.messages,
             stars,
             divider,
             chat.is_group(),
             app.locale,
         );
-        let rows = CACHE.with_borrow_mut(|cache| {
-            if cache.0 != key || cache.1.is_none() {
-                let name_of = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
-                let my_name = app.me_name.clone().unwrap_or_default();
-                let built = history_rows::build(
+        let slots = CACHE.with_borrow_mut(|cache| {
+            if cache.revision != Some(key) {
+                cache.slots = history_rows::index(
                     &conversation.messages,
-                    &history_rows::Context {
-                        group: chat.is_group(),
-                        locale: app.locale,
-                        name_of: &name_of,
-                        my_name: &my_name,
-                        starred: stars,
-                        divider,
-                    },
-                );
-                *cache = (key, built.map(Rc::new));
+                    app.locale,
+                    divider.map(|(id, _)| id),
+                )
+                .map(Rc::new);
+                cache.revision = Some(key);
             }
-            cache.1.clone()
+            cache.slots.clone()
         });
-        let Some(rows) = rows else {
-            // Unsupported content: egui draws this chat whole.
-            CACHE.with_borrow_mut(|cache| cache.1 = None);
+        let Some(slots) = slots else {
             return;
         };
         COVERING.set(true);
         PLAN.with_borrow_mut(|plan| {
             *plan = Some(Plan {
+                account: app.core.id.clone(),
                 chat: chat.id.clone(),
-                rows,
+                revision: key,
+                slots,
+                divider: divider.map(|(id, count)| (id.to_owned(), count)),
             });
         });
     }
 
     /// A cheap hash of everything the rows show, so they are rebuilt only when it changes.
     fn fingerprint(
-        chat: &str,
+        chat: (&AccountId, &str, Option<&str>),
         messages: &[crate::model::Message],
         stars: Option<&HashSet<String>>,
         divider: Option<(&str, u32)>,
@@ -772,15 +853,40 @@ mod native {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         chat.hash(&mut hasher);
+        crate::util::today().hash(&mut hasher);
         messages.len().hash(&mut hasher);
         for message in messages {
             message.id.hash(&mut hasher);
             message.timestamp.hash(&mut hasher);
             (message.status as u8).hash(&mut hasher);
             message.edited.hash(&mut hasher);
+            message.sender.hash(&mut hasher);
+            message.sender_name.hash(&mut hasher);
+            message.from_me.hash(&mut hasher);
+            message.forwarded.hash(&mut hasher);
+            message.thumbnail.is_some().hash(&mut hasher);
+            message.mentions.is_empty().hash(&mut hasher);
             message.reactions.len().hash(&mut hasher);
-            if let crate::model::Content::Text { text, .. } = &message.content {
-                text.len().hash(&mut hasher);
+            for reaction in &message.reactions {
+                reaction.emoji.hash(&mut hasher);
+            }
+            message.quoted.is_some().hash(&mut hasher);
+            if let Some(quote) = &message.quoted {
+                quote.sender.hash(&mut hasher);
+                quote.sender_name.hash(&mut hasher);
+                quote.summary.hash(&mut hasher);
+                quote.chat.is_some().hash(&mut hasher);
+                quote.mentions.is_empty().hash(&mut hasher);
+                quote.labelled.hash(&mut hasher);
+            }
+            std::mem::discriminant(&message.content).hash(&mut hasher);
+            match &message.content {
+                crate::model::Content::Text { text, preview } => {
+                    text.hash(&mut hasher);
+                    preview.is_some().hash(&mut hasher);
+                }
+                crate::model::Content::DisappearingTimer { seconds } => seconds.hash(&mut hasher),
+                _ => {}
             }
             stars
                 .is_some_and(|stars| stars.contains(&message.id))
@@ -792,8 +898,7 @@ mod native {
         hasher.finish()
     }
 
-    /// Whether the native history is switched on: by default, unless
-    /// `FS_WHATS_EGUI_HISTORY=1` asks for egui's.
+    /// The native history is opt-in. An explicit egui request takes precedence.
     fn wanted() -> bool {
         if std::env::var_os("FS_WHATS_EGUI_HISTORY").is_some_and(|value| value == "1") {
             return false;
@@ -810,6 +915,16 @@ mod native {
             EVENTS.with_borrow_mut(Vec::clear);
             return;
         };
+        if app.accounts.get(app.active).is_none()
+            || !STATE.with_borrow(|state| {
+                state.account.as_ref() == Some(&app.core.id) && state.chat == chat
+            })
+            || app.app_lock.is_locked()
+        {
+            EVENTS.with_borrow_mut(Vec::clear);
+            EDGES.set((None, None));
+            return;
+        }
         let id_of = |key: i64| -> Option<String> {
             STATE.with_borrow(|state| {
                 state
@@ -947,6 +1062,35 @@ mod native {
         let Some(entries) = MENU.with_borrow_mut(Option::take) else {
             return;
         };
+        if let Some(index) = choose_menu(view, &entries)
+            && let Some((_, Some(action))) = entries.into_iter().nth(index)
+        {
+            app.actions.push(action);
+        }
+    }
+
+    #[cfg(feature = "swift")]
+    fn choose_menu(_view: *mut c_void, entries: &MenuEntries) -> Option<usize> {
+        let items = entries
+            .iter()
+            .map(|(title, action)| crate::swift_bridge::HistoryMenuItem {
+                title: title.clone(),
+                enabled: action.is_some(),
+            })
+            .collect::<Vec<_>>();
+        let probe = cfg!(feature = "demo")
+            && std::env::var_os("FS_WHATS_NATIVE_HISTORY_TEST").as_deref()
+                == Some(std::ffi::OsStr::new("menu"));
+        if probe {
+            eprintln!("history: Swift menu: {} entries", items.len());
+        }
+        crate::swift_bridge::history_menu_host()
+            .choose(items, probe)
+            .map(|index| index as usize)
+    }
+
+    #[cfg(not(feature = "swift"))]
+    fn choose_menu(view: *mut c_void, entries: &MenuEntries) -> Option<usize> {
         let items: Vec<FfiMenuItem> = entries
             .iter()
             .map(|(label, action)| FfiMenuItem {
@@ -958,16 +1102,35 @@ mod native {
         // SAFETY: the pointers name locals that outlive the call; AppKit runs the menu
         // to its end before returning.
         let chosen = unsafe { fs_history_menu(view, items.as_ptr(), items.len()) };
-        if let Some((_, Some(action))) = usize::try_from(chosen)
-            .ok()
-            .and_then(|index| entries.into_iter().nth(index))
-        {
-            app.actions.push(action);
-        }
+        usize::try_from(chosen).ok()
+    }
+
+    #[test]
+    fn cache_detects_edits_of_equal_length_and_keeps_accounts_separate() {
+        use crate::macos::history_rows::tests::text;
+        let key = |account: &str, body: &str| {
+            fingerprint(
+                (&AccountId(account.to_owned()), "chat", None),
+                &[text("1", false, 100, body)],
+                None,
+                None,
+                false,
+                crate::i18n::Locale::English,
+            )
+        };
+        assert_ne!(key("a", "hello"), key("a", "world"));
+        assert_ne!(key("a", "hello"), key("b", "hello"));
+        assert_ne!(key("a", "hello"), key("a", "*hey*"));
     }
 
     /// Releases the view before the window goes.
     pub fn close() {
+        CACHE.with_borrow_mut(|cache| *cache = IndexCache::default());
+        PLAN.with_borrow_mut(Option::take);
+        MENU.with_borrow_mut(Option::take);
+        EVENTS.with_borrow_mut(Vec::clear);
+        EDGES.set((None, None));
+        REQUESTS.with_borrow_mut(std::mem::take);
         let host = STATE.with_borrow_mut(std::mem::take);
         if host.host != 0 && objc2::MainThreadMarker::new().is_some() {
             // SAFETY: the view lives as long as the window being closed.
