@@ -1,0 +1,46 @@
+# Plan: núcleo en Rust, interfaz en Swift
+
+## Objetivo
+
+- **Núcleo en Rust**, como librería (`fs-whats-core`): protocolo con whatsapp-rust, archivo, descargas, llamadas, estado y acciones.
+- **Interfaz en Swift**, 100% nativa (AppKit y Liquid Glass del sistema). `NSApplication` es dueña del bucle de eventos.
+- Al final desaparecen egui, winit y la ventana de Metal. Es la mayor ganancia de memoria posible.
+- Puente: UniFFI. Si la firma o el empaquetado dan problemas, swift-bridge o una interfaz C escrita a mano.
+
+## Regla para todo cambio
+
+El camino es transitivo: cada cambio debe acercar a esta arquitectura.
+
+- El código nuevo describe la pantalla como datos planos (un snapshot) y recibe acciones (`dispatch(Action)`). No comparte estado mutable con la vista.
+- No se añade nada nuevo al dominio que dependa de egui, eframe, winit ni de tipos de `ui` o `macos`.
+- Un archivo `.m` que se toque se reescribe en Swift.
+
+## Hecho
+
+- Historial nativo, etapas 1 y 1b (`FS_WHATS_NATIVE_HISTORY=1`, apagado por defecto).
+- Prueba de toolchain: Swift compilado desde `build.rs`, puente UniFFI y gestor de etiquetas en Swift (`FS_WHATS_SWIFT_LABELS=1`, feature `swift`). Coste: +0,74 MB de binario, sin librerías dinámicas nuevas.
+- Paso 1: los tipos planos que usan `Action` y el worker viven en `model.rs`.
+- Paso 2: `RgbaImage` sustituye a `egui::ColorImage` en `Command`, `Event` y llamadas. `Color32` sale de `settings.rs`.
+
+## Pendiente, en orden
+
+3. **`AccountCore`.** Separar en `Account` el estado de dominio del de vista. En curso.
+4. **Decodificación sin textura.** Separar la decodificación de medios (`animation`, `video`, `image_cache`, `bounded_image`, `camera`) de la subida a textura. Medir la memoria antes y después.
+5. **Crate `fs-whats-core`.** Mover `model`, `archive`, `backend`, la máquina de fases de `calls`, `paths`, `settings` y `group_admin`. La demo y las pruebas sin ventana dependen de egui y se quedan en la capa de interfaz.
+6. **Contrato hacia Swift.** Reducir `Action` (unas 300 variantes, con acciones de vista) a las de dominio. Definir `Snapshot` y `dispatch(Action)`. Los datos voluminosos (filas del historial, imágenes) cruzan en buffers compactos.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual.
+8. **Cambio de entrada.** `NSApplication` toma el bucle. Se eliminan egui, winit y Metal.
+
+Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas, reacciones y menús, GIF, stickers y selector de reacciones, diálogos y páginas, visores, vídeo de las llamadas, bloqueo, acceso y atajos.
+
+## Decisiones abiertas
+
+- `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
+- Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
+- Un test que detecte desfase entre `src/swift_bridge.rs` y `swift/Generated/`.
+- Actualizar `AGENTS.md` (todavía dice "Rust, egui") con el párrafo del puente Swift.
+- Historial nativo: ancla de scroll al cambiar de modo, enlaces, formato y menciones, y 27 MB más que egui en debug.
+
+## Cómo se verifica cada paso
+
+Mismo contenido, mismo tamaño de ventana y misma secuencia antes y después. `footprint <pid>` para la memoria, `scripts/check` en verde y revisión visual en una demo abierta antes de seguir.
