@@ -6,6 +6,7 @@ if [[ -z "${FS_WHATS_WORK:-}" ]]; then
 fi
 python3 -B scripts/test-build-policy.py
 cargo fmt --all --check
+bash scripts/swift-bindings --check
 # The shell enables extra features. Also compile the core by itself to catch
 # dependencies masked by Cargo's workspace feature unification.
 cargo check --locked -p fs-whats-core --lib

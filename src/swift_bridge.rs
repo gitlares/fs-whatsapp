@@ -103,6 +103,39 @@ pub fn label_manager_emit(event: LabelManagerEvent) {
     label_manager::push(event.into());
 }
 
+/// A menu is requested only on click. No account or chat identifier crosses
+/// the bridge, and closing without a selection returns None.
+#[uniffi::export(with_foreign)]
+pub trait LabelMenuHost: Send + Sync {
+    fn present(
+        &self,
+        token: u64,
+        items: Vec<labels::LabelMenuItem>,
+        new_title: String,
+        manage_title: String,
+    );
+}
+
+static LABEL_MENU: std::sync::OnceLock<Arc<dyn LabelMenuHost>> = std::sync::OnceLock::new();
+
+#[uniffi::export]
+pub fn register_label_menu(host: Arc<dyn LabelMenuHost>) {
+    let _ = LABEL_MENU.set(host);
+}
+
+pub(crate) fn label_menu_host() -> &'static dyn LabelMenuHost {
+    install();
+    LABEL_MENU
+        .get()
+        .expect("Swift registers the label menu")
+        .as_ref()
+}
+
+#[uniffi::export]
+pub fn label_menu_emit(token: u64, choice: Option<labels::LabelMenuChoice>) {
+    labels::finish_menu(token, choice);
+}
+
 /// One built-in filter, custom label or manage button. Only the chip's
 /// display data and identifier cross the bridge.
 #[derive(uniffi::Record)]

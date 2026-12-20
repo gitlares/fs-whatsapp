@@ -4517,7 +4517,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 ));
             }
             "archived" => app.show_archived = true,
-            "labels" | "label-chips" => labels_sample(app),
+            "labels" | "label-chips" | "label-menu" => labels_sample(app),
             "label-filter" => {
                 labels_sample(app);
                 app.label_filter = Some("label-work".into());

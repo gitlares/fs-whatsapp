@@ -285,6 +285,13 @@ typedef void (*UniffiCallbackInterfaceLabelManagerHostMethod1)(uint64_t, void* _
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LABEL_MENU_HOST_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LABEL_MENU_HOST_METHOD0
+typedef void (*UniffiCallbackInterfaceLabelMenuHostMethod0)(uint64_t, uint64_t, RustBuffer, RustBuffer, RustBuffer, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FILTER_ROW_HOST
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FILTER_ROW_HOST
 typedef struct UniffiVTableCallbackInterfaceFilterRowHost {
@@ -305,6 +312,15 @@ typedef struct UniffiVTableCallbackInterfaceLabelManagerHost {
     UniffiCallbackInterfaceLabelManagerHostMethod0 _Nonnull present;
     UniffiCallbackInterfaceLabelManagerHostMethod1 _Nonnull dismiss;
 } UniffiVTableCallbackInterfaceLabelManagerHost;
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LABEL_MENU_HOST
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LABEL_MENU_HOST
+typedef struct UniffiVTableCallbackInterfaceLabelMenuHost {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceLabelMenuHostMethod0 _Nonnull present;
+} UniffiVTableCallbackInterfaceLabelMenuHost;
 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_FILTERROWHOST
@@ -367,6 +383,26 @@ int8_t uniffi_fs_whats_fn_method_labelmanagerhost_present(uint64_t ptr, uint64_t
 void uniffi_fs_whats_fn_method_labelmanagerhost_dismiss(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_LABELMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_LABELMENUHOST
+uint64_t uniffi_fs_whats_fn_clone_labelmenuhost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FREE_LABELMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FREE_LABELMENUHOST
+void uniffi_fs_whats_fn_free_labelmenuhost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_INIT_CALLBACK_VTABLE_LABELMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_INIT_CALLBACK_VTABLE_LABELMENUHOST
+void uniffi_fs_whats_fn_init_callback_vtable_labelmenuhost(const UniffiVTableCallbackInterfaceLabelMenuHost* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_LABELMENUHOST_PRESENT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_LABELMENUHOST_PRESENT
+void uniffi_fs_whats_fn_method_labelmenuhost_present(uint64_t ptr, uint64_t token, RustBuffer items, RustBuffer new_title, RustBuffer manage_title, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_FILTER_ROW_SELECT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_FILTER_ROW_SELECT
 void uniffi_fs_whats_fn_func_filter_row_select(RustBuffer id, RustCallStatus *_Nonnull out_status
@@ -375,6 +411,11 @@ void uniffi_fs_whats_fn_func_filter_row_select(RustBuffer id, RustCallStatus *_N
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_MANAGER_EMIT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_MANAGER_EMIT
 void uniffi_fs_whats_fn_func_label_manager_emit(RustBuffer event, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_MENU_EMIT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_MENU_EMIT
+void uniffi_fs_whats_fn_func_label_menu_emit(uint64_t token, RustBuffer choice, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_ROW_SELECT
@@ -390,6 +431,11 @@ void uniffi_fs_whats_fn_func_register_filter_rows(uint64_t filters, uint64_t lab
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_LABEL_MANAGER
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_LABEL_MANAGER
 void uniffi_fs_whats_fn_func_register_label_manager(uint64_t host, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_LABEL_MENU
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_LABEL_MENU
+void uniffi_fs_whats_fn_func_register_label_menu(uint64_t host, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_FS_WHATS_RUSTBUFFER_ALLOC
@@ -664,6 +710,12 @@ uint16_t uniffi_fs_whats_checksum_func_label_manager_emit(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_LABEL_MENU_EMIT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_LABEL_MENU_EMIT
+uint16_t uniffi_fs_whats_checksum_func_label_menu_emit(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_LABEL_ROW_SELECT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_LABEL_ROW_SELECT
 uint16_t uniffi_fs_whats_checksum_func_label_row_select(void
@@ -679,6 +731,12 @@ uint16_t uniffi_fs_whats_checksum_func_register_filter_rows(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MANAGER
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MANAGER
 uint16_t uniffi_fs_whats_checksum_func_register_label_manager(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MENU
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MENU
+uint16_t uniffi_fs_whats_checksum_func_register_label_menu(void
 
 );
 #endif
@@ -715,6 +773,12 @@ uint16_t uniffi_fs_whats_checksum_method_labelmanagerhost_present(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_LABELMANAGERHOST_DISMISS
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_LABELMANAGERHOST_DISMISS
 uint16_t uniffi_fs_whats_checksum_method_labelmanagerhost_dismiss(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_LABELMENUHOST_PRESENT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_LABELMENUHOST_PRESENT
+uint16_t uniffi_fs_whats_checksum_method_labelmenuhost_present(void
 
 );
 #endif

@@ -383,6 +383,11 @@ fn run() -> eframe::Result<()> {
         Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
     });
     #[cfg(feature = "demo")]
+    let demo_label_menu = cli
+        .demo_page
+        .as_deref()
+        .is_some_and(|page| page.split(',').any(|part| part.trim() == "label-menu"));
+    #[cfg(feature = "demo")]
     let demo_popup = cli
         .demo_page
         .as_deref()
@@ -455,6 +460,8 @@ fn run() -> eframe::Result<()> {
                         probed: 0,
                         #[cfg(feature = "demo")]
                         open_popup: demo_popup,
+                        #[cfg(feature = "demo")]
+                        open_label_menu: demo_label_menu,
                         #[cfg(feature = "demo")]
                         tour,
                     }))
@@ -580,6 +587,8 @@ struct Shell {
     probed: i32,
     #[cfg(feature = "demo")]
     open_popup: Option<egui::Id>,
+    #[cfg(feature = "demo")]
+    open_label_menu: bool,
 }
 
 /// Pending screenshot request.
@@ -850,6 +859,14 @@ impl eframe::App for Shell {
         fs_whats::macos::chat_list::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::rail::sync(ui.ctx(), _frame);
         fs_whats::macos::labels::sync(ui.ctx(), _frame);
+        #[cfg(feature = "demo")]
+        if self.open_label_menu
+            && fs_whats::ui::labels::native_menu_available(ui.ctx())
+            && let Some(chat) = self.app.current_chat()
+        {
+            self.open_label_menu = false;
+            fs_whats::ui::labels::open_native_menu(&self.app, chat);
+        }
         fs_whats::macos::header::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::history::sync(&mut self.app, ui.ctx(), _frame);
         fs_whats::macos::call_controls::sync(&self.app, ui.ctx(), _frame);

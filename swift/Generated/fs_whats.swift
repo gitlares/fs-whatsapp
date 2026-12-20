@@ -1204,6 +1204,225 @@ public func FfiConverterTypeLabelManagerHost_lift(_ handle: UInt64) throws -> La
 
 
 
+
+
+/**
+ * A menu is requested only on click. No account or chat identifier crosses
+ * the bridge, and closing without a selection returns None.
+ */
+public protocol LabelMenuHost: AnyObject, Sendable {
+
+    func present(token: UInt64, items: [LabelMenuItem], newTitle: String, manageTitle: String)
+
+}
+/**
+ * A menu is requested only on click. No account or chat identifier crosses
+ * the bridge, and closing without a selection returns None.
+ */
+open class LabelMenuHostImpl: LabelMenuHost, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_fs_whats_fn_clone_labelmenuhost(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_fs_whats_fn_free_labelmenuhost(handle, $0) }
+    }
+
+
+
+
+open func present(token: UInt64, items: [LabelMenuItem], newTitle: String, manageTitle: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_method_labelmenuhost_present(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(token),
+        FfiConverterSequenceTypeLabelMenuItem.lower(items),
+        FfiConverterString.lower(newTitle),
+        FfiConverterString.lower(manageTitle),uniffiCallStatus
+    )
+}
+}
+
+
+
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceLabelMenuHost {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceLabelMenuHost = UniffiVTableCallbackInterfaceLabelMenuHost(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeLabelMenuHost.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface LabelMenuHost: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeLabelMenuHost.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface LabelMenuHost: handle missing in uniffiClone")
+            }
+        },
+        present: { (
+            uniffiHandle: UInt64,
+            token: UInt64,
+            items: RustBuffer,
+            newTitle: RustBuffer,
+            manageTitle: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let items = items
+            nonisolated(unsafe) let newTitle = newTitle
+            nonisolated(unsafe) let manageTitle = manageTitle
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeLabelMenuHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.present(
+                     token: try FfiConverterUInt64.lift(token),
+                     items: try FfiConverterSequenceTypeLabelMenuItem.lift(items),
+                     newTitle: try FfiConverterString.lift(newTitle),
+                     manageTitle: try FfiConverterString.lift(manageTitle)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceLabelMenuHost> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceLabelMenuHost>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitLabelMenuHost() {
+    uniffi_fs_whats_fn_init_callback_vtable_labelmenuhost(UniffiCallbackInterfaceLabelMenuHost.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLabelMenuHost: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<LabelMenuHost>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = LabelMenuHost
+
+    public static func lift(_ handle: UInt64) throws -> LabelMenuHost {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return LabelMenuHostImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: LabelMenuHost) -> UInt64 {
+         if let rustImpl = value as? LabelMenuHostImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LabelMenuHost {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: LabelMenuHost, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLabelMenuHost_lift(_ handle: UInt64) throws -> LabelMenuHost {
+    return try FfiConverterTypeLabelMenuHost.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeLabelMenuHost_lower(_ value: LabelMenuHost) -> UInt64 {
+    return FfiConverterTypeLabelMenuHost.lower(value)
+}
+
+
+
+
 /**
  * The filter row alone, for the existing offline demo screenshot compositor.
  */
@@ -1661,6 +1880,71 @@ public func FfiConverterTypeLabelManagerTexts_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * One label in the chat menu.
+ */
+public struct LabelMenuItem: Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var rgba: UInt32
+    public var worn: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String, rgba: UInt32, worn: Bool) {
+        self.id = id
+        self.name = name
+        self.rgba = rgba
+        self.worn = worn
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LabelMenuItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLabelMenuItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LabelMenuItem {
+        return
+            try LabelMenuItem(
+                id: FfiConverterString.read(from: &buf),
+                name: FfiConverterString.read(from: &buf),
+                rgba: FfiConverterUInt32.read(from: &buf),
+                worn: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LabelMenuItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt32.write(value.rgba, into: &buf)
+        FfiConverterBool.write(value.worn, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLabelMenuItem_lift(_ buf: RustBuffer) throws -> LabelMenuItem {
+    return try FfiConverterTypeLabelMenuItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeLabelMenuItem_lower(_ value: LabelMenuItem) -> RustBuffer {
+    return FfiConverterTypeLabelMenuItem.lower(value)
+}
+
+
+/**
  * One label as the manager lists it.
  */
 public struct LabelRow: Equatable, Hashable {
@@ -1831,6 +2115,85 @@ public func FfiConverterTypeLabelManagerEvent_lift(_ buf: RustBuffer) throws -> 
 }
 
 
+
+/**
+ * A choice in the chat menu's labels.
+ */
+
+public enum LabelMenuChoice: Equatable, Hashable {
+
+    case toggle(label: String
+    )
+    case new
+    case manage
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LabelMenuChoice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLabelMenuChoice: FfiConverterRustBuffer {
+    typealias SwiftType = LabelMenuChoice
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LabelMenuChoice {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .toggle(label: try FfiConverterString.read(from: &buf)
+        )
+
+        case 2: return .new
+
+        case 3: return .manage
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LabelMenuChoice, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case let .toggle(label):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(label, into: &buf)
+
+
+        case .new:
+            writeInt(&buf, Int32(2))
+
+
+        case .manage:
+            writeInt(&buf, Int32(3))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLabelMenuChoice_lift(_ buf: RustBuffer) throws -> LabelMenuChoice {
+    return try FfiConverterTypeLabelMenuChoice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeLabelMenuChoice_lower(_ value: LabelMenuChoice) -> RustBuffer {
+    return FfiConverterTypeLabelMenuChoice.lower(value)
+}
+
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -1906,6 +2269,30 @@ fileprivate struct FfiConverterOptionTypeFilterBitmap: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeLabelMenuChoice: FfiConverterRustBuffer {
+    typealias SwiftType = LabelMenuChoice?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeLabelMenuChoice.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeLabelMenuChoice.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -1956,6 +2343,31 @@ fileprivate struct FfiConverterSequenceTypeFilterChip: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeLabelMenuItem: FfiConverterRustBuffer {
+    typealias SwiftType = [LabelMenuItem]
+
+    public static func write(_ value: [LabelMenuItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeLabelMenuItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [LabelMenuItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [LabelMenuItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeLabelMenuItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeLabelRow: FfiConverterRustBuffer {
     typealias SwiftType = [LabelRow]
 
@@ -1994,6 +2406,14 @@ public func labelManagerEmit(event: LabelManagerEvent)  {try! rustCall() {
     )
 }
 }
+public func labelMenuEmit(token: UInt64, choice: LabelMenuChoice?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_func_label_menu_emit(
+        FfiConverterUInt64.lower(token),
+        FfiConverterOptionTypeLabelMenuChoice.lower(choice),uniffiCallStatus
+    )
+}
+}
 /**
  * A missing identifier is the plus button at the end of the label row.
  */
@@ -2019,6 +2439,13 @@ public func registerLabelManager(host: LabelManagerHost)  {try! rustCall() {
     )
 }
 }
+public func registerLabelMenu(host: LabelMenuHost)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_func_register_label_menu(
+        FfiConverterTypeLabelMenuHost_lower(host),uniffiCallStatus
+    )
+}
+}
 
 private enum InitializationResult {
     case ok
@@ -2041,6 +2468,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_fs_whats_checksum_func_label_manager_emit() != 9888) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_fs_whats_checksum_func_label_menu_emit() != 28695) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_fs_whats_checksum_func_label_row_select() != 64418) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2048,6 +2478,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_fs_whats_checksum_func_register_label_manager() != 26624) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_fs_whats_checksum_func_register_label_menu() != 38458) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_fs_whats_checksum_method_filterrowhost_present() != 15988) {
@@ -2068,9 +2501,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_fs_whats_checksum_method_labelmanagerhost_dismiss() != 8337) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_fs_whats_checksum_method_labelmenuhost_present() != 53596) {
+        return InitializationResult.apiChecksumMismatch
+    }
 
     uniffiCallbackInitFilterRowHost()
     uniffiCallbackInitLabelManagerHost()
+    uniffiCallbackInitLabelMenuHost()
     return InitializationResult.ok
 }()
 

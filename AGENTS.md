@@ -162,7 +162,9 @@ coding agent access to anyone's chats or enable a live integration.
   `file_request::FileRequest` for user-selected paths. The host still owns
   egui and the event loop. Swift views use snapshots and events through
   `src/swift_bridge.rs` and UniFFI. Follow `PLAN-SWIFT.md` for migration order
-  and compare one view at a time in the offline demo.
+  and compare one view at a time in the offline demo. Regenerate bindings
+  with `scripts/swift-bindings` after changing the contract. Verify them
+  without changing the checkout with `scripts/swift-bindings --check`.
 
 - `src/ui/` draws views and pushes `model::Action`s; `src/app.rs` applies
   them after the frame. Never mutate application state from inside a view
@@ -259,8 +261,11 @@ coding agent access to anyone's chats or enable a live integration.
   right edge is cut out of the chips (destination-out gradient), so it needs no colour and
   works over the window's material. The chat context menu's Labels row pops a native
   `NSMenu` at the pointer after the frame returns (a colour dot per label, a check on the
-  ones the chat wears, New label, Manage labels) and its choice comes back as
-  `Action::Labels` with `labels::Action::Assign`. The sheet and menu share
+  ones the chat wears, New label, Manage labels). With `swift` enabled,
+  `swift/LabelMenu.swift` presents it after the frame. Keep account and chat
+  IDs in Rust. Return a one-use request number and a choice or cancellation.
+  Ignore stale responses, deleted labels and selections for another account.
+  A toggle becomes `Action::Labels` with `labels::Action::Assign`. The sheet and menu share
   `core/src/labels.rs`. Send edits through `labels::dispatch` with the account
   that drew the control. A manager snapshot borrows label strings, counts
   assignments locally and never passes chat identities to Swift. A chat row's native table draws up to three label dots then

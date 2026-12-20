@@ -278,15 +278,17 @@ pub fn apply_native(app: &mut App) {
             native::Click::Manage => app.actions.push(Action::ShowDialog(Dialog::Labels)),
         }
     }
-    for choice in native::take_choices() {
+    if let Some((chat, choice)) = native::take_choice(&app.core.id) {
         match choice {
-            native::Choice::Toggle { chat, label } => {
-                if let Some(row) = app.chat(&chat) {
+            native::LabelMenuChoice::Toggle { label } => {
+                if let Some(row) = app.chat(&chat)
+                    && app.labels.iter().any(|item| item.id == label)
+                {
                     let labels = toggled(&row.labels, &label);
                     queue(app, Edit::Assign { chat, labels });
                 }
             }
-            native::Choice::New | native::Choice::Manage => {
+            native::LabelMenuChoice::New | native::LabelMenuChoice::Manage => {
                 app.actions.push(Action::ShowDialog(Dialog::Labels));
             }
         }
@@ -404,39 +406,25 @@ pub fn native_menu_available(ctx: &egui::Context) -> bool {
 
 /// Pops AppKit's labels menu for `chat` at the pointer.
 pub fn open_native_menu(app: &App, chat: &Chat) {
-    let locale = app.locale;
-    {
-        {
-            let palette = app.palette;
-            let rows: Vec<(String, String, [u8; 4], bool)> = app
-                .labels
-                .iter()
-                .map(|label| {
-                    (
-                        label.id.clone(),
-                        label.name.clone(),
-                        color_of(&palette, &label.color_hex).to_srgba_unmultiplied(),
-                        app.chat_wears(chat, &label.id),
-                    )
-                })
-                .collect();
-            let labels: Vec<native::MenuLabel<'_>> = rows
-                .iter()
-                .map(|(id, name, rgba, worn)| native::MenuLabel {
-                    id,
-                    name,
-                    rgba: *rgba,
-                    worn: *worn,
-                })
-                .collect();
-            native::open_menu(
-                &chat.id,
-                &labels,
-                &gettext(locale, "New label…"),
-                &gettext(locale, "Manage labels…"),
-            );
-        }
-    }
+    let labels = app
+        .labels
+        .iter()
+        .map(|label| native::LabelMenuItem {
+            id: label.id.clone(),
+            name: label.name.clone(),
+            rgba: u32::from_be_bytes(
+                color_of(&app.palette, &label.color_hex).to_srgba_unmultiplied(),
+            ),
+            worn: app.chat_wears(chat, &label.id),
+        })
+        .collect();
+    native::open_menu(
+        &app.core.id,
+        &chat.id,
+        labels,
+        gettext(app.locale, "New label…").into_owned(),
+        gettext(app.locale, "Manage labels…").into_owned(),
+    );
 }
 
 /// egui's own submenu, for windows that cannot host AppKit's.
@@ -1007,6 +995,48 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+
+    #[test]
+    fn label_menu_toggles_only_live_labels_on_the_requested_chat() {
+        use native::LabelMenuChoice;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        app.labels = vec![label("work", "Work"), label("home", "Home")];
+        let mut chat = Chat::new("chat".into(), "Sample".into());
+        chat.labels = vec!["work".into()];
+        app.chats = vec![chat];
+        let account = app.core.id.clone();
+        let mut choose = |chat: &str, choice| {
+            let token = native::begin_menu(&account, chat);
+            native::finish_menu(token, Some(choice));
+            apply_native(&mut app);
+            app.actions.pop()
+        };
+        let toggle = |id: &str| LabelMenuChoice::Toggle { label: id.into() };
+        let assign = |labels| {
+            Some(Action::Labels {
+                account: account.clone(),
+                action: Edit::Assign {
+                    chat: "chat".into(),
+                    labels,
+                },
+            })
+        };
+        assert_eq!(choose("chat", toggle("work")), assign(vec![]));
+        assert_eq!(
+            choose("chat", toggle("home")),
+            assign(vec!["work".into(), "home".into()])
+        );
+        assert_eq!(choose("chat", toggle("gone")), None);
+        assert_eq!(choose("gone", toggle("work")), None);
+        for choice in [LabelMenuChoice::New, LabelMenuChoice::Manage] {
+            assert_eq!(
+                choose("chat", choice),
+                Some(Action::ShowDialog(Dialog::Labels))
+            );
+        }
     }
 
     #[cfg(feature = "swift")]

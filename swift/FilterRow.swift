@@ -3,7 +3,7 @@ import AppKit
 // One transparent view keeps the sidebar material visible between buttons.
 // The list owns scrolling and the keyboard tab order. Distances match the
 // existing AppKit label row, including the fade where a chip is clipped.
-private func ink(_ value: UInt32) -> NSColor {
+func ink(_ value: UInt32) -> NSColor {
     func channel(_ shift: Int) -> CGFloat { CGFloat((value >> shift) & 255) / 255 }
     return NSColor(srgbRed: channel(24), green: channel(16), blue: channel(8), alpha: channel(0))
 }

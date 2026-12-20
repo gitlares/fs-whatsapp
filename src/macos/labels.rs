@@ -8,6 +8,7 @@
 //! `Action::SelectLabel` the egui chip pushed. The row's background is the
 //! window's own material, so the fade over the right edge is cut out of the
 //! chips instead of painted over them.
+use crate::model::AccountId;
 use egui::{Context, Rect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -17,6 +18,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+#[cfg(not(feature = "swift"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct FfiStr {
@@ -24,6 +26,7 @@ struct FfiStr {
     len: usize,
 }
 
+#[cfg(not(feature = "swift"))]
 impl FfiStr {
     fn of(text: &str) -> Self {
         Self {
@@ -32,7 +35,6 @@ impl FfiStr {
         }
     }
 
-    #[cfg(not(feature = "swift"))]
     fn of_bytes(bytes: &'static [u8]) -> Self {
         Self {
             ptr: bytes.as_ptr(),
@@ -87,6 +89,7 @@ struct FfiFrame {
     style: Style,
 }
 
+#[cfg(not(feature = "swift"))]
 #[repr(C)]
 struct FfiMenuLabel {
     id: FfiStr,
@@ -102,6 +105,7 @@ unsafe extern "C" {
     fn fs_labels(view: *mut c_void, slot: i32, frame: *const FfiFrame, notify: Notify) -> bool;
     #[cfg(not(feature = "swift"))]
     fn fs_labels_remove(view: *mut c_void);
+    #[cfg(not(feature = "swift"))]
     fn fs_label_menu(
         chat: *const u8,
         chat_len: usize,
@@ -202,8 +206,9 @@ pub(crate) enum Click {
 
 /// A choice in the chat menu's labels.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Choice {
-    Toggle { chat: String, label: String },
+#[cfg_attr(feature = "swift", derive(uniffi::Enum))]
+pub enum LabelMenuChoice {
+    Toggle { label: String },
     New,
     Manage,
 }
@@ -222,18 +227,28 @@ pub(crate) enum ColorEvent {
 }
 
 /// One label in the chat menu.
-pub(crate) struct MenuLabel<'a> {
-    pub id: &'a str,
-    pub name: &'a str,
-    pub rgba: [u8; 4],
+#[cfg_attr(feature = "swift", derive(uniffi::Record))]
+pub struct LabelMenuItem {
+    pub id: String,
+    pub name: String,
+    pub rgba: u32,
     pub worn: bool,
+}
+
+// AppKit returns an opaque request number. Only Rust knows which account
+// and chat the menu belongs to, even if the window changes while tracking.
+struct MenuRequest {
+    token: u64,
+    account: AccountId,
+    chat: String,
 }
 
 #[derive(Default)]
 struct State {
     ctx: Option<Context>,
     clicks: Vec<Click>,
-    choices: Vec<Choice>,
+    menu: Option<MenuRequest>,
+    choice: Option<(MenuRequest, LabelMenuChoice)>,
     colors: Vec<ColorEvent>,
     pending: [Option<Frame>; 2],
     exists: [bool; 2],
@@ -298,8 +313,38 @@ pub(crate) fn take_clicks() -> Vec<Click> {
     with(|state| std::mem::take(&mut state.clicks))
 }
 
-pub(crate) fn take_choices() -> Vec<Choice> {
-    with(|state| std::mem::take(&mut state.choices))
+pub(crate) fn begin_menu(account: &AccountId, chat: &str) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    with(|state| {
+        state.menu = Some(MenuRequest {
+            token,
+            account: account.clone(),
+            chat: chat.to_owned(),
+        })
+    });
+    token
+}
+
+pub(crate) fn finish_menu(token: u64, choice: Option<LabelMenuChoice>) {
+    with(|state| {
+        if state.menu.as_ref().is_none_or(|menu| menu.token != token) {
+            return;
+        }
+        if let (Some(menu), Some(choice)) = (state.menu.take(), choice) {
+            state.choice = Some((menu, choice));
+            if let Some(ctx) = &state.ctx {
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+pub(crate) fn take_choice(account: &AccountId) -> Option<(String, LabelMenuChoice)> {
+    with(|state| state.choice.take())
+        .filter(|(menu, _)| menu.account == *account)
+        .map(|(menu, choice)| (menu.chat, choice))
 }
 
 pub(crate) fn take_colors() -> Vec<ColorEvent> {
@@ -316,14 +361,23 @@ fn text(ptr: *const u8, len: usize) -> String {
 
 extern "C" fn notify(kind: i32, a: *const u8, alen: usize, b: *const u8, blen: usize) {
     let (a, b) = (text(a, alen), text(b, blen));
+    #[cfg(not(feature = "swift"))]
+    if matches!(kind, 3..=5) {
+        if let Ok(token) = a.parse() {
+            let choice = match kind {
+                3 => LabelMenuChoice::Toggle { label: b },
+                4 => LabelMenuChoice::New,
+                _ => LabelMenuChoice::Manage,
+            };
+            finish_menu(token, Some(choice));
+        }
+        return;
+    }
     with(|state| {
         match kind {
             1 => state.clicks.push(Click::Chip(a)),
             2 => state.clicks.push(Click::Manage),
             8 => state.clicks.push(Click::Filter(a)),
-            3 => state.choices.push(Choice::Toggle { chat: a, label: b }),
-            4 => state.choices.push(Choice::New),
-            5 => state.choices.push(Choice::Manage),
             6 => state.colors.push(ColorEvent::Changed { target: a, hex: b }),
             7 => {
                 state.panel_open = false;
@@ -552,25 +606,42 @@ pub fn close() {
 }
 
 /// Pops the chat's labels as a native menu at the pointer, once this frame
-/// returns. The choice comes back through [`take_choices`].
-pub(crate) fn open_menu(chat: &str, labels: &[MenuLabel<'_>], new: &str, manage: &str) {
+/// returns. The choice comes back through [`take_choice`].
+pub(crate) fn open_menu(
+    account: &AccountId,
+    chat: &str,
+    labels: Vec<LabelMenuItem>,
+    new: String,
+    manage: String,
+) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
+    let token = begin_menu(account, chat);
+    #[cfg(feature = "swift")]
+    crate::swift_bridge::label_menu_host().present(token, labels, new, manage);
+    #[cfg(not(feature = "swift"))]
+    legacy_menu(token, &labels, &new, &manage);
+}
+
+#[cfg(not(feature = "swift"))]
+fn legacy_menu(token: u64, labels: &[LabelMenuItem], new: &str, manage: &str) {
+    // The old callback echoes its first string. Keep chat ids on this side.
+    let request = token.to_string();
     let rows: Vec<FfiMenuLabel> = labels
         .iter()
         .map(|label| FfiMenuLabel {
-            id: FfiStr::of(label.id),
-            name: FfiStr::of(label.name),
-            rgba: label.rgba,
+            id: FfiStr::of(&label.id),
+            name: FfiStr::of(&label.name),
+            rgba: label.rgba.to_be_bytes(),
             worn: u8::from(label.worn),
         })
         .collect();
     // SAFETY: AppKit copies every string before the call returns.
     unsafe {
         fs_label_menu(
-            chat.as_ptr(),
-            chat.len(),
+            request.as_ptr(),
+            request.len(),
             rows.as_ptr(),
             rows.len(),
             new.as_ptr(),
@@ -771,13 +842,43 @@ mod tests {
     }
 
     #[test]
+    fn label_menu_responses_are_single_use_and_bound_to_the_original_account() {
+        let a = AccountId("a".into());
+        let b = AccountId("b".into());
+        let old = begin_menu(&a, "chat");
+        let current = begin_menu(&b, "chat");
+        finish_menu(old, Some(LabelMenuChoice::Manage));
+        assert_eq!(take_choice(&b), None);
+        finish_menu(current, Some(LabelMenuChoice::New));
+        assert_eq!(take_choice(&a), None);
+        assert_eq!(take_choice(&b), None);
+
+        let cancelled = begin_menu(&a, "chat");
+        finish_menu(cancelled, None);
+        finish_menu(cancelled, Some(LabelMenuChoice::New));
+        assert_eq!(take_choice(&a), None);
+        let token = begin_menu(&a, "chat");
+        let toggle = LabelMenuChoice::Toggle {
+            label: "label-2".into(),
+        };
+        #[cfg(feature = "swift")]
+        crate::swift_bridge::label_menu_emit(token, Some(toggle.clone()));
+        #[cfg(not(feature = "swift"))]
+        {
+            let key = token.to_string();
+            notify(3, key.as_ptr(), key.len(), b"label-2".as_ptr(), 7);
+        }
+        finish_menu(token, Some(LabelMenuChoice::New));
+        assert_eq!(take_choice(&a), Some(("chat".into(), toggle)));
+        assert_eq!(take_choice(&a), None);
+    }
+
+    #[test]
     fn what_the_view_sends_waits_for_the_next_frame() {
         close();
         notify(1, b"label-2".as_ptr(), 7, std::ptr::null(), 0);
         notify(2, std::ptr::null(), 0, std::ptr::null(), 0);
         notify(8, b"1".as_ptr(), 1, std::ptr::null(), 0);
-        notify(3, b"chat".as_ptr(), 4, b"label-2".as_ptr(), 7);
-        notify(4, std::ptr::null(), 0, std::ptr::null(), 0);
         notify(6, b"new".as_ptr(), 3, b"22c55e".as_ptr(), 6);
         notify(7, b"new".as_ptr(), 3, std::ptr::null(), 0);
         assert_eq!(
@@ -786,16 +887,6 @@ mod tests {
                 Click::Chip("label-2".into()),
                 Click::Manage,
                 Click::Filter("1".into())
-            ]
-        );
-        assert_eq!(
-            take_choices(),
-            vec![
-                Choice::Toggle {
-                    chat: "chat".into(),
-                    label: "label-2".into()
-                },
-                Choice::New
             ]
         );
         assert_eq!(

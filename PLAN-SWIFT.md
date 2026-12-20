@@ -27,10 +27,13 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 - Paso 5. El paquete `fs-whats-core` compila por separado. En `core/src/` viven el modelo, el archivo, el backend, las llamadas, las rutas, las preferencias, los grupos y los decodificadores. El host conserva la geometría de ventana, la paleta, las texturas, los selectores de archivos y las pruebas de interfaz. `scripts/check` verifica el núcleo por separado y rechaza dependencias de egui, eframe, winit, wgpu, fastframe-shell y rfd.
 - El gestor de etiquetas en Swift usa una instantánea solo al abrir o al cambiar los datos. La demo procesa sus comandos en SQLite en memoria y descarta los cambios al salir.
 
+- El menú de etiquetas usa `NSMenu` en Swift con la característica `swift`. Rust conserva la cuenta y el chat de origen. Al aceptar, cancelar o reemplazar una solicitud se invalida su identificador.
+- `scripts/check` ejecuta `scripts/swift-bindings --check` para detectar cambios del contrato UniFFI sin regenerar archivos del repositorio.
+
 ## Pendiente, en orden
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El desplazamiento, los atajos y el menú contextual aún dependen del host.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual general, el desplazamiento y los atajos aún dependen del host.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se eliminan egui, winit y Metal.
 
 Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas, reacciones y menús, GIF, stickers y selector de reacciones, diálogos y páginas, visores, vídeo de las llamadas, bloqueo, acceso y atajos.
@@ -39,7 +42,6 @@ Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas
 
 - `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
 - Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
-- Un test que detecte desfase entre `src/swift_bridge.rs` y `swift/Generated/`.
 - Historial nativo: ancla de scroll al cambiar de modo, enlaces, formato y menciones, y 27 MB más que egui en debug.
 
 ## Cómo se verifica cada paso
@@ -90,3 +92,14 @@ En la ventana de 1096 × 781, la comparación con `170dd1b` dio cero píxeles di
 La comparación con `299fc95` usó las escenas `label-chips,light` y `label-filter,messages-dark` en una ventana de 1096 × 781 puntos. El recorte de 570 × 140 píxeles cubre ambas filas visibles, incluida una etiqueta seleccionada en oscuro y el desvanecimiento lateral. Hubo cero píxeles distintos en ambos casos. El botón «+» queda fuera del recorte. Las pruebas cubren el envío de su icono, texto de ayuda y acción al gestor.
 
 En una pareja de mediciones válidas de `scripts/demo-memory.py --page label-chips`, con datos ficticios y ambas ventanas en primer plano durante sus respectivas comprobaciones, la mediana de memoria física pasó de 131,17 a 131,66 MiB (+0,49 MiB). El pico muestreado pasó de 325,78 a 325,95 MiB. Una sola pareja no permite concluir que el coste sea estable. Se descartó una ejecución de referencia que perdió el foco.
+
+### Menú de etiquetas en Swift
+
+Se añadió la escena sin conexión `--demo-page label-menu` antes de sustituir el control de `6aa7820`. En una ventana de 1096 × 781 puntos, AppKit presentó un menú de 144 × 189 puntos en ambas versiones. Escape lo cerró. En la segunda ronda, ↑ y Retorno abrieron el gestor de 460 × 379 puntos en ambas versiones y Escape lo cerró. El recorte de la cabecera de la conversación sin el menú (1160 × 149 píxeles) coincidió píxel por píxel. La captura del menú del sistema no estuvo disponible. La comparación visual de su material, puntos de color y marcas de selección queda pendiente.
+
+| Orden de ejecución | Objective-C (MiB) | Swift (MiB) | Diferencia (MiB) |
+| --- | ---: | ---: | ---: |
+| Objective-C, Swift | 135,50 | 134,85 | −0,65 |
+| Swift, Objective-C | 135,22 | 135,56 | +0,34 |
+
+Medianas de huella física en desarrollo, con el menú abierto y la ventana en primer plano en las tres comprobaciones de cada ejecución. Las diferencias cambian de signo. No hay un ahorro reproducible. Para repetir la prueba con ambos binarios que incluyen la escena, usar `scripts/demo-memory.py --page label-menu --rounds 2` dentro de `scripts/with-build`.

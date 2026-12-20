@@ -4,18 +4,35 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ -z "${FS_WHATS_WORK:-}" ]]; then
-    exec scripts/with-build bash scripts/swift-bindings
+    exec scripts/with-build bash scripts/swift-bindings "$@"
+fi
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --check ) ]]; then
+    echo "Usage: scripts/swift-bindings [--check]" >&2
+    exit 2
 fi
 # The Rust library is built without linking Swift, which does not exist yet.
 FS_WHATS_SKIP_SWIFT=1 cargo build --locked --lib --features swift
 cargo build --locked --manifest-path tools/uniffi-bindgen/Cargo.toml
-out="$FS_WHATS_WORK/bindings"
-mkdir -p "$out"
+out=$(mktemp -d "$FS_WHATS_WORK/bindings.XXXXXXXX")
+trap 'rm -rf "$out"' EXIT
 "$CARGO_TARGET_DIR/debug/uniffi-bindgen" generate --language swift --no-format \
     --library "$CARGO_TARGET_DIR/debug/libfs_whats.rlib" --out-dir "$out"
-mkdir -p swift/Generated
-# UniFFI emits padding on blank lines and declarations.
+# UniFFI emits padding on blank lines and declarations. Compare the same
+# normalized output we commit, without writing to the checkout in check mode.
 for file in fs_whats.swift fs_whatsFFI.h; do
-    sed 's/[[:blank:]]*$//' "$out/$file" >"swift/Generated/$file"
+    sed 's/[[:blank:]]*$//' "$out/$file" >"$out/$file.clean"
+    mv "$out/$file.clean" "$out/$file"
 done
-cp "$out"/fs_whatsFFI.modulemap swift/Generated/
+if [[ ${1:-} != --check ]]; then
+    mkdir -p swift/Generated
+fi
+for file in fs_whats.swift fs_whatsFFI.h fs_whatsFFI.modulemap; do
+    if [[ ${1:-} == --check ]]; then
+        if ! cmp -s "$out/$file" "swift/Generated/$file"; then
+            echo "Stale swift/Generated/$file. Run scripts/swift-bindings." >&2
+            exit 1
+        fi
+    else
+        cp "$out/$file" "swift/Generated/$file"
+    fi
+done
