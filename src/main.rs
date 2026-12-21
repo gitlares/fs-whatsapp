@@ -922,9 +922,19 @@ impl Shell {
             28.0 / ctx.zoom_factor()
         };
         fs_whats::macos::chrome::align_traffic_lights(host, ctx, title_bar);
-        // In a full-screen Space the material samples black instead of the desktop.
+        // Full-screen Spaces have no desktop behind the material. Exported
+        // frames also lack AppKit's backing view, so paint the theme's panel
+        // there instead of saving a translucent tint over an empty background.
         let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-        fs_whats::backdrop::apply(host, &app.palette, self.transparent && !fullscreen);
+        let allow_material = self.transparent && !fullscreen;
+        #[cfg(feature = "demo")]
+        let allow_material = allow_material
+            && self.shot.is_none()
+            && !self
+                .tour
+                .as_ref()
+                .is_some_and(fs_whats::demo::tour::Tour::capturing);
+        fs_whats::backdrop::apply(host, &app.palette, allow_material);
         #[cfg(feature = "demo")]
         {
             // Keep requesting the configured screenshot size until it is applied.

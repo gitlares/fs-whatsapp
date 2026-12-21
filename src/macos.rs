@@ -546,25 +546,33 @@ thread_local! {
 /// Messages theme, shows the blurred desktop as Messages does. Cheap to call
 /// every frame: it changes the view only when the palette does or the
 /// window was made anew.
-pub fn vibrancy(host: WindowHost<'_>, palette: &crate::theme::Palette, on: bool) {
+pub fn vibrancy(host: WindowHost<'_>, palette: &crate::theme::Palette, on: bool) -> bool {
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
         NSAutoresizingMaskOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-        NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+        NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode, NSWindowStyleMask,
+        NSWorkspace,
     };
 
     let Some(mtm) = objc2::MainThreadMarker::new() else {
-        return;
+        return false;
     };
     let Some(view) = host.view() else {
-        return;
+        return false;
     };
     // SAFETY: the host borrows a live NSView on the main thread.
     let content = unsafe { &*view.cast::<NSView>() };
     // SAFETY: as above; the content view's parent is the window's frame view.
     let Some(frame_view) = (unsafe { content.superview() }) else {
-        return;
+        return false;
     };
+    // The viewport flag can lag a native transition. Only tint the sidebar
+    // over a live, windowed AppKit material, never over the black Space.
+    let on = on
+        && content
+            .window()
+            .is_some_and(|window| !window.styleMask().contains(NSWindowStyleMask::FullScreen))
+        && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
     VIBRANCY.with_borrow_mut(|slot| {
         // A closed window took its view with it.
         let current = slot.as_ref().is_some_and(|(view, _)| {
@@ -626,5 +634,6 @@ pub fn vibrancy(host: WindowHost<'_>, palette: &crate::theme::Palette, on: bool)
             view.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
             *dark = palette.dark;
         }
-    });
+        slot.is_some()
+    })
 }

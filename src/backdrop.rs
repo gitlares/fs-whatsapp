@@ -25,7 +25,7 @@ pub fn active() -> bool {
 /// be added to a window later, so macOS replaces the window when a theme
 /// changes this choice.
 pub fn transparent_window(messages: bool, see_through: bool) -> bool {
-    (messages && platform::may_show_through()) || see_through
+    messages || see_through
 }
 
 /// Whether the window on screen was made transparent, so a frame may clear
@@ -53,25 +53,13 @@ pub fn clear_color(window: egui::Color32) -> egui::Color32 {
 pub fn apply(
     frame: crate::macos::WindowHost<'_>,
     palette: &crate::theme::Palette,
-    transparent: bool,
+    allow_material: bool,
 ) {
-    let wanted = palette.vibrant() && transparent;
-    ACTIVE.store(platform::apply(frame, palette, wanted), Ordering::Relaxed);
-}
-
-mod platform {
-    pub fn may_show_through() -> bool {
-        true
-    }
-
-    pub fn apply(
-        frame: crate::macos::WindowHost<'_>,
-        palette: &crate::theme::Palette,
-        wanted: bool,
-    ) -> bool {
-        crate::macos::vibrancy(frame, palette, wanted);
-        wanted
-    }
+    let wanted = palette.vibrant() && allow_material;
+    ACTIVE.store(
+        crate::macos::vibrancy(frame, palette, wanted),
+        Ordering::Relaxed,
+    );
 }
 
 #[cfg(test)]
@@ -83,10 +71,7 @@ mod tests {
     #[test]
     fn opaque_themes_use_an_opaque_window() {
         assert!(!transparent_window(false, false));
-        assert_eq!(
-            transparent_window(true, false),
-            platform::may_show_through()
-        );
+        assert!(transparent_window(true, false));
     }
 
     /// A theme whose window colour has alpha gets a transparent window

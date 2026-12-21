@@ -463,6 +463,11 @@ pub struct Tour {
 }
 
 impl Tour {
+    /// Exported frames contain only the renderer's pixels, without AppKit's desktop material.
+    pub fn capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+
     /// The launch tour.
     pub fn new(delay: Option<Duration>, trace_path: Option<PathBuf>) -> Self {
         Self::scripted(Script::Launch, delay, trace_path, None)
