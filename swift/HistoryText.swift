@@ -88,6 +88,34 @@ final class HistoryText: NSTextView {
 
     // Only visible rows need controls. Rust owns the complete set, including
     // messages outside the TextKit window and the anchor for Shift-click.
+    private var hasCarousels = false
+    private var strips = [UInt64: HistoryStrip]()
+
+    func refreshCarousels() {
+        guard hasCarousels || !strips.isEmpty else { return }
+        var stale = Set(strips.keys)
+        defer { for key in stale { strips.removeValue(forKey: key)?.retire() } }
+        guard hasCarousels, !visibleRect.isEmpty, document.length > 0 else { return }
+        let local = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+        let glyphs = layout.glyphRange(forBoundingRect: local, in: textContainer!)
+        let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        document.enumerateAttribute(.attachment, in: range) { value, part, _ in
+            guard let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryCarousel else { return }
+            let frame = self.attachmentFrame(cell, at: part.location)
+            guard frame.intersects(self.visibleRect) else { return }
+            stale.remove(cell.key)
+            if let old = self.strips[cell.key], old.cell === cell {
+                if old.frame != frame { old.place(frame) }
+            } else {
+                self.strips.removeValue(forKey: cell.key)?.retire()
+                let strip = HistoryStrip(cell, history: self)
+                self.strips[cell.key] = strip
+                self.addSubview(strip)
+                strip.place(frame)
+            }
+        }
+    }
+
     private var hasChoices = false
     private var choiceButtons = [ObjectIdentifier: HistoryChoiceButton]()
 
@@ -202,7 +230,11 @@ final class HistoryText: NSTextView {
     private(set) var playing = false
 
     func discardCards(all: Bool = false) {
-        if all { showMovie(FSHMovie()) }
+        if all {
+            showMovie(FSHMovie())
+            for strip in strips.values { strip.retire() }
+            strips.removeAll()
+        }
         for cell in visibleCards where all || !cell.rect.intersects(visibleRect) {
             visibleCards.remove(cell)
             cell.releasePreview()
@@ -277,9 +309,12 @@ final class HistoryText: NSTextView {
 
     private func style(_ paragraph: NSAttributedString, outgoing: Bool) -> NSParagraphStyle {
         var limit = max(1, min(floor(bounds.width * 0.65), 560) - 26)
-        if hasChoices {
+        if hasChoices || hasCarousels {
             paragraph.enumerateAttribute(.attachment, in: NSRange(location: 0, length: paragraph.length)) { value, _, stop in
-                if (value as? NSTextAttachment)?.attachmentCell is HistoryChoice {
+                if let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryCarousel {
+                    limit = cell.cellSize().width + 1
+                    stop.pointee = true
+                } else if (value as? NSTextAttachment)?.attachmentCell is HistoryChoice {
                     limit = min(limit, 321)
                     stop.pointee = true
                 }
@@ -329,6 +364,7 @@ final class HistoryText: NSTextView {
             (cell as? HistoryMedia)?.fit(self.bounds.width)
             (cell as? HistoryPanel)?.fit(self.bounds.width)
             (cell as? HistoryChoice)?.fit(self.bounds.width)
+            (cell as? HistoryCarousel)?.fit(self.bounds.width)
             (cell as? HistoryAlbum)?.fit(self.bounds.width)
         }
         styles.removeAll(keepingCapacity: true)
@@ -374,6 +410,7 @@ final class HistoryText: NSTextView {
         if f.mode == 1 {
             albumParents.removeAll(keepingCapacity: true)
             hasChoices = false
+            hasCarousels = false
         }
         let items = UnsafeBufferPointer(start: f.items, count: f.item_count)
         var next = 0
@@ -387,7 +424,7 @@ final class HistoryText: NSTextView {
                     .rowKey: key, .rowKind: 2]))
                 continue
             }
-            let frameless = item.media?.pointee.kind == HistoryMedia.Kind.sticker.rawValue ||
+            let frameless = item.slide_count > 0 || item.media?.pointee.kind == HistoryMedia.Kind.sticker.rawValue ||
                 item.media?.pointee.kind == HistoryMedia.Kind.note.rawValue
             let p = NSMutableAttributedString()
             func add(_ value: String, _ font: NSFont, _ color: NSColor) {
@@ -483,6 +520,26 @@ final class HistoryText: NSTextView {
                     for record in choices where record.kind < 4 { choice(record) }
                 }
                 if !choices.isEmpty && p.length > bodyStart { add("\u{2028}", timeFont, dim) }
+                if item.slide_count > 0 {
+                    hasCarousels = true
+                    let cell = HistoryCarousel(item: item, fill: fills[Int(item.own)], ink: ink,
+                                               dim: dim, accent: accent, link: link) { slide in
+                        let body = NSMutableAttributedString()
+                        for span in UnsafeBufferPointer(start: slide.spans, count: slide.span_count) {
+                            self.appendSpan(span, to: body, dim: dim, link: link, accent: self.accent)
+                        }
+                        return body
+                    }
+                    // A thumbnail finishing its download rebuilds the document.
+                    // Preserve the visible card across that replacement.
+                    cell.offset = strips[item.key]?.cell.offset ?? 0
+                    cell.fit(bounds.width)
+                    if p.length > bodyStart { add("\u{2028}", bodyFont, ink) }
+                    let attachment = NSTextAttachment(data: nil, ofType: nil)
+                    attachment.attachmentCell = cell
+                    p.append(NSAttributedString(attachment: attachment))
+                    add("\u{2028}", timeFont, dim)
+                }
                 if controls != nil || frameless || !choices.isEmpty {
                     add("\t", timeFont, dim)
                 }

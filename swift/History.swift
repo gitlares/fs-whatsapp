@@ -167,6 +167,7 @@ final class HistoryController: NSObject {
         text.stopMotion()
         text.refreshChecks()
         text.refreshChoices()
+        text.refreshCarousels()
         scheduleFrost()
         let newPinned = offset >= maximum - 4
         if pinned != newPinned {
@@ -287,6 +288,7 @@ final class HistoryController: NSObject {
             }
             if blockingChanged || reopening || resized || changed || f.scroll_bottom != 0 || f.scroll_key != 0 || f.page != 0 {
                 text.refreshChoices()
+                text.refreshCarousels()
             }
             if f.highlight != 0 { text.flash(f.highlight) }
         }

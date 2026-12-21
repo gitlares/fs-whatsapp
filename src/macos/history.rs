@@ -97,6 +97,8 @@ const DEFAULT_ON: bool = false;
 
 mod native {
     #[cfg(feature = "swift")]
+    mod carousel;
+    #[cfg(feature = "swift")]
     mod choices;
     #[cfg(feature = "swift")]
     mod media;
@@ -136,16 +138,21 @@ mod native {
         row.spans
             .iter()
             .chain(row.quote.iter().flat_map(|q| q.spans.iter()))
-            .map(|span| FfiSpan {
-                text: FfiStr::of(&span.text),
-                link: link_token(row.key, span),
-                flags: u8::from(span.bold)
-                    | (u8::from(span.italic) << 1)
-                    | (u8::from(span.strike) << 2)
-                    | (u8::from(span.mono) << 3)
-                    | (u8::from(span.mention) << 4)
-                    | (u8::from(span.quote && span.text.starts_with('▎')) << 5),
-            })
+            .map(|span| span_record(row.key, span))
+    }
+
+    #[cfg(feature = "swift")]
+    fn span_record(key: u64, span: &crate::markup::Span) -> FfiSpan {
+        FfiSpan {
+            text: FfiStr::of(&span.text),
+            link: link_token(key, span),
+            flags: u8::from(span.bold)
+                | (u8::from(span.italic) << 1)
+                | (u8::from(span.strike) << 2)
+                | (u8::from(span.mono) << 3)
+                | (u8::from(span.mention) << 4)
+                | (u8::from(span.quote && span.text.starts_with('▎')) << 5),
+        }
     }
 
     #[repr(C)]
@@ -187,6 +194,10 @@ mod native {
         choices: *const choices::FfiChoice,
         #[cfg(feature = "swift")]
         choice_count: usize,
+        #[cfg(feature = "swift")]
+        slides: *const carousel::FfiSlide,
+        #[cfg(feature = "swift")]
+        slide_count: usize,
     }
 
     #[repr(C)]
@@ -848,6 +859,73 @@ mod native {
             .collect();
         #[cfg(feature = "swift")]
         let mut remaining_choices = choice_records.as_slice();
+        #[cfg(feature = "swift")]
+        let slide_spans: Vec<_> = rows
+            .iter()
+            .flat_map(|r| {
+                r.slides
+                    .iter()
+                    .flat_map(move |s| s.spans.iter().map(move |span| span_record(r.key, span)))
+            })
+            .collect();
+        #[cfg(feature = "swift")]
+        let slide_buttons: Vec<_> = rows
+            .iter()
+            .flat_map(|r| {
+                r.slides
+                    .iter()
+                    .flat_map(|s| s.buttons.iter().map(choices::ffi))
+            })
+            .collect();
+        #[cfg(feature = "swift")]
+        let (previous, next) = (
+            crate::i18n::gettext(app.locale, "Previous card"),
+            crate::i18n::gettext(app.locale, "Next card"),
+        );
+        #[cfg(feature = "swift")]
+        let slide_records = {
+            let mut spans = slide_spans.as_slice();
+            let mut buttons = slide_buttons.as_slice();
+            let mut records = Vec::new();
+            for (i, row) in rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.slides.is_empty())
+            {
+                // The same plan and range that materialized the rows owns their images.
+                let p = plan.as_ref().expect("active history");
+                let message =
+                    &app.conversations[&p.chat].messages[p.slots[_first + send_from + i].source];
+                let crate::model::Content::Interactive {
+                    card: Some(parent), ..
+                } = &message.content
+                else {
+                    unreachable!()
+                };
+                for (slide, card) in row.slides.iter().zip(&parent.carousel) {
+                    records.push(carousel::FfiSlide {
+                        spans: spans
+                            .split_off(..slide.spans.len())
+                            .expect("child spans")
+                            .as_ptr(),
+                        span_count: slide.spans.len(),
+                        buttons: buttons
+                            .split_off(..slide.buttons.len())
+                            .expect("child buttons")
+                            .as_ptr(),
+                        button_count: slide.buttons.len(),
+                        image: media::FfiMedia::slide(card),
+                        picture: slide.picture,
+                        picture_label: FfiStr::of(&slide.picture_label),
+                        previous: FfiStr::of(&previous),
+                        next: FfiStr::of(&next),
+                    });
+                }
+            }
+            records
+        };
+        #[cfg(feature = "swift")]
+        let mut remaining_slides = slide_records.as_slice();
         let items: Vec<FfiItem> = rows
             .iter()
             .enumerate()
@@ -911,6 +989,13 @@ mod native {
                         .as_ptr(),
                     #[cfg(feature = "swift")]
                     choice_count: row.choices.len(),
+                    #[cfg(feature = "swift")]
+                    slides: remaining_slides
+                        .split_off(..row.slides.len())
+                        .expect("one record per slide")
+                        .as_ptr(),
+                    #[cfg(feature = "swift")]
+                    slide_count: row.slides.len(),
                     #[cfg(feature = "swift")]
                     selectable: u8::from(
                         row.kind == Kind::Message
@@ -1477,6 +1562,17 @@ mod native {
             }
             match kind {
                 #[cfg(feature = "swift")]
+                ..=-1 => {
+                    let sent = STATE.with_borrow(|s| s.sent.clone());
+                    if let Some(row) = sent
+                        .iter()
+                        .find(|r| r.key == value as u64 && !r.slides.is_empty())
+                        && let Some(action) = carousel::action(app, row, kind)
+                    {
+                        app.actions.push(action);
+                    }
+                }
+                #[cfg(feature = "swift")]
                 36 | 37 | 5000.. => {
                     let sent = STATE.with_borrow(|state| state.sent.clone());
                     if let Some(row) = sent
@@ -1598,6 +1694,14 @@ mod native {
                 15 | 16 => {
                     let sent = STATE.with_borrow(|state| state.sent.clone());
                     if let Some((row, span)) = clicked_span(&sent, value as u64)
+                        && (row.slides.is_empty()
+                            || app
+                                .conversations
+                                .get(&chat)
+                                .and_then(|c| c.message(&row.id))
+                                .is_some_and(|m| {
+                                    row.revision == history_rows::interaction_revision(m)
+                                }))
                         && let Some(url) = &span.link
                     {
                         if kind == 16 {
@@ -1672,6 +1776,7 @@ mod native {
         rows.iter().find_map(|row| {
             row.spans
                 .iter()
+                .chain(row.slides.iter().flat_map(|s| s.spans.iter()))
                 .find(|span| link_token(row.key, span) == token)
                 .map(|span| (row, span))
         })
@@ -2078,6 +2183,121 @@ mod native {
         };
         c.buttons.swap(0, 2);
         assert!(act(&mut app, 5002).is_none());
+        close();
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_carousel_keeps_images_and_local_actions_on_their_own_card() {
+        use crate::model::{Action, Content, MediaState};
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("carousel"));
+        let chat = app.open_chat.clone().unwrap();
+        let render = |app: &App| {
+            let slots = history_rows::index(&app.conversations[&chat].messages, app.locale, None)
+                .expect("native carousel");
+            let len = slots.len();
+            let plan = Plan {
+                account: app.core.id.clone(),
+                chat: chat.clone(),
+                revision: 1,
+                slots: Rc::new(slots),
+                divider: None,
+            };
+            plan.rows(app, 0..len)
+                .unwrap()
+                .into_iter()
+                .find(|row| !row.slides.is_empty())
+                .unwrap()
+        };
+        let row = render(&app);
+        assert_eq!(row.slides.len(), 3);
+        let click = |app: &App, code| carousel::action(app, &row, code);
+        for (i, expected) in ["DRAW20", "PHOTO15", "STUDIO10"].iter().enumerate() {
+            let slide = &row.slides[i];
+            assert!(
+                matches!(click(&app,slide.buttons[0].code),Some(Action::CopyText(code)) if code==*expected)
+            );
+            assert!(matches!(
+                click(&app, slide.buttons[1].code),
+                Some(Action::OpenUrl(_))
+            ));
+            assert!(click(&app, slide.buttons[2].code).is_none());
+            assert!(
+                matches!(click(&app,slide.picture),Some(Action::PreviewImage{card:Some(index),..}) if index==i)
+            );
+            assert!(click(&app, slide.picture - 1).is_none());
+        }
+        assert!(click(&app, i32::MIN).is_none());
+        STATE.with_borrow_mut(|s| {
+            s.account = Some(app.core.id.clone());
+            s.chat.clone_from(&chat);
+            s.sent = Rc::new(vec![row.clone()]);
+        });
+        app.actions.clear();
+        EVENTS
+            .with_borrow_mut(|events| events.push((row.slides[1].buttons[0].code, row.key as i64)));
+        drain_events(&mut app);
+        assert!(matches!(app.actions.pop(), Some(Action::CopyText(s)) if s=="PHOTO15"));
+        let pending = |app: &mut App, state| {
+            let Content::Interactive { card: Some(c), .. } =
+                &mut app.conversations.get_mut(&chat).unwrap().messages[0].content
+            else {
+                unreachable!()
+            };
+            let image = c.carousel[1].image.as_mut().unwrap();
+            image.path = None;
+            image.state = state;
+        };
+        pending(&mut app, MediaState::Idle);
+        assert!(click(&app, row.slides[1].picture).is_none());
+        let remote = render(&app);
+        let code = remote.slides[1].picture;
+        app.settings.auto_download = false;
+        assert!(carousel::action(&app, &remote, code - 1).is_none());
+        assert!(matches!(
+            carousel::action(&app, &remote, code),
+            Some(Action::Download {
+                manual: true,
+                card: Some(1),
+                ..
+            })
+        ));
+        app.settings.auto_download = true;
+        assert!(matches!(
+            carousel::action(&app, &remote, code - 1),
+            Some(Action::Download {
+                manual: false,
+                card: Some(1),
+                ..
+            })
+        ));
+        pending(&mut app, MediaState::Downloading);
+        assert!(carousel::action(&app, &render(&app), code).is_none());
+        pending(&mut app, MediaState::Failed("fixture".into()));
+        let failed = render(&app);
+        assert!(carousel::action(&app, &failed, code - 1).is_none());
+        assert!(matches!(
+            carousel::action(&app, &failed, code),
+            Some(Action::Download {
+                manual: true,
+                card: Some(1),
+                ..
+            })
+        ));
+        let Content::Interactive { card: Some(c), .. } =
+            &mut app.conversations.get_mut(&chat).unwrap().messages[0].content
+        else {
+            unreachable!()
+        };
+        c.carousel.swap(0, 2);
+        assert!(carousel::action(&app, &failed, failed.slides[0].buttons[0].code).is_none());
         close();
     }
 

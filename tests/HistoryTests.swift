@@ -649,6 +649,82 @@ struct HistoryTests {
         check(options().isEmpty)
         sync(1, 100..<180)
         check(options().isEmpty)
+        func carousel(_ width: Double, mode: UInt8) {
+            var f = FSHFrame()
+            f.mode = mode
+            f.w = width
+            f.h = 500
+            f.ppp = window.backingScaleFactor
+            Array("Copy code".utf8).withUnsafeBufferPointer { bytes in
+                let title = FSHStr(ptr: bytes.baseAddress, len: bytes.count)
+                var choices = [FSHChoice](repeating: FSHChoice(), count: 5)
+                for i in choices.indices {
+                    choices[i].kind = 7
+                    choices[i].label = title
+                    choices[i].enabled = 1
+                    choices[i].code = -Int32(3 * i + 3)
+                }
+                choices.withUnsafeBufferPointer { buttons in
+                    let slides = buttons.indices.map { i -> FSHSlide in
+                        var slide = FSHSlide()
+                        slide.picture = buttons[i].code + 2
+                        slide.buttons = buttons.baseAddress!.advanced(by: i)
+                        slide.button_count = 1
+                        return slide
+                    }
+                    slides.withUnsafeBufferPointer { list in
+                        var item = FSHItem()
+                        item.key = 409
+                        item.slides = list.baseAddress
+                        item.slide_count = list.count
+                        withUnsafePointer(to: &item) { row in
+                            f.items = mode == 1 ? row : nil
+                            f.item_count = mode == 1 ? 1 : 0
+                            check(syncHistory(view, &f, &state, { HistoryTests.event = ($0, $1) }))
+                        }
+                    }
+                }
+            }
+        }
+        func controls(_ parent: NSView) -> [NSButton] {
+            if let button = parent as? NSButton { return [button] }
+            return parent.subviews.flatMap(controls)
+        }
+        func currentStrip() -> HistoryStrip {
+            let strips = text.subviews.compactMap { $0 as? HistoryStrip }
+            check(strips.count == 1)
+            return strips[0]
+        }
+        carousel(700, mode: 1)
+        let strip = currentStrip()
+        let initial = controls(strip)
+        check(initial.filter { $0.tag < -1 }.count < 5)
+        event = nil
+        let previousY = scroll.contentView.bounds.minY
+        initial.first { $0.tag == 1 }!.performClick(nil)
+        check(event == nil && strip.cell.offset == strip.cell.step && scroll.contentView.bounds.minY == previousY)
+        check(!controls(strip).contains { $0.tag == -3 })
+        controls(strip).first { $0.tag == -6 }!.performClick(nil)
+        check(event?.0 == -6 && event?.1 == 409)
+        let horizontal = strip.subviews.compactMap { $0 as? NSScrollView }.first!
+        func wheel(_ dx: Int32) {
+            let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                             wheel1: 0, wheel2: dx, wheel3: 0)!
+            horizontal.scrollWheel(with: NSEvent(cgEvent: cg)!)
+        }
+        wheel(-32)
+        check(horizontal.contentView.bounds.minX > strip.cell.step)
+        wheel(32)
+        check(horizontal.contentView.bounds.minX == strip.cell.step)
+        check(scroll.contentView.bounds.minY == previousY)
+        carousel(700, mode: 1)
+        check(currentStrip().cell.offset == 308)
+        carousel(360, mode: 0)
+        check(currentStrip().frame.width <= 360 && currentStrip().cell.offset > 0)
+        controls(currentStrip()).first { $0.tag == -1 }!.performClick(nil)
+        check(currentStrip().cell.offset < 308)
+        sync(1, 100..<180)
+        check(!text.subviews.contains { $0 is HistoryStrip })
         richText(text, board)
         media(text, board)
         panels(text, board)

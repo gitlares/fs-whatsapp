@@ -20,6 +20,46 @@ pub(super) struct FfiMedia {
     clip: FfiStr,
 }
 
+fn download_state(media: Option<&crate::model::Media>) -> u8 {
+    match media {
+        None => 0,
+        Some(m) if m.path.is_some() => 0,
+        Some(m) => match m.state {
+            MediaState::Idle => 1,
+            MediaState::Downloading => 2,
+            MediaState::Failed(_) => 3,
+        },
+    }
+}
+
+impl FfiMedia {
+    pub(super) fn slide(card: &crate::model::InteractiveCard) -> Self {
+        let media = card.image.as_ref();
+        let path = media.and_then(|m| m.path.as_deref());
+        let data = card
+            .thumbnail
+            .as_deref()
+            .filter(|v| path.is_none() && v.len() <= 64 * 1024)
+            .unwrap_or_default();
+        Self {
+            kind: u8::from(media.is_some()),
+            state: download_state(media),
+            width: 0,
+            height: 0,
+            title: FfiStr::EMPTY,
+            detail: FfiStr::EMPTY,
+            domain: FfiStr::EMPTY,
+            clip: FfiStr::EMPTY,
+            path: path
+                .and_then(|p| p.to_str())
+                .map_or(FfiStr::EMPTY, FfiStr::of),
+            data: data.as_ptr(),
+            len: data.len(),
+            auxiliary: 0,
+        }
+    }
+}
+
 pub(super) struct Card<'a> {
     message: &'a Message,
     kind: u8,
@@ -92,15 +132,7 @@ impl<'a> Card<'a> {
     pub(super) fn ffi(&self) -> FfiMedia {
         let media = self.message.content.media();
         let path = media.and_then(|m| m.path.as_deref());
-        let state = match media {
-            None => 0,
-            Some(_) if path.is_some() => 0,
-            Some(m) => match m.state {
-                MediaState::Idle => 1,
-                MediaState::Downloading => 2,
-                MediaState::Failed(_) => 3,
-            },
-        };
+        let state = download_state(media);
         let data: &[u8] = match &self.message.content {
             Content::Audio { waveform, .. } => waveform,
             Content::Image { .. } | Content::Interactive { .. } | Content::Sticker { .. }

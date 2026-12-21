@@ -53,6 +53,86 @@ pub struct Choice {
     pub code: i32,
 }
 
+/// One child of a carousel. Negative event codes are local to the parent row.
+/// The first two address the picture (click and automatic download).
+#[cfg(feature = "swift")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slide {
+    pub spans: Box<[crate::markup::Span]>,
+    pub buttons: Box<[Choice]>,
+    pub picture: i32,
+    pub picture_label: String,
+}
+
+#[cfg(feature = "swift")]
+fn slides(message: &Message, ctx: &Context<'_>) -> Box<[Slide]> {
+    use crate::model::{InteractiveAction, MediaState};
+    let Content::Interactive {
+        card: Some(parent), ..
+    } = &message.content
+    else {
+        return Box::default();
+    };
+    if parent.carousel.is_empty() {
+        return Box::default();
+    }
+    let refs = mentions(&message.mentions, ctx);
+    let label = |s| crate::i18n::gettext(ctx.locale, s).into_owned();
+    let mut codes = (i32::MIN + 1..0).rev();
+    parent
+        .carousel
+        .iter()
+        .map(|card| {
+            let picture = codes.next().expect("bounded carousel");
+            codes.next();
+            let picture_label = card.image.as_ref().map_or_else(String::new, |media| {
+                label(match (&media.path, &media.state) {
+                    (Some(_), _) => "Open card image",
+                    (_, MediaState::Failed(_)) => "Retry card image download",
+                    (_, MediaState::Downloading) => "Downloading card image",
+                    _ => "Download card image",
+                })
+            });
+            let mut buttons = Vec::with_capacity(card.buttons.len());
+            for button in &card.buttons {
+                // Never send a reply using a child index as a parent option.
+                let kind = if button.url.is_some() {
+                    5
+                } else if matches!(button.action, InteractiveAction::Copy(_)) {
+                    7
+                } else {
+                    9
+                };
+                buttons.push(Choice {
+                    kind,
+                    label: button.label.clone(),
+                    enabled: kind != 9,
+                    hint: if kind == 9 {
+                        label("Open this option in WhatsApp Web or on your phone")
+                    } else {
+                        String::new()
+                    },
+                    code: codes.next().expect("bounded carousel"),
+                    ..Choice::default()
+                });
+            }
+            if card.needs_phone {
+                buttons.push(Choice {
+                    kind: 10,
+                    label: label("More content in WhatsApp Web or on your phone"),
+                    ..Choice::default()
+                });
+            }
+            Slide {
+                spans: crate::markup::parse(&card.body, &refs).into_boxed_slice(),
+                buttons: buttons.into_boxed_slice(),
+                picture,
+                picture_label,
+            }
+        })
+        .collect()
+}
+
 /// One row of the native history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -82,6 +162,8 @@ pub struct Row {
     pub flags: u8,
     #[cfg(feature = "swift")]
     pub choices: Box<[Choice]>,
+    #[cfg(feature = "swift")]
+    pub slides: Box<[Slide]>,
     #[cfg(feature = "swift")]
     pub album_len: u8,
     #[cfg(feature = "swift")]
@@ -244,7 +326,13 @@ pub fn supported(message: &Message) -> bool {
             }
             Content::Revoked | Content::DisappearingTimer { .. } => true,
             Content::Interactive { card, .. } => {
-                cfg!(feature = "swift") && card.as_ref().is_none_or(|c| c.carousel.is_empty())
+                cfg!(feature = "swift")
+                    && card.as_ref().is_none_or(|c| {
+                        c.carousel.is_empty()
+                            || (c.image.is_none()
+                                && c.buttons.is_empty()
+                                && c.carousel.iter().all(|s| s.carousel.is_empty()))
+                    })
             }
             Content::Poll { .. } | Content::Call { .. } => cfg!(feature = "swift"),
             content if has_card(content) => true,
@@ -309,6 +397,24 @@ pub fn interaction_revision(message: &Message) -> u64 {
             (text, message.edited, message.from_me).hash(&mut h);
             if let Some(c) = card {
                 (&c.body, &c.buttons, c.needs_phone).hash(&mut h);
+                for slide in &c.carousel {
+                    (
+                        &slide.body,
+                        &slide.buttons,
+                        slide.needs_phone,
+                        slide.thumbnail.as_ref().map(|v| (v.as_ptr(), v.len())),
+                        slide.image.as_ref().map(|m| {
+                            (
+                                &m.path,
+                                m.size,
+                                m.width,
+                                m.height,
+                                std::mem::discriminant(&m.state),
+                            )
+                        }),
+                    )
+                        .hash(&mut h);
+                }
             }
         }
         _ => {}
@@ -524,6 +630,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             #[cfg(feature = "swift")]
             choices: Box::default(),
             #[cfg(feature = "swift")]
+            slides: Box::default(),
+            #[cfg(feature = "swift")]
             album_len: 0,
             #[cfg(feature = "swift")]
             revision: 0,
@@ -563,6 +671,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             flags: 0,
             #[cfg(feature = "swift")]
             choices: Box::default(),
+            #[cfg(feature = "swift")]
+            slides: Box::default(),
             #[cfg(feature = "swift")]
             album_len: 0,
             #[cfg(feature = "swift")]
@@ -608,6 +718,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             #[cfg(feature = "swift")]
             choices: Box::default(),
             #[cfg(feature = "swift")]
+            slides: Box::default(),
+            #[cfg(feature = "swift")]
             album_len: 0,
             #[cfg(feature = "swift")]
             revision: 0,
@@ -629,10 +741,14 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             styled_body(text, message, context)
         }
         Content::Poll { question, .. } => (question.clone(), Box::default()),
-        Content::Interactive { card: Some(c), .. } if c.body.is_empty() && c.image.is_none() => (
-            crate::i18n::gettext(context.locale, "Interactive message").into_owned(),
-            Box::default(),
-        ),
+        Content::Interactive { card: Some(c), .. }
+            if c.body.is_empty() && c.image.is_none() && c.carousel.is_empty() =>
+        {
+            (
+                crate::i18n::gettext(context.locale, "Interactive message").into_owned(),
+                Box::default(),
+            )
+        }
         Content::Interactive { card: Some(c), .. } => styled_body(&c.body, message, context),
         Content::Image { caption, .. }
         | Content::Video { caption, .. }
@@ -708,6 +824,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
         quote,
         #[cfg(feature = "swift")]
         choices: Box::default(),
+        #[cfg(feature = "swift")]
+        slides: slides(message, context),
         #[cfg(feature = "swift")]
         album_len: 0,
         #[cfg(feature = "swift")]

@@ -48,7 +48,7 @@ Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas
 
 - `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
 - Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
-- El historial debe completar la navegación por teclado y la compatibilidad con los tipos de mensaje pendientes, incluidos carruseles, ubicaciones y contactos. Falta conservar la posición en las transiciones que todavía usan egui.
+- El historial debe completar la navegación por teclado y la compatibilidad con los tipos de mensaje pendientes, incluidos los contactos, las ubicaciones y los carruseles con adjuntos en la cabecera. Falta conservar la posición en las transiciones que todavía usan egui.
 
 ## Criterios de retirada de egui
 
@@ -180,7 +180,7 @@ Para comprobar el contrato sin abrir una ventana visible, usar el siguiente ensa
 ```sh
 scripts/with-build sh -ec '
   swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
-    -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryChoices.swift swift/HistoryText.swift \
+    -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryChoices.swift swift/HistoryCarousel.swift swift/HistoryText.swift \
     swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift swift/HistoryPanel.swift swift/HistoryAlbum.swift swift/HistoryMotion.swift swift/PhotoViewer.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
   HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/ht"
 '
@@ -290,3 +290,20 @@ Medición local del 21 de diciembre de 2026 con la demo de desarrollo a 1096 × 
 | `poll-voted` | 111,07 / 316,77 | 127,25 / 340,24 | 145,64 / 332,83 |
 
 La huella subió en las dos pasadas. Solo la referencia mantuvo el primer plano en los tres controles. La CPU media de las últimas muestras varió entre 0 y 0,27 %. El ejecutable sigue incluyendo ambos motores. Queda por medir la aplicación cuando se retire la ventana de eframe.
+
+### Carruseles del historial Swift
+
+La conversación con un carrusel sencillo permanece en AppKit. TextKit reserva el ancho del carrusel. Cada fila visible usa un NSScrollView horizontal y solo las tarjetas que intersectan su área visible montan controles. Las fotos se decodifican a escala con ImageIO. El desplazamiento vertical sigue en el chat. Al actualizar una imagen se conserva la posición horizontal del carrusel visible.
+
+Rust valida la cuenta, el chat y la revisión del mensaje. Cada enlace, código, descarga y apertura de imagen se resuelve en su tarjeta de origen. Los botones de respuesta sin soporte siguen deshabilitados. Se conserva la ruta anterior para carruseles anidados o con imagen o botones propios del mensaje padre.
+
+Se compararon las capturas de `carousel` y se revisó `carousel-pair`. Las flechas usan el material de macOS. Las pruebas de AppKit cubren las flechas, un gesto horizontal sintético, el cambio de ancho, el reemplazo del mensaje y la retirada de las vistas. Faltan la revisión visual de Daniel, el gesto con un trackpad físico, VoiceOver y una descarga real.
+
+Medición del 21 de diciembre de 2026 con `demo,swift`, historial experimental activado, `carousel` y 1096 × 781 puntos. Una pasada por versión, con 104 muestras por ejecución y la mediana de las últimas 24 para el reposo. Ninguna mantuvo el primer plano en los tres controles.
+
+| Historial | Reposo (MiB) | Pico con arranque (MiB) | CPU media final |
+| --- | ---: | ---: | ---: |
+| egui, antes | 118,08 | 325,35 | 0,00 % |
+| Swift, después | 140,22 | 362,92 | 0,83 % |
+
+Aumento observado de 22,14 MiB en reposo. Ambos ejecutables contienen todavía los dos motores.

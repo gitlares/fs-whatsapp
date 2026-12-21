@@ -101,7 +101,7 @@ final class HistoryMedia: NSTextAttachmentCell {
         rect = .zero
     }
 
-    private func requestPreview(in view: HistoryText) {
+    private func requestPreview(in view: NSView) {
         guard !attempted, kind != .audio, !bytes.isEmpty || !path.isEmpty else { return }
         attempted = true
         let path = kind == .gif && !bytes.isEmpty ? "" : self.path
@@ -122,7 +122,7 @@ final class HistoryMedia: NSTextAttachmentCell {
                       view.visibleRect.intersects(self.rect) else { return }
                 self.previewImage = NSImage(cgImage: thumb, size: .zero)
                 view.setNeedsDisplay(self.rect)
-                view.previewReady?()
+                (view as? HistoryText)?.previewReady?()
             }
         }
         work = job
@@ -270,16 +270,17 @@ final class HistoryMedia: NSTextAttachmentCell {
     // cells after glyphs, including when AppKit asks for an offscreen draw.
     override func draw(withFrame frame: NSRect, in controlView: NSView?) {}
 
-    func paint(_ frame: NSRect, in view: HistoryText) {
-        guard frame.intersects(view.visibleRect) else { return }
+    func paint(_ frame: NSRect, in view: HistoryText, slide: NSView? = nil, download: Int32 = 18) {
+        let target: NSView = slide ?? view
+        guard frame.intersects(target.visibleRect) else { return }
         rect = frame
         if kind == .video || kind == .note { movie = view.movie }
-        view.visibleCards.insert(self)
+        if slide == nil { view.visibleCards.insert(self) }
         if downloadState == 1 && !requested {
             requested = true
-            view.notify?(18, Int64(bitPattern: key))
+            view.notify?(download, Int64(bitPattern: key))
         }
-        requestPreview(in: view)
+        requestPreview(in: target)
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8).addClip()

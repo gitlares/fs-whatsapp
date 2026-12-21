@@ -115,7 +115,11 @@ Choose **Show votes** to see the results. On an interactive message, use
 the buttons below the text to reply, open a list, follow a link or copy
 a code. Hover over a disabled button to see why it is unavailable.
 Cards with a picture open it in the same viewer as other photos.
-Conversations with carousels still use the original transcript.
+Swipe horizontally over a carousel or click the arrows to browse its cards.
+Scroll vertically to continue through the conversation. Click a picture
+to open it in the gallery. Each card has its own links and copy buttons.
+Nested carousels and carousels with a separate header picture or parent
+buttons still use the original transcript.
 
 Command-click a message to start selecting. Use the boxes or click a row
 to toggle it. Shift-click to extend the range or drag across rows. An album

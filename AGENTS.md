@@ -378,7 +378,14 @@ coding agent access to anyone's chats or enable a live integration.
   in history/native/choices.rs. Keep vote details, copy values and button
   destinations in Rust. Check poll-voted, interactive-actions, interactive-media
   and interactive-list-dialog in the offline demo, including reopening after
-  a modal. Carousels still require the reference transcript.
+  a modal.
+  HistoryCarousel.swift mounts a scroll view for each visible carousel.
+  Only cards intersecting its horizontal viewport have views. Keep the
+  image, automatic download, link and copy actions bound to the original
+  child index in history/native/carousel.rs. Never interpret a child button
+  as a reply to the parent. Check the carousel and carousel-pair demos,
+  including horizontal scrolling, image preview and opening a modal.
+  Nested carousels and mixed parent attachments keep the reference view.
   Keep quote enrichment inside the source chat and resolve actions in Rust
   against the current message. Swift also supports link
   cards, individual photos, ordinary videos, files and audio in

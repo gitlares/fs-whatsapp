@@ -54,7 +54,10 @@ final class HistoryChoice: NSTextAttachmentCell {
     override func cellSize() -> NSSize { extent }
 
     func fit(_ available: CGFloat) {
-        let width = max(1, min(319, floor(available * 0.65) - 27))
+        fitContent(max(1, min(319, floor(available * 0.65) - 27)))
+    }
+
+    func fitContent(_ width: CGFloat) {
         let reserve: CGFloat = kind == 2 ? 36 + ceil(tally.size().width) : (symbol == nil ? 0 : 22)
         let rect = label.boundingRect(with: NSSize(width: max(1, width - reserve), height: .greatestFiniteMagnitude),
                                       options: [.usesLineFragmentOrigin, .usesFontLeading])

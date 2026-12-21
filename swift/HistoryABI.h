@@ -22,6 +22,13 @@ typedef struct {
     int32_t code;
 } FSHChoice;
 typedef struct {
+    const FSHSpan *spans; size_t span_count;
+    const FSHChoice *buttons; size_t button_count;
+    FSHMedia image;
+    int32_t picture;
+    FSHStr picture_label, previous, next;
+} FSHSlide;
+typedef struct {
     uint64_t key;
     uint8_t kind, own, tick, flags;
     int64_t ts;
@@ -36,6 +43,7 @@ typedef struct {
     FSHStr forwarded, call_detail;
     uint8_t album_len, selectable;
     const FSHChoice *choices; size_t choice_count;
+    const FSHSlide *slides; size_t slide_count;
 } FSHItem;
 typedef struct {
     uint64_t key, serial;
