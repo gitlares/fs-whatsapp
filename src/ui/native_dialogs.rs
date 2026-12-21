@@ -2,7 +2,7 @@
 //! (`spec`) and what its answers do (`apply`). The words and actions come from
 //! the same builders as the egui dialogs (`dialogs::confirm_of`, the forward
 //! rules), so the two cannot drift apart; the egui versions stay the reference
-//! in headless fixtures and with `FS_WHATS_EGUI_DIALOGS`.
+//! in headless fixtures.
 //!
 //! In the sheet: every plain confirmation, Lock chat, Leave group, the locked
 //! chats' code, Link with a phone number, New contact and the Forward picker.
@@ -44,8 +44,8 @@ pub(crate) fn native(dialog: &Dialog) -> bool {
 }
 
 /// Whether the egui dialog should leave `app.dialog` to the sheet this frame.
-pub fn drawn_natively(app: &App, ctx: &egui::Context) -> bool {
-    sheet::hosted(ctx) && app.dialog.as_ref().is_some_and(native)
+pub fn drawn_natively(app: &App) -> bool {
+    app.window_attached && app.dialog.as_ref().is_some_and(native)
 }
 
 fn cancel(locale: crate::i18n::Locale) -> Button {
@@ -895,6 +895,6 @@ mod tests {
         }
         // Headless fixtures cannot host a sheet at all.
         app.dialog = Some(Dialog::ConfirmUnlink);
-        assert!(!drawn_natively(&app, &egui::Context::default()));
+        assert!(!drawn_natively(&app));
     }
 }

@@ -70,8 +70,8 @@ fn plain(text: &str) -> bool {
 /// Whether the column draws this overview: a docked panel in a window that
 /// can host it, with no editor open, none of a group admin's rows, no
 /// community section, and a description without markup or links.
-pub(super) fn eligible(app: &App, ctx: &egui::Context, shown: &Shown, overlay: bool) -> bool {
-    column::hosted(ctx)
+pub(super) fn eligible(app: &App, shown: &Shown, overlay: bool) -> bool {
+    app.window_attached
         && !overlay
         && app.contact_edit.is_none()
         && app.group_name_edit.is_none()
@@ -410,7 +410,7 @@ fn open_message(app: &App, message: &Message) -> Vec<Action> {
 /// Reserves the page's rectangle and hands it to the column, when the column
 /// draws this overview. Returns whether it did.
 pub(super) fn page(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) -> bool {
-    if !eligible(app, ui.ctx(), shown, overlay) {
+    if !eligible(app, shown, overlay) {
         return false;
     }
     let Built {
@@ -433,8 +433,8 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: boo
         || egui::Popup::is_any_open(ui.ctx());
     if ui.is_rect_visible(rect) {
         column::submit(column::Frame {
-            rect,
-            clip: ui.clip_rect(),
+            rect: crate::ui::bounds(rect),
+            clip: crate::ui::bounds(ui.clip_rect()),
             hidden: covered,
             json: page.to_string(),
             key: shown.id.clone(),
@@ -582,24 +582,20 @@ mod tests {
 
     #[test]
     fn the_column_gives_way_to_egui_where_it_has_no_control() {
-        let ctx = egui::Context::default();
         let mut chat = Chat::new(PERSON.into(), "Ada".into());
         chat.group_description = Some("Plain words".into());
         let (mut app, _dir) = app_with(vec![chat]);
         // A headless window hosts nothing.
         let shown = Shown::of(&app, PERSON);
-        assert!(!eligible(&app, &ctx, &shown, false));
-        column::begin(&ctx);
-        assert!(eligible(&app, &ctx, &shown, false));
-        assert!(!eligible(&app, &ctx, &shown, true), "an overlaid panel");
+        assert!(!eligible(&app, &shown, false));
+        app.window_attached = true;
+        assert!(eligible(&app, &shown, false));
+        assert!(!eligible(&app, &shown, true), "an overlaid panel");
         app.contact_edit = Some((String::new(), String::new()));
-        assert!(!eligible(&app, &ctx, &shown, false), "an editor is open");
+        assert!(!eligible(&app, &shown, false), "an editor is open");
         app.contact_edit = None;
         app.info_media_failed = true;
-        assert!(
-            !eligible(&app, &ctx, &shown, false),
-            "the retry line is egui's"
-        );
+        assert!(!eligible(&app, &shown, false), "the retry line is egui's");
     }
 
     #[test]

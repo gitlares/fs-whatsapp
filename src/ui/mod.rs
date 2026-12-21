@@ -39,10 +39,20 @@ mod viewfinder;
 mod voice_bar;
 pub mod widgets;
 
+fn table_focus_id() -> egui::Id {
+    egui::Id::unique("native-chat-list")
+}
+
+/// Frame in logical window points, shared by the AppKit view adapters.
+fn bounds(rect: egui::Rect) -> [f32; 4] {
+    [rect.left(), rect.top(), rect.width(), rect.height()]
+}
+
 use egui::{Align2, CornerRadius, Frame, Margin, Stroke, vec2};
 
 use crate::app::App;
 use crate::backend::LinkStatus;
+use crate::macos::{WindowHost, chrome::Chrome};
 use crate::model::{Action, Page, ToastKind};
 use crate::theme::{self, Icon};
 
@@ -131,7 +141,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.image_preview.is_some()
         && app.actions.is_empty()
         && app.camera.is_none()
-        && crate::macos::photo_viewer::reserve(app, ctx)
+        && image_preview::reserve(app, ctx)
     {
         focus::finish(ctx, main_navigation);
         overlay::finish(ctx);
@@ -747,6 +757,27 @@ pub fn appkit_bar_height(bar: f32, zoom: f32) -> f32 {
     (2.0 * room + BUTTON) / zoom
 }
 
+fn chrome_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique("window-chrome").with(ctx.viewport_id())
+}
+
+/// Reapply after AppKit lays out a resized or recreated window. The result
+/// belongs to this viewport and expires when its context is dropped.
+pub fn align_traffic_lights(host: WindowHost<'_>, ctx: &egui::Context, bar: f32) {
+    let id = chrome_id(ctx);
+    if ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
+        ctx.data_mut(|data| data.remove::<Chrome>(id));
+        return;
+    }
+    let chrome = Chrome::align(host, bar * ctx.zoom_factor());
+    ctx.data_mut(|data| *data.get_temp_mut_or(id, chrome) = chrome);
+}
+
+pub(crate) fn window_chrome(ctx: &egui::Context) -> Chrome {
+    let id = chrome_id(ctx);
+    ctx.data(|data| data.get_temp::<Chrome>(id).unwrap_or_default())
+}
+
 /// Only the empty header background drags. Widgets laid out on top keep
 /// their clicks, and the background never enters the keyboard focus order.
 pub fn titlebar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
@@ -761,13 +792,26 @@ pub fn titlebar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
     if (hit.is_pointer_button_down_on() || hit.clicked())
         && ui.input(|input| input.pointer.primary_pressed())
     {
-        crate::macos::chrome::press(ui.ctx(), ui.input(|input| input.pointer.primary_down()));
+        window_chrome(ui.ctx()).press(ui.input(|input| input.pointer.primary_down()));
     }
 }
 
 #[cfg(test)]
 mod idle_tests {
     use super::*;
+
+    #[test]
+    fn measured_width_is_local_to_the_window_and_does_not_zoom() {
+        let ctx = egui::Context::default();
+        let id = chrome_id(&ctx);
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<Chrome>(id).inset = 90.0);
+        ctx.set_zoom_factor(1.5);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            assert_eq!(theme::traffic_light_inset(ui.ctx()), 60.0);
+        });
+        output.textures_delta.clear();
+        assert_eq!(theme::traffic_light_inset(&egui::Context::default()), 84.0);
+    }
 
     #[test]
     fn settings_uses_panel_background_not_wallpaper_color() {

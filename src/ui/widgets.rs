@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use egui::emath::GuiRounding;
 use egui::{
     Align, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
@@ -1141,12 +1142,60 @@ pub fn search_galley_id(field: egui::Id) -> egui::Id {
     field.with("galley")
 }
 
+use crate::macos::chat_search::{self, Field};
+
+fn search_id(field: Field) -> egui::Id {
+    match field {
+        Field::List => egui::Id::unique("chat-search"),
+        Field::Conversation => super::pane::field_id(),
+    }
+}
+
+pub fn sync_search(app: &crate::app::App, ctx: &egui::Context, host: crate::macos::WindowHost<'_>) {
+    let focused = ctx.memory(|m| m.focused());
+    let field = [Field::List, Field::Conversation]
+        .into_iter()
+        .find(|&f| focused == Some(search_id(f)) && !egui::Popup::is_any_open(ctx));
+    chat_search::sync(app, field, ctx.pixels_per_point(), host);
+}
+
+pub(crate) fn chat_search_field(
+    ui: &mut Ui,
+    app: &crate::app::App,
+    field: Field,
+    text: &mut String,
+    width: f32,
+) -> egui::Response {
+    let hint = crate::i18n::gettext(app.locale, "Search");
+    draw_search(
+        ui,
+        app.locale,
+        &app.palette,
+        (search_id(field), app.window_attached.then_some(field)),
+        text,
+        &hint,
+        width,
+    )
+}
+
 /// Search field with icon and clear button.
 pub fn search_field(
     ui: &mut Ui,
     locale: crate::i18n::Locale,
     palette: &Palette,
     id: egui::Id,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    draw_search(ui, locale, palette, (id, None), text, hint, width)
+}
+
+fn draw_search(
+    ui: &mut Ui,
+    locale: crate::i18n::Locale,
+    palette: &Palette,
+    (id, field): (egui::Id, Option<Field>),
     text: &mut String,
     hint: &str,
     width: f32,
@@ -1177,7 +1226,7 @@ pub fn search_field(
     let probe = bidi::layout_field(ui, "H", &format);
     let line_height = probe.size().y;
     let middle = paint::cap_middle(ui.ctx(), &probe);
-    let top = fastframe_text::snap_to_pixels(rect.center().y - middle, ui.ctx().pixels_per_point());
+    let top = (rect.center().y - middle).round_to_pixels(ui.ctx().pixels_per_point());
     let field_rect = Rect::from_min_max(
         pos2(rect.left() + 34.0, top),
         pos2(rect.right() - 30.0, top + line_height),
@@ -1209,7 +1258,21 @@ pub fn search_field(
         pos2(field_rect.center().x, rect.center().y),
         vec2(field_rect.width(), 20.0),
     );
-    let response = if crate::macos::chat_search::place(ui, id, editor_rect, palette.text, hint) {
+    let response = if let Some(field) = field
+        && ui.is_enabled()
+        && ui.clip_rect().contains_rect(editor_rect)
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
+        chat_search::place(
+            field,
+            [
+                editor_rect.left(),
+                editor_rect.center().y,
+                editor_rect.width(),
+            ],
+            palette.text.to_array(),
+            hint,
+        );
         if text.is_empty() {
             child.painter().text(
                 field_rect.min,

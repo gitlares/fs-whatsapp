@@ -3,7 +3,121 @@
 use egui::{Key, Modifiers};
 
 use crate::app::App;
+use crate::macos::MenuEdit;
 use crate::model::{Action, Chat, ChatId, Dialog, InfoView, Page, Scroll};
+
+/// Deliver search and table input to the window's current shortcuts and focused editor.
+pub fn control_input(app: &crate::app::App, raw: &mut egui::RawInput) {
+    use crate::macos::{ControlInput, chat_list, chat_search};
+    let mut deliver = |input| {
+        let (key, shift) = match input {
+            ControlInput::Up => (egui::Key::ArrowUp, false),
+            ControlInput::Down => (egui::Key::ArrowDown, false),
+            ControlInput::Enter => (egui::Key::Enter, false),
+            ControlInput::Tab { reverse } => (egui::Key::Tab, reverse),
+            ControlInput::Escape => (egui::Key::Escape, false),
+            ControlInput::Text(text) => {
+                raw.events.push(egui::Event::Text(text));
+                return;
+            }
+        };
+        for pressed in [true, false] {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            });
+        }
+    };
+    chat_search::input(app, &mut deliver);
+    chat_list::input(app, deliver);
+}
+
+pub fn menu_edits(raw: &mut egui::RawInput) {
+    crate::macos::drain_edits(|edit| raw.events.push(menu_input(edit)));
+}
+
+fn menu_input(edit: MenuEdit) -> egui::Event {
+    let (key, shift) = match edit {
+        MenuEdit::Copy => return egui::Event::Copy,
+        MenuEdit::Cut => return egui::Event::Cut,
+        MenuEdit::Paste(text) => return egui::Event::Paste(text),
+        MenuEdit::Undo => (Key::Z, false),
+        MenuEdit::Redo => (Key::Z, true),
+        MenuEdit::SelectAll => (Key::A, false),
+        MenuEdit::Search => (Key::F, false),
+        MenuEdit::SearchChats => (Key::F, true),
+    };
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            command: true,
+            mac_cmd: true,
+            shift,
+            ..Default::default()
+        },
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use crate::macos::edit_event;
+    #[test]
+    fn menu_edits_reach_the_focused_text_field_before_the_pass() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("menu-edit-fixture");
+        let mut text = String::from("draft");
+        let mut frame = |event: Option<MenuEdit>| {
+            let mut raw = egui::RawInput::default();
+            raw.events.extend(event.map(menu_input));
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(id));
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let _ = frame(None);
+        let _ = frame(edit_event("select-all"));
+        let output = frame(edit_event("cut"));
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(value) if value == "draft")
+        }));
+        let _ = frame(Some(MenuEdit::Paste("replacement".into())));
+        let _ = frame(edit_event("select-all"));
+        let output = frame(edit_event("copy"));
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(value) if value == "replacement")
+        }));
+        assert_eq!(text, "replacement");
+    }
+
+    #[test]
+    fn menu_keys_use_the_same_modifiers_as_keyboard_input() {
+        assert!(matches!(
+            edit_event("copy").map(menu_input),
+            Some(egui::Event::Copy)
+        ));
+        assert!(
+            matches!(edit_event("redo").map(menu_input), Some(egui::Event::Key { key: egui::Key::Z, modifiers, .. }) if modifiers.command && modifiers.shift)
+        );
+        for (id, shift) in [("search", false), ("search-chats", true)] {
+            assert!(
+                matches!(edit_event(id).map(menu_input), Some(egui::Event::Key {key: egui::Key::F, modifiers, ..})
+                if modifiers.command && modifiers.mac_cmd && modifiers.shift == shift)
+            );
+        }
+    }
+}
 
 /// Whether Home, End and Ctrl+End scroll the open chat rather than move the
 /// cursor of the focused text field (#456).

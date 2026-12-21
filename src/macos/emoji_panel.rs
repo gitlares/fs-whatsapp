@@ -4,10 +4,9 @@
 //! emoji, the selection and every action: `ui::picker` describes the panel each
 //! frame as plain data and turns what comes back (a pick, typing, keys, a
 //! category, a tab) into the `Action`s the egui picker pushed. Headless
-//! fixtures, and the demo with `FS_WHATS_EGUI_PICKER=1`, keep the egui picker,
+//! fixtures keep the egui picker,
 //! which stays the reference.
 use crate::macos::WindowHost;
-use egui::{Context, Rect};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -114,7 +113,7 @@ pub(crate) struct Category {
 /// What one frame asks of the panel.
 pub(crate) struct Frame {
     /// The glass's outer rectangle, in egui points.
-    pub rect: Rect,
+    pub rect: [f32; 4],
     pub hidden: bool,
     pub focus: bool,
     pub offset: Option<f32>,
@@ -157,7 +156,6 @@ pub(crate) enum Move {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     events: Vec<Event>,
     pending: Option<Frame>,
     last_hash: Option<u64>,
@@ -173,28 +171,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-fn bridge() -> egui::Id {
-    egui::Id::unique("native-emoji-panel")
-}
-
-/// Only live windows can host AppKit. Headless fixtures keep the egui picker.
-pub fn begin(ctx: &Context) {
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_PICKER").is_some() {
-        return;
-    }
-    ctx.data_mut(|data| data.insert_temp(bridge(), true));
-    with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-    });
-}
-
-pub(crate) fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
 /// Where the grid is scrolled to, in points.
@@ -243,9 +219,7 @@ extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64) {
     };
     with(|state| {
         state.events.push(event);
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -264,7 +238,7 @@ pub(crate) fn system_draws(text: &str) -> bool {
 }
 
 /// Called after layout: shows, moves or hides the panel to match this frame.
-pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
+pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     let Some(view) = host.view() else {
         return;
     };
@@ -309,11 +283,11 @@ pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
         })
         .collect();
     let call = FfiFrame {
-        x: f64::from(pending.rect.left()),
-        y: f64::from(pending.rect.top()),
-        w: f64::from(pending.rect.width()),
-        h: f64::from(pending.rect.height()),
-        ppp: f64::from(ctx.pixels_per_point()),
+        x: f64::from(pending.rect[0]),
+        y: f64::from(pending.rect[1]),
+        w: f64::from(pending.rect[2]),
+        h: f64::from(pending.rect[3]),
+        ppp: f64::from(ppp),
         hidden: u8::from(pending.hidden),
         focus: u8::from(pending.focus),
         set_offset: u8::from(pending.offset.is_some()),
@@ -358,7 +332,7 @@ pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
         created
     });
     if created {
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 
@@ -449,7 +423,7 @@ mod tests {
     #[test]
     fn rows_hash_apart_only_when_their_content_differs() {
         let frame = |text: &str| Frame {
-            rect: Rect::NOTHING,
+            rect: [0.0; 4],
             hidden: false,
             focus: false,
             offset: None,

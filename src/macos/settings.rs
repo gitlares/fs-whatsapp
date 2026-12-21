@@ -4,10 +4,9 @@
 //! and applies every change as the egui rows did; it lays the page out and
 //! scrolls it, reserves each card's rectangle (the height AppKit measures for
 //! the width) and says where the card is and how much of it shows. Headless
-//! fixtures, the demo with `FS_WHATS_EGUI_SETTINGS`, and sections whose rows
+//! fixtures, and sections whose rows
 //! have no native form keep egui's rows, which stay the reference.
 use crate::macos::WindowHost;
-use egui::{Context, Rect};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -202,8 +201,8 @@ pub(crate) struct Event {
 /// What one frame asks of a card.
 pub(crate) struct Frame {
     pub slot: usize,
-    pub rect: Rect,
-    pub clip: Rect,
+    pub rect: [f32; 4],
+    pub clip: [f32; 4],
     /// Laid out but not shown: a dialog is over the page.
     pub hidden: bool,
     pub rows: Vec<Row>,
@@ -211,7 +210,6 @@ pub(crate) struct Frame {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     events: Vec<Event>,
     pending: [Option<Frame>; SLOTS],
     exists: [bool; SLOTS],
@@ -225,30 +223,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-fn bridge() -> egui::Id {
-    egui::Id::unique("native-settings-bridge")
-}
-
-/// Only live windows can host AppKit. Headless fixtures keep the egui rows.
-pub fn begin(ctx: &Context) {
-    // The demo can draw the egui rows, to compare them with AppKit's.
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_SETTINGS").is_some() {
-        return;
-    }
-    ctx.data_mut(|data| data.insert_temp(bridge(), true));
-    with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-    });
-}
-
-/// Whether this window can host the forms at all.
-pub(crate) fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
 pub(crate) fn take_events() -> Vec<Event> {
@@ -288,9 +262,7 @@ extern "C" fn notify(
             ctl: ctl.max(0) as usize,
             change,
         });
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -400,14 +372,6 @@ fn ffi(rows: &[Row]) -> Ffi {
     }
 }
 
-/// The points per AppKit point: egui's zoom over the window's backing scale.
-pub(crate) fn scale(ctx: &Context) -> f32 {
-    let native = ctx
-        .input(|input| input.viewport().native_pixels_per_point)
-        .unwrap_or_else(|| ctx.pixels_per_point());
-    (ctx.pixels_per_point() / native.max(0.1)).max(0.1)
-}
-
 /// The signature of a set of rows, as the view redraws on a change of it.
 pub(crate) fn signature(rows: &[Row]) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -417,8 +381,7 @@ pub(crate) fn signature(rows: &[Row]) -> u64 {
 
 /// The height, in egui points, AppKit lays `rows` out at `width` egui points.
 /// Equal rows at an equal width measure once.
-pub(crate) fn measure(ctx: &Context, rows: &[Row], width: f32) -> f32 {
-    let scale = scale(ctx);
+pub(crate) fn measure(scale: f32, rows: &[Row], width: f32) -> f32 {
     let key = (
         signature(rows),
         (width * 100.0) as u32 ^ (scale * 1000.0) as u32,
@@ -452,17 +415,17 @@ pub(crate) fn measure(ctx: &Context, rows: &[Row], width: f32) -> f32 {
 }
 
 /// Called after layout: shows, moves or hides the cards to match this frame.
-pub fn sync(ctx: &Context, host: WindowHost<'_>) {
+pub fn sync(ppp: f32, host: WindowHost<'_>) {
     let Some(view) = host.view() else {
         return;
     };
     with(|state| state.host = view as usize);
     for slot in 0..SLOTS {
-        sync_slot(ctx, view, slot);
+        sync_slot(ppp, view, slot);
     }
 }
 
-fn sync_slot(ctx: &Context, view: *mut c_void, slot: usize) {
+fn sync_slot(ppp: f32, view: *mut c_void, slot: usize) {
     let pending = with(|state| state.pending[slot].take());
     let Some(pending) = pending else {
         if with(|state| state.exists[slot]) {
@@ -472,21 +435,14 @@ fn sync_slot(ctx: &Context, view: *mut c_void, slot: usize) {
         return;
     };
     let ffi = ffi(&pending.rows);
-    let rect = |rect: Rect| {
-        [
-            f64::from(rect.left()),
-            f64::from(rect.top()),
-            f64::from(rect.width()),
-            f64::from(rect.height()),
-        ]
-    };
+
     let mut signature = signature(&pending.rows);
-    signature ^= u64::from(ctx.pixels_per_point().to_bits()) << 16;
+    signature ^= u64::from(ppp.to_bits()) << 16;
     let call = FfiFrame {
-        rect: rect(pending.rect),
-        clip: rect(pending.clip),
+        rect: pending.rect.map(f64::from),
+        clip: pending.clip.map(f64::from),
         signature,
-        ppp: f64::from(ctx.pixels_per_point()),
+        ppp: f64::from(ppp),
         hidden: u8::from(pending.hidden),
         rows: ffi.rows.as_ptr(),
         count: ffi.rows.len(),
@@ -500,7 +456,7 @@ fn sync_slot(ctx: &Context, view: *mut c_void, slot: usize) {
         created
     });
     if created {
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 

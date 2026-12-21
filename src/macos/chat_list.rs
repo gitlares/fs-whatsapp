@@ -3,10 +3,11 @@
 //! describes the rows near the ones on screen, and AppKit draws them in
 //! reused row views and scrolls them. Clicks and keys come back as events that
 //! `ui::chats` turns into the same `Action`s the egui rows pushed.
+use super::ControlInput;
 use crate::app::App;
 use crate::macos::WindowHost;
 use crate::ui::chats::ChatMenu;
-use egui::{Context, Event, Id, Key, Modifiers, Pos2, RawInput, Rect};
+
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -257,7 +258,7 @@ pub(crate) struct Style {
 
 /// What one frame asks of the table.
 pub(crate) struct Frame {
-    pub rect: Rect,
+    pub rect: [f32; 4],
     /// Laid out but not shown: egui draws the list this frame.
     pub hidden: bool,
     pub focus: bool,
@@ -277,7 +278,7 @@ pub(crate) struct Frame {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ListEvent {
     Open(String),
-    Menu(String, Pos2),
+    Menu(String, [f32; 2]),
     Step(i32),
     Home,
     End,
@@ -292,9 +293,8 @@ pub(crate) enum ListEvent {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     events: Vec<ListEvent>,
-    keys: Vec<Event>,
+    keys: Vec<ControlInput>,
     pending: Option<Frame>,
     last_hash: Option<u64>,
     exists: bool,
@@ -336,35 +336,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-/// The egui id the list holds keyboard focus under, for Tab and the arrows.
-pub(crate) fn focus_id() -> Id {
-    Id::unique("native-chat-list")
-}
-
-fn bridge() -> Id {
-    focus_id().with("bridge")
-}
-
-/// Only live windows can host AppKit. Headless fixtures keep the egui rows.
-pub fn begin(ctx: &Context) {
-    // The demo can draw the egui rows, to compare them with the table's.
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_LIST").is_some() {
-        return;
-    }
-    ctx.data_mut(|data| data.insert_temp(bridge(), true));
-    with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-    });
-}
-
-/// Whether this window can host the table at all.
-pub(crate) fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
 /// Whether the table exists, so that a frame can leave the rows to it.
@@ -461,18 +432,17 @@ pub(crate) fn begin_menu(menu: ChatMenu) -> u64 {
     token
 }
 
-pub(crate) fn present_menu(ctx: &Context, mut menu: ChatMenu, at: Pos2) {
+pub(crate) fn present_menu(scale: f32, mut menu: ChatMenu, at: [f32; 2]) {
     if objc2::MainThreadMarker::new().is_none() || tracking_menu() {
         return;
     }
     let items = std::mem::take(&mut menu.items);
     let token = begin_menu(menu);
-    let scale = ctx.zoom_factor();
     crate::swift_bridge::chat_menu_host().present(
         token,
         items,
-        (at.x * scale).into(),
-        (at.y * scale).into(),
+        (at[0] * scale).into(),
+        (at[1] * scale).into(),
     );
 }
 
@@ -493,9 +463,7 @@ pub(crate) fn finish_menu(token: u64, index: Option<u32>) {
         } else {
             state.menu = None;
         }
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -564,7 +532,7 @@ extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64, b: f64) {
     with(|state| {
         let event = match kind {
             1 => ListEvent::Open(text()),
-            2 => ListEvent::Menu(text(), Pos2::new(a as f32, b as f32)),
+            2 => ListEvent::Menu(text(), [a as f32, b as f32]),
             3 => ListEvent::Step(a as i32),
             4 => ListEvent::Home,
             5 => ListEvent::End,
@@ -576,53 +544,42 @@ extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64, b: f64) {
             13 => ListEvent::Moved,
             15 => ListEvent::Button(text()),
             9 | 10 | 14 => {
-                let key = if kind == 14 { Key::Escape } else { Key::Tab };
-                let modifiers = Modifiers {
-                    shift: kind == 10,
-                    ..Default::default()
-                };
-                for pressed in [true, false] {
-                    state.keys.push(Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers,
-                    });
-                }
-                if let Some(ctx) = &state.ctx {
-                    ctx.request_repaint();
-                }
+                state.keys.push(if kind == 14 {
+                    ControlInput::Escape
+                } else {
+                    ControlInput::Tab {
+                        reverse: kind == 10,
+                    }
+                });
+                super::wake_process();
                 return;
             }
             _ => return,
         };
         state.events.push(event);
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
 /// Feeds Tab and Escape from the table through the shortcuts egui owns, and
 /// types the letter that moved focus from the list into the message field.
-pub fn input(app: &App, input: &mut RawInput) {
+pub(crate) fn input(app: &App, mut deliver: impl FnMut(ControlInput)) {
     with(|state| {
-        input.events.append(&mut state.keys);
+        for key in state.keys.drain(..) {
+            deliver(key);
+        }
         let mut done = false;
         if let Some(typed) = &mut state.typed {
             if app.focus_composer {
                 typed.focus_seen = true;
             } else if typed.focus_seen {
-                input
-                    .events
-                    .push(Event::Text(std::mem::take(&mut typed.text)));
+                deliver(ControlInput::Text(std::mem::take(&mut typed.text)));
                 done = true;
             }
             typed.waited += 1;
             done |= typed.waited > 12;
-            if !done && let Some(ctx) = &state.ctx {
-                ctx.request_repaint();
+            if !done {
+                super::wake_process();
             }
         }
         if done {
@@ -643,7 +600,7 @@ fn hash_of(frame: &Frame) -> u64 {
 }
 
 /// Called after layout: shows, moves or hides the table to match this frame.
-pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
+pub fn sync(app: &App, ppp: f32, popup: bool, host: WindowHost<'_>) {
     let Some(view) = host.view() else {
         return;
     };
@@ -652,7 +609,7 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
         && app.dialog.is_none()
         && !app.call_screen_up()
         && !app.media_overlay_up()
-        && !egui::Popup::is_any_open(ctx);
+        && !popup;
     let pending = with(|state| {
         state.host = view as usize;
         state.pending.take()
@@ -757,13 +714,12 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
     } else {
         Vec::new()
     };
-    let ppp = ctx.pixels_per_point();
     let icons = pending.icons.map(FfiStr::of_bytes);
     let call = FfiFrame {
-        x: f64::from(pending.rect.left()),
-        y: f64::from(pending.rect.top()),
-        w: f64::from(pending.rect.width()),
-        h: f64::from(pending.rect.height()),
+        x: f64::from(pending.rect[0]),
+        y: f64::from(pending.rect[1]),
+        w: f64::from(pending.rect[2]),
+        h: f64::from(pending.rect[3]),
         ppp: f64::from(ppp),
         hidden: u8::from(pending.hidden),
         focus: u8::from(pending.focus),
@@ -806,7 +762,7 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
     });
     if created {
         // The first frame had to draw the rows itself; the next leaves them.
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 
@@ -971,7 +927,7 @@ mod tests {
             ..Default::default()
         };
         let frame = |row: &Row| Frame {
-            rect: Rect::NOTHING,
+            rect: [0.0; 4],
             hidden: false,
             focus: false,
             offset: None,
@@ -1034,22 +990,22 @@ mod tests {
             Default::default(),
         );
         type_later("é".into());
-        let mut frame = RawInput::default();
+        let mut frame = Vec::new();
         // Focus not asked for yet.
         app.focus_composer = false;
-        input(&app, &mut frame);
-        assert!(frame.events.is_empty());
+        input(&app, |event| frame.push(event));
+        assert!(frame.is_empty());
         // The request is pending: still waiting for the field.
         app.focus_composer = true;
-        input(&app, &mut frame);
-        assert!(frame.events.is_empty());
+        input(&app, |event| frame.push(event));
+        assert!(frame.is_empty());
         // The field took focus: the letter goes in once.
         app.focus_composer = false;
-        input(&app, &mut frame);
-        assert_eq!(frame.events, vec![Event::Text("é".into())]);
-        let mut later = RawInput::default();
-        input(&app, &mut later);
-        assert!(later.events.is_empty());
+        input(&app, |event| frame.push(event));
+        assert_eq!(frame, vec![ControlInput::Text("é".into())]);
+        let mut later = Vec::new();
+        input(&app, |event| later.push(event));
+        assert!(later.is_empty());
         close();
     }
 
@@ -1067,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_escape_from_the_table_reach_egui_as_key_presses() {
+    fn tab_and_escape_from_the_table_preserve_order_and_direction() {
         close();
         notify(9, std::ptr::null(), 0, 0.0, 0.0);
         notify(10, std::ptr::null(), 0, 0.0, 0.0);
@@ -1075,21 +1031,13 @@ mod tests {
         notify(8, "x".as_ptr(), 1, 0.0, 0.0);
         notify(1, "chat-7".as_ptr(), 6, 0.0, 0.0);
         let keys = with(|state| std::mem::take(&mut state.keys));
-        let seen: Vec<_> = keys
-            .iter()
-            .filter_map(|event| match event {
-                Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => Some((*key, modifiers.shift)),
-                _ => None,
-            })
-            .collect();
         assert_eq!(
-            seen,
-            [(Key::Tab, false), (Key::Tab, true), (Key::Escape, false)]
+            keys,
+            [
+                ControlInput::Tab { reverse: false },
+                ControlInput::Tab { reverse: true },
+                ControlInput::Escape
+            ]
         );
         assert_eq!(
             take_events(),

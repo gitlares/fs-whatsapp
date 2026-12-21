@@ -101,7 +101,6 @@ struct Spec {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     clicks: Vec<u8>,
     host: usize,
 }
@@ -136,28 +135,17 @@ fn unpack(rect: [u32; 4]) -> [f64; 4] {
 extern "C" fn notify(id: i32) {
     with(|state| {
         state.clicks.push(id as u8);
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
 /// The live window uses AppKit from its first frame. Headless tests draw
 /// egui's buttons. The demo can keep them, to compare.
 pub fn begin(ctx: &Context) {
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_HEADER").is_some() {
-        return;
-    }
     ctx.data_mut(|data| {
         data.get_temp_mut_or_insert_with(key(), || true);
     });
-    let clicks = with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-        std::mem::take(&mut state.clicks)
-    });
+    let clicks = with(|state| std::mem::take(&mut state.clicks));
     if !clicks.is_empty() {
         ctx.data_mut(|data| {
             data.get_temp_mut_or_default::<Vec<u8>>(key().with("clicks"))

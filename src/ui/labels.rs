@@ -83,7 +83,7 @@ fn active_label(app: &App) -> Option<&str> {
 /// Whether AppKit's view draws the chips now, not egui: it exists, and no
 /// popup or dialog of egui's would be covered by it.
 pub(super) fn native_live(ctx: &egui::Context, app: &App, row: native::Row) -> bool {
-    native::hosted(ctx)
+    app.window_attached
         && native::ready(row)
         && !egui::Popup::is_any_open(ctx)
         && app.dialog.is_none()
@@ -121,7 +121,7 @@ pub fn chip_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     if app.labels.is_empty() {
         return;
     }
-    let hosted = native::hosted(ui.ctx());
+    let hosted = app.window_attached;
     let live = native_live(ui.ctx(), app, native::Row::Labels);
     let mut items: Vec<native::Item> = Vec::new();
     ui.add_space(2.0);
@@ -144,7 +144,7 @@ pub fn chip_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         view.max.y = view.max.y.min(view.min.y + CHIP_ROW_HEIGHT);
         native::submit(native::Frame {
             row: native::Row::Labels,
-            rect: view,
+            rect: super::bounds(view),
             hidden: !live,
             fade: scrolls_on.then_some(super::chats::CHIP_FADE),
             fade_left: (row.state.clamped_offset().x > 0.5).then_some(super::chats::CHIP_FADE),
@@ -163,7 +163,7 @@ fn label_chips(
     live: bool,
     items: &mut Vec<native::Item>,
 ) {
-    let hosted = native::hosted(ui.ctx());
+    let hosted = app.window_attached;
     let active = active_label(app);
     let rows = fs_whats_core::labels::unread_rows(&app.core);
     let mut pick: Option<Option<String>> = None;
@@ -190,7 +190,7 @@ fn label_chips(
                 manage: false,
                 selected,
                 focus: chip.has_focus(),
-                rect: native::pack(chip.rect),
+                rect: crate::macos::pack(crate::ui::bounds(chip.rect)),
                 dot: Some(color.to_srgba_unmultiplied()),
                 name: name.to_owned(),
                 count: if count > 0 {
@@ -228,7 +228,7 @@ fn label_chips(
             manage: true,
             selected: false,
             focus: button.has_focus(),
-            rect: native::pack(button.rect),
+            rect: crate::macos::pack(crate::ui::bounds(button.rect)),
             dot: None,
             name: String::new(),
             count: String::new(),
@@ -327,8 +327,8 @@ pub(super) fn toggle_label(app: &mut App, chat: String, label: &str) {
 }
 
 /// Whether the chat's labels can open as AppKit's menu.
-pub fn native_menu_available(ctx: &egui::Context) -> bool {
-    native::hosted(ctx) && native::ready(native::Row::Labels)
+pub fn native_menu_available(app: &App) -> bool {
+    app.window_attached && native::ready(native::Row::Labels)
 }
 
 pub(super) fn menu_items(app: &App, chat: &Chat) -> Vec<native::LabelMenuItem> {

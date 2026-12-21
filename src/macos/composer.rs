@@ -8,7 +8,7 @@
 //! everywhere but the text), and applies the actions. AppKit draws the text,
 //! the placeholder, the buttons' pictures and the glass.
 //!
-//! Headless fixtures, macOS before 26, the demo with `FS_WHATS_EGUI_COMPOSER`
+//! Headless fixtures, macOS before 26,
 //! and any frame where a popup or dialog may draw over the composer keep
 //! egui's editor, which stays the reference.
 use crate::app::App;
@@ -129,7 +129,6 @@ pub(crate) struct Edit {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     host: usize,
     edit: Option<Edit>,
     keys: Vec<Event>,
@@ -221,9 +220,7 @@ extern "C" fn notify(kind: i32, bytes: *const u8, len: usize, a: i64, b: i64) {
             9 => state.formats.push(a.clamp(0, 3) as u8),
             _ => return,
         }
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -318,19 +315,12 @@ pub(crate) fn inserted<'a>(old: &str, new: &'a str) -> &'a str {
 }
 
 /// The live window hosts AppKit from its first frame. Headless tests draw
-/// egui's editor, and the demo can keep it, to compare.
+/// egui's editor.
 pub fn begin(ctx: &Context) {
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_COMPOSER").is_some() {
-        return;
-    }
     ctx.data_mut(|data| {
         data.get_temp_mut_or_insert_with(key(), || true);
     });
     with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
         // Suggestion lists set it again each frame they draw.
         state.suggestions = false;
     });

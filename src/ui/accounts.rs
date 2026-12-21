@@ -125,11 +125,7 @@ pub(crate) fn avatar_glyph(app: &App) -> &'static [u8] {
 /// the avatar. A touchpad's gesture and one that began over a pane (a rail
 /// of chats scrolled up to the avatar, say) pass over it.
 fn wheel_step(app: &App, ui: &egui::Ui, response: &egui::Response) -> Option<i8> {
-    if !app.has_several_accounts()
-        || !response.hovered()
-        || app.scrolling.from_trackpad()
-        || app.scroll_route.busy()
-    {
+    if !app.has_several_accounts() || !response.hovered() || app.scroll_route.busy() {
         return None;
     }
     let delta: f32 = ui.input(|input| {
@@ -137,7 +133,11 @@ fn wheel_step(app: &App, ui: &egui::Ui, response: &egui::Response) -> Option<i8>
             .events
             .iter()
             .filter_map(|event| match event {
-                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                egui::Event::MouseWheel {
+                    delta,
+                    unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page,
+                    ..
+                } => Some(delta.y),
                 _ => None,
             })
             .sum()

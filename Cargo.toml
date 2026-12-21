@@ -114,21 +114,14 @@ fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" 
 # Colour emoji in the platform's own style, with the bundled Noto behind
 # them, drawn off the interface thread.
 fastframe-emoji = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
-# macOS font metrics and glyph coverage.
-fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # Local palette files and shared presets.
 fastframe-theme = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # Logs to stderr and a per-run file, and records panics without their payload.
 fastframe-log.workspace = true
 # Native menu bar item.
 fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
-# Keeps FS Whats running without a window, remembers its geometry, recovers it
-# when a display disconnects.
-fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # One running copy per user: the lock, and the channel a second launch uses.
 fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
-# Wheel scrolling.
-fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # Process-wide Dock icon and unread badge.
 fastframe-dock = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # SMAppService with the bundled login agent.
@@ -172,7 +165,6 @@ egui = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a4
 egui-wgpu = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 egui-winit = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 egui_extras = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
-egui_glow = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 emath = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 epaint = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
@@ -195,7 +187,7 @@ tray-icon = { version = "0.27", default-features = false }
 # AppKit calls for the application menus and editing commands on the main thread.
 objc2 = "0.6"
 objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLTexture"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace", "NSAppearance", "NSApplication", "NSDockTile", "NSImage", "NSGraphics", "NSGlassEffectView", "NSResponder", "NSText", "NSView", "NSVisualEffectView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace", "NSAppearance", "NSApplication", "NSDockTile", "NSImage", "NSGraphics", "NSGlassEffectView", "NSResponder", "NSScreen", "NSText", "NSView", "NSVisualEffectView", "NSWindow"] }
 # Reaches the window behind eframe's view, for the Messages theme's vibrancy.
 raw-window-handle = "0.6"
 # Reads the locale's clock format.

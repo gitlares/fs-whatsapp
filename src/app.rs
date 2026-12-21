@@ -42,7 +42,7 @@ pub const EDIT_WINDOW: Duration = Duration::from_secs(15 * 60);
 pub const REVOKE_WINDOW: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 
 /// Pause, in seconds, after which a trackpad gesture ends and a new one
-/// picks its own pane, as fastframe-scroll ends one. Measured on the frame's
+/// picks its own pane. Measured on the frame's
 /// input clock (`InputState::time`), not on the wall clock, so a slow frame
 /// is not taken for a pause and tests can run it at their pace.
 const SCROLL_GESTURE_GAP: f64 = 0.15;
@@ -85,6 +85,8 @@ pub struct ScrollRoute {
     last_input: Option<f64>,
     /// Whether the gesture's fingers lifted: new input starts another.
     lifted: bool,
+    /// Dominant axis of a precision gesture, in AppKit coordinates.
+    horizontal: Option<bool>,
     /// Scrolling taken for the owner this frame.
     carry: Option<(ScrollPane, f32)>,
 }
@@ -116,11 +118,9 @@ impl ScrollRoute {
         }
     }
 
-    /// Picks the gesture's pane and takes its scrolling from elsewhere.
-    /// `moved` is whether wheel input arrived this frame, `lifted` whether
-    /// the fingers left the trackpad, and `gliding` whether fastframe-scroll's
-    /// glide is still adding to the scroll.
-    fn route(&mut self, ctx: &egui::Context, moved: bool, lifted: bool, gliding: bool) {
+    /// AppKit supplies inertia. Keep each trackpad gesture in its pane and
+    /// on its dominant axis after Shift and wheel modifiers are applied.
+    fn route(&mut self, ctx: &egui::Context, moved: bool, lifted: bool, precision: bool) {
         self.placed = std::mem::take(self.placing.get_mut().unwrap_or_else(|p| p.into_inner()));
         self.carry = None;
         let now = ctx.input(|input| input.time);
@@ -143,13 +143,31 @@ impl ScrollRoute {
         if moved {
             if self.lifted || !recent {
                 self.owner = under;
+                self.horizontal = None;
+            }
+            if precision {
+                ctx.input_mut(|input| {
+                    let delta = &mut input.smooth_scroll_delta;
+                    if *delta != egui::Vec2::ZERO {
+                        let horizontal = *self
+                            .horizontal
+                            .get_or_insert_with(|| delta.x.abs() > delta.y.abs());
+                        if horizontal {
+                            delta.y = 0.0
+                        } else {
+                            delta.x = 0.0
+                        }
+                    }
+                });
+            } else {
+                self.horizontal = None;
             }
             self.last_input = Some(now);
             self.lifted = false;
         }
         self.lifted |= lifted;
         let settling = ctx.input(|input| input.smooth_scroll_delta != egui::Vec2::ZERO);
-        if !moved && !gliding && !settling && !recent {
+        if !moved && !settling && !recent {
             self.owner = None;
         }
         let Some(owner) = self.owner else {
@@ -524,7 +542,7 @@ pub struct App {
     /// Message the full emoji reaction picker is targeting.
     pub reaction_target: Option<(ChatId, String)>,
     /// Control that opened the reaction picker.
-    pub reaction_anchor: Option<egui::Rect>,
+    pub reaction_anchor: Option<[f32; 4]>,
     /// The reaction picker came from a message's context menu, which stays
     /// open beside it.
     pub reaction_beside_menu: bool,
@@ -670,10 +688,13 @@ pub struct App {
     pub sticker_preview_pending: bool,
     /// A pack just created here, selected once the backend lists it.
     sticker_pack_created: Option<String>,
-    /// The wheel step.
-    pub(crate) scrolling: fastframe_scroll::Scrolling,
     /// Keeps a scroll gesture with the pane it began over.
     pub scroll_route: ScrollRoute,
+    /// Only a live AppKit window may present native views and sheets.
+    pub(crate) window_attached: bool,
+    pub(crate) new_chat_button: Option<crate::macos::new_chat::Placement>,
+    pub(crate) new_chat_failed: bool,
+    pub(crate) inspector: crate::macos::split::Inspector,
 
     pub page: Page,
     pub dialog: Option<Dialog>,
@@ -1097,52 +1118,63 @@ impl Pending {
 
 /// The app outlives its window: closing it with "keep running" on hides
 /// FS Whats, and the tray, a notification or another launch brings it back.
-impl fastframe_shell::Resident for App {
-    fn closed(&self) -> fastframe_shell::Closed {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closed {
+    Quit,
+    Hide,
+    Reopen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Headless {
+    Quit,
+    Show,
+    Wait(Option<Duration>),
+}
+
+impl App {
+    /// Share one wake target across accounts, editor callbacks and window changes.
+    pub fn process_waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    pub fn closed(&self) -> Closed {
         if self.quit_requested {
-            fastframe_shell::Closed::Quit
+            Closed::Quit
         } else if self.reopen {
-            // The new window needs a different transparency mode.
-            fastframe_shell::Closed::Reopen
+            Closed::Reopen
         } else if self.hide_intent {
-            fastframe_shell::Closed::Hide
+            Closed::Hide
         } else {
-            fastframe_shell::Closed::Quit
+            Closed::Quit
         }
     }
 
-    fn window_gone(&mut self) {
-        App::window_gone(self);
-    }
-
-    fn headless_frame(&mut self, ctx: &egui::Context) -> fastframe_shell::Headless {
-        self.background_frame(ctx);
-        let now = Instant::now();
-        // The shell sleeps until the soonest repaint asked for (or a wake),
-        // so work that only the clock brings due asks for one.
-        if let Some(left) = self.next_clock_deadline(now) {
-            ctx.request_repaint_after(left);
-        }
+    /// A worker wake or menu selection goes through the same ordered action
+    /// queue as a window. Compute a deadline without beginning a render pass.
+    pub fn headless_frame(&mut self) -> Headless {
+        let host = event_host::Background::default();
+        self.background_frame(&host);
         if self.quit_requested {
-            fastframe_shell::Headless::Quit
-        } else if self.wants_show {
-            fastframe_shell::Headless::Show
-        } else {
-            fastframe_shell::Headless::Wait
+            return Headless::Quit;
         }
+        if self.wants_show {
+            return Headless::Show;
+        }
+        let now = Instant::now();
+        let timer = host
+            .deadline
+            .get()
+            .map(|time| time.saturating_duration_since(now));
+        Headless::Wait(timer.into_iter().chain(self.next_clock_deadline(now)).min())
     }
 
-    /// Start hidden only when the menu item can restore the first window.
-    fn start_hidden(&mut self) -> bool {
+    pub fn try_start_hidden(&mut self) -> bool {
         if !self.tray_shown() || !self.settings.keep_running_in_background {
             return false;
         }
-        App::start_hidden(self);
+        self.start_hidden();
         true
-    }
-
-    fn shutdown(&mut self) {
-        App::shutdown(self);
     }
 }
 
@@ -1348,6 +1380,7 @@ impl App {
     /// only draws once the tray or another launch shows the window.
     pub fn start_hidden(&mut self) {
         self.hide_intent = true;
+        crate::macos::install_events(&self.waker);
         // No window will attach the tray, which makes the macOS item; make
         // it now without bringing FS Whats forward.
         if let Some(tray) = &mut self.tray {
@@ -1555,8 +1588,11 @@ impl App {
             picture_applying: Default::default(),
             picture_origins: Default::default(),
             picture_texture: None,
-            scrolling: fastframe_scroll::Scrolling::default(),
             scroll_route: ScrollRoute::default(),
+            window_attached: false,
+            new_chat_button: None,
+            new_chat_failed: false,
+            inspector: Default::default(),
             page: Page::Chats,
             dialog: None,
             nav_history: History::default(),
@@ -2060,9 +2096,9 @@ impl App {
 
     /// Updates the linked app while no window exists.
     pub fn window_gone(&mut self) {
-        if objc2::MainThreadMarker::new().is_some() {
-            crate::macos::detach();
-        }
+        self.window_attached = false;
+        self.new_chat_button = None;
+        self.new_chat_failed = false;
         self.flush_open_draft();
         self.clear_chat_lock_entry();
         if self.dialog == Some(Dialog::UnlockLockedChats) {
@@ -2498,10 +2534,10 @@ impl App {
         self.video.attach(ctx);
         #[cfg(any(test, feature = "demo"))]
         for account in &self.accounts {
-            let window = ctx.clone();
+            let worker = self.waker.clone();
             account
                 .backend
-                .attach_demo_window(move |delay| window.request_repaint_after(delay));
+                .attach_demo_window(move |delay| worker.wake_after(delay));
         }
         // A window is here, so a hidden start's wait for a panel is over.
         self.wants_focus = true;
@@ -2551,6 +2587,13 @@ impl App {
         // focus in the last one does not hold it back from the composer.
         self.messages_focused = false;
         self.refocus_composer(ctx);
+        self.attach_native_services();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Install the application menu, Dock handler and status item independently
+    /// of the window renderer. Called on the main thread after AppKit starts.
+    pub fn attach_native_services(&mut self) {
         // Before the tray: muda keeps the first menu handler it is given, and
         // the tray installs one when it makes its item on the first window.
         // Ours hands the tray its own events (#215).
@@ -2558,7 +2601,7 @@ impl App {
             if !self.backend.is_offline() {
                 crate::macos::sparkle::configure(&self.settings);
             }
-            crate::macos::attach(ctx, self.locale);
+            crate::macos::attach(self.locale, &self.waker);
         }
         // The Dock first: on the first window the tray's item takes the
         // Dock's clicks over, and both are read.
@@ -6579,7 +6622,7 @@ impl App {
 
     /// Steps to the place visited before this one, as the mouse's back button
     /// does.
-    fn navigate_back(&mut self, ctx: &egui::Context) {
+    fn navigate_back(&mut self, host: &impl EventHost) {
         // The list of every account's unread chats is left first: the places
         // behind it are chats it did not record.
         if self.show_all_unread && self.page == Page::Chats {
@@ -6591,7 +6634,7 @@ impl App {
         // a place that shows nothing. Each call takes a place off the stack,
         // so this ends at the oldest.
         while let Some(location) = self.nav_history.back() {
-            if self.show_location(location, ctx) {
+            if self.show_location(location, host) {
                 break;
             }
         }
@@ -6599,9 +6642,9 @@ impl App {
 
     /// Steps forward again after a back step, as the mouse's forward button
     /// does.
-    fn navigate_forward(&mut self, ctx: &egui::Context) {
+    fn navigate_forward(&mut self, host: &impl EventHost) {
         while let Some(location) = self.nav_history.forward() {
-            if self.show_location(location, ctx) {
+            if self.show_location(location, host) {
                 break;
             }
         }
@@ -6610,19 +6653,21 @@ impl App {
     /// Restores a place through the same actions the interface uses, so a
     /// draft is saved and a locked chat stays shut. Reports whether the window
     /// could show it; a place naming a chat it cannot open is forgotten.
-    fn show_location(&mut self, location: Location, ctx: &egui::Context) -> bool {
+    fn show_location(&mut self, location: Location, host: &impl EventHost) -> bool {
         let wanted = location.chat.clone();
         // The chat first: opening one lands on the chat list, and the page
         // below puts the reader back on the page the place recorded.
         if self.open_chat != location.chat {
             // A place whose chat is gone closes the current chat instead.
             match location.chat {
-                Some(chat) if self.chat(&chat).is_some() => self.apply(Action::OpenChat(chat), ctx),
-                _ => self.apply(Action::CloseChat, ctx),
+                Some(chat) if self.chat(&chat).is_some() => {
+                    self.apply(Action::OpenChat(chat), host)
+                }
+                _ => self.apply(Action::CloseChat, host),
             }
         }
         if self.page != location.page {
-            self.apply(Action::Open(location.page), ctx);
+            self.apply(Action::Open(location.page), host);
         }
         // A chat that is gone, or locked outside its folder, cannot be opened.
         // Keeping its place would make every back step land on it again and
@@ -6784,8 +6829,8 @@ impl App {
 
     /// Returns keyboard focus to the open conversation when no search or
     /// overlay is active.
-    fn refocus_composer(&mut self, ctx: &egui::Context) {
-        let search_focused = ctx.memory(|memory| memory.has_focus(egui::Id::unique("chat-search")));
+    fn refocus_composer(&mut self, host: &impl EventHost) {
+        let search_focused = host.search_focused();
         if self.chat_view()
             && self.dialog.is_none()
             && self.picker.is_none()
@@ -7394,16 +7439,14 @@ impl App {
         self.follow_outgoing();
     }
 
-    fn visuals_suspended(&self, ctx: &egui::Context) -> bool {
-        self.window_hidden
-            || self.power.conditions().display_off
-            || ctx.input(|i| i.viewport().minimized == Some(true))
+    fn visuals_suspended(&self, host: &impl EventHost) -> bool {
+        self.window_hidden || self.power.conditions().display_off || host.minimized()
     }
 
-    fn tick(&mut self, ctx: &egui::Context) {
+    fn tick(&mut self, host: &impl EventHost) {
         let now = Instant::now();
-        self.tick_history_trim(ctx, now);
-        self.tick_call(ctx);
+        self.tick_history_trim(host, now);
+        self.tick_call(host);
         if self.composing
             && let Some(last) = self.last_keystroke
             && now.duration_since(last) > COMPOSING_TIMEOUT
@@ -7429,7 +7472,7 @@ impl App {
             if left.is_zero() {
                 self.request_search();
             } else {
-                ctx.request_repaint_after(left);
+                host.wake_after(left);
             }
         }
         for account in &mut self.accounts {
@@ -7437,8 +7480,8 @@ impl App {
                 account.save_settings(&self.files);
             }
         }
-        if let Some(wait) = self.typing_expiry(now, self.visuals_suspended(ctx)) {
-            ctx.request_repaint_after(wait);
+        if let Some(wait) = self.typing_expiry(now, self.visuals_suspended(host)) {
+            host.wake_after(wait);
         }
         // A pin that has run out its seven days is no longer on the message,
         // and the worker only speaks when a pin changes. Drop it from the
@@ -7538,7 +7581,7 @@ impl App {
 
     /// Remembers the window's size, position and maximized state in the
     /// settings, in logical pixels, so a window saved while zoomed opens at
-    /// the same size; see [`fastframe_shell::window::Geometry`].
+    /// the same size; see [`crate::settings::Geometry`].
     fn sync_window_state(&mut self, ctx: &egui::Context) {
         let mut geometry = self.settings.window_geometry();
         if geometry.remember(ctx) {
@@ -7553,16 +7596,16 @@ impl App {
             .get_or_insert_with(|| Instant::now() + Duration::from_secs(15));
     }
 
-    fn tick_history_trim(&mut self, ctx: &egui::Context, now: Instant) {
+    fn tick_history_trim(&mut self, host: &impl EventHost, now: Instant) {
         let Some(due) = self.history_trim_due else {
             return;
         };
         if now < due {
-            ctx.request_repaint_after(due - now);
+            host.wake_after(due - now);
         } else {
             self.history_trim_due = None;
             self.trim_inactive_history();
-            crate::markup::trim_inactive(ctx);
+            host.trim_history();
         }
     }
 
@@ -7894,10 +7937,6 @@ impl App {
             ));
             return;
         }
-        host.apply_window_action(self, action);
-    }
-
-    fn apply_window_action(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::FetchBlocklist => self.backend.send(Command::FetchBlocklist),
             Action::SetBlocked { chat, blocked } => {
@@ -7970,7 +8009,7 @@ impl App {
                 if opens_chats {
                     // Settings open unfiltered next time.
                     self.settings_search.clear();
-                    self.refocus_composer(ctx);
+                    self.refocus_composer(host);
                 }
             }
             Action::ToggleSettings => {
@@ -7981,7 +8020,7 @@ impl App {
                 } else {
                     Page::Settings
                 };
-                self.apply(Action::Open(page), ctx);
+                self.apply(Action::Open(page), host);
             }
             Action::OpenChat(id) => {
                 // A chat where someone mentioned us opens at the mention, as
@@ -7991,7 +8030,7 @@ impl App {
                     .filter(|_| self.open_chat.as_deref() != Some(id.as_str()))
                     .and_then(|chat| chat.unread_mention.clone());
                 match mention {
-                    Some(message) => self.apply(Action::OpenMessage { chat: id, message }, ctx),
+                    Some(message) => self.apply(Action::OpenMessage { chat: id, message }, host),
                     None => self.open_chat(id),
                 }
             }
@@ -8014,7 +8053,7 @@ impl App {
                 self.new_call = false;
                 self.picked_call = Some((chat.clone(), message.clone()));
                 if self.chat(&chat).is_some() {
-                    self.apply(Action::OpenMessage { chat, message }, ctx);
+                    self.apply(Action::OpenMessage { chat, message }, host);
                 } else {
                     // A call from the phone's log with nobody we chat with.
                     let name = self.display_name(&chat);
@@ -8024,7 +8063,7 @@ impl App {
                             name,
                             dismiss_dialog: false,
                         },
-                        ctx,
+                        host,
                     );
                 }
             }
@@ -8114,8 +8153,8 @@ impl App {
                     });
                 }
             }
-            Action::NavigateBack => self.navigate_back(ctx),
-            Action::NavigateForward => self.navigate_forward(ctx),
+            Action::NavigateBack => self.navigate_back(host),
+            Action::NavigateForward => self.navigate_forward(host),
             Action::StartChat {
                 id,
                 name,
@@ -8160,7 +8199,7 @@ impl App {
                 if let Some(id) = self.me.clone() {
                     if self.chat(&id).is_some_and(|chat| chat.locked) && !self.locked_folder_open()
                     {
-                        self.apply(Action::OpenLockedFolder, ctx);
+                        self.apply(Action::OpenLockedFolder, host);
                     } else {
                         self.apply(
                             Action::StartChat {
@@ -8168,7 +8207,7 @@ impl App {
                                 name: crate::i18n::gettext(self.locale, "You").into_owned(),
                                 dismiss_dialog: true,
                             },
-                            ctx,
+                            host,
                         );
                     }
                 }
@@ -8413,8 +8452,8 @@ impl App {
             } => {
                 // The file may come back under the same name, which must be
                 // decoded afresh rather than answered with this failure.
-                crate::animation::forget(ctx, &path);
-                crate::image_cache::forget(ctx, &crate::util::image_uri(&path));
+                host.forget_animation(&path);
+                host.forget_image(&crate::util::image_uri(&path));
                 // Taken before the message's media is borrowed below.
                 let locale = self.locale;
                 let Some(media) = self
@@ -8463,9 +8502,9 @@ impl App {
                 if item.video
                     && let Some(path) = &item.path
                 {
-                    self.expand_video(message, path.clone(), ctx);
+                    self.expand_video(message, path.clone(), host);
                 } else {
-                    self.open_viewer(PreviewState::new(item.path.clone(), chat, message), ctx);
+                    self.open_viewer(PreviewState::new(item.path.clone(), chat, message), host);
                 }
                 self.viewer_media.push(item);
             }
@@ -8478,7 +8517,7 @@ impl App {
                 if crate::image_preview::can_view(&path) && path.is_file() {
                     self.open_viewer(
                         PreviewState::new(Some(path), chat, message).with_card(card),
-                        ctx,
+                        host,
                     );
                 } else {
                     self.actions.push(Action::OpenFile(path));
@@ -8519,7 +8558,7 @@ impl App {
                 self.viewer_media.clear();
                 self.viewer_media_chat = None;
                 self.viewer_media_state.clear();
-                self.refocus_composer(ctx);
+                self.refocus_composer(host);
             }
             Action::PreviewSticker(path) => {
                 if path.is_file() {
@@ -8541,7 +8580,7 @@ impl App {
                         )
                     {
                         // The picture starts over with the sound.
-                        crate::animation::restart(ctx, &path);
+                        host.restart_animation(&path);
                         self.actions.push(crate::ui::conversation::sound_action(
                             chat,
                             message,
@@ -8559,20 +8598,12 @@ impl App {
                     // Enter in the frame before the modal is known, and
                     // anything else keeps focus until the card takes it when
                     // the keys or a screen reader opened it.
-                    let composer = crate::ui::conversation::composer_id();
-                    let followed = crate::ui::overlay::followed(ctx);
-                    ctx.memory_mut(|memory| {
-                        if let Some(focused) = memory.focused()
-                            && (focused == composer || !followed)
-                        {
-                            memory.surrender_focus(focused);
-                        }
-                    });
+                    host.prepare_overlay();
                 }
             }
             Action::CloseStickerPreview => {
                 self.sticker_view = None;
-                self.refocus_composer(ctx);
+                self.refocus_composer(host);
             }
             Action::ViewImage { message, card } => {
                 if self.image_preview.is_none() {
@@ -8629,7 +8660,7 @@ impl App {
                     .chat(preview.chat())
                     .is_none_or(|chat| chat.locked && !self.locked_folder_open())
                 {
-                    self.apply(Action::CloseImagePreview, ctx);
+                    self.apply(Action::CloseImagePreview, host);
                     return;
                 }
                 let Some(index) = preview.position(&self.viewer_media) else {
@@ -8723,7 +8754,7 @@ impl App {
                     self.dialog = Some(Dialog::JoinGroup);
                     self.backend.send(Command::PreviewInvite(code));
                 } else if let Some(url) = crate::safety::external_url(&url) {
-                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                    host.open_external(url);
                 } else {
                     self.toast_error(crate::i18n::gettext(
                         self.locale,
@@ -8742,7 +8773,7 @@ impl App {
                 self.join_call_link(token, video);
             }
             Action::CopyText(text) => {
-                ctx.copy_text(text);
+                host.copy(text);
                 self.toast(crate::i18n::gettext(self.locale, "Copied"));
             }
             Action::CopyImage(path) => {
@@ -8761,7 +8792,7 @@ impl App {
                     self.composer_mentions.clear();
                     self.emoji_start = None;
                     self.mention_start = None;
-                    self.set_composer_cursor(ctx, 0);
+                    host.select(0, 0);
                 }
                 self.reply_to = Some(id.clone().into());
                 self.focus_composer = true;
@@ -8809,7 +8840,7 @@ impl App {
                         name,
                         dismiss_dialog: true,
                     },
-                    ctx,
+                    host,
                 );
                 if self.open_chat.as_deref() == Some(recipient.as_str()) {
                     self.reply_to = Some(crate::model::ReplyTarget {
@@ -9070,7 +9101,7 @@ impl App {
                     self.composer_mentions.clear();
                     self.emoji_start = None;
                     self.mention_start = None;
-                    self.set_composer_cursor(ctx, cursor);
+                    host.select(cursor, cursor);
                     self.focus_composer = true;
                 }
             }
@@ -9080,7 +9111,7 @@ impl App {
                     self.composer_mentions.clear();
                     self.emoji_start = None;
                     self.mention_start = None;
-                    self.set_composer_cursor(ctx, 0);
+                    host.select(0, 0);
                 }
             }
             Action::DeleteForEveryone { chat, id } => {
@@ -9112,7 +9143,7 @@ impl App {
                     self.composer_tools_open = false;
                     self.picker = None;
                     // The composer would keep Enter from taking the photo.
-                    ctx.memory_mut(|memory| memory.stop_text_input());
+                    host.stop_editing();
                     // An offline demo never opens a camera: a stock
                     // picture stands in, as it does in calls.
                     #[cfg(any(test, feature = "demo"))]
@@ -9131,7 +9162,7 @@ impl App {
             }
             Action::CloseCamera => {
                 self.camera = None;
-                self.refocus_composer(ctx);
+                self.refocus_composer(host);
             }
             Action::TakePhoto => {
                 // Converted at full size now, not with every frame shown.
@@ -9158,7 +9189,7 @@ impl App {
                         texture: None,
                     });
                     self.focus_composer = true;
-                    self.apply(Action::EditPicture(id), ctx);
+                    self.apply(Action::EditPicture(id), host);
                 }
             }
             Action::SetComposerTools(open) => {
@@ -9172,9 +9203,7 @@ impl App {
             Action::SendFiles(paths) => {
                 self.stage_files(paths);
                 if !self.pending.is_empty() {
-                    ctx.memory_mut(|memory| {
-                        memory.request_focus(egui::Id::unique("composer-text"))
-                    });
+                    host.focus_editor();
                 }
             }
             Action::SendPending {
@@ -9194,9 +9223,9 @@ impl App {
                 self.set_pending_view_once(view_once);
             }
             Action::MarkupPicture(target) => {
-                if self.markup.is_none() {
-                    self.markup =
-                        crate::macos::markup::Session::start(self, ctx, target).map(Box::new);
+                if host.visible_session() && self.markup.is_none() {
+                    self.markup = crate::macos::markup::Session::start(self, &self.waker, target)
+                        .map(Box::new);
                     if self.markup.is_none() {
                         self.toast_error(crate::i18n::gettext(
                             self.locale,
@@ -9222,7 +9251,7 @@ impl App {
             Action::EditPicture(target) => {
                 // Whatever was being waited for is not what is wanted now.
                 self.picture_inspecting = None;
-                self.picture_edit_followed = Some(crate::ui::overlay::followed(ctx));
+                self.picture_edit_followed = host.overlay_followed();
                 // Read out before anything is written back, so the borrow of
                 // the strip ends here.
                 let pasted = match self.staged_at(target) {
@@ -9315,7 +9344,7 @@ impl App {
             Action::SeekVideo { message, fraction } => self.video.seek(&message, fraction),
             Action::ToggleVideoSound => self.video.toggle_mute(),
             Action::CycleVideoSpeed => self.video.cycle_speed(),
-            Action::ExpandVideo { message, path } => self.expand_video(message, path, ctx),
+            Action::ExpandVideo { message, path } => self.expand_video(message, path, host),
             Action::SeekVoice {
                 message,
                 path,
@@ -9367,11 +9396,11 @@ impl App {
             }
             Action::CancelRecording => {
                 self.recording = None;
-                self.refocus_composer(ctx);
+                self.refocus_composer(host);
             }
             Action::SendRecording => {
                 self.send_recording();
-                self.refocus_composer(ctx);
+                self.refocus_composer(host);
             }
             Action::DiscardUnsentVoice => self.unsent_voice = None,
             Action::CancelUpload(id) => {
@@ -9405,16 +9434,13 @@ impl App {
                 self.reaction_anchor = None;
                 if self.picker == Some(tab) {
                     self.picker = None;
-                    self.refocus_composer(ctx);
+                    self.refocus_composer(host);
                 } else {
                     self.picker = Some(tab);
                     self.picker_search.clear();
                     self.picker_focus = tab == PickerTab::Emoji;
                     if tab == PickerTab::Emoji {
-                        crate::emoji::prewarm(
-                            ctx,
-                            crate::ui::picker::first_page(&self.settings.recent_emoji),
-                        );
+                        host.prewarm_picker(&self.settings.recent_emoji);
                     }
                     self.emoji_selected = 0;
                     self.emoji_jump = None;
@@ -9432,10 +9458,7 @@ impl App {
             Action::ClosePicker => {
                 let was_reaction = self.reaction_target.is_some();
                 if let Some((chat, message)) = &self.reaction_target {
-                    egui::Popup::close_id(
-                        ctx,
-                        crate::ui::conversation::bubble_id(chat, message).with("popup"),
-                    );
+                    host.dismiss_message_menu(chat, message);
                 }
                 self.picker = None;
                 self.reaction_target = None;
@@ -9443,7 +9466,7 @@ impl App {
                 self.emoji_jump = None;
                 self.return_from_reaction_picker(was_reaction);
                 if !was_reaction {
-                    self.refocus_composer(ctx);
+                    self.refocus_composer(host);
                 }
             }
             Action::OpenReactionPicker {
@@ -9457,16 +9480,7 @@ impl App {
                 self.emoji_start = None;
                 self.mention_start = None;
                 self.picker = None;
-                let id = crate::ui::conversation::bubble_id(&chat, &message);
-                // Anchor to the menu when it stays open, else to the hover
-                // button that opened the picker.
-                let anchor = if beside_menu {
-                    "menu-rect"
-                } else {
-                    "react-rect"
-                };
-                self.reaction_anchor =
-                    ctx.data(|data| data.get_temp::<egui::Rect>(id.with(anchor)));
+                self.reaction_anchor = host.reaction_position(&chat, &message, beside_menu);
                 self.reaction_beside_menu = beside_menu;
                 self.reaction_target = Some((chat, message));
                 let frequent: Vec<String> = self
@@ -9475,14 +9489,14 @@ impl App {
                     .iter()
                     .map(|(emoji, _)| emoji.clone())
                     .collect();
-                crate::emoji::prewarm(ctx, crate::ui::picker::first_page(&frequent));
+                host.prewarm_picker(&frequent);
                 self.picker_search.clear();
                 self.picker_focus = true;
                 self.emoji_selected = 0;
                 self.emoji_jump = None;
             }
             Action::InsertEmoji(emoji) => {
-                self.insert_in_composer(ctx, &emoji);
+                self.insert_in_composer(host, &emoji);
                 self.remember_emoji(&emoji);
                 self.focus_composer = true;
             }
@@ -9497,7 +9511,7 @@ impl App {
                 {
                     self.composer.replace_range(start..end, &emoji);
                     let cursor = self.composer[..start].chars().count() + emoji.chars().count();
-                    self.set_composer_cursor(ctx, cursor);
+                    host.select(cursor, cursor);
                     self.remember_emoji(&emoji);
                     self.focus_composer = true;
                 }
@@ -9539,7 +9553,7 @@ impl App {
                         self.composer_mentions.push(ComposerMention { id, name });
                     }
                     let cursor = self.composer[..start + inserted.len()].chars().count();
-                    self.set_composer_cursor(ctx, cursor);
+                    host.select(cursor, cursor);
                     self.focus_composer = true;
                 }
                 self.emoji_start = None;
@@ -9651,23 +9665,24 @@ impl App {
                         quoting,
                     });
                     self.follow_outgoing();
-                    self.refocus_composer(ctx);
+                    self.refocus_composer(host);
                 }
             }
             Action::FormatComposer { format, start, end } => {
-                self.format_composer(ctx, format, start, end);
+                self.format_composer(host, format, start, end);
             }
             Action::CopyComposer { start, end } => {
-                self.copy_composer(ctx, start, end);
+                self.copy_composer(host, start, end);
             }
             Action::CutComposer { start, end } => {
-                self.cut_composer(ctx, start, end);
+                self.cut_composer(host, start, end);
             }
             Action::SelectComposerAll => {
-                self.select_composer_all(ctx);
+                host.select(0, self.composer.chars().count());
+                host.focus_editor();
             }
             Action::PasteComposer => {
-                self.paste_composer(ctx);
+                self.paste_composer(host);
             }
             Action::SearchGifs(query) => {
                 self.gif_query = query.trim().to_owned();
@@ -9695,7 +9710,7 @@ impl App {
                     self.backend.send(Command::SendGif { chat, gif, quoting });
                     self.picker = None;
                     self.follow_outgoing();
-                    self.refocus_composer(ctx);
+                    self.refocus_composer(host);
                 }
             }
             Action::PasteImage {
@@ -9712,9 +9727,7 @@ impl App {
                         texture: None,
                     });
                     self.focus_composer = true;
-                    ctx.memory_mut(|memory| {
-                        memory.request_focus(egui::Id::unique("composer-text"));
-                    });
+                    host.focus_editor();
                 }
             }
             Action::React {
@@ -9744,10 +9757,7 @@ impl App {
                     self.settings.reaction_emoji.truncate(36);
                     self.remember_emoji(&emoji);
                 }
-                egui::Popup::close_id(
-                    ctx,
-                    crate::ui::conversation::bubble_id(&chat, &message).with("popup"),
-                );
+                host.dismiss_message_menu(&chat, &message);
                 self.reaction_target = None;
                 self.reaction_anchor = None;
                 self.return_from_reaction_picker(picker_open);
@@ -9914,7 +9924,7 @@ impl App {
                 self.group_description_edit = None;
                 // A group on its way still opens once WhatsApp makes it.
                 self.new_group = None;
-                self.refocus_composer(ctx);
+                self.refocus_composer(host);
             }
             Action::EditContact { id, name } => {
                 let first = self.contacts.get(&id).and_then(Contact::first_name);
@@ -10062,7 +10072,7 @@ impl App {
                 }
                 // Opened now, in this account: queued, another row's switch
                 // in the same frame would run first and open it in that one.
-                self.apply(Action::OpenChat(chat), ctx);
+                self.apply(Action::OpenChat(chat), host);
             }
             Action::ToggleStarred => {
                 // The rail, the list header's Back and Escape all land here.
@@ -10092,12 +10102,12 @@ impl App {
             }
             Action::OpenCommunity(id) => {
                 if self.open_chat.is_some() {
-                    self.apply(Action::CloseChat, ctx);
+                    self.apply(Action::CloseChat, host);
                 }
                 self.selected_community = Some(id);
                 self.show_starred = false;
                 if self.page != Page::Communities {
-                    self.apply(Action::Open(Page::Communities), ctx);
+                    self.apply(Action::Open(Page::Communities), host);
                 }
             }
             Action::JoinCommunitySubgroup {
@@ -10269,9 +10279,7 @@ impl App {
                     }
                     // Shown as after Tab: the ring goes around the current
                     // message.
-                    ctx.data_mut(|data| {
-                        data.insert_temp(crate::theme::keyboard_focus_id(), true);
-                    });
+                    host.show_focus_ring();
                 } else {
                     self.announcer.say(
                         crate::announcer::Category::Status,
@@ -10295,11 +10303,12 @@ impl App {
                 // message arrives.
                 let asked = self.scroll_to_message(id.clone(), loaded);
                 if !loaded {
+                    let (focus, frame) = host.follow_origin();
                     self.pending_follow = Some(PendingFollow {
                         chat,
                         message: id,
-                        focus: ctx.memory(|memory| memory.focused().map(|id| id.value())),
-                        frame: ctx.cumulative_frame_nr(),
+                        focus,
+                        frame,
                         asked,
                         answered: false,
                     });
@@ -10336,7 +10345,7 @@ impl App {
             Action::OpenInfo(chat) => self.open_info(chat),
             Action::CloseInfo => {
                 self.close_info();
-                self.refocus_composer(ctx);
+                self.refocus_composer(host);
             }
             Action::ShowInfo(view) => {
                 if let Some(info) = self.info.as_mut() {
@@ -10361,7 +10370,7 @@ impl App {
             Action::CloseContactEdit => self.contact_edit = None,
             Action::CloseChatSearch => {
                 self.close_chat_search();
-                self.refocus_composer(ctx);
+                self.refocus_composer(host);
             }
             Action::ChatSearch(query) => {
                 self.chat_search = query;
@@ -10380,13 +10389,12 @@ impl App {
                 self.settings.custom_theme = None;
                 self.settings.custom_theme_cache = None;
                 self.mark_settings_dirty();
-                self.apply_theme(ctx);
+                host.refresh_theme(self);
             }
             Action::SetFont(choice) => {
                 self.settings.font = choice;
                 self.mark_settings_dirty();
-                crate::theme::set_font(ctx, choice);
-                ctx.request_repaint();
+                host.change_font(choice);
             }
             Action::SetInterfaceLanguage(choice) => {
                 self.settings.interface_language = choice;
@@ -10404,7 +10412,7 @@ impl App {
                     self.settings.custom_theme_cache = Some(theme.clone());
                     self.settings.custom_theme = Some(filename);
                     self.mark_settings_dirty();
-                    self.apply_theme(ctx);
+                    host.refresh_theme(self);
                 }
             }
             Action::SetWallpaperColor(color) => {
@@ -10424,7 +10432,7 @@ impl App {
                 if self.account_mut().settings.wallpaper_image.take().is_some() {
                     self.account_mut().mark_settings_dirty();
                 }
-                crate::wallpaper::forget_image(ctx);
+                host.forget_wallpaper();
                 self.backend.send(Command::RemoveWallpaperImage);
             }
             Action::ReloadThemes => self.load_custom_themes(),
@@ -10588,7 +10596,7 @@ impl App {
                     .as_ref()
                     .filter(|(shown, _)| shown == &chat)
                 {
-                    ctx.copy_text(link.as_str().to_owned());
+                    host.copy(link.as_str().to_owned());
                     let said = crate::i18n::gettext(self.locale, "Invite link copied");
                     self.toast(said.into_owned());
                 }
@@ -10805,25 +10813,24 @@ impl App {
             }
             Action::Quit => {
                 self.quit_requested = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                host.close_window();
             }
             Action::ShowWindow => {
                 if self.window_hidden {
                     // The headless loop in `main` will create the window.
                     self.wants_show = true;
                 } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    host.show_window();
                 }
             }
             Action::HideWindow => {
                 if self.tray_shown() {
                     self.hide_intent = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    host.close_window();
                 }
             }
             // Route through the configured window-close behavior.
-            Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Action::CloseWindow => host.close_window(),
             Action::SwitchAccount(id) => self.switch_account(&id),
             Action::CycleAccount(step) => self.cycle_account(step, Instant::now()),
             Action::AddAccount => self.add_account(),
@@ -11254,19 +11261,21 @@ impl App {
     }
 
     /// Processes app state shared by windowed and headless modes.
-    pub fn background_frame(&mut self, ctx: &egui::Context) {
-        self.poll_events(ctx);
-        for uri in std::mem::take(&mut self.stale_images) {
-            crate::image_cache::forget(ctx, &uri);
+    pub fn background_frame(&mut self, host: &impl EventHost) {
+        self.poll_events(host);
+        // Image registrations belong to one window. Discard invalidations
+        // even when that window and its cache have already gone away.
+        for uri in self.stale_images.drain(..) {
+            host.forget_image(&uri);
         }
-        self.tick(ctx);
-        self.tick_audio(ctx);
-        self.tick_video(ctx);
-        self.apply_actions(ctx);
+        self.tick(host);
+        self.tick_audio(host);
+        self.tick_video(host);
+        self.apply_actions(host);
         self.sync_chat_export_permission();
         // Only speculative history reads pause. Incoming events, manual
         // requests and the response to an in-flight page still run.
-        self.sync_prefetch(self.visuals_suspended(ctx));
+        self.sync_prefetch(self.visuals_suspended(host));
         self.follow_receipts();
         self.sync_badge();
     }
@@ -11329,8 +11338,10 @@ impl App {
         self.actions.extend(crate::macos::drain(self.window_hidden));
         self.handle_control_commands();
         self.poll_custom_themes();
-        let wallpaper = self.account().settings.wallpaper_image.clone();
-        self.wallpaper_image.sync(wallpaper.as_deref(), &self.waker);
+        if host.visible_session() {
+            let wallpaper = self.account().settings.wallpaper_image.clone();
+            self.wallpaper_image.sync(wallpaper.as_deref(), &self.waker);
+        }
         self.handle_notification_opens();
         // Before this frame's pages: a reader who moved on ends the wait.
         self.end_pending_follow(host);
@@ -11605,7 +11616,7 @@ impl App {
     }
 
     /// Polls audio state and schedules repaints while it changes.
-    fn tick_audio(&mut self, ctx: &egui::Context) {
+    fn tick_audio(&mut self, host: &impl EventHost) {
         if let Err(error) = self.player.poll() {
             self.toast_error(error);
         }
@@ -11616,14 +11627,14 @@ impl App {
             self.recording = None;
             self.recording_failed(&error);
         }
-        // The playback bar, the recording light and the waveform only show
-        // progress, so they step while a screen reader is attached.
-        let stepped = crate::motion::screen_reader_attached(ctx);
+        // A hidden window needs playback completion and recording errors,
+        // but neither a smooth progress bar nor waveform updates.
+        let stepped = host.stepped_audio();
         if let Some(recorder) = &self.recording {
             recorder.set_stepped(stepped);
         }
         if self.player.is_playing() || self.recording.is_some() {
-            self.waker.wake_after(if stepped {
+            host.wake_after(if stepped {
                 crate::motion::STEP
             } else {
                 Duration::from_millis(40)
@@ -11633,14 +11644,14 @@ impl App {
         if let Some((_, _, since)) = &self.voice_wanted {
             let left = VOICE_FETCH_HOLD.saturating_sub(since.elapsed());
             if !left.is_zero() {
-                self.waker.wake_after(left);
+                host.wake_after(left);
             }
         }
     }
 
     /// Shows the playing video's frames, stops it once its chat is left, and
     /// hands a video it cannot decode to the system player.
-    fn tick_video(&mut self, ctx: &egui::Context) {
+    fn tick_video(&mut self, host: &impl EventHost) {
         // A status's video plays while the viewer shows its post; leaving the
         // post, the viewer or the page stops it.
         if let Some(id) = self.video_status.clone()
@@ -11666,12 +11677,10 @@ impl App {
             self.viewer_media_chat = None;
             self.viewer_media_state.clear();
         }
-        // Larger frames while the viewer or a status card shows the clip,
-        // the bubble's size otherwise. Only a clip on the viewer plays while
-        // it is open.
-        self.video
-            .set_expanded(self.image_preview.is_some() || status_video);
-        if let Some(crate::video::Notice::Unsupported(path)) = self.video.poll(ctx) {
+        let expanded = self.image_preview.is_some() || status_video;
+        if let Some(crate::video::Notice::Unsupported(path)) =
+            host.poll_video(&mut self.video, expanded)
+        {
             self.toast(crate::i18n::gettext(
                 self.locale,
                 "This video opens in your system player",
@@ -11724,7 +11733,7 @@ impl App {
     /// Opens the full-window viewer on `preview`, and asks for the album
     /// around it, so stepping through the chat's photos and clips works from
     /// the first frame.
-    fn open_viewer(&mut self, preview: PreviewState, ctx: &egui::Context) {
+    fn open_viewer(&mut self, preview: PreviewState, host: &impl EventHost) {
         // The viewer takes the screen: a clip playing in the chat behind it
         // would keep its sound over whatever opens here.
         if self.video.message() != Some(preview.message()) {
@@ -11745,26 +11754,12 @@ impl App {
         self.image_preview = Some(preview);
         self.dialog = None;
         self.picker = None;
-        // egui drops the focus of widgets behind a modal only from the frame
-        // after it first shows; until then a focused composer would still
-        // take Enter and send the draft. Opened from the keys or for a screen
-        // reader, anything else keeps focus until the viewer takes it, in the
-        // pass that shows it (`ui::overlay`): let go now, focus would be on
-        // the window meanwhile.
-        let composer = crate::ui::conversation::composer_id();
-        let followed = crate::ui::overlay::followed(ctx);
-        ctx.memory_mut(|memory| {
-            if let Some(focused) = memory.focused()
-                && (focused == composer || !followed)
-            {
-                memory.surrender_focus(focused);
-            }
-        });
+        host.prepare_overlay();
     }
 
     /// Plays a video, or a motion photo's clip, across the window: in the
     /// viewer, which opens on it unless it is already showing that message.
-    fn expand_video(&mut self, message: String, path: PathBuf, ctx: &egui::Context) {
+    fn expand_video(&mut self, message: String, path: PathBuf, host: &impl EventHost) {
         let Some(chat) = self.open_chat.clone() else {
             return;
         };
@@ -11790,7 +11785,7 @@ impl App {
                 Some(photo) => PreviewState::new(Some(photo.clone()), chat, message.clone()),
                 None => PreviewState::new_clip(path.clone(), chat, message.clone()),
             };
-            self.open_viewer(preview, ctx);
+            self.open_viewer(preview, host);
         }
         if photo.is_some()
             && let Some(preview) = &mut self.image_preview
@@ -12351,7 +12346,6 @@ impl App {
             // Files dropped or pasted on the lock screen go nowhere.
             self.dropping = false;
         } else {
-            self.scrolling.apply(ctx);
             self.route_scroll(ctx);
             // A menu paste joins the frame's input as the keyboard's own
             // would, so files and pictures still go through the same path.
@@ -12364,7 +12358,7 @@ impl App {
                 && self.chat_view()
             {
                 ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
-                ctx.input_mut(|input| input.events.push(paste.event));
+                ctx.input_mut(|input| input.events.push(egui::Event::Paste(paste.text)));
                 self.focus_composer = true;
             }
             // The camera covers the window: nothing is staged behind it.
@@ -12412,7 +12406,7 @@ impl App {
 
     fn format_composer(
         &mut self,
-        ctx: &egui::Context,
+        host: &impl EventHost,
         format: crate::model::ComposerFormat,
         start: usize,
         end: usize,
@@ -12443,117 +12437,57 @@ impl App {
             .iter()
             .map(|&(from, to)| (byte(from), byte(to)))
             .collect();
-        let id = egui::Id::unique("composer-text");
-        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        let original = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(start),
-            egui::text::CCursor::new(end),
-        );
-        let mut undo = state.undoer();
-        undo.add_undo(&(original, self.composer.clone()));
-        // From the end, so each insertion leaves the offsets before it valid.
-        for &(from, to) in bytes.iter().rev() {
-            self.composer.insert_str(to, marker);
-            self.composer.insert_str(from, marker);
-        }
-        let range = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(selected.0),
-            egui::text::CCursor::new(selected.1),
-        );
-        // Feeding the edited state clears redos left by an earlier Undo.
-        undo.feed_state(
-            ctx.input(|input| input.time),
-            &(range, self.composer.clone()),
-        );
-        state.set_undoer(undo);
-        state.cursor.set_char_range(Some(range));
-        egui::TextEdit::store_state(ctx, id, state);
-        ctx.memory_mut(|memory| memory.request_focus(id));
+        host.edit(&mut self.composer, (start, end), selected, |draft| {
+            // Insert from the end so earlier offsets stay valid.
+            for &(from, to) in bytes.iter().rev() {
+                draft.insert_str(to, marker);
+                draft.insert_str(from, marker);
+            }
+        });
         self.emoji_start = None;
         self.mention_start = None;
         self.focus_composer = true;
     }
 
     /// Copies the composer's selected character range.
-    fn copy_composer(&mut self, ctx: &egui::Context, start: usize, end: usize) {
+    fn copy_composer(&mut self, host: &impl EventHost, start: usize, end: usize) {
         if let Some(text) = composer_char_range(&self.composer, start, end) {
-            ctx.copy_text(text);
+            host.copy(text);
         }
     }
 
     /// Copies and removes the composer's selected character range.
-    fn cut_composer(&mut self, ctx: &egui::Context, start: usize, end: usize) {
+    fn cut_composer(&mut self, host: &impl EventHost, start: usize, end: usize) {
         let Some(text) = composer_char_range(&self.composer, start, end) else {
             return;
         };
-        ctx.copy_text(text);
-        let id = egui::Id::unique("composer-text");
-        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        let original = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(start),
-            egui::text::CCursor::new(end),
-        );
-        let mut undo = state.undoer();
-        undo.add_undo(&(original, self.composer.clone()));
+        host.copy(text);
         let bytes = composer_char_bytes(&self.composer, start, end);
-        self.composer.replace_range(bytes, "");
-        let range = egui::text::CCursorRange::one(egui::text::CCursor::new(start));
-        // Feeding the edited state clears redos left by an earlier Undo.
-        undo.feed_state(
-            ctx.input(|input| input.time),
-            &(range, self.composer.clone()),
-        );
-        state.set_undoer(undo);
-        state.cursor.set_char_range(Some(range));
-        egui::TextEdit::store_state(ctx, id, state);
-        ctx.memory_mut(|memory| memory.request_focus(id));
+        host.edit(&mut self.composer, (start, end), (start, start), |draft| {
+            draft.replace_range(bytes, "")
+        });
         self.emoji_start = None;
         self.mention_start = None;
         self.focus_composer = true;
     }
 
-    /// Selects the composer's whole draft.
-    fn select_composer_all(&mut self, ctx: &egui::Context) {
-        let id = egui::Id::unique("composer-text");
-        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        let range = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(self.composer.chars().count()),
-        );
-        state.cursor.set_char_range(Some(range));
-        egui::TextEdit::store_state(ctx, id, state);
-        ctx.memory_mut(|memory| memory.request_focus(id));
-    }
-
-    /// Pastes the clipboard on the next frame, as Ctrl/Cmd+V would.
-    fn paste_composer(&mut self, ctx: &egui::Context) {
-        // The menu has no key release to read the clipboard on, so take its
-        // text here and queue the event the shortcut would have delivered.
-        let text = if cfg!(test) {
-            ctx.data_mut(|data| {
-                data.remove_temp::<String>(egui::Id::unique("fixture-clipboard-text"))
-            })
-            .unwrap_or_default()
-        } else {
-            clipboard_text().unwrap_or_default()
-        };
+    fn paste_composer(&mut self, host: &impl EventHost) {
+        let Some(text) = host.clipboard() else { return };
         self.pending_paste = Some(PendingPaste {
             account: self.account().id.clone(),
             chat: self.open_chat.clone(),
             editing: self.editing.clone(),
-            event: egui::Event::Paste(text),
+            text,
         });
         self.emoji_start = None;
         self.mention_start = None;
-        ctx.request_repaint();
+        host.wake_after(Duration::ZERO);
     }
 
     /// Inserts text at the composer cursor or end.
-    fn insert_in_composer(&mut self, ctx: &egui::Context, text: &str) {
-        let id = egui::Id::unique("composer-text");
-        let at = egui::TextEdit::load_state(ctx, id)
-            .and_then(|state| state.cursor.char_range())
-            .map(|range| range.primary.index.0)
+    fn insert_in_composer(&mut self, host: &impl EventHost, text: &str) {
+        let at = host
+            .cursor()
             .unwrap_or_else(|| self.composer.chars().count());
         let at = at.min(self.composer.chars().count());
         let byte = self
@@ -12562,7 +12496,8 @@ impl App {
             .nth(at)
             .map_or(self.composer.len(), |(byte, _)| byte);
         self.composer.insert_str(byte, text);
-        self.set_composer_cursor(ctx, at + text.chars().count());
+        let next = at + text.chars().count();
+        host.select(next, next);
     }
 
     fn invalidate_composer_undo(&mut self) {
@@ -12602,17 +12537,6 @@ impl App {
         self.editing.hash(&mut hasher);
         self.composer_undo_epoch.hash(&mut hasher);
         hasher.finish()
-    }
-
-    fn set_composer_cursor(&self, ctx: &egui::Context, at: usize) {
-        let id = egui::Id::unique("composer-text");
-        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(
-                egui::text::CCursor::new(at),
-            )));
-        egui::TextEdit::store_state(ctx, id, state);
     }
 
     fn remember_emoji(&mut self, emoji: &str) {
@@ -12779,23 +12703,24 @@ impl App {
         }
     }
 
-    /// Keeps this frame's scrolling with the pane its gesture began over,
-    /// after fastframe-scroll's axis lock and glide have had their say.
     fn route_scroll(&mut self, ctx: &egui::Context) {
-        let (moved, lifted) = ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .fold((false, false), |(moved, lifted), event| match event {
-                    egui::Event::MouseWheel { delta, phase, .. } => (
-                        moved || *delta != egui::Vec2::ZERO,
-                        lifted || matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel),
-                    ),
-                    _ => (moved, lifted),
-                })
+        let (moved, lifted, precision) = ctx.input(|input| {
+            let mut moved = false;
+            let mut lifted = false;
+            let mut precision = false;
+            for event in &input.events {
+                if let egui::Event::MouseWheel {
+                    delta, phase, unit, ..
+                } = event
+                {
+                    moved |= *delta != egui::Vec2::ZERO;
+                    lifted |= matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel);
+                    precision |= *unit == egui::MouseWheelUnit::Point;
+                }
+            }
+            (moved, lifted, precision)
         });
-        let gliding = self.scrolling.gliding();
-        self.scroll_route.route(ctx, moved, lifted, gliding);
+        self.scroll_route.route(ctx, moved, lifted, precision);
     }
 
     pub fn save_state(&mut self) {
@@ -12940,7 +12865,7 @@ struct PendingPaste {
     account: AccountId,
     chat: Option<ChatId>,
     editing: Option<String>,
-    event: egui::Event,
+    text: String,
 }
 
 /// Match file and image pastes with keyboard releases. The Edit menu may
@@ -13260,7 +13185,7 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
 mod calls;
 mod event_host;
 pub use calls::CallPerson;
-pub(crate) use event_host::EventHost;
+pub use event_host::EventHost;
 
 /// The composer characters in `start..end`, if the range is a real one.
 fn composer_char_range(text: &str, start: usize, end: usize) -> Option<String> {
@@ -16312,14 +16237,13 @@ mod tests {
     /// out in one burst: only what is still on screen, an unclosed error.
     #[test]
     fn announcements_go_stale_with_their_toasts_while_nothing_is_drawn() {
-        use fastframe_shell::Resident;
         let root = tempfile::tempdir().unwrap();
         let (mut app, _events) = App::headless(AppDirs::under(root.path()), Settings::default());
         let ctx = egui::Context::default();
         app.window_hidden = true;
         app.toast("Copied");
         app.toast_error("Could not send");
-        app.headless_frame(&ctx);
+        app.headless_frame();
         app.announcer.age(INFO_TOAST_LIFETIME);
         app.window_hidden = false;
         app.announcer.show(&ctx, true);
@@ -16564,10 +16488,7 @@ mod tests {
         app.handle_control_commands();
         app.apply_actions(&ctx);
         assert!(app.quit_requested);
-        assert_eq!(
-            fastframe_shell::Resident::closed(&app),
-            fastframe_shell::Closed::Quit
-        );
+        assert_eq!(app.closed(), Closed::Quit);
     }
 
     #[test]
@@ -19412,7 +19333,6 @@ mod tests {
     /// headless tick wants; without a tray a hidden start opens the window.
     #[test]
     fn the_shell_hides_shows_and_quits_as_the_app_asks() {
-        use fastframe_shell::{Closed, Headless, Resident};
         let mut app = app();
         assert_eq!(app.closed(), Closed::Quit);
         app.hide_intent = true;
@@ -19420,30 +19340,32 @@ mod tests {
         app.quit_requested = true;
         assert_eq!(app.closed(), Closed::Quit);
         app.quit_requested = false;
-        Resident::window_gone(&mut app);
+        app.window_gone();
         assert!(!app.hide_intent && !app.wants_show);
-        let ctx = egui::Context::default();
-        assert_eq!(app.headless_frame(&ctx), Headless::Wait);
+        app.stale_images.push("fixture".into());
+        app.history_trim_due = Some(Instant::now());
+        assert!(matches!(app.headless_frame(), Headless::Wait(_)));
+        assert!(app.stale_images.is_empty());
+        assert!(app.history_trim_due.is_none());
         app.wants_show = true;
-        assert_eq!(app.headless_frame(&ctx), Headless::Show);
+        assert_eq!(app.headless_frame(), Headless::Show);
         app.quit_requested = true;
-        assert_eq!(app.headless_frame(&ctx), Headless::Quit);
+        assert_eq!(app.headless_frame(), Headless::Quit);
 
         let mut app = self::app();
         assert!(app.tray.is_none());
-        assert!(!Resident::start_hidden(&mut app), "no tray, no way back");
+        assert!(!app.try_start_hidden(), "no tray, no way back");
         assert!(!app.hide_intent);
     }
 
     /// The first hidden launch needs a working menu item.
     #[test]
     fn a_tray_no_panel_shows_does_not_keep_the_app_running() {
-        use fastframe_shell::Resident;
         let ctx = egui::Context::default();
         let mut app = app();
         assert!(app.settings.keep_running_in_background);
         app.test_tray_shown = Some(false);
-        assert!(!Resident::start_hidden(&mut app));
+        assert!(!app.try_start_hidden());
         assert!(!app.keeps_running_on_close());
         app.apply(Action::HideWindow, &ctx);
         assert!(!app.hide_intent);
@@ -19453,12 +19375,12 @@ mod tests {
         app.apply(Action::HideWindow, &ctx);
         assert!(app.hide_intent);
         app.hide_intent = false;
-        assert!(Resident::start_hidden(&mut app));
+        assert!(app.try_start_hidden());
         assert!(app.hide_intent);
 
         app.settings.keep_running_in_background = false;
         assert!(!app.keeps_running_on_close(), "the setting still decides");
-        assert!(!Resident::start_hidden(&mut app));
+        assert!(!app.try_start_hidden());
     }
 
     /// On macOS the Dock brings a closed window back, so closing it keeps
@@ -19467,7 +19389,6 @@ mod tests {
     /// Dock's reopen handler needs a window made first.
     #[test]
     fn the_dock_keeps_a_closed_app_running_without_a_menu_bar_item() {
-        use fastframe_shell::{Closed, Resident};
         let ctx = egui::Context::default();
         let mut app = app();
         app.dock = Some(fastframe_tray::Dock::spawn(|| {}));
@@ -19481,26 +19402,22 @@ mod tests {
         assert_eq!(app.closed(), Closed::Hide);
 
         app.hide_intent = false;
-        assert!(
-            !Resident::start_hidden(&mut app),
-            "no item, no hidden start"
-        );
+        assert!(!app.try_start_hidden(), "no item, no hidden start");
         app.settings.keep_running_in_background = true;
         assert!(app.keeps_running_on_close());
         assert!(
-            !Resident::start_hidden(&mut app),
+            !app.try_start_hidden(),
             "the Dock alone cannot start hidden"
         );
         app.test_tray_shown = Some(true);
-        assert!(Resident::start_hidden(&mut app));
+        assert!(app.try_start_hidden());
     }
 
     /// A hidden window's shell sleeps until a repaint is due, up to 30
     /// seconds: each deadline only the clock brings asks for a repaint at
     /// its time, so it is not up to 30 seconds late.
     #[test]
-    fn a_hidden_tick_asks_for_a_repaint_at_its_next_deadline() {
-        use fastframe_shell::Resident;
+    fn a_hidden_tick_schedules_only_its_next_deadline() {
         let mut app = app();
         let now = Instant::now();
         app.pictures_checked = now;
@@ -19520,37 +19437,17 @@ mod tests {
         );
         app.settings_dirty = false;
 
-        // The tick asks the shell's context for that repaint, as the shell
-        // runs it: in a pass whose output it reads.
-        let ctx = egui::Context::default();
         app.test_tray_shown = Some(true);
-        let tick = |app: &mut App| {
-            ctx.begin_pass(egui::RawInput::default());
-            let _ = app.headless_frame(&ctx);
-            let mut output = ctx.end_pass();
-            let asked = fastframe_ui::motion::requested_frame(&ctx, &output);
-            output.textures_delta.clear();
-            assert_eq!(asked.indicator, None, "no busy indicator is drawn");
-            asked.delay
+        app.window_hidden = true;
+        let tick = |app: &mut App| match app.headless_frame() {
+            Headless::Wait(delay) => delay,
+            state => panic!("unexpected state {state:?}"),
         };
-        // Idle asks for nothing: macOS sends no signal for the panel's
-        // colour, so there is nothing to read (#518).
-        let idle = |delay: Option<Duration>| delay.is_none();
-        // A new context asks for a couple of passes of its own at first.
-        let settled = (0..4).any(|_| idle(tick(&mut app)));
-        assert!(settled, "nothing due, so the context settles");
-        let delay = tick(&mut app);
-        assert!(
-            idle(delay),
-            "nothing due, so no repaint is asked: {delay:?}"
-        );
+        assert_eq!(tick(&mut app), None);
         app.settings_dirty = true;
         app.last_settings_save = Instant::now();
-        let delay = tick(&mut app).expect("the save asked for a repaint");
-        assert!(
-            delay <= SETTINGS_SAVE_DELAY,
-            "asked for a repaint in {delay:?}"
-        );
+        let delay = tick(&mut app).expect("the save needs a wake");
+        assert!(delay <= SETTINGS_SAVE_DELAY, "wake requested in {delay:?}");
     }
 
     #[test]
@@ -19586,7 +19483,6 @@ mod tests {
     /// quit, and quit when nothing could bring it back.
     #[test]
     fn closing_a_minimized_window_hides_it_to_the_tray() {
-        use fastframe_shell::{Closed, Resident};
         let ctx = egui::Context::default();
         let close_minimized = |app: &mut App| {
             let mut input = egui::RawInput::default();
@@ -19762,7 +19658,6 @@ mod tests {
 
     #[test]
     fn switching_transparency_reopens_the_window_without_losing_the_chat() {
-        use fastframe_shell::{Closed, Resident};
         let ctx = egui::Context::default();
         let mut app = app();
         app.open_chat = Some("test-chat".into());

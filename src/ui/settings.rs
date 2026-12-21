@@ -314,7 +314,7 @@ impl Section {
             return false;
         }
         let palette = app.palette;
-        if native::hosted(ui.ctx())
+        if app.window_attached
             && slot < native::SLOTS
             && let Some((rows, handlers)) = native_rows(app, &mut entries)
         {
@@ -430,7 +430,7 @@ fn native_card(
     theme::text(ui, title, theme::bold(18.0), palette.text);
     ui.add_space(8.0);
     let width = ui.available_width();
-    let height = native::measure(ui.ctx(), &rows, width);
+    let height = native::measure(ui.ctx().zoom_factor().max(0.1), &rows, width);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     ui.add_space(8.0);
     HANDLERS.with_borrow_mut(|map| {
@@ -450,8 +450,8 @@ fn native_card(
     if ui.is_rect_visible(rect) {
         native::submit(native::Frame {
             slot,
-            rect,
-            clip: ui.clip_rect(),
+            rect: crate::ui::bounds(rect),
+            clip: crate::ui::bounds(ui.clip_rect()),
             hidden: covered,
             rows,
         });

@@ -2,12 +2,12 @@
 //! bridge. Rust resolves every queued click against the current preview.
 use super::chat_list::FfiStr;
 use crate::app::App;
+use crate::backend::Waker;
 use crate::image_preview::PreviewState;
 use crate::macos::WindowHost;
 use crate::model::{Action, Content, Dialog, MediaItem, MediaState, Motion};
-use egui::Context;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     hash::{Hash, Hasher},
 };
@@ -61,11 +61,17 @@ unsafe extern "C" {
     );
 }
 
+#[derive(Clone, Copy)]
+struct Layout {
+    lights: f32,
+    scale: f32,
+}
+
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
+    owner: Option<Waker>,
     host: usize,
-    requested: bool,
+    requested: Option<Layout>,
     shown: u64,
     first: usize,
     events: Vec<(u64, i32, u64, f64)>,
@@ -73,6 +79,27 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    // Keep callbacks from a previous window distinct even when it had
+    // exactly the same account, message and path.
+    static SESSION: Cell<u64> = const { Cell::new(0) };
+}
+
+impl State {
+    fn belongs_to(&self, owner: &Waker) -> bool {
+        self.owner.as_ref().is_some_and(|w| w.same_target(owner))
+    }
+
+    fn bind(&mut self, host: usize, owner: Waker) {
+        if self.host != host || !self.belongs_to(&owner) {
+            SESSION.set(SESSION.get().wrapping_add(1));
+            *self = Self {
+                host,
+                owner: Some(owner),
+                ..Default::default()
+            };
+        }
+        self.requested = None;
+    }
 }
 
 fn hash(value: impl Hash) -> u64 {
@@ -97,6 +124,7 @@ fn identity(app: &App) -> Option<u64> {
         return None;
     }
     Some(hash((
+        SESSION.get(),
         &app.core.id,
         p.chat(),
         p.message(),
@@ -108,12 +136,16 @@ fn identity(app: &App) -> Option<u64> {
 }
 
 extern "C" fn notify(token: u64, kind: i32, value: u64, factor: f64) {
-    STATE.with_borrow_mut(|s| {
-        s.events.push((token, kind, value, factor));
-        if let Some(ctx) = &s.ctx {
-            ctx.request_repaint();
+    let owner = STATE.with_borrow_mut(|s| {
+        if token == 0 || s.shown != token {
+            return None;
         }
+        s.events.push((token, kind, value, factor));
+        s.owner.clone()
     });
+    if let Some(owner) = owner {
+        owner.wake();
+    }
 }
 
 fn motion<'a>(app: &'a App, p: &PreviewState) -> Option<&'a Motion> {
@@ -273,16 +305,17 @@ fn dispatch(app: &mut App, kind: i32, value: u64, factor: f64) {
     app.actions.push(action);
 }
 
-pub fn begin(app: &mut App, ctx: &Context, host: WindowHost<'_>) {
+pub fn begin(app: &mut App, host: WindowHost<'_>) {
     let Some(view) = host.view() else { return };
-    let events = STATE.with_borrow_mut(|s| {
-        if s.ctx.is_none() {
-            s.ctx = Some(ctx.clone());
-        }
-        s.host = view as usize;
-        s.requested = false;
-        std::mem::take(&mut s.events)
+    let owner = app.process_waker();
+    let (replace, events) = STATE.with_borrow_mut(|s| {
+        let replace = s.shown != 0 && s.host == view as usize && !s.belongs_to(&owner);
+        s.bind(view as usize, owner);
+        (replace, std::mem::take(&mut s.events))
     });
+    if replace {
+        hide(view);
+    }
     handle_events(app, events);
 }
 
@@ -306,21 +339,23 @@ fn handle_events(app: &mut App, events: Vec<(u64, i32, u64, f64)>) {
     }
 }
 
-pub(super) fn owns_video(app: &App, ctx: &Context) -> bool {
+pub(super) fn owns_video(app: &App) -> bool {
     app.image_preview
         .as_ref()
         .is_some_and(|p| playing_item(app, p))
-        && available(app, ctx)
+        && available(app)
 }
 
-fn available(app: &App, ctx: &Context) -> bool {
-    identity(app).is_some() && STATE.with_borrow(|s| s.host != 0 && s.ctx.as_ref() == Some(ctx))
+fn available(app: &App) -> bool {
+    identity(app).is_some() && STATE.with_borrow(|s| s.belongs_to(&app.process_waker()))
 }
 
-pub(crate) fn reserve(app: &App, ctx: &Context) -> bool {
-    let requested = available(app, ctx);
-    STATE.with_borrow_mut(|s| s.requested = requested);
-    requested
+pub(crate) fn reserve(app: &App, lights: f32, scale: f32) -> bool {
+    if !available(app) {
+        return false;
+    }
+    STATE.with_borrow_mut(|s| s.requested = Some(Layout { lights, scale }));
+    true
 }
 
 fn hide(view: *mut c_void) {
@@ -335,14 +370,19 @@ pub fn close() {
     }
 }
 
-pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
+pub fn sync(app: &App, host: WindowHost<'_>) {
     let Some(view) = host.view() else { return };
-    let requested = STATE.with_borrow(|s| s.requested);
-    let Some(token) = identity(app).filter(|_| requested) else {
+    let owner = app.process_waker();
+    let Some(requested) = STATE
+        .with_borrow(|s| (s.host == view as usize && s.belongs_to(&owner)).then_some(s.requested))
+    else {
+        return;
+    };
+    let Some((layout, token)) = requested.zip(identity(app)) else {
         let visible = STATE.with_borrow_mut(|s| std::mem::take(&mut s.shown) != 0);
         if visible {
             hide(view);
-            ctx.request_repaint();
+            owner.wake();
         }
         return;
     };
@@ -387,7 +427,7 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
     let time = if active {
         app.video.saw(p.message());
         if app.video.inline_pixels().is_none() && app.video.is_active() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            owner.wake_after(std::time::Duration::from_millis(40));
         }
         app.video
             .status(p.message())
@@ -469,8 +509,8 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
         ink: palette.text.to_srgba_unmultiplied(),
         secondary: palette.secondary.to_srgba_unmultiplied(),
         accent: palette.accent.to_srgba_unmultiplied(),
-        lights: f64::from(crate::ui::rail::lights_past(ctx, 0.0)),
-        scale: f64::from(ctx.zoom_factor()),
+        lights: f64::from(layout.lights),
+        scale: f64::from(layout.scale),
         zoom: p.zoom(),
         fit: u8::from(p.is_fit()),
         markup: u8::from(can_edit(app, p)),
@@ -500,6 +540,46 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_rejects_callbacks_after_rebinding_the_same_photo() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("preview"));
+        let owner = app.process_waker();
+        let (tx, rx) = std::sync::mpsc::channel();
+        owner.attach(move |delay| {
+            let _ = tx.send(delay);
+        });
+
+        // A host owned by a different app cannot reserve this gallery.
+        STATE.with_borrow_mut(|s| s.bind(1, Waker::default()));
+        assert!(!reserve(&app, 65.0, 1.25));
+        let stale = identity(&app).unwrap();
+        STATE.with_borrow_mut(|s| {
+            s.shown = stale;
+            s.events.push((stale, 0, 0, 0.0));
+            s.bind(1, owner.clone());
+            assert!(s.events.is_empty());
+        });
+        assert!(reserve(&app, 65.0, 1.25));
+        let token = identity(&app).unwrap();
+        assert_ne!(token, stale);
+        STATE.with_borrow_mut(|s| s.shown = token);
+        notify(stale, 0, 0, 0.0);
+        assert!(rx.try_recv().is_err());
+        notify(token, 0, 0, 0.0);
+        assert_eq!(rx.try_recv().unwrap(), std::time::Duration::ZERO);
+        STATE.with_borrow_mut(|s| {
+            s.bind(1, owner);
+            assert_eq!(s.events, [(token, 0, 0, 0.0)]);
+            *s = State::default();
+        });
+    }
 
     #[test]
     fn viewer_keeps_downloads_and_controls_bound_to_the_current_clip() {

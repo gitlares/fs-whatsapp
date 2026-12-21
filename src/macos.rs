@@ -47,7 +47,7 @@ pub(crate) fn preview_active(dismiss: bool) -> bool {
 }
 
 use std::cell::RefCell;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use objc2_app_kit::{NSApplication, NSText};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem as Native, Submenu};
@@ -96,9 +96,8 @@ thread_local! {
     static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
 }
 static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static EDIT_EVENTS: LazyLock<Arc<Mutex<Vec<egui::Event>>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(Vec::new())));
-static REPAINT: Mutex<Option<egui::Context>> = Mutex::new(None);
+static EDIT_EVENTS: Mutex<Vec<MenuEdit>> = Mutex::new(Vec::new());
+static PROCESS: std::sync::OnceLock<crate::backend::Waker> = std::sync::OnceLock::new();
 
 // A single source for the process, without a polling timer or a strong
 // reference to the previous window's renderer.
@@ -108,12 +107,24 @@ pub(crate) fn take_memory_warning() -> bool {
     PRESSURE.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// Quantize geometry once before hashing it for native row updates.
+pub(crate) fn pack(rect: [f32; 4]) -> [u32; 4] {
+    rect.map(|v| (v * 100.0).round() as i32 as u32)
+}
+
+fn unpack(rect: [u32; 4]) -> [f64; 4] {
+    rect.map(|v| f64::from(v as i32) / 100.0)
+}
+
+fn wake_process() {
+    if let Some(worker) = PROCESS.get() {
+        worker.wake();
+    }
+}
+
 extern "C" fn memory_warning(_: *mut std::ffi::c_void) {
     PRESSURE.store(true, std::sync::atomic::Ordering::Release);
-    let ctx = REPAINT.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    if let Some(ctx) = ctx {
-        ctx.request_repaint();
-    }
+    wake_process();
 }
 
 fn monitor_memory() -> dispatch2::DispatchRetained<dispatch2::DispatchSource> {
@@ -136,22 +147,33 @@ fn monitor_memory() -> dispatch2::DispatchRetained<dispatch2::DispatchSource> {
     source
 }
 
-pub(crate) fn detach() {
-    REPAINT.lock().unwrap_or_else(|p| p.into_inner()).take();
+#[derive(Debug, PartialEq)]
+pub(crate) enum ControlInput {
+    Tab { reverse: bool },
+    Escape,
+    Up,
+    Down,
+    Enter,
+    Text(String),
 }
 
-/// Menu edits must reach the input before egui processes focus and selection.
-struct MenuInput(Arc<Mutex<Vec<egui::Event>>>);
+pub(crate) enum MenuEdit {
+    Copy,
+    Cut,
+    Paste(String),
+    Undo,
+    Redo,
+    SelectAll,
+    Search,
+    SearchChats,
+}
 
-impl egui::plugin::Plugin for MenuInput {
-    fn debug_name(&self) -> &'static str {
-        "fs-whats-macos-menu"
-    }
-
-    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
-        input
-            .events
-            .extend(self.0.lock().unwrap_or_else(|p| p.into_inner()).drain(..));
+/// Native text fields consume editing selectors synchronously. Other controls
+/// receive the remaining commands in order, before processing keyboard input.
+pub(crate) fn drain_edits(mut deliver: impl FnMut(MenuEdit)) {
+    let mut queue = EDIT_EVENTS.lock().unwrap_or_else(|p| p.into_inner());
+    for edit in queue.drain(..) {
+        deliver(edit);
     }
 }
 
@@ -302,8 +324,7 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
     Ok(menu)
 }
 
-pub fn attach(ctx: &egui::Context, locale: crate::i18n::Locale) {
-    ctx.add_plugin(MenuInput(Arc::clone(&EDIT_EVENTS)));
+pub(crate) fn install_events(waker: &crate::backend::Waker) {
     // Layout tests use headless contexts on test threads, without an NSApp.
     if objc2::MainThreadMarker::new().is_none() {
         return;
@@ -312,7 +333,7 @@ pub fn attach(ctx: &egui::Context, locale: crate::i18n::Locale) {
         static MONITOR: dispatch2::DispatchRetained<dispatch2::DispatchSource> = monitor_memory();
     }
     MONITOR.with(|_| {});
-    *REPAINT.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctx.clone());
+    PROCESS.get_or_init(|| waker.clone());
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         // The tray's menu shares muda's one handler; its ids are its own.
         if fastframe_tray::claim_menu_event(&event.id.0) {
@@ -336,10 +357,15 @@ pub fn attach(ctx: &egui::Context, locale: crate::i18n::Locale) {
                 .unwrap_or_else(|p| p.into_inner())
                 .push(event.id.0);
         }
-        if let Some(ctx) = &*REPAINT.lock().unwrap_or_else(|p| p.into_inner()) {
-            ctx.request_repaint();
-        }
+        wake_process();
     })));
+}
+
+pub(crate) fn attach(locale: crate::i18n::Locale, waker: &crate::backend::Waker) {
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    install_events(waker);
     MENU.with_borrow_mut(|menu| {
         if menu.is_none() {
             match build_menu(locale) {
@@ -351,9 +377,6 @@ pub fn attach(ctx: &egui::Context, locale: crate::i18n::Locale) {
             menu.init_for_nsapp();
         }
     });
-    // Demo windows have no tray to activate the app. This also brings a newly
-    // recreated window forward after a menu command while running headless.
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
 /// A native file dialog runs a modal loop, so its text fields must receive
@@ -387,41 +410,22 @@ fn native_edit(id: &str) -> bool {
     unsafe { app.sendAction_to_from(selector, None, None) }
 }
 
-fn edit_event(id: &str) -> Option<egui::Event> {
-    match id {
-        "copy" => return Some(egui::Event::Copy),
-        "cut" => return Some(egui::Event::Cut),
-        "paste" => {
-            return Some(egui::Event::Paste(
-                arboard::Clipboard::new()
-                    .ok()
-                    .and_then(|mut clipboard| clipboard.get_text().ok())
-                    .unwrap_or_default(),
-            ));
-        }
-        _ => {}
-    }
-    let (key, shift) = match id {
-        "undo" => (egui::Key::Z, false),
-        "redo" => (egui::Key::Z, true),
-        "select-all" => (egui::Key::A, false),
-        // Let the same context-sensitive shortcut handler as physical keys
-        // decide between the open conversation, Settings and the chat list.
-        "search" => (egui::Key::F, false),
-        "search-chats" => (egui::Key::F, true),
+pub(crate) fn edit_event(id: &str) -> Option<MenuEdit> {
+    Some(match id {
+        "copy" => MenuEdit::Copy,
+        "cut" => MenuEdit::Cut,
+        "paste" => MenuEdit::Paste(
+            arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut clipboard| clipboard.get_text().ok())
+                .unwrap_or_default(),
+        ),
+        "undo" => MenuEdit::Undo,
+        "redo" => MenuEdit::Redo,
+        "select-all" => MenuEdit::SelectAll,
+        "search" => MenuEdit::Search,
+        "search-chats" => MenuEdit::SearchChats,
         _ => return None,
-    };
-    Some(egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers {
-            command: true,
-            mac_cmd: true,
-            shift,
-            ..Default::default()
-        },
     })
 }
 
@@ -472,52 +476,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_edits_reach_the_focused_text_field_before_the_pass() {
-        let ctx = egui::Context::default();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        ctx.add_plugin(MenuInput(Arc::clone(&events)));
-        let id = egui::Id::unique("menu-edit-fixture");
-        let mut text = String::from("draft");
-        let mut frame = |event: Option<egui::Event>| {
-            events.lock().unwrap().extend(event);
-            ctx.memory_mut(|memory| memory.request_focus(id));
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut text).id(id));
-            });
-            output.textures_delta.clear();
-            output
-        };
-        let _ = frame(None);
-        let _ = frame(edit_event("select-all"));
-        let output = frame(edit_event("cut"));
-        assert!(output.platform_output.commands.iter().any(|command| {
-            matches!(command, egui::OutputCommand::CopyText(value) if value == "draft")
-        }));
-        let _ = frame(Some(egui::Event::Paste("replacement".into())));
-        let _ = frame(edit_event("select-all"));
-        let output = frame(edit_event("copy"));
-        assert!(output.platform_output.commands.iter().any(|command| {
-            matches!(command, egui::OutputCommand::CopyText(value) if value == "replacement")
-        }));
-        assert_eq!(text, "replacement");
-        assert!(events.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn menu_uses_the_apps_close_quit_and_edit_paths() {
         assert!(matches!(action("close"), Some(Action::CloseWindow)));
         assert!(matches!(action("quit"), Some(Action::Quit)));
         assert!(matches!(action("show-window"), Some(Action::ShowWindow)));
-        assert!(matches!(edit_event("copy"), Some(egui::Event::Copy)));
-        assert!(
-            matches!(edit_event("redo"), Some(egui::Event::Key { key: egui::Key::Z, modifiers, .. }) if modifiers.command && modifiers.shift)
-        );
-        for (id, shift) in [("search", false), ("search-chats", true)] {
-            assert!(
-                matches!(edit_event(id), Some(egui::Event::Key {key: egui::Key::F, modifiers, ..})
-                if modifiers.command && modifiers.mac_cmd && modifiers.shift == shift)
-            );
-        }
         for shortcut in [
             "Super+Shift+KeyF",
             "Super+KeyN",

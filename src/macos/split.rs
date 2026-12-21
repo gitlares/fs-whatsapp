@@ -30,10 +30,6 @@ pub(crate) struct Inspector {
     pub max: f32,
 }
 
-pub(crate) fn dock(ctx: &egui::Context, layout: Inspector) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("workspace-inspector"), layout));
-}
-
 pub struct Workspace<'a> {
     pub sidebar: WindowHost<'a>,
     pub detail: WindowHost<'a>,
@@ -68,16 +64,18 @@ unsafe extern "C" {
 }
 
 extern "C" fn wake() {
-    let ctx = super::REPAINT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    if let Some(ctx) = ctx {
-        ctx.request_repaint();
-    }
+    super::wake_process();
 }
 
-pub fn begin<'a>(app: &mut App, ctx: &egui::Context, host: WindowHost<'a>) -> Workspace<'a> {
+pub fn begin<'a>(
+    app: &mut App,
+    host: WindowHost<'a>,
+    width: f32,
+    zoom: f32,
+    popup_open: bool,
+) -> Workspace<'a> {
+    app.window_attached = host.view().is_some();
+    app.inspector = Inspector::default();
     let Some(root) = host.view() else {
         return Workspace {
             sidebar: host,
@@ -89,7 +87,7 @@ pub fn begin<'a>(app: &mut App, ctx: &egui::Context, host: WindowHost<'a>) -> Wo
         && !app.app_lock.is_locked()
         && !app.media_overlay_up()
         && !app.call_screen_up();
-    let enabled = visible && app.dialog.is_none() && !egui::Popup::is_any_open(ctx);
+    let enabled = visible && app.dialog.is_none() && !popup_open;
     let mut kind = 0;
     let mut change = 0.0;
     let mut inspector = std::ptr::null_mut();
@@ -103,8 +101,8 @@ pub fn begin<'a>(app: &mut App, ctx: &egui::Context, host: WindowHost<'a>) -> Wo
             app.settings.sidebar_width.into(),
             rail::WIDTH.into(),
             MIN_LIST.into(),
-            max_list(ctx.content_rect().width()).into(),
-            ctx.zoom_factor().into(),
+            max_list(width).into(),
+            zoom.into(),
             visible,
             enabled,
             wake,
@@ -140,11 +138,9 @@ pub fn begin<'a>(app: &mut App, ctx: &egui::Context, host: WindowHost<'a>) -> Wo
 }
 
 /// Apply the final layout after actions that may have opened a viewer.
-pub fn finish(app: &App, ctx: &egui::Context, host: WindowHost<'_>) {
+pub fn finish(app: &App, host: WindowHost<'_>) {
     let Some(root) = host.view() else { return };
-    let spec = ctx
-        .data_mut(|data| data.remove_temp::<Inspector>(egui::Id::unique("workspace-inspector")))
-        .unwrap_or_default();
+    let spec = app.inspector;
     let visible = app.is_linked()
         && !app.app_lock.is_locked()
         && !app.media_overlay_up()

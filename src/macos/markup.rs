@@ -1,12 +1,13 @@
 //! AppKit returns one bounded edited copy. No original is staged on cancel.
 use crate::app::{App, AttachmentId, Pending};
+use crate::backend::Waker;
 use crate::model::{AccountId, ChatId};
 use std::ffi::{CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-type Reply = (mpsc::Sender<Option<Pending>>, egui::Context);
+type Reply = (mpsc::Sender<Option<Pending>>, Waker);
 
 unsafe extern "C" {
     fn fs_start_markup(
@@ -22,7 +23,7 @@ unsafe extern "C" {
 
 extern "C" fn finished(token: *mut c_void, pixels: *const u8, width: usize, height: usize) {
     // SAFETY: the sheet returns the one Box passed to it, exactly once.
-    let (sender, ctx) = unsafe { *Box::from_raw(token.cast::<Reply>()) };
+    let (sender, waker) = unsafe { *Box::from_raw(token.cast::<Reply>()) };
     let picture =
         if pixels.is_null() || !(1..=1600).contains(&width) || !(1..=1600).contains(&height) {
             None
@@ -46,7 +47,7 @@ extern "C" fn finished(token: *mut c_void, pixels: *const u8, width: usize, heig
             })
         };
     let _ = sender.send(picture);
-    ctx.request_repaint();
+    waker.wake();
 }
 
 pub(crate) struct Session {
@@ -57,7 +58,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn start(app: &App, ctx: &egui::Context, target: Option<AttachmentId>) -> Option<Self> {
+    pub fn start(app: &App, waker: &Waker, target: Option<AttachmentId>) -> Option<Self> {
         let owner = app.camera_target()?;
         let mut raw = None;
         let path = if let Some(id) = target {
@@ -116,7 +117,7 @@ impl Session {
             (std::ptr::null(), 0, 0)
         };
         let (tx, result) = mpsc::channel();
-        let token = Box::into_raw(Box::new((tx, ctx.clone())));
+        let token = Box::into_raw(Box::new((tx, waker.clone())));
         // SAFETY: native code copies the URL or bounded pixels before returning.
         // It owns the reply only if it presented a sheet.
         if !unsafe {
@@ -177,9 +178,9 @@ mod tests {
 
     #[test]
     fn markup_returns_one_straight_alpha_copy_or_nothing_on_cancel() {
-        let ctx = egui::Context::default();
+        let waker = Waker::default();
         let (sender, receiver) = mpsc::channel::<Option<Pending>>();
-        let token = Box::into_raw(Box::new((sender, ctx.clone())));
+        let token = Box::into_raw(Box::new((sender, waker.clone())));
         let source = [100_u8, 50, 0, 128];
         finished(token.cast(), source.as_ptr(), 1, 1);
         let Some(Pending::Picture { rgba, .. }) = receiver.recv().unwrap() else {
@@ -188,7 +189,7 @@ mod tests {
         assert_eq!(rgba.as_slice(), &[199, 100, 0, 128]);
         assert_eq!(source, [100, 50, 0, 128]);
         let (sender, receiver) = mpsc::channel::<Option<Pending>>();
-        let token = Box::into_raw(Box::new((sender, ctx)));
+        let token = Box::into_raw(Box::new((sender, waker)));
         finished(token.cast(), std::ptr::null(), 0, 0);
         assert!(receiver.recv().unwrap().is_none());
     }

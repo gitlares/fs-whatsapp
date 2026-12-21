@@ -147,13 +147,13 @@ const COLUMNS: usize = 10;
 
 /// The emoji tab drawn by AppKit's panel, over the glass the system gives it.
 /// Returns whether the panel took the picker: otherwise egui draws it, as
-/// headless fixtures and `FS_WHATS_EGUI_PICKER=1` do. The GIF and Sticker tabs
+/// headless fixtures do. The GIF and Sticker tabs
 /// stay in egui (their tiles stream animated textures), and the picker made for
 /// reacting to a message does too.
 fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) -> bool {
     use crate::macos::emoji_panel as native;
     use native::{Event, Move};
-    if !native::hosted(ctx)
+    if !app.window_attached
         || egui::Popup::is_any_open(ctx)
         || app.dialog.is_some()
         || app.app_lock.is_locked()
@@ -285,7 +285,7 @@ fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) ->
     let focus = (app.picker_focus || native::searching()) && !app.focus_composer;
     app.picker_focus = false;
     native::submit(native::Frame {
-        rect,
+        rect: crate::ui::bounds(rect),
         hidden: false,
         focus,
         offset: target,
@@ -706,13 +706,16 @@ fn reaction_picker(app: &mut App, ctx: &egui::Context) {
     };
     let palette = app.palette;
     let screen = ctx.content_rect();
+    let anchor = app.reaction_anchor.map(|[left, top, right, bottom]| {
+        Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
+    });
     let menu = if app.reaction_beside_menu {
         ctx.data(|data| {
             data.get_temp::<Rect>(conversation::bubble_id(&chat, &message).with("menu-rect"))
         })
-        .or(app.reaction_anchor)
+        .or(anchor)
     } else {
-        app.reaction_anchor
+        anchor
     };
     let width = menu.map_or(WIDTH, |menu| {
         (screen.right() - menu.right() - 32.0).clamp(260.0, WIDTH)

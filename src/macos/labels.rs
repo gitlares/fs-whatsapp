@@ -7,9 +7,10 @@
 //! `Action::SelectLabel` the egui chip pushed. The row's background is the
 //! window's own material, so the fade over the right edge is cut out of the
 //! chips instead of painted over them.
-use crate::macos::WindowHost;
+#[cfg(test)]
+use crate::macos::pack;
+use crate::macos::{WindowHost, unpack};
 use crate::model::AccountId;
-use egui::{Context, Rect};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -48,22 +49,6 @@ pub(crate) struct Item {
     pub icon: &'static [u8],
 }
 
-/// Rectangles cross as hundredths of a point, so that equal layouts hash
-/// equal and a repaint is asked for only when something moved.
-pub(crate) fn pack(rect: Rect) -> [u32; 4] {
-    let hundredths = |value: f32| (value * 100.0).round() as i32 as u32;
-    [
-        hundredths(rect.min.x),
-        hundredths(rect.min.y),
-        hundredths(rect.width()),
-        hundredths(rect.height()),
-    ]
-}
-
-fn unpack(rect: [u32; 4]) -> [f64; 4] {
-    rect.map(|value| f64::from(value as i32) / 100.0)
-}
-
 /// Which chip row a frame is for: each has a view of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Row {
@@ -79,7 +64,7 @@ const ROWS: [Row; 2] = [Row::Labels, Row::Filters];
 pub(crate) struct Frame {
     pub row: Row,
     /// The row's visible part: the view covers exactly this.
-    pub rect: Rect,
+    pub rect: [f32; 4],
     /// Laid out but not shown: egui draws the chips this frame.
     pub hidden: bool,
     /// The row scrolls on past its right edge.
@@ -127,7 +112,6 @@ struct MenuRequest {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     clicks: Vec<Click>,
     menu: Option<MenuRequest>,
     choice: Option<(MenuRequest, LabelMenuChoice)>,
@@ -143,25 +127,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-fn bridge() -> egui::Id {
-    egui::Id::unique("native-labels-bridge")
-}
-
-/// Only live windows can host AppKit. Headless fixtures keep the egui chips.
-pub fn begin(ctx: &Context) {
-    ctx.data_mut(|data| data.insert_temp(bridge(), true));
-    with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-    });
-}
-
-/// Whether this window can host the chips and menu at all.
-pub(crate) fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
 /// Whether the row's view exists, so that a frame may leave the chips to it.
@@ -202,9 +167,7 @@ pub(crate) fn finish_menu(token: u64, choice: Option<LabelMenuChoice>) {
         }
         if let (Some(menu), Some(choice)) = (state.menu.take(), choice) {
             state.choice = Some((menu, choice));
-            if let Some(ctx) = &state.ctx {
-                ctx.request_repaint();
-            }
+            super::wake_process();
         }
     });
 }
@@ -220,9 +183,7 @@ pub(crate) fn take_choice(account: &AccountId) -> Option<(String, LabelMenuChoic
 pub(crate) fn push_click(click: Click) {
     with(|state| {
         state.clicks.push(click);
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -234,7 +195,7 @@ fn signature(frame: &Frame) -> u64 {
 }
 
 /// Called after layout: shows, moves or hides the views to match this frame.
-pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
+pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     let Some(view) = host.view() else {
         return;
     };
@@ -243,11 +204,11 @@ pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
         with(|state| state.pending.fill_with(|| None));
     }
     for row in ROWS {
-        sync_row(ctx, view, row);
+        sync_row(ppp, view, row);
     }
 }
 
-fn mark_ready(ctx: &Context, slot: usize, ok: bool) {
+fn mark_ready(slot: usize, ok: bool) {
     let created = with(|state| {
         let created = ok && !state.exists[slot];
         state.exists[slot] = ok;
@@ -255,7 +216,7 @@ fn mark_ready(ctx: &Context, slot: usize, ok: bool) {
     });
     if created {
         // The first frame had to draw the chips itself; the next leaves them.
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 
@@ -263,10 +224,10 @@ fn filter_key(frame: &Frame, ppp: f32) -> u64 {
     let mut hash = DefaultHasher::new();
     signature(frame).hash(&mut hash);
     [
-        frame.rect.min.x,
-        frame.rect.min.y,
-        frame.rect.max.x,
-        frame.rect.max.y,
+        frame.rect[0],
+        frame.rect[1],
+        frame.rect[2],
+        frame.rect[3],
         frame.fade.unwrap_or_default(),
         frame.fade_left.unwrap_or_default(),
         ppp,
@@ -279,14 +240,14 @@ fn filter_key(frame: &Frame, ppp: f32) -> u64 {
 
 fn filter_data(frame: Frame, ppp: f32) -> crate::swift_bridge::FilterRowSnapshot {
     use crate::swift_bridge::{FilterChip, FilterRowSnapshot};
-    let x = f64::from(frame.rect.left());
-    let y = f64::from(frame.rect.top());
+    let x = f64::from(frame.rect[0]);
+    let y = f64::from(frame.rect[1]);
     let style = frame.style;
     FilterRowSnapshot {
         x,
         y,
-        width: frame.rect.width().into(),
-        height: frame.rect.height().into(),
+        width: frame.rect[2].into(),
+        height: frame.rect[3].into(),
         pixels_per_point: ppp.into(),
         hidden: frame.hidden,
         fade_left: frame.fade_left.unwrap_or_default().into(),
@@ -323,7 +284,7 @@ fn filter_data(frame: Frame, ppp: f32) -> crate::swift_bridge::FilterRowSnapshot
     }
 }
 
-fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
+fn sync_row(ppp: f32, view: *mut c_void, row: Row) {
     let slot = row as usize;
     let pending = with(|state| state.pending[slot].take());
     let Some(frame) = pending else {
@@ -332,7 +293,6 @@ fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
         }
         return;
     };
-    let ppp = ctx.pixels_per_point();
     let key = (view as usize, filter_key(&frame, ppp));
     // No new strings, records or cross-language calls on an unchanged frame.
     if with(|state| state.filter_frames[slot] == Some(key)) {
@@ -341,7 +301,7 @@ fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
     let ok =
         crate::swift_bridge::filter_row_host(row).present(view as u64, filter_data(frame, ppp));
     with(|state| state.filter_frames[slot] = ok.then_some(key));
-    mark_ready(ctx, slot, ok);
+    mark_ready(slot, ok);
 }
 
 /// Release the old window's repaint handle and the view before the shell reopens.
@@ -412,7 +372,6 @@ fn screenshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, vec2};
 
     fn item(selected: bool) -> Item {
         Item {
@@ -420,7 +379,7 @@ mod tests {
             manage: false,
             selected,
             focus: false,
-            rect: pack(Rect::from_min_size(pos2(8.0, 8.0), vec2(80.0, 28.0))),
+            rect: pack([8.0, 8.0, 80.0, 28.0]),
             dot: Some([1, 2, 3, 255]),
             name: "Work".into(),
             count: String::new(),
@@ -433,12 +392,12 @@ mod tests {
     #[test]
     fn swift_filter_layout_tracks_clipping_visibility_style_and_scale() {
         let mut chip = item(true);
-        chip.rect = pack(Rect::from_min_size(pos2(-4.5, 20.0), vec2(80.0, 28.0)));
+        chip.rect = pack([-4.5, 20.0, 80.0, 28.0]);
         chip.count = "12".into();
         chip.focus = true;
         let mut row = Frame {
             row: Row::Filters,
-            rect: Rect::from_min_size(pos2(8.0, 19.0), vec2(200.0, 30.0)),
+            rect: [8.0, 19.0, 200.0, 30.0],
             hidden: false,
             fade: Some(8.0),
             fade_left: None,
@@ -476,7 +435,7 @@ mod tests {
         let data = filter_data(
             Frame {
                 row: Row::Labels,
-                rect: Rect::from_min_size(pos2(8.0, 8.0), vec2(160.0, 34.0)),
+                rect: [8.0, 8.0, 160.0, 34.0],
                 hidden: false,
                 fade: None,
                 fade_left: None,
@@ -497,7 +456,7 @@ mod tests {
     fn a_changed_chip_changes_the_signature() {
         let frame = |items: Vec<Item>| Frame {
             row: Row::Labels,
-            rect: Rect::NOTHING,
+            rect: [0.0; 4],
             hidden: false,
             fade: None,
             fade_left: None,

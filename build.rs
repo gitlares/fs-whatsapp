@@ -14,7 +14,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/markup.m");
     println!("cargo:rerun-if-changed=src/macos/video.m");
     println!("cargo:rerun-if-changed=src/macos/chat_search.m");
-    println!("cargo:rerun-if-changed=src/macos/new_chat.m");
     println!("cargo:rerun-if-changed=src/macos/chat_list.m");
     println!("cargo:rerun-if-changed=src/macos/chat_list.h");
     println!("cargo:rerun-if-changed=src/macos/rail.m");
@@ -27,7 +26,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/emoji_panel.m");
     let mut native = cc::Build::new();
     native
-        .file("src/macos/new_chat.m")
         .file("src/macos/chat_search.m")
         .file("src/macos/chat_list.m")
         .file("src/macos/rail.m")
@@ -46,6 +44,7 @@ fn main() {
         .compile("fs_whats_thumbnail");
     for framework in [
         "CoreGraphics",
+        "CoreServices",
         "Foundation",
         "ImageIO",
         "AVFoundation",

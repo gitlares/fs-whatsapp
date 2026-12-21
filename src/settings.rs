@@ -2,10 +2,22 @@
 pub use fs_whats_core::settings::*;
 pub type Settings = fs_whats_core::settings::Settings<crate::theme::CustomTheme>;
 
+mod window;
+
+/// The last window in macOS points, independent of interface zoom and
+/// Retina scale. The origin is the top left of the content, measured
+/// from the top left of the primary display.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Geometry {
+    pub size: Option<[f32; 2]>,
+    pub position: Option<[f32; 2]>,
+    pub maximized: bool,
+}
+
 pub trait WindowSettings {
     fn cached_palette(&self) -> Option<crate::theme::Palette>;
-    fn window_geometry(&self) -> fastframe_shell::window::Geometry;
-    fn set_window_geometry(&mut self, geometry: fastframe_shell::window::Geometry);
+    fn window_geometry(&self) -> Geometry;
+    fn set_window_geometry(&mut self, geometry: Geometry);
 }
 impl WindowSettings for Settings {
     fn cached_palette(&self) -> Option<crate::theme::Palette> {
@@ -19,8 +31,8 @@ impl WindowSettings for Settings {
 
     /// The remembered window geometry for the next window. A size or
     /// position counts only when both of its values are there.
-    fn window_geometry(&self) -> fastframe_shell::window::Geometry {
-        fastframe_shell::window::Geometry {
+    fn window_geometry(&self) -> Geometry {
+        Geometry {
             size: self
                 .window_width
                 .zip(self.window_height)
@@ -31,7 +43,7 @@ impl WindowSettings for Settings {
     }
 
     /// Stores the window geometry in the settings' own fields.
-    fn set_window_geometry(&mut self, geometry: fastframe_shell::window::Geometry) {
+    fn set_window_geometry(&mut self, geometry: Geometry) {
         (self.window_width, self.window_height) = geometry.size.map(|[w, h]| (w, h)).unzip();
         (self.window_x, self.window_y) = geometry.position.map(|[x, y]| (x, y)).unzip();
         self.window_maximized = geometry.maximized;
@@ -186,32 +198,22 @@ mod tests {
         // Files written before the window was remembered open with the
         // default size.
         let settings = Settings::default();
-        assert_eq!(
-            settings.window_geometry(),
-            fastframe_shell::window::Geometry::default()
-        );
+        assert_eq!(settings.window_geometry(), Geometry::default());
         let older: Settings = serde_json::from_str(r#"{"zoom":1.25}"#).unwrap();
-        assert_eq!(
-            older.window_geometry(),
-            fastframe_shell::window::Geometry::default()
-        );
+        assert_eq!(older.window_geometry(), Geometry::default());
         // Half a size or position is no size or position.
         let half = Settings {
             window_width: Some(1280.0),
             window_x: Some(100.0),
             ..Settings::default()
         };
-        assert_eq!(
-            half.window_geometry(),
-            fastframe_shell::window::Geometry::default()
-        );
+        assert_eq!(half.window_geometry(), Geometry::default());
     }
 
-    /// The geometry fastframe-shell remembers lands in the settings' own
-    /// fields and comes back from a saved file unchanged.
+    /// Saving and loading the window preserves both its geometry and UI zoom.
     #[test]
     fn the_window_geometry_round_trips_through_the_settings_file() {
-        let geometry = fastframe_shell::window::Geometry {
+        let geometry = Geometry {
             size: Some([1280.0, 800.0]),
             position: Some([100.0, 50.0]),
             maximized: true,
@@ -238,8 +240,8 @@ mod tests {
         assert_eq!(loaded, remembered);
         assert_eq!(loaded.window_geometry(), geometry);
 
-        // Without a position (Wayland) none is stored.
-        remembered.set_window_geometry(fastframe_shell::window::Geometry {
+        // Clearing the origin lets AppKit place the next window.
+        remembered.set_window_geometry(Geometry {
             position: None,
             ..geometry
         });

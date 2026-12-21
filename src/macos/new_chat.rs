@@ -1,11 +1,6 @@
 //! The list header owns layout and Tab order. AppKit owns the button and
 //! invokes the same New Chat action as the application menu.
-use crate::{
-    app::App,
-    macos::WindowHost,
-    theme::{self, Icon, Palette},
-};
-use egui::{Color32, Context, Id, Rect, Response, Ui};
+use crate::{app::App, macos::WindowHost, theme::Icon};
 use std::ffi::c_void;
 
 unsafe extern "C" {
@@ -28,115 +23,37 @@ extern "C" fn activate() {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push("new".into());
-    if let Some(ctx) = &*super::REPAINT.lock().unwrap_or_else(|p| p.into_inner()) {
-        ctx.request_repaint();
-    }
+    super::wake_process();
 }
 
-#[derive(Clone)]
-struct Placement {
-    rect: Rect,
-    size: f32,
-    normal: Color32,
-    hover: Color32,
-    tooltip: String,
-    id: Id,
+pub(crate) struct Placement {
+    pub rect: [f32; 4],
+    pub size: f32,
+    pub focused: bool,
+    pub tooltip: String,
 }
 
-fn key() -> Id {
-    Id::unique("native-new-chat")
-}
-
-/// The live window uses AppKit from its first frame. Headless tests draw the fallback.
-pub fn begin(ctx: &Context) {
-    ctx.data_mut(|data| {
-        data.get_temp_mut_or_insert_with(key(), || true);
-    });
-}
-
-pub(crate) fn button(ui: &mut Ui, palette: &Palette, size: f32, tooltip: &str) -> Response {
-    let native = ui
-        .ctx()
-        .data(|data| data.get_temp::<bool>(key()).unwrap_or(false));
-    if !native || !ui.is_enabled() || egui::Popup::is_any_open(ui.ctx()) {
-        return theme::icon_button(
-            ui,
-            Icon::SquarePen,
-            size,
-            palette.secondary,
-            palette.text,
-            tooltip,
-        );
-    }
-
-    let (rect, response) = ui.allocate_exact_size(
-        egui::Vec2::splat(size + theme::ICON_BUTTON_PAD),
-        egui::Sense::click(),
-    );
-    theme::reveal_focus(&response);
-    theme::focus_outline(ui, response.id, rect, 6.0);
-    #[cfg(any(test, feature = "demo"))]
-    crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
-
-    if ui.clip_rect().contains_rect(rect) {
-        ui.ctx().data_mut(|data| {
-            data.insert_temp(
-                key().with("layout"),
-                Some(Placement {
-                    rect,
-                    size,
-                    normal: palette.secondary,
-                    hover: palette.text,
-                    tooltip: tooltip.into(),
-                    id: response.id,
-                }),
-            )
-        });
-    } else {
-        // A native subview cannot be clipped by a sliding Metal panel.
-        theme::paint_icon(ui, Icon::SquarePen, rect, size, palette.secondary);
-    }
-    response
-}
-
-/// Sync after layout so dismissing the sidebar or opening a dialog removes
-/// the hit target before the next event. Headless views keep their renderer.
-pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
-    let Some(view) = host.view() else {
-        return;
-    };
-    let (enabled, placement) = ctx.data_mut(|data| {
-        (
-            data.get_temp::<bool>(key()),
-            data.remove_temp::<Option<Placement>>(key().with("layout"))
-                .flatten(),
-        )
-    });
+/// Remove the hit target in the same pass that opens a modal or viewer.
+pub fn sync(app: &mut App, ppp: f32, popup: bool, host: WindowHost<'_>) {
+    let placement = app.new_chat_button.take();
+    let Some(view) = host.view() else { return };
     let ready = app.dialog.is_none()
         && !app.call_screen_up()
         && !app.media_overlay_up()
         && !app.app_lock.is_locked()
-        && !egui::Popup::is_any_open(ctx);
+        && !popup;
     let ok = if let Some(p) = placement.filter(|_| ready) {
-        let layout = [
-            p.rect.left(),
-            p.rect.top(),
-            p.rect.width(),
-            p.size,
-            ctx.pixels_per_point(),
-        ]
-        .map(f64::from);
+        let layout = [p.rect[0], p.rect[1], p.rect[2], p.size, ppp].map(f64::from);
         let svg = Icon::SquarePen.bytes();
-        let focused = ctx.memory(|m| m.has_focus(p.id));
         // SAFETY: the view belongs to this main-thread frame. AppKit copies
         // the label and image during the call. The callback is static.
         unsafe {
             fs_new_chat(
                 view,
                 layout.as_ptr(),
-                focused,
-                p.normal.to_srgba_unmultiplied().as_ptr(),
-                p.hover.to_srgba_unmultiplied().as_ptr(),
+                p.focused,
+                app.palette.secondary.to_srgba_unmultiplied().as_ptr(),
+                app.palette.text.to_srgba_unmultiplied().as_ptr(),
                 svg.as_ptr(),
                 svg.len(),
                 p.tooltip.as_ptr(),
@@ -162,51 +79,8 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
         }
         true
     };
-    let next = ready
-        && ok
-        && !ctx.data(|data| data.get_temp::<bool>(key().with("failed")).unwrap_or(false));
-    if enabled != Some(next) {
-        ctx.data_mut(|data| {
-            data.insert_temp(key(), next);
-            if !ok {
-                data.insert_temp(key().with("failed"), true);
-            }
-        });
-        ctx.request_repaint();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_new_chat_matches_the_original_header_slot() {
-        let ctx = Context::default();
-        let palette = Palette::messages_light();
-        theme::apply(&ctx, &palette);
-        let mut original = None;
-        for native in [false, true] {
-            ctx.data_mut(|data| data.insert_temp(key(), native));
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let response = button(ui, &palette, 18.0, "New chat (⌘N)");
-                    if native {
-                        let layout = ctx
-                            .data(|data| data.get_temp::<Option<Placement>>(key().with("layout")))
-                            .flatten()
-                            .unwrap();
-                        assert_eq!(Some(layout.rect), original);
-                        assert_eq!(layout.size, 18.0);
-                        assert_eq!(layout.normal, palette.secondary);
-                        assert_eq!(layout.hover, palette.text);
-                        assert_eq!(layout.tooltip, "New chat (⌘N)");
-                    } else {
-                        original = Some(response.rect);
-                    }
-                });
-            });
-            output.textures_delta.clear();
-        }
+    if !ok {
+        app.new_chat_failed = true;
+        super::wake_process();
     }
 }

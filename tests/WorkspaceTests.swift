@@ -1,5 +1,7 @@
 import AppKit
 
+private var newChatClicks = 0
+private func newChat() { newChatClicks += 1 }
 private var repaints = 0
 private func wake() { repaints += 1 }
 
@@ -43,6 +45,25 @@ struct WorkspaceTests {
             precondition(canvas.convert(NSPoint(x: 555, y: 55), to: list) == NSPoint(x: 555, y: 55))
         }
         check(352)
+
+        // The same button survives layout changes and leaves no hit target under the viewer.
+        let icon = Array(#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="20" height="20"/></svg>"#.utf8)
+        let label = Array("New chat (⌘N)".utf8)
+        let ink: [UInt8] = [54, 72, 90, 255]
+        let slot = [300.0, 12, 36, 18, Double(window.backingScaleFactor)]
+        for focused in [false, true] {
+            precondition(fsNewChat(sidebar!, slot, focused, ink, ink, icon, icon.count, label, label.count, newChat))
+        }
+        let controls = list.subviews.compactMap { $0 as? NSButton }
+        precondition(controls.count == 1)
+        let compose = controls[0]
+        precondition(compose.frame == NSRect(x: 300, y: 12, width: 36, height: 36))
+        precondition(compose.toolTip == "New chat (⌘N)" && compose.image?.size.width == 18)
+        compose.performClick(nil)
+        precondition(newChatClicks == 1)
+        precondition(fsNewChat(sidebar!, nil, false, nil, nil, nil, 0, nil, 0, newChat))
+        precondition(compose.superview == nil)
+
         let point = NSPoint(x: 354, y: 120)
         precondition(split.hitTest(point) === split)
         precondition(split.hitTest(NSPoint(x: 10, y: 120)) == nil)

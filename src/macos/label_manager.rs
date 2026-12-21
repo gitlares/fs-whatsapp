@@ -6,7 +6,6 @@ use crate::{
     macos::WindowHost,
     model::{AccountId, Dialog},
 };
-use egui::Context;
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -44,7 +43,6 @@ pub(crate) enum Event {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     events: Vec<Event>,
     live: bool,
     owner: Option<AccountId>,
@@ -74,9 +72,7 @@ pub(crate) fn inject(event: Event) {
 pub(crate) fn push(event: Event) {
     with(|state| {
         state.events.push(event);
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -114,19 +110,14 @@ fn colour_names(locale: crate::i18n::Locale) -> [String; 7] {
 
 /// Called after layout: shows, updates or removes the sheet to match the
 /// dialog. Swift owns every frame of the sheet.
-pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
+pub fn sync(app: &App, host: WindowHost<'_>) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
-    with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-    });
     let wanted = !app.app_lock.is_locked()
         && !app.media_overlay_up()
         && matches!(app.dialog, Some(Dialog::Labels))
-        && crate::macos::labels::hosted(ctx);
+        && app.window_attached;
     let Some(view) = host.view() else {
         return;
     };
@@ -189,10 +180,10 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
         signature,
     );
     let up = crate::swift_bridge::label_manager_host().present(view as u64, data);
-    finish_sync(up, key, ctx);
+    finish_sync(up, key);
 }
 
-fn finish_sync(up: bool, key: (usize, u64), ctx: &Context) {
+fn finish_sync(up: bool, key: (usize, u64)) {
     let created = with(|state| {
         let created = up && !state.live;
         state.live = up;
@@ -201,7 +192,7 @@ fn finish_sync(up: bool, key: (usize, u64), ctx: &Context) {
     });
     if created {
         // The first frame drew egui's dialog; the next leaves it to the sheet.
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 

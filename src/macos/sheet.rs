@@ -3,11 +3,9 @@
 //! JSON, once per change, and queues what the person does as [`Event`]s that
 //! `ui::native_dialogs::apply` turns into the same `Action`s the egui dialog
 //! pushed. The sheet is an `NSAlert`, so the system gives it Liquid Glass and
-//! decides the transparency. Headless fixtures, the demo with
-//! `FS_WHATS_EGUI_DIALOGS` and any window that cannot host AppKit keep the egui
+//! decides the transparency. Headless fixtures and any window that cannot host AppKit keep the egui
 //! dialogs, which stay the reference.
 use crate::macos::WindowHost;
-use egui::Context;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::HashMap, ffi::c_void};
 
@@ -155,11 +153,8 @@ unsafe extern "C" {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     events: Vec<Event>,
     live: bool,
-    /// Whether this window can host a sheet, set by `begin` on every frame.
-    hosted: bool,
     /// Bumped to empty the fields that carry it.
     generation: u32,
 }
@@ -170,32 +165,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-fn bridge() -> egui::Id {
-    egui::Id::unique("native-sheet-bridge")
-}
-
-/// Marks the live window as able to host sheets. Headless fixtures never call
-/// it, so their dialogs stay egui's.
-pub fn begin(ctx: &Context) {
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_DIALOGS").is_some() {
-        return;
-    }
-    ctx.data_mut(|data| data.insert_temp(bridge(), true));
-    with(|state| {
-        state.hosted = true;
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-    });
-}
-
-/// Whether sheets can be hosted, so the egui dialog stays out of the way from
-/// its first frame.
-pub(crate) fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
 /// The generation fields carry; `reset_fields` moves it.
@@ -229,9 +198,7 @@ fn receive(bytes: &[u8]) {
     };
     with(|state| {
         state.events.push(event);
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -245,12 +212,11 @@ extern "C" fn notify(json: *const u8, len: usize) {
 
 /// Called after layout: shows, updates or removes the sheet to match the open
 /// dialog (`spec`, `None` when the dialog is not one the sheet draws).
-pub fn sync(spec: Option<&Spec>, ctx: &Context, host: WindowHost<'_>) {
+pub fn sync(spec: Option<&Spec>, host: WindowHost<'_>) {
     let Some(view) = host.view() else {
         return;
     };
-    let hosted = with(|state| state.hosted);
-    let Some(spec) = spec.filter(|_| hosted) else {
+    let Some(spec) = spec else {
         if live() {
             // SAFETY: closes the sheet this module opened, on the main thread.
             unsafe { fs_sheet_hide() };
@@ -270,7 +236,7 @@ pub fn sync(spec: Option<&Spec>, ctx: &Context, host: WindowHost<'_>) {
         created
     });
     if created {
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 
@@ -375,6 +341,5 @@ mod tests {
     #[test]
     fn the_egui_dialog_stays_without_a_window_to_host_the_sheet() {
         assert!(!live());
-        assert!(!hosted(&Context::default()));
     }
 }

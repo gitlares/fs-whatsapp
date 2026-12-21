@@ -239,7 +239,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.actions.extend(actions);
         }
     }
-    let hosted = native::hosted(ui.ctx());
+    let hosted = app.window_attached;
     // The view draws the plates once it exists, and while nothing covers
     // them: egui's popups and dialogs would show beneath it.
     let live = native_live(
@@ -320,7 +320,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     id: native::AVATAR_ID,
                     lit: false,
                     focus: false,
-                    plate: native::pack(button.rect),
+                    plate: crate::macos::pack(crate::ui::bounds(button.rect)),
                     badge: None,
                     tooltip,
                     access,
@@ -333,7 +333,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     });
     if hosted {
         native::submit(native::Frame {
-            rect: native_rect,
+            rect: super::bounds(native_rect),
             hidden: !live,
             items,
             style: native_style(&palette),
@@ -470,8 +470,8 @@ fn destination_button(
                 .data_mut(|data| data.insert_temp(badge_rect_id(destination), outer));
             native::Badge {
                 text,
-                pill: native::pack(pill),
-                outer: native::pack(outer),
+                pill: crate::macos::pack(crate::ui::bounds(pill)),
+                outer: crate::macos::pack(crate::ui::bounds(outer)),
                 ring_rest: ring(palette.rail(), false),
                 ring_hover: ring(palette.surface_hover, palette.vibrant()),
                 ring_lit: ring(palette.surface_active, palette.vibrant()),
@@ -481,7 +481,7 @@ fn destination_button(
             id: destination.id(),
             lit,
             focus: response.has_focus(),
-            plate: native::pack(plate),
+            plate: crate::macos::pack(crate::ui::bounds(plate)),
             badge: badge_info,
             tooltip: label.clone(),
             access: spoken.clone(),

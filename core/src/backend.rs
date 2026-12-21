@@ -1927,6 +1927,11 @@ pub enum Unsent {
 pub struct Waker(Arc<std::sync::RwLock<Option<Arc<WakeCallback>>>>);
 type WakeCallback = dyn Fn(Duration) + Send + Sync + 'static;
 impl Waker {
+    /// Clones share the same wake target even when its callback changes.
+    pub fn same_target(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn attach(&self, callback: impl Fn(Duration) + Send + Sync + 'static) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(callback));
     }

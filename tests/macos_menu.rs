@@ -26,10 +26,10 @@ fn main() {
         fs_whats::app::AppOptions { tray: true },
     )
     .expect("a fresh app over an empty folder");
-    let ctx = egui::Context::default();
-    app.attach(&ctx);
+    let application = NSApplication::sharedApplication(mtm);
+    app.attach_native_services();
 
-    let menu = NSApplication::sharedApplication(mtm)
+    let menu = application
         .mainMenu()
         .expect("the application menu is installed");
     let submenu = menu
@@ -45,11 +45,7 @@ fn main() {
         .expect("a Settings… item");
     submenu.performActionForItemAtIndex(index);
 
-    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-        app.background_frame(ui.ctx());
-    });
-    // Headless contexts apply font-atlas updates themselves.
-    output.textures_delta.clear();
+    app.headless_frame();
     assert_eq!(app.page, Page::Settings, "Settings… opens Settings");
     println!("macos_menu: Settings… opens Settings");
 }

@@ -308,7 +308,6 @@ mod native {
     #[derive(Default)]
     struct State {
         host: usize,
-        ctx: Option<Context>,
         /// The chat and the rows (only the window's) the native view holds now.
         chat: String,
         account: Option<AccountId>,
@@ -544,9 +543,7 @@ mod native {
             crate::swift_bridge::history_menu_host().remember_click();
         }
         EVENTS.with_borrow_mut(|events| events.push((kind, value)));
-        if let Some(ctx) = STATE.with_borrow(|state| state.ctx.clone()) {
-            ctx.request_repaint();
-        }
+        crate::macos::wake_process();
     }
 
     /// The header's title chip, which the native history draws as system glass
@@ -655,9 +652,6 @@ mod native {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         STATE.with_borrow_mut(|state| {
             state.host = view as usize;
-            if state.ctx.is_none() {
-                state.ctx = Some(ctx.clone());
-            }
         });
         let plan = PLAN.with_borrow_mut(Option::take).filter(|plan| {
             app.accounts.get(app.active).is_some()
@@ -1122,7 +1116,7 @@ mod native {
         let bottom = FIELD_BOTTOM
             .get()
             .map_or(0.0, |end| (end - rect.max.y).max(0.0));
-        let (audio_key, progress, playing) = media::playback(app, ctx);
+        let (audio_key, progress, playing) = media::playback(app);
         let save_all = crate::i18n::gettext(app.locale, "Save all…");
         let download_all = crate::i18n::gettext(app.locale, "Download all");
         let selection = app
@@ -1309,7 +1303,7 @@ mod native {
         plan_history(app, ctx);
         {
             let native = (covering() && !app.media_overlay_up())
-                || crate::macos::photo_viewer::owns_video(app, ctx);
+                || crate::macos::photo_viewer::owns_video(app);
             app.video.route_inline(native, ctx);
         }
     }

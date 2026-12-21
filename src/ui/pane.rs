@@ -10,7 +10,7 @@ use egui::{pos2, vec2};
 use jiff::civil::Date;
 
 use crate::app::App;
-use crate::macos::split::{self, Inspector, InspectorKind};
+use crate::macos::split::{Inspector, InspectorKind};
 use crate::model::{Action, ChatKind, Message};
 use crate::theme::{self, Icon, Palette};
 use crate::util;
@@ -182,15 +182,12 @@ pub(super) fn docked(
     let progress = opening(ui.ctx(), true);
     let width = wanted * progress;
     let (chat, strip) = region.split_left_right_at_x(region.right() - width);
-    split::dock(
-        ui.ctx(),
-        Inspector {
-            kind: kind as i32,
-            width,
-            min: if progress < 1.0 { 0.0 } else { min },
-            max,
-        },
-    );
+    app.inspector = Inspector {
+        kind: kind as i32,
+        width,
+        min: if progress < 1.0 { 0.0 } else { min },
+        max,
+    };
     // Keep text at its final width while only the visible strip slides in.
     let rect = Rect::from_min_size(strip.min, vec2(wanted, strip.height()));
     ui.painter().rect_filled(strip, 0.0, palette.panel);
@@ -308,18 +305,11 @@ fn search(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
                 }
                 ui.add_space(6.0);
                 let width = ui.available_width();
-                let mut text = crate::macos::chat_search::take_query(app, field_id())
+                let field = crate::macos::chat_search::Field::Conversation;
+                let mut text = crate::macos::chat_search::take_query(app, field)
                     .unwrap_or_else(|| app.chat_search.clone());
-                let response = widgets::search_field(
-                    ui,
-                    app.locale,
-                    &palette,
-                    field_id(),
-                    &mut text,
-                    &crate::i18n::gettext(app.locale, "Search"),
-                    width,
-                )
-                .tab_stop(Stop::ChatSearchField);
+                let response = widgets::chat_search_field(ui, app, field, &mut text, width)
+                    .tab_stop(Stop::ChatSearchField);
                 if text != app.chat_search {
                     app.actions.push(Action::ChatSearch(text));
                 }

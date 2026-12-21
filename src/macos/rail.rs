@@ -9,8 +9,9 @@
 //! elsewhere); its click opens the switcher and a mouse wheel over it cycles
 //! the accounts. The background stays with egui: it is the palette's tint over
 //! the window's system material (see `macos::vibrancy`).
-use crate::macos::WindowHost;
-use egui::{Context, Rect};
+#[cfg(test)]
+use crate::macos::pack;
+use crate::macos::{WindowHost, unpack};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -162,25 +163,9 @@ pub(crate) struct Badge {
     pub ring_lit: [u8; 4],
 }
 
-/// Rectangles cross as hundredths of a point, so that equal layouts hash
-/// equal and a repaint is asked for only when something moved.
-pub(crate) fn pack(rect: Rect) -> [u32; 4] {
-    let hundredths = |value: f32| (value * 100.0).round() as i32 as u32;
-    [
-        hundredths(rect.min.x),
-        hundredths(rect.min.y),
-        hundredths(rect.width()),
-        hundredths(rect.height()),
-    ]
-}
-
-fn unpack(rect: [u32; 4]) -> [f64; 4] {
-    rect.map(|value| f64::from(value as i32) / 100.0)
-}
-
 /// What one frame asks of the view.
 pub(crate) struct Frame {
-    pub rect: Rect,
+    pub rect: [f32; 4],
     /// Laid out but not shown: egui draws the plates this frame.
     pub hidden: bool,
     pub items: Vec<Item>,
@@ -189,7 +174,6 @@ pub(crate) struct Frame {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     clicks: Vec<u8>,
     pending: Option<Frame>,
     exists: bool,
@@ -202,30 +186,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-fn bridge() -> egui::Id {
-    egui::Id::unique("native-rail-bridge")
-}
-
-/// Only live windows can host AppKit. Headless fixtures keep the egui rail.
-pub fn begin(ctx: &Context) {
-    // The demo can draw the egui rail, to compare it with AppKit's.
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_RAIL").is_some() {
-        return;
-    }
-    ctx.data_mut(|data| data.insert_temp(bridge(), true));
-    with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-    });
-}
-
-/// Whether this window can host the rail at all.
-pub(crate) fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
 /// Whether the view exists, so that a frame may leave the plates to it.
@@ -246,9 +206,7 @@ pub(crate) fn take_clicks() -> Vec<u8> {
 extern "C" fn notify(id: i32) {
     with(|state| {
         state.clicks.push(id as u8);
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -260,7 +218,7 @@ fn signature(frame: &Frame) -> u64 {
 }
 
 /// Called after layout: shows, moves or hides the view to match this frame.
-pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
+pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     let Some(view) = host.view() else {
         return;
     };
@@ -308,11 +266,11 @@ pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
         })
         .collect();
     let call = FfiFrame {
-        x: f64::from(pending.rect.left()),
-        y: f64::from(pending.rect.top()),
-        w: f64::from(pending.rect.width()),
-        h: f64::from(pending.rect.height()),
-        ppp: f64::from(ctx.pixels_per_point()),
+        x: f64::from(pending.rect[0]),
+        y: f64::from(pending.rect[1]),
+        w: f64::from(pending.rect[2]),
+        h: f64::from(pending.rect[3]),
+        ppp: f64::from(ppp),
         hidden: u8::from(pending.hidden),
         signature: signature(&pending),
         items: items.as_ptr(),
@@ -329,7 +287,7 @@ pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
     });
     if created {
         // The first frame had to draw the plates itself; the next leaves them.
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 
@@ -387,11 +345,10 @@ pub fn snapshot() -> Option<(image::RgbaImage, i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, vec2};
 
     #[test]
     fn rectangles_survive_the_hundredths_they_cross_in() {
-        let rect = Rect::from_min_size(pos2(8.0, -3.25), vec2(36.0, 36.5));
+        let rect = [8.0, -3.25, 36.0, 36.5];
         let back = unpack(pack(rect));
         assert_eq!(back, [8.0, -3.25, 36.0, 36.5]);
     }
@@ -401,7 +358,7 @@ mod tests {
             id: 1,
             lit,
             focus: false,
-            plate: pack(Rect::from_min_size(pos2(8.0, 8.0), vec2(36.0, 36.0))),
+            plate: pack([8.0, 8.0, 36.0, 36.0]),
             badge: None,
             tooltip: "Calls".into(),
             access: "Calls".into(),
@@ -413,7 +370,7 @@ mod tests {
     #[test]
     fn a_changed_destination_changes_the_signature() {
         let frame = |items: Vec<Item>| Frame {
-            rect: Rect::NOTHING,
+            rect: [0.0; 4],
             hidden: false,
             items,
             style: Style::default(),

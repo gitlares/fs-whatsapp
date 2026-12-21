@@ -243,8 +243,7 @@ coding agent access to anyone's chats or enable a live integration.
   `NSVisualEffectView` sidebar material before it), so the system decides
   blur, tint and the transparency and contrast settings, and no opacity is
   set by hand. While a popup or dialog is open, or before the view exists,
-  egui draws the plates itself (`native_live`). The demo's
-  `FS_WHATS_EGUI_RAIL=1` keeps egui's rail, to compare it with AppKit's.
+  egui draws the plates itself (`native_live`).
 - The open chat's header buttons (call, video, search, community, media,
   notes, More) are the system's Liquid Glass on a vibrant window
   (`src/macos/header.rs`, `header.m`): one `NSGlassEffectView` per button
@@ -261,8 +260,7 @@ coding agent access to anyone's chats or enable a live integration.
   AppKit's, since egui's would sit under the glass. Before macOS 26, off a
   vibrant theme, in headless fixtures, under a dialog, the app lock or a popup
   that is not the header's own menu, and for a slot a sliding panel clips,
-  egui draws the buttons and their glass as before. The demo's
-  `FS_WHATS_EGUI_HEADER=1` keeps egui's buttons, to compare them.
+  egui draws the buttons and their glass as before.
 - The label chips under the filters are one AppKit view too
   (`src/macos/labels.rs`, `swift/FilterRow.swift`): `ui::labels::chip_row`
   still lays the row out, scrolls it and keeps one invisible egui widget per chip for Tab
@@ -300,8 +298,7 @@ coding agent access to anyone's chats or enable a live integration.
   (`macos::rail::Avatar`: circle with the picture decoded at the size drawn,
   placeholder, and the dot for unread chats elsewhere); its click sets
   `App::account_menu` so the egui switcher opens as before, a mouse wheel over
-  it cycles accounts, and the focus ring stays egui's. `FS_WHATS_EGUI_RAIL=1`
-  draws the avatar with egui too.
+  it cycles accounts, and the focus ring stays egui's.
 - The main chat list (the rows `list()` draws for All, Unread, Private,
   Favorites and the archive) is an AppKit table in a live window
   (`src/macos/chat_list.rs`, `chat_list.m`): egui reserves the rectangle,
@@ -320,8 +317,7 @@ coding agent access to anyone's chats or enable a live integration.
   (`offset_for_egui`). Headless fixtures never host it, so the egui rows remain
   the reference. Search results, starred messages, every account's unread
   chats, the locked folder and Communities still draw in egui. Avatars decode
-  in AppKit at the size drawn into a cache bounded to 96 images. In the demo,
-  `FS_WHATS_EGUI_LIST=1` draws the egui rows for a comparison.
+  in AppKit at the size drawn into a cache bounded to 96 images.
 - The message composer in a live window on macOS 26 is an AppKit `NSTextView`
   inside the system's own Liquid Glass capsule (`src/macos/composer.rs`,
   `composer.m`): no alpha or tint is set, and the glass lets the pointer through
@@ -346,7 +342,7 @@ coding agent access to anyone's chats or enable a live integration.
   `take_drops_and_pastes` as a paste event; the text accepts only text drags so
   files still drop on the window. While a popup, a dialog, a viewer, the app
   lock or the recorder may draw over it, and in headless fixtures, the egui
-  editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
+  editor stays.
 - All builds use the AppKit transcript. `history::decide` indexes loaded messages before layout.
   After scroll requests, `history::sync` formats just the requested window
   (300 rows, up to 600 while appending). Keep the index free of message
@@ -470,7 +466,7 @@ coding agent access to anyone's chats or enable a live integration.
   About, which draw a profile card, a storage chart and links; Privacy while the
   app lock form is open) stays in egui as a whole. The card sizes follow AppKit's
   points, not the egui zoom. A dialog over the page hides the cards and keeps
-  their height. `FS_WHATS_EGUI_SETTINGS=1` and headless fixtures draw egui's rows.
+  their height. Headless fixtures draw egui's rows.
 - Dialogs are system sheets where they map cleanly (`src/macos/sheet.rs`,
   `sheet.m`, `ui/native_dialogs.rs`): an `NSAlert` on the window, so macOS 26
   gives it Liquid Glass and decides the transparency. `native_dialogs::spec`
@@ -488,7 +484,7 @@ coding agent access to anyone's chats or enable a live integration.
   code, Link with a phone number, New contact and the Forward picker. Still
   egui: Shortcuts, About, New chat's contact list, New group and Add members,
   polls, locations, message info, stickers, export, blocked contacts, the
-  invite preview and the interactive list. `FS_WHATS_EGUI_DIALOGS=1`, headless
+  invite preview and the interactive list. Headless
   fixtures and a locked app draw egui's dialogs.
 - The info panel's overview is one native column when it can be
   (`src/macos/info_column.rs`, `info_column.m`, `ui/info/native.rs`): an
@@ -504,8 +500,7 @@ coding agent access to anyone's chats or enable a live integration.
   `group_description_edit`), for a group's admin rows (editing, adding,
   invite link, permissions), a community's section, a description with markup
   or links, a failed media listing and an overlaid panel; a dialog, popup or
-  full-window surface hides it and keeps its height. `FS_WHATS_EGUI_INFO=1`
-  and headless fixtures draw egui's page.
+  full-window surface hides it and keeps its height. Headless fixtures draw egui's page.
 - The pages in the list column share that table. Calls history, Updates, Communities
   and the locked folder build plain rows (`ui/native_pages.rs`, `native_row` in
   `calls.rs`/`updates.rs`, `native_list` in `communities.rs`) with the chat row's
@@ -514,12 +509,12 @@ coding agent access to anyone's chats or enable a live integration.
   its own scroll position (`Frame::page`) and sends all its rows. Clicks return as
   `ListEvent::Open` or `Button` and become the egui rows' actions. Starred, search
   results and every account's unread chats stay in egui (variable-height bubbles
-  and sections). `FS_WHATS_EGUI_PAGES=1` draws the egui rows in the demo. The
+  and sections). The
   emoji tab of the picker is an AppKit panel (`macos/emoji_panel.rs`, `.m`): system
   glass, `NSSearchField`, a reused-row grid drawn with the system emoji font, the
   category bar and the Emoji, GIF and Stickers switch; rows, recents, selection and
   `Action::InsertEmoji` stay in `ui/picker.rs`. The GIF and Sticker tabs and the
-  reaction picker stay in egui; `FS_WHATS_EGUI_PICKER=1` draws the egui emoji tab.
+  reaction picker stay in egui.
   The panel lists only emoji the system's Apple Color Emoji draws as one picture
   (`emoji::pickable`, `macos::emoji_panel::system_draws`, cached per emoji):
   a newer emoji would show as a square with a question mark.
@@ -534,7 +529,7 @@ coding agent access to anyone's chats or enable a live integration.
   colour as the glass tint; no opacity is chosen. While the call screen is up
   (`App::call_screen_up`) every other AppKit view (rail, list, chips, header,
   composer, pages, info column) steps aside, since a native subview would show
-  through egui's surface. `FS_WHATS_EGUI_CALL=1` draws egui's controls in the demo.
+  through egui's surface.
 - `core/src/archive.rs` is the SQLite store of chats, messages, contacts, and
   privacy-id mappings. The phone sends recent history at link time and can
   supply older history on request, but recovery is not guaranteed. Preserve
@@ -1017,23 +1012,18 @@ coding agent access to anyone's chats or enable a live integration.
   (`fastsapp`, then `fastwhatsapp`) over once, so the linked device survives
   the rename. Migration runs after the single-instance guard and outside demos;
   keep the guard's `fastsapp:` wire identity compatible with running old copies.
-- The app outlives the window, as in Spotifast: `main` hands the app to
-  `fastframe_shell::Shell`, which runs `eframe::run_native` in a loop through
-  App's `Resident` impl; closing the window with "keep running"
-  on sets `hide_intent`, the window is destroyed, and a headless loop keeps
-  calling `App::background_frame` (the link, the archive, the tray) until
-  the tray, a clicked notification, or another launch sets `wants_show`,
-  when a new window is made. Between ticks the shell sleeps until a repaint
-  the tick asked for is due (at most 30 s) or the waker wakes it, so work
-  only the clock brings due asks for a repaint at its deadline
-  (`App::next_clock_deadline`). `Shell::run` marks its thread as the UI thread,
-  where `fastframe_file::write` panics in debug: settings and the roster go
-  through `App::files` (a `fastframe_file::Writer`) with `save_to`, flushed
-  in `App::shutdown` and before a suspend is acknowledged, and `StallWatch`
-  in `main` logs any update of 250 ms or more. The menu-bar item is
-  fastframe-tray (tray-icon, made with the first window and served by
-  fastframe-shell's headless sleep while none exists), and `src/macos.rs`
-  hands its menu events to `fastframe_tray::claim_menu_event` first.
+- The process owns the accounts. Each visible eframe window borrows them
+  for one session in `resident::run`. Closing a window releases its repaint
+  callback. Between windows `swift/BackgroundWait.swift` serves AppKit
+  events, including the menu bar and Dock. `App::headless_frame` processes
+  workers and actions without an egui pass. The process waker and the
+  earliest deadline interrupt AppKit's wait (at most 30 s). Keep the same
+  waker when reopening or changing themes. Menu events go through
+  `fastframe_tray::claim_menu_event` first.
+  The main thread is marked with `fastframe_file::mark_ui_thread`. Use
+  `App::files` to save the roster and settings asynchronously. The writer
+  flushes at shutdown and before a suspend acknowledgement. `watch_frame`
+  logs updates taking at least 250 ms.
   The process Dock icon and unread badge use fastframe-dock; a Cargo run
   gets the embedded icon, while a packaged app keeps its bundle icon. The
   unread-chat count stays in FS Whats and survives window replacement.
@@ -1109,13 +1099,12 @@ coding agent access to anyone's chats or enable a live integration.
   chunk's, the archive's, or the entry's own) before filing the snapshot;
   one it cannot open is not filed.
   Count-only diagnostics can distinguish malformed snapshots from storage failures.
-- Scrolling comes from fastframe-scroll: `App::scrolling.apply` runs first
-  in each unlocked frame and sets the wheel step (40 a line). egui's own
-  kinetic scrolling and rubber-banding apply to drags and to trackpads,
-  which report their source. `App::route_scroll` then keeps a
-  gesture, glide included, with the pane it began over (`ScrollRoute`, #274),
-  asking `Scrolling::gliding`; the image preview pans with a touchpad and
-  zooms with a wheel by `Scrolling::from_trackpad`.
+- AppKit supplies trackpad momentum. The remaining layout uses
+  `App::route_scroll` to keep a gesture with its starting pane. The viewer
+  distinguishes touchpad pan from wheel zoom.
+- The live workspace sets `App::window_attached` from the borrowed AppKit
+  view. Native callbacks wake the process through its shared worker signal.
+  Keep render contexts out of view state and use the same controls in demos.
 - The target is macOS (Apple Silicon only). Do not add `cfg` branches,
   dependencies or docs for Linux or Windows; if you find some, remove them
   in their own commit.

@@ -39,8 +39,14 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
 7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El menú contextual de la lista de chats y sus submenús de etiquetas, silencio, sonido y velocidad usan un árbol de `NSMenu` en `swift/LabelMenu.swift`. Al abrirlo, la tabla de AppKit sigue visible. El clic directo en los puntos de la cabecera conserva su acceso a las etiquetas. El menú contextual de mensajes de texto del historial usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El historial de texto con formato, enlaces, menciones, citas, reacciones, reenvíos, adjuntos individuales, álbumes, stickers con y sin sonido, GIF, fotos con movimiento, notas de vídeo y vídeo dentro del chat también está en Swift. La ventana y la distribución general siguen en egui. El tipo de mensaje ya no cambia el motor de la conversación.
-8. **Cambio de entrada.** `NSApplication` toma el bucle. Se retiran egui, eframe, winit y el renderizador de la ventana anterior.
+8. **Cambio de entrada en curso.** AppKit ya gestiona la espera sin ventana. La ventana visible aún entra por `eframe::run_native`. Falta que `NSApplication` aloje también la ventana visible, sustituir la composición y el foco restantes y retirar egui, eframe, winit y el renderizador anterior.
 9. **Memoria y rendimiento.** Medir el cliente completamente nativo en uso y en reposo. Priorizar las optimizaciones según el coste observado y repetir las mediciones con el mismo contenido.
+
+## Cómo medir la retirada de egui
+
+Ejecutar `scripts/egui-status --list` desde el repositorio. La base fija es `17cb107`, con 82 archivos del host que mencionaban `egui::` o `eframe::`. El informe cuenta archivos con referencias directas, incluye las pruebas dentro de esos archivos y separa los módulos exclusivos de demo y pruebas. Las entradas nuevas aparecen con `(+)`. Un archivo puede contener una sola conversión o una pantalla entera.
+
+Dentro de `scripts/with-build`, después de compilar sin `demo`, usar `scripts/egui-status --dep-info "$CARGO_TARGET_DIR/debug/fs-whats.d"` para contrastar el conjunto de archivos con Cargo. Verificar las dependencias del ejecutable por separado.
 
 ## Estado del host de macOS
 
@@ -51,7 +57,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 | Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas. Las filas bajo menús y sin ventana conservan dibujo alternativo |
 | Lista y navegación | Tabla de chats, menú contextual con submenús, barra de navegación, campos de búsqueda, controles del encabezado y divisor de la lista | Distribución interna de cada columna, resultados, destacados, carpeta bloqueada y comunidades |
 | Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes, divisor derecho de búsqueda e información | Animación y contenido de los paneles flotantes, disposición, selector de reacciones y controles pendientes |
-| Ventana | Material del sistema, semáforos, arrastre y tres columnas de `NSSplitView` | Entrada por `eframe::run_native`, zonas de arrastre, foco y composición de las vistas restantes |
+| Ventana | Espera sin ventana, menú, material del sistema, semáforos, arrastre, nuevo chat y tres columnas de `NSSplitView` | Entrada por `eframe::run_native`, zonas de arrastre, foco y composición de las vistas restantes |
 
 La verificación del núcleo y la del ejecutable son independientes. Eliminar una vista significa retirar su implementación antigua y comprobar sus interacciones en el reemplazo. Una línea que menciona egui puede corresponder a una prueba, una conversión de geometría o una vista entera.
 
@@ -61,7 +67,11 @@ La verificación del núcleo y la del ejecutable son independientes. Eliminar un
 
 `swift/WindowChrome.swift` coloca los semáforos, atiende el arrastre y recupera una ventana que quedó en una pantalla desconectada. Se eliminó `fastframe-titlebar`. Las vistas reciben un `WindowHost` prestado. Solo los métodos `logic` y `ui` del adaptador en `src/main.rs` necesitan `eframe::Frame`.
 
-`App::poll_events` y `App::apply_actions` admiten un host de prueba sin contexto de egui. El adaptador real todavía usa ese contexto para las acciones de ventana. Las pruebas verifican el orden de los eventos por cuenta, la desaparición de una cuenta y el bloqueo.
+El proceso conserva las cuentas al cerrar y volver a abrir la ventana. `src/resident.rs` usa `swift/BackgroundWait.swift` para esperar a los avisos del backend y a los temporizadores de AppKit. `App::headless_frame` despacha eventos y acciones sin iniciar un cuadro gráfico. La ventana visible conserva el adaptador gráfico de `EventHost`.
+
+El menú de aplicación, los buscadores, la tabla, el selector de emojis, las etiquetas, la galería y las hojas de AppKit ya no guardan el contexto de egui. El botón de nuevo chat se implementa en `swift/NewChat.swift`. La interfaz todavía reserva el espacio y coordina el foco mediante egui. La demo sigue el mismo camino que la aplicación para estos controles.
+
+Se retiraron `fastframe-shell`, `fastframe-scroll`, `fastframe-text` y la ruta OpenGL. `cargo tree --locked -p fs-whats -e normal` sigue mostrando egui y eframe. El criterio de cierre sigue siendo compilar y probar la aplicación completa sin esas dependencias.
 
 `scripts/check` incluye `tests/WorkspaceTests.swift`. Cubre los dos gestos de regresión de #239 con eventos de AppKit, la recuperación de pantalla, el zoom, ambos divisores, la separación de los anchos de búsqueda e información y el bloqueo de controles bajo el visor. Revisar las escenas `history-rich`, `chat-search`, `info` y `preview` con datos ficticios.
 
@@ -276,7 +286,7 @@ En la comparación con `history-media`, el mismo binario de desarrollo y la vent
 
 Con la característica `swift`, AppKit muestra la foto local, los controles, el zoom y la tira de miniaturas. ImageIO decodifica en segundo plano y Core Animation compone la foto. Rust envía hasta 48 elementos por tanda. Solo las miniaturas visibles se decodifican. El visor conserva en Rust la identidad de la cuenta, el chat, el mensaje y la tarjeta para descartar acciones tardías. La ventana usa el modal de egui para aislar el foco durante las transiciones. La galería de AppKit también gestiona las descargas pendientes y los errores de lectura.
 
-Para comparar, usar `--demo-page preview` con `demo,swift` y alternar `FS_WHATS_EGUI_VIEWER=1` (referencia) y `0` (AppKit). Comprobar flechas, zoom, teclado, cambio de tamaño, edición y Escape. En `history-media`, comprobar que al abrir la foto desaparezcan todos los controles de la conversación y al cerrar vuelvan en su sitio. La prueba sin conexión con `FS_WHATS_NATIVE_HISTORY_TEST=viewer-back` abre la foto, verifica que el visor reciba el foco y pulsa Escape.
+Para revisar la galería de AppKit, usar `--demo-page preview` con la función `demo`. Comprobar flechas, zoom, teclado, cambio de tamaño, edición y Escape. En `history-media`, comprobar que al abrir la foto desaparezcan todos los controles de la conversación y al cerrar vuelvan en su sitio. La prueba sin conexión con `FS_WHATS_NATIVE_HISTORY_TEST=viewer-back` abre la foto, verifica que el visor reciba el foco y pulsa Escape.
 
 En la última pasada de `preview` sin capturas, con el mismo binario de desarrollo de 1096 × 781 puntos, la mediana de huella física fue de 103,28 MiB con egui y 121,89 MiB con AppKit (+18,61 MiB). Los picos con arranque fueron 320,61 y 331,55 MiB y las medias de las últimas 24 lecturas de CPU fueron 0,06 % y 1,38 %. La ventana de AppKit estuvo al frente en dos de tres controles y la de egui en ninguno. Otras pasadas variaron con los cambios de foco. Las cifras describen la demo con ambos motores compilados y no permiten aislar el coste del visor.
 
@@ -364,7 +374,7 @@ Aumento observado de 22,14 MiB en reposo. Ambos ejecutables contienen todavía l
 
 ### Historial Swift sin cambio de motor por contenido
 
-En las compilaciones con `swift`, el historial se activa al abrir un chat. Se eliminó la comprobación que obligaba a cambiar el historial completo a egui según los mensajes cargados. Rust comprueba todas las variantes de `Content` al compilar. El modo de comparación `FS_WHATS_EGUI_HISTORY=1` queda para las demos y las pruebas con Swift. El experimento de Objective-C conserva sus restricciones cuando se compila sin Swift.
+El historial de AppKit se activa al abrir un chat en todas las compilaciones. Las pruebas sin ventana conservan el historial de referencia.
 
 Probar `live,shared-contact` para ver el mapa, el aviso de nuevas posiciones en el teléfono, la ubicación fija y las acciones de contacto. La caducidad usa el próximo vencimiento. El mapa solo utiliza la miniatura local del mensaje. La vCard y los destinos de las acciones se resuelven en Rust. El contenido de visualización única muestra un aviso sin previsualización. Los paquetes de stickers abren el visor existente. En carruseles, el adjunto y las acciones del padre se distinguen de los de cada hijo. El protocolo entrega el contenido anidado como texto con un aviso para el teléfono.
 

@@ -17,7 +17,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     // The sheets draw their dialogs from the first frame.
-    if super::native_dialogs::drawn_natively(app, ctx) {
+    if super::native_dialogs::drawn_natively(app) {
         return;
     }
     // The Swift sheet owns the fields and focus from the first frame.

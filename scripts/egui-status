@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Count direct egui/eframe references in this checkout without building it.
+
+Source counts include inline tests. A clean count alone does not establish
+that the executable is free of transitive renderer dependencies.
+"""
+import argparse
+from collections import Counter
+from pathlib import Path
+import re
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+REFERENCE = re.compile(rb"\b(?:egui|eframe)::")
+BASE = "17cb107bff24efc4c02092950d5c93a4307ea279"
+
+
+def fixture(path):
+    return path.startswith("src/demo/") or path in {
+        "src/demo.rs", "src/ui/conversation/headless.rs"
+    }
+
+
+def group(path):
+    if path.startswith("src/ui/"):
+        return "Vistas"
+    if path.startswith("src/macos/") or path == "src/macos.rs":
+        return "Adaptadores macOS"
+    return "Ventana y servicios"
+
+
+def baseline(ref):
+    # Read the tree, without checkout or temporary copies of the sources.
+    rev = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"],
+        cwd=ROOT, text=True, stderr=subprocess.DEVNULL,
+    ).strip()
+    result = subprocess.run(
+        ["git", "grep", "-lE", "(^|[^[:alnum:]_])(egui|eframe)::", rev, "--", "src/*.rs"],
+        cwd=ROOT, text=True, capture_output=True,
+    )
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    paths = {line.partition(":")[2] for line in result.stdout.splitlines()}
+    return {path for path in paths if not fixture(path)}
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--base", default=BASE, help="Git revision to compare")
+    cli.add_argument("--list", action="store_true", help="List remaining paths")
+    cli.add_argument("--dep-info", type=Path, help="Verify scope against non-demo fs-whats.d")
+    args = cli.parse_args()
+    sources = {p.relative_to(ROOT).as_posix() for p in (ROOT / "src").rglob("*.rs")}
+    host = {p for p in sources if not fixture(p)}
+    if args.dep_info:
+        deps = set(args.dep_info.read_text().replace("\\ ", "\0").split())
+        compiled = {p for p in sources if str(ROOT / p).replace(" ", "\0") in deps}
+        if compiled != host:
+            cli.error("Revisar archivos de la compilación normal " + str(sorted(host ^ compiled)))
+    hits = {p for p in sources if REFERENCE.search((ROOT / p).read_bytes())}
+    current = hits & host
+    print(f"Host Rust · {len(current)} de {len(host)} archivos con referencias directas"
+          f" · {len(host - current)} sin ellas")
+    print(f"Demo y pruebas separadas · {len(hits - current)} de {len(sources - host)}")
+    try:
+        before = baseline(args.base)
+    except subprocess.CalledProcessError:
+        cli.error("Revisión base ausente. Usa --base con un commit disponible.")
+    print(f"Desde {args.base[:7]} · {len(before)} → {len(current)}"
+          f" · salidas {len(before - current)} · entradas {len(current - before)}")
+    old = Counter(map(group, before))
+    new = Counter(map(group, current))
+    for label in sorted(old.keys() | new.keys()):
+        print(f"{label} · {old[label]} → {new[label]}")
+        if args.list:
+            for path in sorted(p for p in current if group(p) == label):
+                print("  " + path + (" (+)" if path not in before else ""))
+
+
+if __name__ == "__main__":
+    main()

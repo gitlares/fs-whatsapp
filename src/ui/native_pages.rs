@@ -3,7 +3,7 @@
 //! plain rows exactly as its egui rows laid them out, hands them to
 //! `macos::chat_list`, and turns the clicks that come back into the actions the
 //! egui rows pushed. Headless fixtures never host the table, so the egui rows
-//! remain the reference. In the demo, `FS_WHATS_EGUI_PAGES=1` draws them.
+//! remain the reference.
 use std::path::PathBuf;
 
 use egui::{Color32, Rect, Sense};
@@ -72,12 +72,8 @@ pub(crate) struct Host {
 /// Whether this frame can hand the page to the table, with the clicks that
 /// reached it since the last frame. `None` leaves the page to egui's rows.
 pub(crate) fn begin(app: &App, ui: &egui::Ui) -> Option<Host> {
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_PAGES").is_some() {
-        return None;
-    }
     let ctx = ui.ctx().clone();
-    if !native::hosted(&ctx) {
+    if !app.window_attached {
         return None;
     }
     let rect = ui.available_rect_before_wrap();
@@ -91,7 +87,7 @@ pub(crate) fn begin(app: &App, ui: &egui::Ui) -> Option<Host> {
     if !usable {
         return None;
     }
-    let list_id = native::focus_id();
+    let list_id = super::table_focus_id();
     let mut events = Vec::new();
     for event in native::take_events() {
         match event {
@@ -125,11 +121,11 @@ pub(crate) fn finish(
         return false;
     }
     let live = native::ready();
-    let list_id = native::focus_id();
+    let list_id = super::table_focus_id();
     let focus = ctx.memory(|memory| memory.has_focus(list_id));
     let total = rows.len();
     native::submit(native::Frame {
-        rect: host.rect,
+        rect: super::bounds(host.rect),
         hidden: !live,
         focus,
         offset: None,

@@ -520,8 +520,7 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
         egui::Visuals::light()
     };
     visuals.dark_mode = palette.dark;
-    // Use the macOS glyph coverage and positioning defaults.
-    text_rendering().apply_to_visuals(visuals);
+    configure_text(visuals);
     visuals.panel_fill = palette.panel;
     visuals.window_fill = palette.overlay;
     visuals.extreme_bg_color = palette.surface;
@@ -645,7 +644,7 @@ fn primary_font() -> fastframe_fonts::Primary {
 
 /// The chosen interface font at four weights (the platform's, or Inter
 /// where there is none), egui's own fonts behind it, and installed fonts
-/// for the scripts it lacks, hinted as the desktop asks. Inter also draws
+/// for the scripts it lacks. Inter also draws
 /// the [`tabular`] timers.
 fn install_fonts(ctx: &egui::Context) {
     let primary = primary_font();
@@ -673,7 +672,9 @@ fn install_fonts(ctx: &egui::Context) {
         }
     }
     add_tabular(&mut fonts);
-    text_rendering().apply_to(&mut fonts);
+    // Fonts, including fallbacks, inherit the style from the first layout.
+    // This avoids taking a mutable copy of every shared font.
+    ctx.all_styles_mut(|style| configure_text(&mut style.visuals));
     ctx.set_fonts(fonts);
     crate::markup::fonts_changed(ctx);
 }
@@ -731,9 +732,11 @@ fn add_tabular(fonts: &mut egui::FontDefinitions) {
     }
 }
 
-/// The macOS backend uses the platform defaults for every appearance.
-pub fn text_rendering() -> fastframe_text::TextRendering {
-    fastframe_text::TextRendering::platform_default()
+/// Keep fractional glyph spacing without grid hinting, as on macOS.
+/// The light and dark visuals already select their own coverage curves.
+fn configure_text(visuals: &mut egui::Visuals) {
+    visuals.text_options.font_hinting = false;
+    visuals.text_options.subpixel_binning = true;
 }
 
 fastframe_icons::icons! {
@@ -1274,7 +1277,11 @@ pub fn readable_on(background: Color32, color: Color32, toward: Color32, target:
 
 /// AppKit reserves traffic lights at the leading edge outside fullscreen.
 pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
-    crate::macos::chrome::traffic_light_inset(ctx)
+    if ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
+        0.0
+    } else {
+        crate::ui::window_chrome(ctx).inset / ctx.zoom_factor()
+    }
 }
 
 /// Traffic-light strip used only while linking, before the chat header exists.
@@ -1411,18 +1418,23 @@ mod tests {
     /// Both appearances use the platform text rendering settings.
     #[test]
     fn text_follows_the_desktop_rendering_in_both_themes() {
-        let rendering = text_rendering();
+        use egui::epaint::FontColorTransferFunction as Coverage;
         for palette in [Palette::dark(), Palette::light()] {
             let ctx = egui::Context::default();
             apply(&ctx, &palette);
             let options = ctx.global_style().visuals.text_options;
             assert_eq!(
                 options.color_transfer_function,
-                rendering.color_transfer_function(palette.dark),
+                if palette.dark {
+                    Coverage::DARK_MODE_DEFAULT
+                } else {
+                    Coverage::LIGHT_MODE_DEFAULT
+                },
                 "dark: {}",
                 palette.dark
             );
-            assert_eq!(options.subpixel_binning, rendering.subpixel_positioning);
+            assert!(options.subpixel_binning);
+            assert!(!options.font_hinting);
         }
     }
 

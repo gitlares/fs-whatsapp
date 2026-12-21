@@ -15,10 +15,19 @@ pub(crate) fn modal_id() -> egui::Id {
     egui::Id::unique("image-preview")
 }
 
+pub(super) fn reserve(app: &App, ctx: &egui::Context) -> bool {
+    app.image_preview.is_some()
+        && crate::macos::photo_viewer::reserve(
+            app,
+            super::rail::lights_past(ctx, 0.0),
+            ctx.zoom_factor(),
+        )
+}
+
 /// Reserve the host's modal keyboard boundary on action frames. AppKit
 /// owns the window contents, navigation, hit testing and first responder.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    if crate::macos::photo_viewer::reserve(app, ctx) {
+    if reserve(app, ctx) {
         egui::Modal::new(modal_id())
             .frame(egui::Frame::NONE)
             .backdrop_color(egui::Color32::TRANSPARENT)

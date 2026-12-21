@@ -392,14 +392,15 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
     app.actions.push(action);
 }
 
-pub(super) fn playback(app: &App, ctx: &egui::Context) -> (u64, f32, u8) {
+pub(super) fn playback(app: &App) -> (u64, f32, u8) {
     let Some(id) = app.player.current() else {
         return (0, 0., 0);
     };
     let status = app.player.status(id);
     let playing = matches!(status.state, crate::audio::State::Playing);
     if playing {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        app.process_waker()
+            .wake_after(std::time::Duration::from_millis(100));
     }
     (
         history_rows::key_of(id),

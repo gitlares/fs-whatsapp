@@ -721,7 +721,7 @@ fn perf_heavy_screens() {
 #[test]
 #[ignore = "performance measurement, run by hand"]
 fn perf_hidden() {
-    use fastframe_shell::{HEADLESS_SLEEP, HEADLESS_TICK, Headless, Resident};
+    use crate::app::Headless;
     println!("PERF-BEGIN hidden");
     for (label, typing) in [("hidden", false), ("hidden-contact-typing", true)] {
         let mut app = app();
@@ -731,29 +731,19 @@ fn perf_hidden() {
             app.typing.clear();
         }
         app.window_hidden = true;
-        let ctx = egui::Context::default();
         let mut simulated = Duration::ZERO;
         let mut ticks = 0usize;
         let mut cpu = Duration::ZERO;
         let mut waits = BTreeMap::<u128, usize>::new();
         while simulated < Duration::from_secs(60) {
-            ctx.begin_pass(egui::RawInput::default());
             let t = thread_cpu();
-            let answer = app.headless_frame(&ctx);
-            cpu += thread_cpu() - t;
-            let mut output = ctx.end_pass();
-            output.textures_delta.clear();
-            // As fastframe-shell sleeps: until the soonest repaint the tick
-            // asked for, never sooner than a tick, at most HEADLESS_SLEEP.
-            let repaint = output
-                .viewport_output
-                .get(&egui::ViewportId::ROOT)
-                .map_or(Duration::MAX, |viewport| viewport.repaint_delay);
-            let most = match answer {
-                Headless::WaitFor(wait) => wait,
-                _ => HEADLESS_SLEEP,
+            let Headless::Wait(delay) = app.headless_frame() else {
+                break;
             };
-            let wait = most.min(repaint.max(HEADLESS_TICK));
+            cpu += thread_cpu() - t;
+            let wait = delay
+                .unwrap_or(Duration::from_secs(30))
+                .clamp(Duration::from_millis(16), Duration::from_secs(30));
             *waits.entry(wait.as_millis()).or_default() += 1;
             simulated += wait;
             ticks += 1;

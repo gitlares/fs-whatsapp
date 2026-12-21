@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use egui::emath::GuiRounding;
 use egui::{
     Align, Align2, Color32, CornerRadius, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers,
     Rect, Sense, Stroke, Vec2, pos2, vec2,
@@ -729,7 +730,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         egui::WidgetInfo::labeled(egui::Role::Button, true, spoken.as_str())
                     });
                     if button.clicked() {
-                        if super::labels::native_menu_available(ui.ctx()) {
+                        if super::labels::native_menu_available(app) {
                             super::labels::open_native_menu(app, chat);
                         } else {
                             app.actions
@@ -2149,11 +2150,9 @@ fn composer(
                 // at fractional scales the glyphs round to the pixel grid off
                 // centre in it. Measured at this scale, snapped to a pixel.
                 let ink_middle = ink_middle(ui, line_height);
-                let top = fastframe_text::snap_to_pixels(
-                    row_height - line / 2.0 - (text_height - line_height) - ink_middle,
-                    ui.ctx().pixels_per_point(),
-                )
-                .max(0.0);
+                let top = (row_height - line / 2.0 - (text_height - line_height) - ink_middle)
+                    .round_to_pixels(ui.ctx().pixels_per_point())
+                    .max(0.0);
                 let bottom = (row_height - text_height - top).max(0.0);
                 Frame::new()
                     .fill(Color32::TRANSPARENT)

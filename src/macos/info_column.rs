@@ -2,12 +2,11 @@
 //! (`info_column.m`). `ui::info::native` describes the page as JSON items with
 //! ids and applies a click as the actions its id stands for; `ui::info` still
 //! draws the pane's header and reserves the column's rectangle; AppKit draws
-//! and scrolls the page. Headless fixtures, the demo with `FS_WHATS_EGUI_INFO`,
+//! and scrolls the page. Headless fixtures,
 //! an overlaid panel and every state the column has no control for (an editor
 //! open, a group's admin rows, a community's section) keep the egui page,
 //! which stays the reference.
 use crate::macos::WindowHost;
-use egui::{Context, Rect};
 use std::{cell::RefCell, collections::HashSet, ffi::c_void};
 
 type Notify = extern "C" fn(*const u8, usize);
@@ -49,8 +48,8 @@ unsafe extern "C" {
 /// One frame of the column: the page, where it goes, and the pictures it
 /// names that AppKit has not been given yet.
 pub struct Frame {
-    pub rect: Rect,
-    pub clip: Rect,
+    pub rect: [f32; 4],
+    pub clip: [f32; 4],
     pub hidden: bool,
     pub json: String,
     /// Identifies the page's subject, so a new one starts at the top.
@@ -60,7 +59,6 @@ pub struct Frame {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     events: Vec<String>,
     pending: Option<Frame>,
     exists: bool,
@@ -75,30 +73,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-fn bridge() -> egui::Id {
-    egui::Id::unique("native-info-bridge")
-}
-
-/// Only live windows can host AppKit. Headless fixtures keep the egui page.
-pub fn begin(ctx: &Context) {
-    // The demo can draw the egui page, to compare it with AppKit's.
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_INFO").is_some() {
-        return;
-    }
-    ctx.data_mut(|data| data.insert_temp(bridge(), true));
-    with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-    });
-}
-
-/// Whether this window can host the column at all.
-pub(crate) fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
 pub(crate) fn take_events() -> Vec<String> {
@@ -119,9 +93,7 @@ extern "C" fn notify(id: *const u8, len: usize) {
     let id = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(id, len) }).into_owned();
     with(|state| {
         state.events.push(id);
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
@@ -131,7 +103,7 @@ pub(crate) fn submit(frame: Frame) {
 }
 
 /// Called after layout: shows, moves or removes the column to match this frame.
-pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
+pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     let Some(view) = host.view() else {
         return;
     };
@@ -164,15 +136,8 @@ pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
             unsafe { fs_info_column_image(name.as_ptr(), bytes.as_ptr(), bytes.len()) };
         }
     }
-    let area = |rect: Rect| {
-        [
-            f64::from(rect.left()),
-            f64::from(rect.top()),
-            f64::from(rect.width()),
-            f64::from(rect.height()),
-        ]
-    };
-    let (rect, clip) = (area(pending.rect), area(pending.clip));
+
+    let (rect, clip) = (pending.rect.map(f64::from), pending.clip.map(f64::from));
     // SAFETY: host borrows the main-thread NSView. AppKit copies the page
     // during the call and retains only the static callback.
     let up = unsafe {
@@ -182,7 +147,7 @@ pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
             pending.json.len(),
             rect.as_ptr(),
             clip.as_ptr(),
-            f64::from(ctx.pixels_per_point()),
+            f64::from(ppp),
             pending.hidden,
             notify,
         )
@@ -193,7 +158,7 @@ pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
         created
     });
     if created {
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 
@@ -274,7 +239,15 @@ mod tests {
     }
 
     #[test]
-    fn a_headless_window_hosts_no_column() {
-        assert!(!hosted(&Context::default()));
+    fn closing_the_window_disables_native_columns_until_reattachment() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::app::App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        assert!(!app.window_attached);
+        app.window_attached = true;
+        app.window_gone();
+        assert!(!app.window_attached);
     }
 }

@@ -197,18 +197,11 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
         }
         return;
     }
-    let mut text = crate::macos::chat_search::take_query(app, egui::Id::unique("chat-search"))
-        .unwrap_or_else(|| app.search.clone());
-    let response = widgets::search_field(
-        ui,
-        app.locale,
-        &palette,
-        egui::Id::unique("chat-search"),
-        &mut text,
-        crate::i18n::gettext(app.locale, "Search").as_ref(),
-        width,
-    )
-    .tab_stop(Stop::Search);
+    let field = crate::macos::chat_search::Field::List;
+    let mut text =
+        crate::macos::chat_search::take_query(app, field).unwrap_or_else(|| app.search.clone());
+    let response =
+        widgets::chat_search_field(ui, app, field, &mut text, width).tab_stop(Stop::Search);
     if text != app.search {
         app.actions.push(Action::Search(text));
     }
@@ -252,6 +245,48 @@ fn list_header_buttons(app: &App) -> Vec<HeaderButton> {
     }]
 }
 
+/// AppKit owns pointer actions. Keep one stop in the list's keyboard order.
+fn new_chat_button(app: &mut App, ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let palette = app.palette;
+    app.new_chat_button = None;
+    if !app.window_attached
+        || app.new_chat_failed
+        || !ui.is_enabled()
+        || app.dialog.is_some()
+        || app.call_screen_up()
+        || app.media_overlay_up()
+        || egui::Popup::is_any_open(ui.ctx())
+    {
+        return theme::icon_button(
+            ui,
+            Icon::SquarePen,
+            HEADER_ICON,
+            palette.secondary,
+            palette.text,
+            tooltip,
+        );
+    }
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(HEADER_ICON + theme::ICON_BUTTON_PAD),
+        Sense::click(),
+    );
+    theme::reveal_focus(&response);
+    theme::focus_outline(ui, response.id, rect, 6.0);
+    #[cfg(any(test, feature = "demo"))]
+    super::focus::name_button(ui.ctx(), tooltip, response.id);
+    if ui.clip_rect().contains_rect(rect) {
+        app.new_chat_button = Some(crate::macos::new_chat::Placement {
+            rect: super::bounds(rect),
+            size: HEADER_ICON,
+            focused: ui.memory(|m| m.has_focus(response.id)),
+            tooltip: tooltip.into(),
+        });
+    } else {
+        theme::paint_icon(ui, Icon::SquarePen, rect, HEADER_ICON, palette.secondary);
+    }
+    response
+}
+
 /// Draws `buttons` in a right-to-left layout, with the macOS shortcuts in
 /// their tooltips when `macos`.
 fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton], macos: bool) {
@@ -268,7 +303,7 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 } else {
                     name.into_owned()
                 };
-                if crate::macos::new_chat::button(ui, &palette, HEADER_ICON, &tooltip)
+                if new_chat_button(app, ui, &tooltip)
                     .tab_stop(Stop::NewChat)
                     .clicked()
                 {
@@ -535,7 +570,7 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     }
     let palette = app.palette;
     let locale = app.locale;
-    let hosted = native::hosted(ui.ctx());
+    let hosted = app.window_attached;
     let live = hosted && labels::native_live(ui.ctx(), app, native::Row::Filters);
     let mut items: Vec<native::Item> = Vec::new();
     ui.add_space(8.0);
@@ -577,7 +612,7 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                         manage: false,
                         selected,
                         focus: chip.has_focus(),
-                        rect: native::pack(chip.rect),
+                        rect: crate::macos::pack(crate::ui::bounds(chip.rect)),
                         dot: None,
                         name: name.to_string(),
                         count: if count > 0 {
@@ -645,7 +680,7 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
         view.max.y = view.max.y.min(view.min.y + labels::CHIP_ROW_HEIGHT);
         native::submit(native::Frame {
             row: native::Row::Filters,
-            rect: view,
+            rect: super::bounds(view),
             hidden: !live,
             fade: (hidden > 0.5).then_some(CHIP_FADE),
             fade_left: (output.state.clamped_offset().x > 0.5).then_some(CHIP_FADE),
@@ -1200,10 +1235,10 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
 fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) -> bool {
     use crate::macos::chat_list as native;
     let ctx = ui.ctx().clone();
-    if !native::hosted(&ctx) {
+    if !app.window_attached {
         return false;
     }
-    let list_id = native::focus_id();
+    let list_id = super::table_focus_id();
     // The arrows opened a chat: the list keeps the focus the chat asked for.
     if native::keeping_focus(app.focus_composer) {
         app.focus_composer = false;
@@ -1228,7 +1263,11 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
         && let Some(chat) = app.open_chat_menu.take()
         && let Some(row) = app.chat(&chat)
     {
-        native::present_menu(&ctx, chat_menu(app, row), rect.left_top() + vec2(12.0, 8.0));
+        native::present_menu(
+            ctx.zoom_factor(),
+            chat_menu(app, row),
+            [rect.left() + 12.0, rect.top() + 8.0],
+        );
     }
     for event in native::take_events() {
         use native::ListEvent;
@@ -1243,7 +1282,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
                 if let Some(row) = app.chat(&chat)
                     && (!row.locked || app.locked_folder_open())
                 {
-                    native::present_menu(&ctx, chat_menu(app, row), at);
+                    native::present_menu(ctx.zoom_factor(), chat_menu(app, row), at);
                 }
             }
             ListEvent::Enter => app.actions.push(Action::FocusComposer),
@@ -1326,7 +1365,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
     let selected = app.open_chat.clone().unwrap_or_default();
     let focus = ctx.memory(|memory| memory.has_focus(list_id));
     native::submit(native::Frame {
-        rect,
+        rect: super::bounds(rect),
         hidden: !live,
         focus,
         offset,
@@ -2214,11 +2253,15 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         app.actions.push(Action::OpenChat(chat.id.clone()));
     }
     // Search results and the first frame can still use a Rust row.
-    if response.secondary_clicked() && crate::macos::chat_list::hosted(ui.ctx()) {
+    if response.secondary_clicked() && app.window_attached {
         let at = response
             .interact_pointer_pos()
             .unwrap_or_else(|| response.rect.center());
-        crate::macos::chat_list::present_menu(ui.ctx(), chat_menu(app, chat), at);
+        crate::macos::chat_list::present_menu(
+            ui.ctx().zoom_factor(),
+            chat_menu(app, chat),
+            [at.x, at.y],
+        );
     }
     response
 }
@@ -3048,6 +3091,30 @@ mod tests {
         assert_eq!(row.runs[1].text, "hola");
     }
 
+    #[test]
+    fn native_new_chat_matches_the_original_header_slot() {
+        let (_dir, mut app, _, ctx) = chat_list_app(1);
+        theme::apply(&ctx, &app.palette);
+        let mut original = None;
+        for native in [false, true] {
+            app.window_attached = native;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let response = new_chat_button(&mut app, ui, "New chat (⌘N)");
+                    if native {
+                        let layout = app.new_chat_button.as_ref().unwrap();
+                        assert_eq!(Some(layout.rect), original);
+                        assert_eq!(layout.size, 18.0);
+                        assert_eq!(layout.tooltip, "New chat (⌘N)");
+                    } else {
+                        original = Some(crate::ui::bounds(response.rect));
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        }
+    }
+
     /// Without a live window the egui rows draw the list: the headless
     /// layouts and every test that finds a row by its id keep working.
     #[test]
@@ -3055,7 +3122,7 @@ mod tests {
         let (_directory, mut app, ids, ctx) = chat_list_app(4);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui));
         output.textures_delta.clear();
-        assert!(!crate::macos::chat_list::hosted(&ctx));
+        assert!(!app.window_attached);
         assert!(
             ctx.data(|data| data.get_temp::<egui::Rect>(chat_row_id(&ids[0])))
                 .is_some()

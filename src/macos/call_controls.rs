@@ -7,8 +7,7 @@
 //! `NSMenu`s, and reports a click or a menu pick by the control's id. Hang up,
 //! accept, decline and an engaged toggle pass the palette's colour as the glass's
 //! tint (that colour is the control's meaning); no opacity is ever chosen here.
-//! Before macOS 26, in headless fixtures, with `FS_WHATS_EGUI_CALL=1` in the
-//! demo, and whenever a dialog or popup may draw over the screen, egui draws
+//! Before macOS 26, in headless fixtures, and whenever a dialog or popup may draw over the screen, egui draws
 //! the controls as it always did.
 use crate::{app::App, macos::WindowHost, theme::Icon};
 use egui::{Color32, Context, Id, Rect, Response, Ui, Vec2};
@@ -175,7 +174,6 @@ unsafe extern "C" {
 
 #[derive(Default)]
 struct State {
-    ctx: Option<Context>,
     /// Clicks (sub -1) and menu picks (the entry's index) not yet seen.
     events: Vec<(u16, i32)>,
     host: usize,
@@ -214,28 +212,17 @@ extern "C" fn notify(id: i32, sub: i32) {
     log::info!("PROBE control {id} sent {sub}");
     with(|state| {
         state.events.push((id as u16, sub));
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
+        super::wake_process();
     });
 }
 
 /// The live window uses AppKit from its first frame. Headless tests draw
 /// egui's controls. The demo can keep them, to compare.
 pub fn begin(ctx: &Context) {
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_CALL").is_some() {
-        return;
-    }
     ctx.data_mut(|data| {
         data.get_temp_mut_or_insert_with(key(), || true);
     });
-    let events = with(|state| {
-        if state.ctx.is_none() {
-            state.ctx = Some(ctx.clone());
-        }
-        std::mem::take(&mut state.events)
-    });
+    let events = with(|state| std::mem::take(&mut state.events));
     if !events.is_empty() {
         ctx.data_mut(|data| {
             data.get_temp_mut_or_default::<Vec<(u16, i32)>>(key().with("events"))
