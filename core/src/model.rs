@@ -1230,7 +1230,7 @@ pub struct InteractiveCard {
     pub thumbnail: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Hash, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InteractiveButton {
     pub label: String,
     /// Validated HTTP(S) target, also retained for older archived cards.
@@ -1240,7 +1240,7 @@ pub struct InteractiveButton {
     pub action: InteractiveAction,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Hash, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum InteractiveAction {
     #[default]
     Unavailable,
@@ -1249,7 +1249,7 @@ pub enum InteractiveAction {
     Select(Vec<InteractiveOption>),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Hash, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InteractiveOption {
     pub section: String,
     pub title: String,

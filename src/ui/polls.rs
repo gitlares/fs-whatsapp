@@ -316,22 +316,7 @@ pub fn ballot(
                     });
                 }
             }
-            let detail = if pending {
-                crate::i18n::gettext(locale, "Sending vote…")
-            } else if state.refresh_failed {
-                crate::i18n::gettext(
-                    locale,
-                    "Waiting for your phone · earlier votes may be missing",
-                )
-            } else if state.refreshing && !state.history_complete {
-                crate::i18n::gettext(locale, "Loading earlier votes from your phone…")
-            } else if !state.history_complete {
-                crate::i18n::gettext(locale, "Earlier votes have not been loaded yet")
-            } else {
-                crate::i18n::ngettext(locale, "{} voter", "{} voters", state.voters as u32)
-                    .replace("{}", &state.voters.to_string())
-                    .into()
-            };
+            let detail = vote_detail(locale, state, pending);
             let line = widgets::line(
                 ui,
                 &detail,
@@ -592,7 +577,30 @@ pub fn results(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
     });
 }
 
-fn selection_after_click(state: &PollState, index: usize) -> Option<Vec<usize>> {
+pub(crate) fn vote_detail(
+    locale: crate::i18n::Locale,
+    state: &PollState,
+    pending: bool,
+) -> std::borrow::Cow<'static, str> {
+    if pending {
+        crate::i18n::gettext(locale, "Sending vote…")
+    } else if state.refresh_failed {
+        crate::i18n::gettext(
+            locale,
+            "Waiting for your phone · earlier votes may be missing",
+        )
+    } else if state.refreshing && !state.history_complete {
+        crate::i18n::gettext(locale, "Loading earlier votes from your phone…")
+    } else if !state.history_complete {
+        crate::i18n::gettext(locale, "Earlier votes have not been loaded yet")
+    } else {
+        crate::i18n::ngettext(locale, "{} voter", "{} voters", state.voters as u32)
+            .replace("{}", &state.voters.to_string())
+            .into()
+    }
+}
+
+pub(crate) fn selection_after_click(state: &PollState, index: usize) -> Option<Vec<usize>> {
     let mut choices = state.selected.clone();
     if choices.contains(&index) {
         choices.retain(|&choice| choice != index);

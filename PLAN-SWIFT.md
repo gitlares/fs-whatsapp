@@ -48,7 +48,7 @@ Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas
 
 - `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
 - Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
-- El historial debe completar la navegación por teclado y la compatibilidad con los tipos de mensaje pendientes, incluidas encuestas y mensajes interactivos. Falta conservar la posición en las transiciones que todavía usan egui.
+- El historial debe completar la navegación por teclado y la compatibilidad con los tipos de mensaje pendientes, incluidos carruseles, ubicaciones y contactos. Falta conservar la posición en las transiciones que todavía usan egui.
 
 ## Criterios de retirada de egui
 
@@ -180,7 +180,7 @@ Para comprobar el contrato sin abrir una ventana visible, usar el siguiente ensa
 ```sh
 scripts/with-build sh -ec '
   swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
-    -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryText.swift \
+    -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryChoices.swift swift/HistoryText.swift \
     swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift swift/HistoryPanel.swift swift/HistoryAlbum.swift swift/HistoryMotion.swift swift/PhotoViewer.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
   HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/ht"
 '
@@ -275,3 +275,18 @@ Rust gestiona reproducción, sonido, posición y descargas. AppKit presenta el f
 Con `demo,swift` y `FS_WHATS_NATIVE_HISTORY=1`, abrir `--demo-page video-expanded` o `--demo-page motion-viewer`. Probar pausa con la barra espaciadora, posición, velocidad, silencio, cambio de miniatura y regreso con Escape. Alternar entre la foto fija y su clip con el botón superior. En la demo, `FS_WHATS_NATIVE_HISTORY_TEST=viewer-motion` pausa tras el primer tramo reproducido para inspeccionar el fotograma. Comprobar en el Mac los ajustes de accesibilidad, VoiceOver y pantalla completa antes de cerrar la revisión.
 
 En una pasada con el mismo binario de desarrollo, `video-expanded`, 1096 × 781 puntos y el historial Swift activado, se alternó `FS_WHATS_EGUI_VIEWER=0` y `1`. La mediana de las 24 muestras finales fue de 91,24 MiB con AppKit y 98,14 MiB con egui (−6,91 MiB antes del redondeo). Los picos con arranque fueron de 298,33 y 306,83 MiB. La CPU media final fue de 0,0 % en ambos casos. Ambas demos perdieron el primer plano en los tres controles finales. Estas medidas corresponden al reposo tras la reproducción con datos ficticios. No estiman la diferencia con una cuenta real ni en primer plano.
+
+### Encuestas y botones del historial Swift
+
+Con `demo,swift` y `FS_WHATS_NATIVE_HISTORY=1`, las encuestas y las tarjetas sin carrusel ya no obligan al chat a volver a egui. TextKit distribuye las filas y AppKit crea controles solo para las opciones visibles. Los chats cortos quedan junto al compositor. Rust valida la cuenta, la conversación, la revisión del mensaje y la disponibilidad de la acción antes de tramitar un clic. Las claves de votación, los destinos de los botones y los códigos de copia permanecen en Rust.
+
+Probar `poll-voted`, `interactive-actions`, `interactive-media` e `interactive-list-dialog`. Comprobar el voto, los resultados, la vuelta de la lista al chat y la imagen de cabecera. Las pruebas usan datos sintéticos. Quedan pendientes la entrega real y la verificación con VoiceOver.
+
+Medición local del 21 de diciembre de 2026 con la demo de desarrollo a 1096 × 781 puntos. Se comparó la revisión anterior con dos pasadas tras el cambio. Cada celda indica la mediana de la huella física de las últimas 24 muestras y el máximo observado desde el arranque, en MiB.
+
+| Escena | Antes, egui | Swift 1 | Swift 2 |
+| --- | ---: | ---: | ---: |
+| `interactive-actions` | 119,38 / 313,64 | 134,41 / 336,92 | 144,56 / 353,83 |
+| `poll-voted` | 111,07 / 316,77 | 127,25 / 340,24 | 145,64 / 332,83 |
+
+La huella subió en las dos pasadas. Solo la referencia mantuvo el primer plano en los tres controles. La CPU media de las últimas muestras varió entre 0 y 0,27 %. El ejecutable sigue incluyendo ambos motores. Queda por medir la aplicación cuando se retire la ventana de eframe.

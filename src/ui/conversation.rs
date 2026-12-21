@@ -9275,7 +9275,7 @@ fn button_entries(
                 .then(|| interactive_action(message, index, button))
                 .flatten(),
             enabled,
-            hint: (!enabled).then(|| interactive_reason(view, message, button)),
+            hint: button_blocker(view, message, button),
         });
     }
 }
@@ -10960,48 +10960,50 @@ fn interactive_enabled(
     message: &Message,
     button: &crate::model::InteractiveButton,
 ) -> bool {
-    use crate::model::InteractiveAction;
-    button.url.is_some()
-        || match &button.action {
-            InteractiveAction::Copy(_) => true,
-            InteractiveAction::Reply | InteractiveAction::Select(_) => {
-                view.connected
-                    && view.chat.can_send()
-                    && !message.from_me
-                    && !message.edited
-                    && !view
-                        .interactive_pending
-                        .contains(&(message.chat.clone(), message.id.clone()))
-            }
-            InteractiveAction::Unavailable => false,
-        }
+    button_blocker(view, message, button).is_none()
 }
 
-/// Why [`interactive_enabled`] refuses a button.
-fn interactive_reason(
+fn button_blocker(
     view: &View<'_>,
     message: &Message,
     button: &crate::model::InteractiveButton,
-) -> ButtonBlocker {
+) -> Option<ButtonBlocker> {
+    interactive_blocker(
+        message,
+        button,
+        view.connected,
+        view.chat.can_send(),
+        view.interactive_pending,
+    )
+}
+
+/// Both renderers must agree on which actions are available. Recheck at dispatch.
+pub(crate) fn interactive_blocker(
+    message: &Message,
+    button: &crate::model::InteractiveButton,
+    connected: bool,
+    writable: bool,
+    pending: &HashSet<(ChatId, String)>,
+) -> Option<ButtonBlocker> {
     use crate::model::InteractiveAction;
-    let sends = matches!(
-        button.action,
-        InteractiveAction::Reply | InteractiveAction::Select(_)
-    );
-    if sends
-        && view
-            .interactive_pending
-            .contains(&(message.chat.clone(), message.id.clone()))
-    {
-        ButtonBlocker::Sending
-    } else if sends && !view.connected {
-        ButtonBlocker::Offline
-    } else if sends && !view.chat.can_send() {
-        ButtonBlocker::ReadOnly
-    } else if sends && message.from_me {
-        ButtonBlocker::OwnMessage
+    if button.url.is_some() || matches!(button.action, InteractiveAction::Copy(_)) {
+        return None;
+    }
+    if matches!(button.action, InteractiveAction::Unavailable) {
+        return Some(ButtonBlocker::Elsewhere);
+    }
+    if !pending.is_empty() && pending.contains(&(message.chat.clone(), message.id.clone())) {
+        Some(ButtonBlocker::Sending)
+    } else if !connected {
+        Some(ButtonBlocker::Offline)
+    } else if !writable {
+        Some(ButtonBlocker::ReadOnly)
+    } else if message.from_me {
+        Some(ButtonBlocker::OwnMessage)
+    } else if message.edited {
+        Some(ButtonBlocker::Elsewhere)
     } else {
-        ButtonBlocker::Elsewhere
+        None
     }
 }
 
@@ -11009,7 +11011,7 @@ fn interactive_reason(
 /// and, in its own match arm, their translation, so a new reason cannot go
 /// untranslated: the hover text and a screen reader both read the latter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ButtonBlocker {
+pub(crate) enum ButtonBlocker {
     Sending,
     Offline,
     ReadOnly,
@@ -11041,7 +11043,7 @@ impl ButtonBlocker {
 
     /// As the bubble's hover text shows it and the keyboard menu speaks it,
     /// translated.
-    fn said(self, locale: crate::i18n::Locale) -> String {
+    pub(crate) fn said(self, locale: crate::i18n::Locale) -> String {
         use crate::i18n::gettext;
         match self {
             Self::Sending => gettext(locale, "Sending reply…"),
@@ -11056,7 +11058,7 @@ impl ButtonBlocker {
 
 /// What using an interactive button does, for a click and for the message
 /// menu alike. `None` for a button with nothing to do here.
-fn interactive_action(
+pub(crate) fn interactive_action(
     message: &Message,
     index: usize,
     button: &crate::model::InteractiveButton,
@@ -11210,8 +11212,8 @@ fn interactive_buttons(
                 color,
             );
         }
-        if !enabled {
-            let reason = interactive_reason(view, message, button).said(view.locale);
+        if let Some(reason) = button_blocker(view, message, button) {
+            let reason = reason.said(view.locale);
             response.on_hover_text(format!("{}\n{reason}", button.label));
         } else if let Some(url) = &button.url {
             if response

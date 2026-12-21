@@ -16,6 +16,12 @@ typedef struct {
     FSHStr clip;
 } FSHMedia;
 typedef struct {
+    FSHStr label, hint;
+    uint8_t kind, enabled, selected;
+    size_t count, voters;
+    int32_t code;
+} FSHChoice;
+typedef struct {
     uint64_t key;
     uint8_t kind, own, tick, flags;
     int64_t ts;
@@ -29,6 +35,7 @@ typedef struct {
     uint8_t tint[4];
     FSHStr forwarded, call_detail;
     uint8_t album_len, selectable;
+    const FSHChoice *choices; size_t choice_count;
 } FSHItem;
 typedef struct {
     uint64_t key, serial;

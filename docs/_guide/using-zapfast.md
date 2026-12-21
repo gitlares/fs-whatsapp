@@ -110,6 +110,13 @@ menu grouped by emoji. Choose an emoji to react or choose your current one
 to remove it. Click the quoted part of a reply to jump to its source.
 Right-click a call record for call options.
 
+Click a poll answer to vote or click your selected answer to withdraw it.
+Choose **Show votes** to see the results. On an interactive message, use
+the buttons below the text to reply, open a list, follow a link or copy
+a code. Hover over a disabled button to see why it is unavailable.
+Cards with a picture open it in the same viewer as other photos.
+Conversations with carousels still use the original transcript.
+
 Command-click a message to start selecting. Use the boxes or click a row
 to toggle it. Shift-click to extend the range or drag across rows. An album
 splits into individual pictures while selecting. Right-click for deletion

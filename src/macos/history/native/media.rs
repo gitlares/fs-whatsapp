@@ -31,6 +31,9 @@ impl<'a> Card<'a> {
     pub(super) fn new(message: &'a Message) -> Option<Self> {
         let (kind, title, detail) = match &message.content {
             Content::Image { media, .. } => (1, "", bytes(media.size)),
+            Content::Interactive {
+                card: Some(card), ..
+            } => (1, "", bytes(card.image.as_ref()?.size)),
             Content::Sticker { media, .. } => (6, "", bytes(media.size)),
             Content::Video {
                 note: true,
@@ -100,13 +103,22 @@ impl<'a> Card<'a> {
         };
         let data: &[u8] = match &self.message.content {
             Content::Audio { waveform, .. } => waveform,
-            Content::Image { .. } | Content::Sticker { .. } if path.is_some() => &[],
-            _ => self
-                .message
-                .thumbnail
-                .as_deref()
-                .filter(|v| v.len() <= 64 * 1024)
-                .unwrap_or_default(),
+            Content::Image { .. } | Content::Interactive { .. } | Content::Sticker { .. }
+                if path.is_some() =>
+            {
+                &[]
+            }
+            _ => match &self.message.content {
+                Content::Interactive {
+                    card: Some(card), ..
+                } => card
+                    .thumbnail
+                    .as_deref()
+                    .or(self.message.thumbnail.as_deref()),
+                _ => self.message.thumbnail.as_deref(),
+            }
+            .filter(|v| v.len() <= 64 * 1024)
+            .unwrap_or_default(),
         };
         let extra = match &self.message.content {
             Content::Image { motion, .. } => motion.as_ref(),
@@ -201,7 +213,10 @@ pub(super) fn menu(
         "Open file"
     };
     add(open, Action::OpenFile(path.clone()));
-    if matches!(message.content, Content::Image { .. }) {
+    if matches!(
+        message.content,
+        Content::Image { .. } | Content::Interactive { .. }
+    ) {
         add("Copy image", Action::CopyImage(path.clone()));
     }
     add(
@@ -287,15 +302,17 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
         return;
     };
     let action = match (kind, content) {
-        (17, Content::Image { .. }) => match crate::image_preview::open_target(&path, true) {
-            crate::image_preview::OpenTarget::Preview => Action::PreviewImage {
-                path,
-                chat: chat.into(),
-                message: id,
-                card: None,
-            },
-            crate::image_preview::OpenTarget::External => Action::OpenFile(path),
-        },
+        (17, Content::Image { .. } | Content::Interactive { .. }) => {
+            match crate::image_preview::open_target(&path, true) {
+                crate::image_preview::OpenTarget::Preview => Action::PreviewImage {
+                    path,
+                    chat: chat.into(),
+                    message: id,
+                    card: None,
+                },
+                crate::image_preview::OpenTarget::External => Action::OpenFile(path),
+            }
+        }
         (17, Content::Document { .. }) => Action::OpenFile(path),
         (17, Content::Sticker { .. }) => Action::PreviewSticker(path),
         (17, Content::Video { gif: true, .. }) => Action::OpenFile(path),

@@ -166,6 +166,7 @@ final class HistoryController: NSObject {
         text.discardCards()
         text.stopMotion()
         text.refreshChecks()
+        text.refreshChoices()
         scheduleFrost()
         let newPinned = offset >= maximum - 4
         if pinned != newPinned {
@@ -228,6 +229,7 @@ final class HistoryController: NSObject {
         if host.subviews.first !== surface {
             host.addSubview(surface, positioned: .below, relativeTo: nil)
         }
+        let blockingChanged = text.blocked != (f.blocked != 0)
         let selectionChanged = text.interaction(f)
         let resized = selectionChanged || scroll.frame != rect || top != scroll.contentInsets.top || bottom != scroll.contentInsets.bottom
         let changed = f.mode != 0
@@ -253,7 +255,7 @@ final class HistoryController: NSObject {
                     .contains(where: { $0.own != 0 && $0.kind == 0 }) { pinned = true }
             }
             text.layout.ensureLayout(for: text.textContainer!)
-            text.sizeToFit()
+            text.fitTranscript(height: max(0, scroll.contentView.bounds.height - top - bottom))
             if !pinned, let (key, delta) = anchor, let start = text.start(of: key) {
                 jump(text.lineY(start) - delta)
             } else {
@@ -282,6 +284,9 @@ final class HistoryController: NSObject {
         if !scroll.isHidden {
             if resized || changed || text.selecting || f.scroll_bottom != 0 || f.scroll_key != 0 || f.page != 0 {
                 text.refreshChecks()
+            }
+            if blockingChanged || reopening || resized || changed || f.scroll_bottom != 0 || f.scroll_key != 0 || f.page != 0 {
+                text.refreshChoices()
             }
             if f.highlight != 0 { text.flash(f.highlight) }
         }

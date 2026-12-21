@@ -372,6 +372,13 @@ coding agent access to anyone's chats or enable a live integration.
   (text, deleted messages and simple text quotes). Swift also handles forwards,
   rich replies, reaction menus and call records. Try `history-replies` and
   check that resizing preserves hit targets in `HistoryPanel.swift`.
+  For polls and non-carousel interactive messages, HistoryChoices.swift
+  lays out the labels and creates buttons only inside the viewport. Resolve
+  each option against the displayed revision, current message and account
+  in history/native/choices.rs. Keep vote details, copy values and button
+  destinations in Rust. Check poll-voted, interactive-actions, interactive-media
+  and interactive-list-dialog in the offline demo, including reopening after
+  a modal. Carousels still require the reference transcript.
   Keep quote enrichment inside the source chat and resolve actions in Rust
   against the current message. Swift also supports link
   cards, individual photos, ordinary videos, files and audio in

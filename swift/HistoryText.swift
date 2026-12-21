@@ -38,7 +38,7 @@ private extension NSAttributedString.Key {
 final class HistoryText: NSTextView {
     var notify: FSHNotify?
     private(set) var selecting = false
-    private var blocked = false
+    private(set) var blocked = false
     private var accent = NSColor.controlAccentColor
     private var press: (key: UInt64, shift: Bool)?
     private var sweepTo: UInt64?
@@ -88,6 +88,62 @@ final class HistoryText: NSTextView {
 
     // Only visible rows need controls. Rust owns the complete set, including
     // messages outside the TextKit window and the anchor for Shift-click.
+    private var hasChoices = false
+    private var choiceButtons = [ObjectIdentifier: HistoryChoiceButton]()
+
+    @objc private func choose(_ sender: HistoryChoiceButton) {
+        guard !selecting, !blocked, sender.isEnabled, sender.superview === self else { return }
+        notify?(Int32(sender.tag), Int64(bitPattern: sender.key))
+    }
+
+    func refreshChoices() {
+        guard hasChoices || !choiceButtons.isEmpty else { return }
+        var stale = Set(choiceButtons.keys)
+        defer {
+            for id in stale { choiceButtons.removeValue(forKey: id)?.removeFromSuperview() }
+        }
+        guard hasChoices, !selecting, !blocked, !visibleRect.isEmpty, document.length > 0 else { return }
+        let local = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+        let glyphs = layout.glyphRange(forBoundingRect: local, in: textContainer!)
+        let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        document.enumerateAttribute(.attachment, in: range) { value, part, _ in
+            guard let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryChoice,
+                  cell.code != 0 else { return }
+            let frame = self.attachmentFrame(cell, at: part.location)
+            guard frame.intersects(self.visibleRect) else { return }
+            let key = self.key(at: part.location)
+            if cell.code == 36 {
+                if !cell.requested {
+                    cell.requested = true
+                    self.notify?(36, Int64(bitPattern: key))
+                }
+                return
+            }
+            let id = ObjectIdentifier(cell)
+            stale.remove(id)
+            let button: HistoryChoiceButton
+            if let existing = self.choiceButtons[id] {
+                button = existing
+            } else {
+                button = HistoryChoiceButton(frame: .zero)
+                button.isBordered = false
+                button.target = self
+                button.action = #selector(choose(_:))
+                self.choiceButtons[id] = button
+                self.addSubview(button)
+            }
+            button.frame = frame.insetBy(dx: -7, dy: 0)
+            button.key = key
+            button.tag = Int(cell.code)
+            button.isEnabled = cell.available
+            button.toolTip = cell.hint.isEmpty ? nil : cell.hint
+            button.setAccessibilityRole(cell.kind == 2 ? .checkBox : .button)
+            button.setAccessibilityLabel([cell.label.string, cell.tally.string].filter { !$0.isEmpty }.joined(separator: ", "))
+            button.setAccessibilityHelp(button.toolTip)
+            button.state = cell.selected ? .on : .off
+        }
+    }
+
     func refreshChecks() {
         guard selecting || !checks.isEmpty else { return }
         var stale = Set(checks.keys)
@@ -173,6 +229,7 @@ final class HistoryText: NSTextView {
     private var tracking: NSTrackingArea?
     private var hover: NSView?
     private var hoverKey: UInt64 = 0
+    private weak var forwardControl: NSView?
     private var styles: [Int: NSParagraphStyle] = [:]
     private let bodyFont = NSFont.systemFont(ofSize: 13.5)
     private let timeFont = NSFont.systemFont(ofSize: 10.5)
@@ -219,7 +276,15 @@ final class HistoryText: NSTextView {
     }
 
     private func style(_ paragraph: NSAttributedString, outgoing: Bool) -> NSParagraphStyle {
-        let limit = max(1, min(floor(bounds.width * 0.65), 560) - 26)
+        var limit = max(1, min(floor(bounds.width * 0.65), 560) - 26)
+        if hasChoices {
+            paragraph.enumerateAttribute(.attachment, in: NSRange(location: 0, length: paragraph.length)) { value, _, stop in
+                if (value as? NSTextAttachment)?.attachmentCell is HistoryChoice {
+                    limit = min(limit, 321)
+                    stop.pointee = true
+                }
+            }
+        }
         let box = paragraph.boundingRect(with: NSSize(width: limit, height: CGFloat.greatestFiniteMagnitude),
                                          options: [.usesLineFragmentOrigin, .usesFontLeading])
         let tight = min(ceil(box.width) + 1, limit)
@@ -238,12 +303,32 @@ final class HistoryText: NSTextView {
         return p
     }
 
+    // Keep short conversations just above the composer. TextKit and the
+    // attachment hit tests both use this origin, including during resize.
+    private var extraTop: CGFloat = 0
+    override var textContainerOrigin: NSPoint {
+        var point = super.textContainerOrigin
+        point.y += extraTop
+        return point
+    }
+
+    func fitTranscript(height: CGFloat) {
+        let used = ceil(layout.usedRect(for: textContainer!).maxY) + 2 * textContainerInset.height
+        let padding = max(0, floor(height) - used)
+        if extraTop != padding {
+            extraTop = padding
+            needsDisplay = true
+        }
+        setFrameSize(NSSize(width: bounds.width, height: used + padding))
+    }
+
     func rewrap() {
         discardCards(all: true)
         document.enumerateAttribute(.attachment, in: all) { value, _, _ in
             let cell = (value as? NSTextAttachment)?.attachmentCell
             (cell as? HistoryMedia)?.fit(self.bounds.width)
             (cell as? HistoryPanel)?.fit(self.bounds.width)
+            (cell as? HistoryChoice)?.fit(self.bounds.width)
             (cell as? HistoryAlbum)?.fit(self.bounds.width)
         }
         styles.removeAll(keepingCapacity: true)
@@ -286,7 +371,10 @@ final class HistoryText: NSTextView {
         accent = historyColor(f.mention)
         fills = [historyColor(f.bubble_in), historyColor(f.bubble_out), historyColor(f.pill)]
         let chunk = NSMutableAttributedString()
-        if f.mode == 1 { albumParents.removeAll(keepingCapacity: true) }
+        if f.mode == 1 {
+            albumParents.removeAll(keepingCapacity: true)
+            hasChoices = false
+        }
         let items = UnsafeBufferPointer(start: f.items, count: f.item_count)
         var next = 0
         for (index, item) in items.enumerated() {
@@ -308,6 +396,17 @@ final class HistoryText: NSTextView {
             if item.name.len > 0 {
                 add(item.name.inline + "\u{2028}", .systemFont(ofSize: 12, weight: .semibold),
                     historyColor(item.name_rgba))
+            }
+            let choices = UnsafeBufferPointer(start: item.choices, count: item.choice_count)
+            let poll = choices.first?.kind == 1
+            func choice(_ record: FSHChoice) {
+                hasChoices = true
+                let cell = HistoryChoice(record, ink: ink, dim: dim, accent: accent, link: link)
+                cell.fit(bounds.width)
+                let attachment = NSTextAttachment(data: nil, ofType: nil)
+                attachment.attachmentCell = cell
+                add("\u{2028}", bodyFont, ink)
+                p.append(NSAttributedString(attachment: attachment))
             }
             let call = item.flags & 16 != 0
             let hasReactions = item.reactions.len > 0
@@ -366,7 +465,7 @@ final class HistoryText: NSTextView {
             } else {
                 let bodyStart = p.length
                 if item.span_count == 0 {
-                    add(item.text.inline, bodyFont, ink)
+                    add(item.text.inline, poll ? .systemFont(ofSize: 14, weight: .semibold) : bodyFont, ink)
                 } else {
                     for span in UnsafeBufferPointer(start: item.spans, count: item.span_count) {
                         appendSpan(span, to: p, dim: dim, link: link, accent: accent)
@@ -380,7 +479,11 @@ final class HistoryText: NSTextView {
                     p.append(NSAttributedString(attachment: attachment))
                     add("\u{2028}", bodyFont, ink)
                 }
-                if controls != nil || frameless {
+                if poll {
+                    for record in choices where record.kind < 4 { choice(record) }
+                }
+                if !choices.isEmpty && p.length > bodyStart { add("\u{2028}", timeFont, dim) }
+                if controls != nil || frameless || !choices.isEmpty {
                     add("\t", timeFont, dim)
                 }
                 let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
@@ -391,6 +494,7 @@ final class HistoryText: NSTextView {
                         item.tick == 4 ? .systemBlue : item.tick == 5 ? .systemRed : dim)
                 }
             }
+            for record in choices where record.kind >= 4 { choice(record) }
             if hasReactions {
                 add("\u{2028}", bodyFont, ink)
                 panel(.reactions)
@@ -546,6 +650,8 @@ final class HistoryText: NSTextView {
                 bar.album.paintActions(frame)
             } else if let grid = cell as? HistoryAlbum, frame.intersects(dirtyRect) {
                 grid.paint(frame, in: self)
+            } else if let choice = cell as? HistoryChoice {
+                choice.paint(frame)
             } else if let panel = cell as? HistoryPanel {
                 let row = self.document.mutableString.paragraphRange(for: part)
                 let rect = panel.panelRect(frame, bubble: self.bubble(row, kind: self.kind(at: part.location)))
@@ -729,6 +835,7 @@ final class HistoryText: NSTextView {
                 let button = historyButton(symbol, name, target: self, action: #selector(action(_:)), tag: 6 + index)
                 button.contentTintColor = ink
                 glass.contentView = button
+                if index == 2 { forwardControl = glass }
                 holder.addSubview(glass)
             }
             bar.contentView = holder
@@ -736,7 +843,9 @@ final class HistoryText: NSTextView {
             hover = bar
         }
         hoverKey = key
-        hover?.setFrameOrigin(NSPoint(x: kind == 0 ? bubble.maxX + 8 : bubble.minX - 104, y: bubble.midY - 14))
+        let forward = row(at: point).map { document.attribute(.selectableMessage, at: $0.location, effectiveRange: nil) != nil } ?? false
+        forwardControl?.isHidden = !forward
+        hover?.setFrameOrigin(NSPoint(x: kind == 0 ? bubble.maxX + 8 : bubble.minX - (forward ? 104 : 70), y: bubble.midY - 14))
         hover?.isHidden = false
     }
 }

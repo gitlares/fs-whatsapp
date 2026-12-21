@@ -97,6 +97,8 @@ const DEFAULT_ON: bool = false;
 
 mod native {
     #[cfg(feature = "swift")]
+    mod choices;
+    #[cfg(feature = "swift")]
     mod media;
     use crate::app::App;
     use crate::macos::chat_list::FfiStr;
@@ -181,6 +183,10 @@ mod native {
         album_len: u8,
         #[cfg(feature = "swift")]
         selectable: u8,
+        #[cfg(feature = "swift")]
+        choices: *const choices::FfiChoice,
+        #[cfg(feature = "swift")]
+        choice_count: usize,
     }
 
     #[repr(C)]
@@ -377,8 +383,9 @@ mod native {
             }
             let messages = &app.conversations.get(&self.chat)?.messages;
             let name_of = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
-            history_rows::materialize(
-                &self.slots[range],
+            let slots = &self.slots[range];
+            let rows = history_rows::materialize(
+                slots,
                 messages,
                 &history_rows::Context {
                     group: chat.is_group(),
@@ -397,7 +404,18 @@ mod native {
                         .as_ref()
                         .map(|(id, count)| (id.as_str(), *count)),
                 },
-            )
+            )?;
+            #[cfg(feature = "swift")]
+            let rows = {
+                let mut rows = rows;
+                for (row, slot) in rows.iter_mut().zip(slots) {
+                    if row.kind == Kind::Message {
+                        row.choices = choices::list(app, &messages[slot.source], chat.can_send());
+                    }
+                }
+                rows
+            };
+            Some(rows)
         }
     }
 
@@ -823,6 +841,13 @@ mod native {
         let mut attachments = records.iter().peekable();
         #[cfg(feature = "swift")]
         let forwarded = crate::i18n::gettext(app.locale, "Forwarded");
+        #[cfg(feature = "swift")]
+        let choice_records: Vec<_> = rows
+            .iter()
+            .flat_map(|r| r.choices.iter().map(choices::ffi))
+            .collect();
+        #[cfg(feature = "swift")]
+        let mut remaining_choices = choice_records.as_slice();
         let items: Vec<FfiItem> = rows
             .iter()
             .enumerate()
@@ -879,6 +904,13 @@ mod native {
                     },
                     #[cfg(feature = "swift")]
                     album_len: row.album_len,
+                    #[cfg(feature = "swift")]
+                    choices: remaining_choices
+                        .split_off(..row.choices.len())
+                        .expect("one record per choice")
+                        .as_ptr(),
+                    #[cfg(feature = "swift")]
+                    choice_count: row.choices.len(),
                     #[cfg(feature = "swift")]
                     selectable: u8::from(
                         row.kind == Kind::Message
@@ -1287,7 +1319,11 @@ mod native {
         );
         // Split albums into selectable messages only when entering selection.
         #[cfg(feature = "swift")]
-        let key = key ^ u64::from(app.selection.is_some());
+        let key = choices::fingerprint(
+            key ^ u64::from(app.selection.is_some()),
+            app,
+            chat.can_send(),
+        );
         let slots = CACHE.with_borrow_mut(|cache| {
             if cache.revision != Some(key) {
                 cache.slots = history_rows::index(
@@ -1370,6 +1406,10 @@ mod native {
                     text.hash(&mut hasher);
                     preview.is_some().hash(&mut hasher);
                 }
+                #[cfg(feature = "swift")]
+                crate::model::Content::Poll { .. } | crate::model::Content::Interactive { .. } => {
+                    history_rows::interaction_revision(message).hash(&mut hasher)
+                }
                 crate::model::Content::DisappearingTimer { seconds } => seconds.hash(&mut hasher),
                 crate::model::Content::Call {
                     video,
@@ -1428,12 +1468,26 @@ mod native {
         };
         #[cfg(feature = "swift")]
         let mut sweep_anchor = None;
+        #[cfg(feature = "swift")]
+        let mut activated = HashSet::new();
         for (kind, value) in EVENTS.with_borrow_mut(std::mem::take) {
             #[cfg(feature = "swift")]
             if app.selection.is_some() && !matches!(kind, 2..=5 | 11..=14 | 29..=35) {
                 continue;
             }
             match kind {
+                #[cfg(feature = "swift")]
+                36 | 37 | 5000.. => {
+                    let sent = STATE.with_borrow(|state| state.sent.clone());
+                    if let Some(row) = sent
+                        .iter()
+                        .find(|r| r.key == value as u64 && r.kind == Kind::Message)
+                        && let Some(action) = choices::action(app, &chat, row, kind)
+                        && activated.insert((value, kind == 36))
+                    {
+                        app.actions.push(action);
+                    }
+                }
                 #[cfg(feature = "swift")]
                 28..=30 | 32..=33 => {
                     let Some(id) = id_of(value) else { continue };
@@ -1592,7 +1646,9 @@ mod native {
                     else {
                         continue;
                     };
-                    if matches!(message.content, crate::model::Content::Call { .. }) {
+                    if matches!(message.content, crate::model::Content::Call { .. })
+                        || (kind == 8 && !crate::app::can_select(&message.content))
+                    {
                         continue;
                     }
                     app.actions.push(match kind {
@@ -1743,11 +1799,13 @@ mod native {
                     pinned: !pinned,
                 }),
             ));
-            entries.push((
-                label("Forward"),
-                Some(crate::ui::conversation::forward_action(chat, id)),
-            ));
-            entries.push((label("Select"), Some(Action::SelectMessage(id.to_owned()))));
+            if crate::app::can_select(&message.content) {
+                entries.push((
+                    label("Forward"),
+                    Some(crate::ui::conversation::forward_action(chat, id)),
+                ));
+                entries.push((label("Select"), Some(Action::SelectMessage(id.to_owned()))));
+            }
         }
         entries.push((String::new(), None));
         if message.from_me && !revoked {
@@ -1918,6 +1976,108 @@ mod native {
         STATE.with_borrow_mut(|s| s.account = None);
         click(&mut app, 20, "answer");
         assert!(app.actions.is_empty());
+        close();
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_choices_validate_the_visible_ballot_and_card() {
+        use crate::model::{Action, Content, Dialog};
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        let show = |app: &mut App, page: &str| {
+            crate::demo::apply_flags(app, Some(page));
+            let chat = app.open_chat.clone().unwrap();
+            let slots = history_rows::index(&app.conversations[&chat].messages, app.locale, None)
+                .expect("native chat");
+            let end = slots.len();
+            let plan = Plan {
+                account: app.core.id.clone(),
+                chat: chat.clone(),
+                revision: 1,
+                slots: Rc::new(slots),
+                divider: None,
+            };
+            let rows = plan.rows(app, 0..end).unwrap();
+            STATE.with_borrow_mut(|s| {
+                s.account = Some(app.core.id.clone());
+                s.chat.clone_from(&chat);
+                s.sent = Rc::new(rows);
+            });
+            app.actions.clear();
+            chat
+        };
+        let click = |app: &mut App, id: &str, code| {
+            EVENTS.with_borrow_mut(|e| e.push((code, history_rows::key_of(id) as i64)));
+            drain_events(app);
+            app.actions.pop()
+        };
+        let chat = show(&mut app, "poll-voted");
+        let vote = |app: &mut App, code| click(app, "poll-demo", code);
+        assert!(matches!(vote(&mut app,5001),Some(Action::VotePoll{choices,..}) if choices==[1]));
+        assert!(
+            matches!(vote(&mut app,5000),Some(Action::VotePoll{choices,..}) if choices.is_empty())
+        );
+        assert!(matches!(
+            vote(&mut app, 37),
+            Some(Action::ShowDialog(Dialog::PollResults { .. }))
+        ));
+        assert!(vote(&mut app, 36).is_none());
+        assert!(vote(&mut app, 5003).is_none());
+        assert!(vote(&mut app, 8).is_none());
+        app.poll_voting.insert((chat.clone(), "poll-demo".into()));
+        assert!(vote(&mut app, 5001).is_none());
+        app.poll_voting.clear();
+        let Content::Poll { options, .. } =
+            &mut app.conversations.get_mut(&chat).unwrap().messages[0].content
+        else {
+            unreachable!()
+        };
+        options.swap(0, 1);
+        assert!(vote(&mut app, 5001).is_none());
+        show(&mut app, "interactive-media");
+        assert!(STATE.with_borrow(|s| {
+            s.sent
+                .iter()
+                .any(|r| r.id == "interactive-card" && r.media.is_some() && r.choices.len() == 3)
+        }));
+        let chat = show(&mut app, "interactive-actions");
+        let act = |app: &mut App, code| click(app, "interactive-card", code);
+        assert!(matches!(
+            act(&mut app, 5000),
+            Some(Action::ReplyInteractive {
+                button: 0,
+                choice: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            act(&mut app, 5001),
+            Some(Action::ShowDialog(Dialog::InteractiveList {
+                button: 1,
+                ..
+            }))
+        ));
+        assert!(act(&mut app, 5003).is_none());
+        assert!(act(&mut app, 37).is_none());
+        app.chat_mut(&chat).unwrap().read_only = true;
+        assert!(act(&mut app, 5000).is_none());
+        app.chat_mut(&chat).unwrap().read_only = false;
+        app.link = crate::backend::LinkStatus::Connecting;
+        assert!(act(&mut app, 5001).is_none());
+        assert!(matches!(act(&mut app,5002),Some(Action::CopyText(code)) if code=="CEDAR20"));
+        let Content::Interactive { card: Some(c), .. } =
+            &mut app.conversations.get_mut(&chat).unwrap().messages[0].content
+        else {
+            unreachable!()
+        };
+        c.buttons.swap(0, 2);
+        assert!(act(&mut app, 5002).is_none());
         close();
     }
 

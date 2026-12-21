@@ -39,6 +39,20 @@ pub struct Quote {
     pub spans: Box<[crate::markup::Span]>,
 }
 
+/// Presentation only. Rust resolves action indices against the live message.
+#[cfg(feature = "swift")]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Choice {
+    pub label: String,
+    pub hint: String,
+    pub kind: u8,
+    pub enabled: bool,
+    pub selected: bool,
+    pub count: usize,
+    pub voters: usize,
+    pub code: i32,
+}
+
 /// One row of the native history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -66,6 +80,8 @@ pub struct Row {
     pub quote: Option<Box<Quote>>,
     #[cfg(feature = "swift")]
     pub flags: u8,
+    #[cfg(feature = "swift")]
+    pub choices: Box<[Choice]>,
     #[cfg(feature = "swift")]
     pub album_len: u8,
     #[cfg(feature = "swift")]
@@ -123,6 +139,9 @@ fn has_card(content: &Content) -> bool {
             Content::Text {
                 preview: Some(_), ..
             } => true,
+            Content::Interactive { card: Some(c), .. } => {
+                c.image.is_some() && c.carousel.is_empty()
+            }
             Content::Image { .. } | Content::Video { .. } | Content::Sticker { .. } => true,
             Content::Document { media, .. } | Content::Audio { media, .. } => media.album.is_none(),
             _ => false,
@@ -166,6 +185,14 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
             voice_note,
             ..
         } => (seconds, waveform, voice_note).hash(&mut hash),
+        Content::Interactive {
+            card: Some(card), ..
+        } => {
+            card.thumbnail
+                .as_ref()
+                .map(|v| (v.as_ptr(), v.len()))
+                .hash(&mut hash);
+        }
         Content::Image { caption, .. } => caption.hash(&mut hash),
         Content::Video {
             seconds,
@@ -216,7 +243,10 @@ pub fn supported(message: &Message) -> bool {
                 cfg!(feature = "swift") || (preview.is_none() && plain(text))
             }
             Content::Revoked | Content::DisappearingTimer { .. } => true,
-            Content::Call { .. } => cfg!(feature = "swift"),
+            Content::Interactive { card, .. } => {
+                cfg!(feature = "swift") && card.as_ref().is_none_or(|c| c.carousel.is_empty())
+            }
+            Content::Poll { .. } | Content::Call { .. } => cfg!(feature = "swift"),
             content if has_card(content) => true,
             _ => false,
         }
@@ -244,10 +274,45 @@ fn tick_of(message: &Message) -> Tick {
 #[cfg(feature = "swift")]
 pub fn interaction_revision(message: &Message) -> u64 {
     use std::hash::{Hash, Hasher};
-    if message.quoted.is_none() && message.reactions.is_empty() {
+    if message.quoted.is_none()
+        && message.reactions.is_empty()
+        && !matches!(
+            message.content,
+            Content::Poll { .. } | Content::Interactive { .. }
+        )
+    {
         return 0;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    match &message.content {
+        Content::Poll {
+            question,
+            options,
+            state: s,
+        } => {
+            (
+                question,
+                options,
+                s.selectable,
+                s.voters,
+                &s.counts,
+                &s.selected,
+                s.can_vote,
+                s.history_complete,
+                s.refresh_needed,
+                s.refreshing,
+                s.refresh_failed,
+            )
+                .hash(&mut h);
+        }
+        Content::Interactive { text, card } => {
+            (text, message.edited, message.from_me).hash(&mut h);
+            if let Some(c) = card {
+                (&c.body, &c.buttons, c.needs_phone).hash(&mut h);
+            }
+        }
+        _ => {}
+    }
     if let Some(q) = &message.quoted {
         (&q.chat, &q.id, &q.sender, &q.summary).hash(&mut h);
     }
@@ -457,6 +522,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             #[cfg(feature = "swift")]
             flags: 0,
             #[cfg(feature = "swift")]
+            choices: Box::default(),
+            #[cfg(feature = "swift")]
             album_len: 0,
             #[cfg(feature = "swift")]
             revision: 0,
@@ -494,6 +561,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             quote: None,
             #[cfg(feature = "swift")]
             flags: 0,
+            #[cfg(feature = "swift")]
+            choices: Box::default(),
             #[cfg(feature = "swift")]
             album_len: 0,
             #[cfg(feature = "swift")]
@@ -537,6 +606,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             #[cfg(feature = "swift")]
             flags: 0,
             #[cfg(feature = "swift")]
+            choices: Box::default(),
+            #[cfg(feature = "swift")]
             album_len: 0,
             #[cfg(feature = "swift")]
             revision: 0,
@@ -554,7 +625,15 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
     let call = crate::ui::calls::Entry::of(message);
     #[cfg(feature = "swift")]
     let (text, spans) = match &message.content {
-        Content::Text { text, .. } => styled_body(text, message, context),
+        Content::Text { text, .. } | Content::Interactive { text, card: None } => {
+            styled_body(text, message, context)
+        }
+        Content::Poll { question, .. } => (question.clone(), Box::default()),
+        Content::Interactive { card: Some(c), .. } if c.body.is_empty() && c.image.is_none() => (
+            crate::i18n::gettext(context.locale, "Interactive message").into_owned(),
+            Box::default(),
+        ),
+        Content::Interactive { card: Some(c), .. } => styled_body(&c.body, message, context),
         Content::Image { caption, .. }
         | Content::Video { caption, .. }
         | Content::Document { caption, .. } => {
@@ -627,6 +706,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
         name: (context.group && !message.from_me).then(|| who.clone()),
         name_hue: crate::util::hue(&message.sender),
         quote,
+        #[cfg(feature = "swift")]
+        choices: Box::default(),
         #[cfg(feature = "swift")]
         album_len: 0,
         #[cfg(feature = "swift")]

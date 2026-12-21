@@ -593,6 +593,62 @@ struct HistoryTests {
         check(syncHistory(view, nil, &state, { _, _ in }) && scroll.isHidden)
         sync(0, 0..<0)
         check(!scroll.isHidden && host.subviews.count == 1)
+        // Rust lends choice records for the duration of syncHistory only.
+        func ballot(_ mode: UInt8, blocked: Bool = false) {
+            var f = FSHFrame()
+            f.ppp = frame.ppp
+            f.w = 700
+            f.h = 500
+            f.inset_top = 60
+            f.inset_bottom = 50
+            f.mode = mode
+            f.blocked = blocked ? 1 : 0
+            Array("Workshop".utf8).withUnsafeBufferPointer { bytes in
+                let title = FSHStr(ptr: bytes.baseAddress, len: bytes.count)
+                let choices = [(1, 36), (2, 5000), (2, 5001), (3, 0), (4, 37)].map { kind, code in
+                    var record = FSHChoice()
+                    record.kind = UInt8(kind)
+                    record.code = Int32(code)
+                    record.label = title
+                    record.selected = code == 5000 ? 1 : 0
+                    record.enabled = code == 5001 ? 0 : 1
+                    return record
+                }
+                choices.withUnsafeBufferPointer { list in
+                    var item = FSHItem()
+                    item.key = 405
+                    item.text = title
+                    item.choices = list.baseAddress
+                    item.choice_count = list.count
+                    withUnsafePointer(to: &item) { pointer in
+                        f.items = mode == 1 ? pointer : nil
+                        f.item_count = mode == 1 ? 1 : 0
+                        check(syncHistory(view, &f, &state, { HistoryTests.event = ($0, $1) }))
+                    }
+                }
+            }
+        }
+        func options() -> [HistoryChoiceButton] { text.subviews.compactMap { $0 as? HistoryChoiceButton } }
+        event = nil
+        ballot(1, blocked: true)
+        check(options().isEmpty)
+        ballot(0)
+        check(event?.0 == 36 && event?.1 == 405)
+        event = nil
+        text.refreshChoices()
+        check(event == nil && options().count == 3)
+        check(text.string.filter { $0 == "\u{fffc}" }.count == 5)
+        let vote = options().first { $0.tag == 5000 }!
+        check(vote.state == .on && vote.frame.intersects(text.visibleRect))
+        check(options().first { $0.tag == 5001 }?.isEnabled == false)
+        vote.performClick(nil)
+        check(event?.0 == 5000 && event?.1 == 405)
+        options().first { $0.tag == 37 }!.performClick(nil)
+        check(event?.0 == 37 && event?.1 == 405)
+        ballot(0, blocked: true)
+        check(options().isEmpty)
+        sync(1, 100..<180)
+        check(options().isEmpty)
         richText(text, board)
         media(text, board)
         panels(text, board)
