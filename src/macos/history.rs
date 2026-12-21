@@ -132,16 +132,19 @@ mod native {
 
     #[cfg(feature = "swift")]
     fn runs(row: &Row) -> impl Iterator<Item = FfiSpan> + '_ {
-        row.spans.iter().map(|span| FfiSpan {
-            text: FfiStr::of(&span.text),
-            link: link_token(row.key, span),
-            flags: u8::from(span.bold)
-                | (u8::from(span.italic) << 1)
-                | (u8::from(span.strike) << 2)
-                | (u8::from(span.mono) << 3)
-                | (u8::from(span.mention) << 4)
-                | (u8::from(span.quote && span.text.starts_with('▎')) << 5),
-        })
+        row.spans
+            .iter()
+            .chain(row.quote.iter().flat_map(|q| q.spans.iter()))
+            .map(|span| FfiSpan {
+                text: FfiStr::of(&span.text),
+                link: link_token(row.key, span),
+                flags: u8::from(span.bold)
+                    | (u8::from(span.italic) << 1)
+                    | (u8::from(span.strike) << 2)
+                    | (u8::from(span.mono) << 3)
+                    | (u8::from(span.mention) << 4)
+                    | (u8::from(span.quote && span.text.starts_with('▎')) << 5),
+            })
     }
 
     #[repr(C)]
@@ -165,6 +168,16 @@ mod native {
         span_count: usize,
         #[cfg(feature = "swift")]
         media: *const media::FfiMedia,
+        #[cfg(feature = "swift")]
+        quote_spans: *const FfiSpan,
+        #[cfg(feature = "swift")]
+        quote_count: usize,
+        #[cfg(feature = "swift")]
+        tint: [u8; 4],
+        #[cfg(feature = "swift")]
+        forwarded: FfiStr,
+        #[cfg(feature = "swift")]
+        call_detail: FfiStr,
     }
 
     #[repr(C)]
@@ -342,6 +355,10 @@ mod native {
                     name_of: &name_of,
                     #[cfg(feature = "swift")]
                     mention_name: &|id| app.mention_name(id),
+                    #[cfg(feature = "swift")]
+                    me: app.me.as_deref(),
+                    #[cfg(feature = "swift")]
+                    chat_name: &chat.name,
                     my_name: app.me_name.as_deref().unwrap_or_default(),
                     starred: app.stars.get(&self.chat),
                     divider: self
@@ -470,7 +487,7 @@ mod native {
 
     extern "C" fn notify(kind: i32, value: i64) {
         #[cfg(feature = "swift")]
-        if matches!(kind, 9 | 15 | 16) {
+        if matches!(kind, 9 | 15 | 16 | 21) {
             crate::swift_bridge::history_menu_host().remember_click();
         }
         EVENTS.with_borrow_mut(|events| events.push((kind, value)));
@@ -700,6 +717,8 @@ mod native {
         let records: Vec<_> = cards.iter().map(|(k, c)| (*k, c.ffi())).collect();
         #[cfg(feature = "swift")]
         let mut attachments = records.iter().peekable();
+        #[cfg(feature = "swift")]
+        let forwarded = crate::i18n::gettext(app.locale, "Forwarded");
         let items: Vec<FfiItem> = rows
             .iter()
             .map(|row| {
@@ -709,6 +728,13 @@ mod native {
                 let row_spans = remaining
                     .split_off(..row.spans.len())
                     .expect("one run per span");
+                #[cfg(feature = "swift")]
+                let quote_spans = remaining
+                    .split_off(..row.quote.as_ref().map_or(0, |q| q.spans.len()))
+                    .expect("one run per quote span");
+                let flags = u8::from(row.edited) | (u8::from(row.starred) << 1);
+                #[cfg(feature = "swift")]
+                let flags = flags | row.flags;
                 FfiItem {
                     key: row.key,
                     kind: match row.kind {
@@ -725,11 +751,44 @@ mod native {
                         Tick::Read => 4,
                         Tick::Failed => 5,
                     },
-                    flags: u8::from(row.edited) | (u8::from(row.starred) << 1),
+                    flags,
                     timestamp: row.timestamp,
                     text: FfiStr::of(&row.text),
                     name: row.name.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+                    #[cfg(not(feature = "swift"))]
                     quote: row.quote.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+                    #[cfg(feature = "swift")]
+                    quote: row
+                        .quote
+                        .as_ref()
+                        .map_or(FfiStr::EMPTY, |q| FfiStr::of(&q.name)),
+                    #[cfg(feature = "swift")]
+                    quote_spans: quote_spans.as_ptr(),
+                    #[cfg(feature = "swift")]
+                    quote_count: quote_spans.len(),
+                    #[cfg(feature = "swift")]
+                    forwarded: if row.flags & 4 != 0 {
+                        FfiStr::of(&forwarded)
+                    } else {
+                        FfiStr::EMPTY
+                    },
+                    #[cfg(feature = "swift")]
+                    call_detail: row.call_detail.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+                    #[cfg(feature = "swift")]
+                    tint: rgba(if let Some(q) = &row.quote {
+                        let bubble = if row.own {
+                            palette.bubble_out
+                        } else {
+                            palette.bubble_in
+                        };
+                        crate::ui::conversation::quote_tint(
+                            palette, bubble, q.mine, q.direct, &q.sender,
+                        )
+                    } else if row.flags & 64 != 0 {
+                        palette.danger
+                    } else {
+                        palette.accent
+                    }),
                     reactions: FfiStr::of(&row.reactions),
                     footer: FfiStr::of(&row.footer),
                     header: FfiStr::of(&row.copy_header),
@@ -1083,14 +1142,14 @@ mod native {
             hash_mentions(&message.mentions, &mut hasher);
             message.reactions.len().hash(&mut hasher);
             for reaction in &message.reactions {
-                reaction.emoji.hash(&mut hasher);
+                (&reaction.emoji, &reaction.sender, reaction.from_me).hash(&mut hasher);
             }
             message.quoted.is_some().hash(&mut hasher);
             if let Some(quote) = &message.quoted {
                 quote.sender.hash(&mut hasher);
                 quote.sender_name.hash(&mut hasher);
                 quote.summary.hash(&mut hasher);
-                quote.chat.is_some().hash(&mut hasher);
+                (&quote.chat, &quote.id).hash(&mut hasher);
                 hash_mentions(&quote.mentions, &mut hasher);
                 quote.labelled.hash(&mut hasher);
             }
@@ -1101,6 +1160,13 @@ mod native {
                     preview.is_some().hash(&mut hasher);
                 }
                 crate::model::Content::DisappearingTimer { seconds } => seconds.hash(&mut hasher),
+                crate::model::Content::Call {
+                    video,
+                    status,
+                    duration,
+                    group,
+                    participants,
+                } => (video, *status as u8, duration, group, participants).hash(&mut hasher),
                 _ => {}
             }
             stars
@@ -1156,6 +1222,27 @@ mod native {
                 13 => EDGES.set((Some(value as u64), EDGES.get().1)),
                 14 => EDGES.set((EDGES.get().0, Some(value as u64))),
                 #[cfg(feature = "swift")]
+                20 | 21 => {
+                    let sent = STATE.with_borrow(|s| s.sent.clone());
+                    if let Some(row) = sent.iter().find(|row| row.key == value as u64)
+                        && let Some(message) = app
+                            .conversations
+                            .get(&chat)
+                            .and_then(|c| c.message(&row.id))
+                        && row.revision == history_rows::interaction_revision(message)
+                    {
+                        if kind == 20
+                            && let Some(quote) = &message.quoted
+                        {
+                            app.actions
+                                .push(crate::ui::conversation::quote_jump_action(quote));
+                        } else if kind == 21 && !message.reactions.is_empty() {
+                            let entries = reaction_menu(app, message);
+                            MENU.with_borrow_mut(|menu| *menu = Some(entries));
+                        }
+                    }
+                }
+                #[cfg(feature = "swift")]
                 17..=19 | 1000..=2000 => {
                     let sent = STATE.with_borrow(|s| s.sent.clone());
                     if app.current_chat().is_some()
@@ -1210,24 +1297,22 @@ mod native {
                         MENU.with_borrow_mut(|menu| *menu = Some(entries));
                     }
                 }
-                6 => {
-                    if let Some(id) = id_of(value) {
-                        app.actions
-                            .push(crate::ui::conversation::open_reaction_picker_action(
-                                &chat, &id, false,
-                            ));
+                6..=8 | 10 => {
+                    let Some(id) = id_of(value) else { continue };
+                    let Some(message) = app.conversations.get(&chat).and_then(|c| c.message(&id))
+                    else {
+                        continue;
+                    };
+                    if matches!(message.content, crate::model::Content::Call { .. }) {
+                        continue;
                     }
-                }
-                7 | 10 => {
-                    if let Some(id) = id_of(value) {
-                        app.actions.push(Action::Reply(id));
-                    }
-                }
-                8 => {
-                    if let Some(id) = id_of(value) {
-                        app.actions
-                            .push(crate::ui::conversation::forward_action(&chat, &id));
-                    }
+                    app.actions.push(match kind {
+                        6 => {
+                            crate::ui::conversation::open_reaction_picker_action(&chat, &id, false)
+                        }
+                        8 => crate::ui::conversation::forward_action(&chat, &id),
+                        _ => Action::Reply(id),
+                    });
                 }
                 _ => {}
             }
@@ -1267,6 +1352,48 @@ mod native {
         ]
     }
 
+    #[cfg(feature = "swift")]
+    fn reaction_menu(app: &App, message: &crate::model::Message) -> MenuEntries {
+        use crate::ui::conversation::{own_reaction, reaction_choice, reaction_groups};
+        let mine = own_reaction(message);
+        let can_send = app
+            .chat(&message.chat)
+            .is_some_and(crate::model::Chat::can_send);
+        let react = |emoji: &str| {
+            can_send.then(|| crate::model::Action::React {
+                chat: message.chat.clone(),
+                message: message.id.clone(),
+                emoji: reaction_choice(mine, emoji),
+            })
+        };
+        let mut entries = Vec::new();
+        let mut people = Vec::new();
+        let you = crate::i18n::gettext(app.locale, "You");
+        for (emoji, group) in reaction_groups(message) {
+            let title = if mine == Some(emoji) {
+                format!(
+                    "{emoji}  {}",
+                    crate::i18n::gettext(app.locale, "Remove your reaction")
+                )
+            } else {
+                format!("{emoji}  {}", group.len())
+            };
+            entries.push((title, react(emoji)));
+            for reaction in group {
+                let name = if reaction.from_me {
+                    you.to_string()
+                } else {
+                    app.display_name_or(&reaction.sender, None)
+                };
+                let remove = if reaction.from_me { react(emoji) } else { None };
+                people.push((format!("{emoji}  {name}"), remove));
+            }
+        }
+        entries.push((String::new(), None));
+        entries.extend(people);
+        entries
+    }
+
     /// The subset of egui's message menu the native history offers: an empty label is a separator,
     /// and an entry without an action is shown unavailable.
     fn message_menu(app: &App, chat: &str, id: &str) -> Option<MenuEntries> {
@@ -1280,6 +1407,18 @@ mod native {
             .find(|message| message.id == id)?;
         let locale = app.locale;
         let label = |text: &'static str| gettext(locale, text).into_owned();
+        if let Content::Call { group, .. } = message.content {
+            if !crate::ui::conversation::can_call_back(app.chat(chat)?.kind, group) {
+                return Some(vec![(label("Group calls happen on the phone"), None)]);
+            }
+            return Some(vec![
+                (label("Voice call"), Some(Action::StartCall(chat.into()))),
+                (
+                    label("Video call"),
+                    Some(Action::StartVideoCall(chat.into())),
+                ),
+            ]);
+        }
         let starred = app.stars.get(chat).is_some_and(|ids| ids.contains(id));
         let pinned = app.pins.get(chat).is_some_and(|ids| ids.contains(id));
         let revoked = matches!(message.content, Content::Revoked);
@@ -1393,6 +1532,104 @@ mod native {
         // to its end before returning.
         let chosen = unsafe { fs_history_menu(view, items.as_ptr(), items.len()) };
         usize::try_from(chosen).ok()
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_replies_routes_and_call_menus_are_bound_to_the_current_message() {
+        use crate::model::Action;
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("history-replies"));
+        let chat = app.open_chat.clone().unwrap();
+        let slots =
+            history_rows::index(&app.conversations[&chat].messages, app.locale, None).unwrap();
+        let end = slots.len();
+        let plan = Plan {
+            account: app.core.id.clone(),
+            chat: chat.clone(),
+            revision: 1,
+            slots: Rc::new(slots),
+            divider: None,
+        };
+        let rows = plan.rows(&app, end - 5..end).unwrap();
+        assert_ne!(rows[0].flags & 4, 0);
+        let quote = rows[1].quote.as_ref().unwrap();
+        assert!(quote.direct && !quote.mine);
+        assert!(quote.spans[0].bold);
+        assert!(quote.spans.iter().any(|span| span.text.contains("7:30")));
+        assert_eq!(rows[3].quote.as_ref().unwrap().name, "You");
+        assert_ne!(rows[3].flags & 8, 0);
+        assert_ne!(rows[4].flags & 32, 0);
+        for id in ["voice-log", "video-log"] {
+            let menu = message_menu(&app, &chat, id).unwrap();
+            assert_eq!(menu.len(), 2);
+            assert!(matches!(&menu[0].1, Some(Action::StartCall(id)) if id == &chat));
+            assert!(matches!(&menu[1].1, Some(Action::StartVideoCall(id)) if id == &chat));
+        }
+        STATE.with_borrow_mut(|s| {
+            s.account = Some(app.core.id.clone());
+            s.chat.clone_from(&chat);
+            s.sent = Rc::new(rows);
+        });
+        let click = |app: &mut App, kind, id: &str| {
+            EVENTS.with_borrow_mut(|events| events.push((kind, history_rows::key_of(id) as i64)));
+            drain_events(app);
+        };
+        app.actions.clear();
+        for kind in [6, 7, 8, 10] {
+            click(&mut app, kind, "video-log");
+        }
+        assert!(app.actions.is_empty());
+        click(&mut app, 20, "answer");
+        assert!(matches!(app.actions.pop(),Some(Action::ScrollTo(id)) if id=="route"));
+        click(&mut app, 21, "confirmed");
+        let menu = MENU.with_borrow_mut(Option::take).unwrap();
+        assert!(matches!(&menu[0].1, Some(Action::React { emoji, .. }) if emoji.is_empty()));
+        click(&mut app, 21, "answer");
+        let menu = MENU.with_borrow_mut(Option::take).unwrap();
+        assert!(matches!(&menu[0].1, Some(Action::React { emoji, .. }) if emoji=="❤️"));
+        app.chat_mut(&chat).unwrap().read_only = true;
+        click(&mut app, 21, "confirmed");
+        let menu = MENU.with_borrow_mut(Option::take).unwrap();
+        assert!(menu.iter().all(|(_, action)| action.is_none()));
+        app.chat_mut(&chat).unwrap().read_only = false;
+        let answer = app
+            .conversations
+            .get_mut(&chat)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|m| m.id == "answer")
+            .unwrap();
+        answer.quoted.as_mut().unwrap().chat = Some("another".into());
+        click(&mut app, 20, "answer");
+        click(&mut app, 21, "answer");
+        assert!(app.actions.is_empty() && MENU.with_borrow(Option::is_none));
+        let rows = plan.rows(&app, end - 5..end).unwrap();
+        assert!(
+            !rows[1]
+                .quote
+                .as_ref()
+                .unwrap()
+                .spans
+                .iter()
+                .any(|s| s.text.contains("7:30"))
+        );
+        STATE.with_borrow_mut(|s| s.sent = Rc::new(rows));
+        click(&mut app, 20, "answer");
+        assert!(
+            matches!(app.actions.pop(),Some(Action::OpenMessage {chat,message}) if chat=="another" && message=="route")
+        );
+        STATE.with_borrow_mut(|s| s.account = None);
+        click(&mut app, 20, "answer");
+        assert!(app.actions.is_empty());
+        close();
     }
 
     #[cfg(feature = "swift")]

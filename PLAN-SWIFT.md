@@ -155,7 +155,7 @@ Para comprobar el contrato sin abrir una ventana visible, usar el siguiente ensa
 scripts/with-build sh -ec '
   swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
     -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryText.swift \
-    swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift swift/PhotoViewer.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
+    swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift swift/HistoryPanel.swift swift/PhotoViewer.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
   HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/ht"
 '
 ```
@@ -201,3 +201,22 @@ Para comparar, usar `--demo-page preview` con `demo,swift` y alternar `FS_WHATS_
 En la última pasada de `preview` sin capturas, con el mismo binario de desarrollo de 1096 × 781 puntos, la mediana de huella física fue de 103,28 MiB con egui y 121,89 MiB con AppKit (+18,61 MiB). Los picos con arranque fueron 320,61 y 331,55 MiB y las medias de las últimas 24 lecturas de CPU fueron 0,06 % y 1,38 %. La ventana de AppKit estuvo al frente en dos de tres controles y la de egui en ninguno. Otras pasadas variaron con los cambios de foco. Las cifras describen la demo con ambos motores compilados y no permiten aislar el coste del visor.
 
 Se probó `viewer-back` en la ventana de la demo. La foto recibió el foco y Escape devolvió la conversación con su lista y controles. La prueba de AppKit sin ventana visible cubre además Tab, flechas, cambio de tamaño y retirada del visor. Quedan pendientes la revisión visual, VoiceOver, pantalla completa y los ajustes de accesibilidad en la Mac.
+
+### Respuestas, reenvíos, reacciones y llamadas en el historial Swift
+
+La escena `history-replies` añade estos cuatro casos a `history-rich`. Con `FS_WHATS_NATIVE_HISTORY=1` el historial permanece en TextKit. Rust decide el autor, el color y el texto de cada cita. En una respuesta privada conserva el resumen guardado y resuelve el salto al chat original solo al hacer clic. Swift usa adjuntos de texto para los bloques internos y conserva una única vista de historial. La última burbuja de cada grupo muestra la cola. La marca de continuación viaja con el mensaje nuevo para que el anterior conserve su identidad y la selección.
+
+Para revisar, pulsar una cita, abrir la lista de reacciones, probar el menú contextual de las llamadas, copiar entre dos mensajes y ajustar el ancho. Las pruebas cubren también cambios de cuenta, acciones obsoletas y chats de solo lectura. La demo permite probar el menú de llamadas sin conectar al servicio.
+
+La ventana sigue en eframe. Los álbumes, los stickers, los GIF, las notas de vídeo, la reproducción de vídeo y otros contenidos aún pendientes pueden devolver el historial completo a egui. Quedan por verificar VoiceOver, pantalla completa y la paridad visual con el usuario.
+
+Dos pasadas sin capturas con la ventana de 1096 × 781 y el binario de desarrollo `demo,swift`. Se midió la mediana de la huella física en las últimas 24 muestras. El pico incluye el arranque.
+
+| Orden | Historial | Mediana MiB | Pico MiB | CPU media en reposo | Al frente en los tres controles |
+| --- | --- | ---: | ---: | ---: | --- |
+| 1 | egui | 123,88 | 319,83 | 0,03 % | No |
+| 1 | Swift | 145,47 | 344,95 | 0,00 % | Sí |
+| 2 | Swift | 143,55 | 354,88 | 0,00 % | No |
+| 2 | egui | 117,72 | 322,08 | <0,01 % | No |
+
+La diferencia observada fue de +21,59 y +25,83 MiB con Swift. El foco varió y ambos motores seguían compilados. La prueba usa datos ficticios y no estima la huella de una aplicación sin egui.

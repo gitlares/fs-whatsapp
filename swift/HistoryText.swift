@@ -22,6 +22,9 @@ func historyColor(_ c: HistoryRGBA) -> NSColor {
 }
 
 private extension NSAttributedString.Key {
+    static let continuesRun = Self("FSHContinuesRun")
+    static let reaction = Self("FSHReaction")
+    static let call = Self("FSHCall")
     static let rowKey = Self("FSHKey")
     static let rowKind = Self("FSHKind")
     static let copyHeader = Self("FSHHeader")
@@ -60,7 +63,7 @@ final class HistoryText: NSTextView {
     private var hover: NSView?
     private var hoverKey: UInt64 = 0
     private var styles: [Int: NSParagraphStyle] = [:]
-    private let bodyFont = NSFont.systemFont(ofSize: 14)
+    private let bodyFont = NSFont.systemFont(ofSize: 13.5)
     private let timeFont = NSFont.systemFont(ofSize: 10.5)
     private let centered: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
@@ -105,19 +108,19 @@ final class HistoryText: NSTextView {
     }
 
     private func style(_ paragraph: NSAttributedString, outgoing: Bool) -> NSParagraphStyle {
-        let limit = max(1, min(floor(bounds.width * 0.75), 560) - 24)
+        let limit = max(1, min(floor(bounds.width * 0.65), 560) - 26)
         let box = paragraph.boundingRect(with: NSSize(width: limit, height: CGFloat.greatestFiniteMagnitude),
                                          options: [.usesLineFragmentOrigin, .usesFontLeading])
         let tight = min(ceil(box.width) + 1, limit)
         let key = Int(tight) * 2 + (outgoing ? 1 : 0)
         if let cached = styles[key] { return cached }
         let p = NSMutableParagraphStyle()
-        p.paragraphSpacingBefore = 15
+        p.paragraphSpacingBefore = 19
         p.lineBreakMode = .byWordWrapping
-        let free = max(0, bounds.width - 24 - tight)
-        p.headIndent = outgoing ? free : 24
+        let free = max(0, bounds.width - 30 - tight)
+        p.headIndent = outgoing ? free : 30
         p.firstLineHeadIndent = p.headIndent
-        p.tailIndent = outgoing ? -24 : -free
+        p.tailIndent = outgoing ? -30 : -free
         styles[key] = p
         return p
     }
@@ -125,7 +128,9 @@ final class HistoryText: NSTextView {
     func rewrap() {
         discardCards(all: true)
         document.enumerateAttribute(.attachment, in: all) { value, _, _ in
-            ((value as? NSTextAttachment)?.attachmentCell as? HistoryMedia)?.fit(self.bounds.width)
+            let cell = (value as? NSTextAttachment)?.attachmentCell
+            (cell as? HistoryMedia)?.fit(self.bounds.width)
+            (cell as? HistoryPanel)?.fit(self.bounds.width)
         }
         styles.removeAll(keepingCapacity: true)
         document.beginEditing()
@@ -142,16 +147,17 @@ final class HistoryText: NSTextView {
     // Rust has already resolved WhatsApp markup, names and link destinations.
     // Appending runs avoids translating UTF-8 offsets into UTF-16 glyph indices.
     private func appendSpan(_ span: FSHSpan, to paragraph: NSMutableAttributedString,
-                            dim: NSColor, link: NSColor, accent: NSColor) {
+                            dim: NSColor, link: NSColor, accent: NSColor, quoted: Bool = false) {
+        let size: CGFloat = quoted ? 12.5 : bodyFont.pointSize
         let mention = span.flags & 16 != 0
         let mono = span.flags & 8 != 0
-        var font = mono ? NSFont.monospacedSystemFont(ofSize: bodyFont.pointSize * 0.95, weight: .regular)
-                        : NSFont.systemFont(ofSize: bodyFont.pointSize, weight: mention || span.flags & 1 != 0 ? .bold : .regular)
+        var font = mono ? NSFont.monospacedSystemFont(ofSize: size * 0.95, weight: .regular)
+                        : NSFont.systemFont(ofSize: size, weight: mention || span.flags & 1 != 0 ? .bold : .regular)
         if span.flags & 2 != 0 { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
-        let color = span.link != 0 ? link : mention ? accent : span.flags & 32 != 0 ? dim : ink
+        let color = quoted ? ink.withAlphaComponent(0.85) : span.link != 0 ? link : mention ? accent : span.flags & 32 != 0 ? dim : ink
         var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         if span.flags & 4 != 0 { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        if span.link != 0 {
+        if !quoted && span.link != 0 {
             attributes[.link] = String(span.link)
             attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
         }
@@ -183,8 +189,34 @@ final class HistoryText: NSTextView {
                 add(item.name.inline + "\u{2028}", .systemFont(ofSize: 12, weight: .semibold),
                     historyColor(item.name_rgba))
             }
-            if item.quote.len > 0 {
-                add("▎ " + item.quote.inline + "\u{2028}", .systemFont(ofSize: 12), dim)
+            let call = item.flags & 16 != 0
+            let hasReactions = item.reactions.len > 0
+            func panel(_ kind: HistoryPanel.Kind, body: NSAttributedString = NSAttributedString(string: "")) {
+                let cell = HistoryPanel(kind, item: item, frame: f, body: body)
+                cell.fit(bounds.width)
+                let attachment = NSTextAttachment(data: nil, ofType: nil)
+                attachment.attachmentCell = cell
+                p.append(NSAttributedString(attachment: attachment))
+            }
+            if item.forwarded.len > 0 {
+                let font = NSFontManager.shared.convert(NSFont.systemFont(ofSize: 12.5), toHaveTrait: .italicFontMask)
+                let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+                    .applying(.init(paletteColors: [dim]))
+                if let icon = NSImage(systemSymbolName: "arrowshape.turn.up.right", accessibilityDescription: nil)?
+                        .withSymbolConfiguration(config) {
+                    let symbol = NSTextAttachment(data: nil, ofType: nil)
+                    symbol.attachmentCell = NSTextAttachmentCell(imageCell: icon)
+                    p.append(NSAttributedString(attachment: symbol))
+                }
+                add("  " + item.forwarded.inline + "\u{2028}", font, dim)
+            }
+            if item.quote.len > 0 || item.quote_count > 0 {
+                let preview = NSMutableAttributedString()
+                for span in UnsafeBufferPointer(start: item.quote_spans, count: item.quote_count) {
+                    appendSpan(span, to: preview, dim: dim, link: link, accent: accent, quoted: true)
+                }
+                panel(.quote, body: preview)
+                add("\u{2028}", bodyFont, ink)
             }
             if let card = item.media {
                 let attachment = NSTextAttachment(data: nil, ofType: nil)
@@ -194,32 +226,45 @@ final class HistoryText: NSTextView {
                 p.append(NSAttributedString(attachment: attachment))
                 add("\u{2028}", bodyFont, ink)
             }
-            let bodyStart = p.length
-            if item.span_count == 0 {
-                add(item.text.inline, bodyFont, ink)
+            if call {
+                panel(.call)
             } else {
-                for span in UnsafeBufferPointer(start: item.spans, count: item.span_count) {
-                    appendSpan(span, to: p, dim: dim, link: link, accent: accent)
+                let bodyStart = p.length
+                if item.span_count == 0 {
+                    add(item.text.inline, bodyFont, ink)
+                } else {
+                    for span in UnsafeBufferPointer(start: item.spans, count: item.span_count) {
+                        appendSpan(span, to: p, dim: dim, link: link, accent: accent)
+                    }
+                }
+                p.addAttribute(.messageBody, value: true, range: NSRange(location: bodyStart, length: p.length - bodyStart))
+                let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
+                add((item.flags & 2 == 0 ? "  " : "  ★ ") + time, timeFont, dim)
+                let ticks = ["", "◷", "✓", "✓✓", "✓✓", "!"]
+                if item.own != 0, item.tick > 0, Int(item.tick) < ticks.count {
+                    add("\u{a0}" + ticks[Int(item.tick)], timeFont,
+                        item.tick == 4 ? .systemBlue : item.tick == 5 ? .systemRed : dim)
                 }
             }
-            p.addAttribute(.messageBody, value: true, range: NSRange(location: bodyStart, length: p.length - bodyStart))
-            let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
-            add((item.flags & 2 == 0 ? "  " : "  ★ ") + time, timeFont, dim)
-            let ticks = ["", "◷", "✓", "✓✓", "✓✓", "!"]
-            if item.own != 0, item.tick > 0, Int(item.tick) < ticks.count {
-                add("\u{a0}" + ticks[Int(item.tick)], timeFont,
-                    item.tick == 4 ? .systemBlue : item.tick == 5 ? .systemRed : dim)
+            if hasReactions {
+                add("\u{2028}", bodyFont, ink)
+                panel(.reactions)
             }
-            if item.reactions.len > 0 { add("\u{2028}" + item.reactions.string, .systemFont(ofSize: 13), ink) }
             let wrap = style(p, outgoing: item.own != 0)
             add("\n", bodyFont, ink)
+            let range = NSRange(location: 0, length: p.length)
+            if item.flags & 128 != 0 { p.addAttribute(.continuesRun, value: true, range: range) }
+            if call { p.addAttribute(.call, value: true, range: range) }
+            if hasReactions { p.addAttribute(.reaction, value: true, range: range) }
             p.addAttributes([.rowKind: Int(item.own), .rowKey: key, .paragraphStyle: wrap,
                              .copyHeader: item.header.string], range: NSRange(location: 0, length: p.length))
             chunk.append(p)
         }
         if f.mode != 2 { discardCards(all: true) }
         switch f.mode {
-        case 2: document.append(chunk)
+        case 2:
+            document.append(chunk)
+            needsDisplay = true // The last visible bubble may have lost its tail.
         case 3: document.insert(chunk, at: 0)
         default:
             setSelectedRange(NSRange(location: 0, length: 0))
@@ -270,12 +315,42 @@ final class HistoryText: NSTextView {
 
     // Drawing and all mouse actions share exactly the same line fragment bounds.
     private func bubble(_ row: NSRange, kind: Int) -> NSRect {
-        let content = NSRange(location: row.location, length: row.length - 1)
+        let hasReactions = document.attribute(.reaction, at: row.location, effectiveRange: nil) != nil
+        let content = NSRange(location: row.location, length: row.length - (hasReactions ? 3 : 1))
         let glyphs = layout.glyphRange(forCharacterRange: content, actualCharacterRange: nil)
         var used = NSRect.null
         layout.enumerateLineFragments(forGlyphRange: glyphs) { _, rect, _, _, _ in used = used.union(rect) }
         return used.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
-            .insetBy(dx: kind == 2 ? -10 : -12, dy: kind == 2 ? -3 : -6)
+            .insetBy(dx: kind == 2 ? -10 : -13, dy: kind == 2 ? -3 : -8)
+    }
+
+    private func kind(at index: Int) -> Int {
+        document.attribute(.rowKind, at: index, effectiveRange: nil) as? Int ?? 0
+    }
+
+    private func attachmentFrame(_ cell: NSTextAttachmentCellProtocol, at index: Int) -> NSRect {
+        let glyph = layout.glyphIndexForCharacter(at: index)
+        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let offset = layout.location(forGlyphAt: glyph)
+        let size = cell.cellSize()
+        return NSRect(x: textContainerOrigin.x + line.minX + offset.x,
+                      y: textContainerOrigin.y + line.minY + offset.y - size.height,
+                      width: size.width, height: size.height)
+    }
+
+    func panelHit(_ point: NSPoint) -> (UInt64, HistoryPanel.Kind)? {
+        guard let row = row(at: point), row.length > 1 else { return nil }
+        let rect = bubble(row, kind: kind(at: row.location))
+        var found: HistoryPanel.Kind?
+        document.enumerateAttribute(.attachment, in: row) { value, part, stop in
+            guard let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryPanel else { return }
+            let frame = self.attachmentFrame(cell, at: part.location)
+            if cell.panelRect(frame, bubble: rect).contains(point) {
+                found = cell.kind
+                stop.pointee = true
+            }
+        }
+        return found.map { (key(at: row.location), $0) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -283,23 +358,37 @@ final class HistoryText: NSTextView {
         let glyphs = layout.glyphRange(forBoundingRect: local.insetBy(dx: 0, dy: -40), in: textContainer!)
         paragraphs(in: layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)) { row, kind in
             let rect = bubble(row, kind: kind)
-            guard rect.intersects(dirtyRect) else { return }
+            guard rect.insetBy(dx: -6, dy: 0).intersects(dirtyRect) else { return }
             fills[kind].setFill()
             let radius: CGFloat = kind == 2 ? rect.height / 2 : 16
             NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            // Put the continuation on the new row so appending never edits the previous one.
+            let next = NSMaxRange(row)
+            if kind != 2 && (next == document.length || document.attribute(.continuesRun, at: next, effectiveRange: nil) == nil) {
+                func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+                    NSPoint(x: kind == 1 ? rect.maxX + x : rect.minX - x, y: rect.maxY + y)
+                }
+                let tail = NSBezierPath()
+                tail.move(to: point(-1, -15))
+                tail.curve(to: point(5, 0), controlPoint1: point(-1, -5), controlPoint2: point(1, -1))
+                tail.curve(to: point(-12, -5), controlPoint1: point(-3, 0), controlPoint2: point(-6, 0))
+                tail.close()
+                tail.fill()
+            }
         }
         super.draw(dirtyRect)
         let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        document.enumerateAttribute(.attachment, in: range) { value, part, _ in
-            guard let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryMedia else { return }
-            let glyph = self.layout.glyphIndexForCharacter(at: part.location)
-            let line = self.layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            let offset = self.layout.location(forGlyphAt: glyph)
-            let size = cell.cellSize()
-            let frame = NSRect(x: self.textContainerOrigin.x + line.minX + offset.x,
-                               y: self.textContainerOrigin.y + line.minY + offset.y - size.height,
-                               width: size.width, height: size.height)
-            if frame.intersects(dirtyRect) { cell.paint(frame, in: self) }
+        let fullRows = document.mutableString.paragraphRange(for: range)
+        document.enumerateAttribute(.attachment, in: fullRows) { value, part, _ in
+            guard let cell = (value as? NSTextAttachment)?.attachmentCell else { return }
+            let frame = self.attachmentFrame(cell, at: part.location)
+            if let card = cell as? HistoryMedia, frame.intersects(dirtyRect) {
+                card.paint(frame, in: self)
+            } else if let panel = cell as? HistoryPanel {
+                let row = self.document.mutableString.paragraphRange(for: part)
+                let rect = panel.panelRect(frame, bubble: self.bubble(row, kind: self.kind(at: part.location)))
+                if rect.intersects(dirtyRect) { panel.paint(rect) }
+            }
         }
     }
 
@@ -364,12 +453,16 @@ final class HistoryText: NSTextView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        if let (key, kind) = panelHit(point), kind != .call {
+            if event.clickCount == 1 { notify?(kind == .quote ? 20 : 21, Int64(bitPattern: key)) }
+            return
+        }
         if let (key, _, _) = hit(point), let cell = visibleCards.first(where: { $0.key == key }),
            let action = cell.action(at: point) {
             if event.clickCount == 1 { notify?(action, Int64(bitPattern: key)) }
             return
         }
-        if event.clickCount == 2, let (key, _, _) = hit(point, beside: true) {
+        if event.clickCount == 2, let (key, _, _) = hit(point, beside: true), !isCall(at: point) {
             notify?(10, Int64(bitPattern: key))
         } else { super.mouseDown(with: event) }
     }
@@ -387,12 +480,17 @@ final class HistoryText: NSTextView {
     func hideHover() { hover?.isHidden = true }
     override func mouseExited(with event: NSEvent) { hideHover() }
 
+    private func isCall(at point: NSPoint) -> Bool {
+        guard let row = row(at: point), row.location < document.length else { return false }
+        return document.attribute(.call, at: row.location, effectiveRange: nil) != nil
+    }
+
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
         guard #available(macOS 26, *) else { return }
         let point = convert(event.locationInWindow, from: nil)
         if let hover, !hover.isHidden, hover.frame.insetBy(dx: -8, dy: -8).contains(point) { return }
-        guard let (key, bubble, kind) = hit(point) else { hideHover(); return }
+        guard let (key, bubble, kind) = hit(point), !isCall(at: point) else { hideHover(); return }
         if hover == nil {
             let bar = NSGlassEffectContainerView(frame: NSRect(x: 0, y: 0, width: 96, height: 28))
             bar.spacing = 0

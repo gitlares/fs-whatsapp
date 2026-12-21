@@ -21,6 +21,11 @@ typedef struct {
     uint8_t name_rgba[4];
     const FSHSpan *spans; size_t span_count;
     const FSHMedia *media;
+    // flags: 4 forwarded, 8 own reaction, 16 call, 32 video call, 64 unsuccessful, 128 continues run.
+    // quote is the display name. Quoted spans have no live link destinations.
+    const FSHSpan *quote_spans; size_t quote_count;
+    uint8_t tint[4];
+    FSHStr forwarded, call_detail;
 } FSHItem;
 typedef struct {
     uint8_t shown;

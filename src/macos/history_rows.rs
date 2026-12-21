@@ -29,6 +29,16 @@ pub enum Tick {
     Failed,
 }
 
+#[cfg(feature = "swift")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quote {
+    pub name: String,
+    pub sender: String,
+    pub direct: bool,
+    pub mine: bool,
+    pub spans: Box<[crate::markup::Span]>,
+}
+
 /// One row of the native history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -50,8 +60,16 @@ pub struct Row {
     /// The sender's name above an incoming group message.
     pub name: Option<String>,
     pub name_hue: f32,
-    /// "Name: summary" of a quoted text.
+    #[cfg(not(feature = "swift"))]
     pub quote: Option<String>,
+    #[cfg(feature = "swift")]
+    pub quote: Option<Box<Quote>>,
+    #[cfg(feature = "swift")]
+    pub flags: u8,
+    #[cfg(feature = "swift")]
+    pub revision: u64,
+    #[cfg(feature = "swift")]
+    pub call_detail: Option<Box<str>>,
     /// "❤️ 2  😂 1".
     pub reactions: String,
     pub edited: bool,
@@ -70,6 +88,10 @@ pub struct Context<'a> {
     #[cfg(feature = "swift")]
     pub mention_name: &'a dyn Fn(&str) -> String,
     pub name_of: &'a dyn Fn(&str, Option<&str>) -> String,
+    #[cfg(feature = "swift")]
+    pub me: Option<&'a str>,
+    #[cfg(feature = "swift")]
+    pub chat_name: &'a str,
     pub my_name: &'a str,
     pub starred: Option<&'a HashSet<String>>,
     /// The first unread message's id and how many are unread.
@@ -169,23 +191,25 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
 
 /// Whether the native history can draw `message`.
 pub fn supported(message: &Message) -> bool {
-    if message.forwarded
+    if (!cfg!(feature = "swift") && (message.forwarded || !message.mentions.is_empty()))
         || (message.thumbnail.is_some() && !has_card(&message.content))
-        || (!cfg!(feature = "swift") && !message.mentions.is_empty())
     {
         return false;
     }
-    let quote_ok = message.quoted.as_ref().is_none_or(|quoted| {
-        quoted.chat.is_none()
-            && quoted.labelled == Some(false)
-            && (cfg!(feature = "swift") || (quoted.mentions.is_empty() && plain(&quoted.summary)))
-    });
+    let quote_ok = cfg!(feature = "swift")
+        || message.quoted.as_ref().is_none_or(|quoted| {
+            quoted.chat.is_none()
+                && quoted.labelled == Some(false)
+                && quoted.mentions.is_empty()
+                && plain(&quoted.summary)
+        });
     quote_ok
         && match &message.content {
             Content::Text { text, preview } => {
                 cfg!(feature = "swift") || (preview.is_none() && plain(text))
             }
             Content::Revoked | Content::DisappearingTimer { .. } => true,
+            Content::Call { .. } => cfg!(feature = "swift"),
             content if has_card(content) => true,
             _ => false,
         }
@@ -210,7 +234,41 @@ fn tick_of(message: &Message) -> Tick {
     }
 }
 
+#[cfg(feature = "swift")]
+pub fn interaction_revision(message: &Message) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if message.quoted.is_none() && message.reactions.is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(q) = &message.quoted {
+        (&q.chat, &q.id, &q.sender, &q.summary).hash(&mut h);
+    }
+    for r in &message.reactions {
+        (&r.sender, r.from_me, &r.emoji).hash(&mut h);
+    }
+    h.finish()
+}
+
+#[cfg(feature = "swift")]
+fn reaction_line(message: &Message) -> String {
+    if message.reactions.is_empty() {
+        return String::new();
+    }
+    let mut label = String::new();
+    for (emoji, _) in crate::ui::conversation::reaction_groups(message)
+        .into_iter()
+        .take(3)
+    {
+        label.push_str(emoji);
+        label.push(' ');
+    }
+    label.push_str(&message.reactions.len().to_string());
+    label
+}
+
 /// Reactions grouped by emoji, in the order they first appear.
+#[cfg(not(feature = "swift"))]
 fn reaction_line(message: &Message) -> String {
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for reaction in &message.reactions {
@@ -295,7 +353,7 @@ pub(crate) fn materialize(
             if slot.kind == Kind::Message && slot.key != key_of(&message.id) {
                 return None;
             }
-            Some(row(slot, message, context))
+            Some(row(slot, message, messages, context))
         })
         .collect()
 }
@@ -334,7 +392,7 @@ fn styled_body(
     (String::new(), spans.into_boxed_slice())
 }
 
-fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
+fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_>) -> Row {
     if slot.kind == Kind::Separator {
         return Row {
             key: slot.key,
@@ -350,6 +408,12 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             name: None,
             name_hue: 0.0,
             quote: None,
+            #[cfg(feature = "swift")]
+            flags: 0,
+            #[cfg(feature = "swift")]
+            revision: 0,
+            #[cfg(feature = "swift")]
+            call_detail: None,
             reactions: String::new(),
             edited: false,
             starred: false,
@@ -380,6 +444,12 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             name: None,
             name_hue: 0.0,
             quote: None,
+            #[cfg(feature = "swift")]
+            flags: 0,
+            #[cfg(feature = "swift")]
+            revision: 0,
+            #[cfg(feature = "swift")]
+            call_detail: None,
             reactions: String::new(),
             edited: false,
             starred: false,
@@ -414,6 +484,12 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             name: None,
             name_hue: 0.0,
             quote: None,
+            #[cfg(feature = "swift")]
+            flags: 0,
+            #[cfg(feature = "swift")]
+            revision: 0,
+            #[cfg(feature = "swift")]
+            call_detail: None,
             reactions: String::new(),
             edited: false,
             starred: false,
@@ -423,6 +499,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
         };
     }
     #[cfg(feature = "swift")]
+    let call = crate::ui::calls::Entry::of(message);
+    #[cfg(feature = "swift")]
     let (text, spans) = match &message.content {
         Content::Text { text, .. } => styled_body(text, message, context),
         Content::Image { caption, .. }
@@ -431,6 +509,7 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             styled_body(caption.as_deref().unwrap_or_default(), message, context)
         }
         Content::Audio { .. } => (String::new(), Box::default()),
+        Content::Call { .. } => (call.unwrap().title(context.locale), Box::default()),
         _ => (
             crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
             Box::default(),
@@ -441,14 +520,43 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
         Content::Text { text, .. } => text.clone(),
         _ => crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
     };
+    #[cfg(feature = "swift")]
+    let quote = message.quoted.as_ref().map(|q| {
+        use crate::ui::conversation::{loaded_quote_preview, preferred_quote_name};
+        let direct = !context.group
+            && q.sender == message.chat
+            && q.chat.as_ref().is_none_or(|id| id == &message.chat);
+        let mine = context.me == Some(q.sender.as_str());
+        let name = if mine {
+            crate::i18n::gettext(context.locale, "You").into_owned()
+        } else {
+            preferred_quote_name(
+                q,
+                (context.name_of)(&q.sender, q.sender_name.as_deref()),
+                direct,
+                context.chat_name,
+            )
+        };
+        let summary = loaded_quote_preview(_loaded, &message.chat, context.locale, q);
+        let end = summary
+            .char_indices()
+            .nth(384)
+            .map_or(summary.len(), |(i, _)| i);
+        Box::new(Quote {
+            name,
+            sender: q.sender.clone(),
+            mine,
+            direct,
+            spans: crate::markup::parse(&summary[..end], &mentions(&q.mentions, context))
+                .into_boxed_slice(),
+        })
+    });
+    #[cfg(not(feature = "swift"))]
     let quote = message.quoted.as_ref().map(|quoted| {
         let name = quoted
             .sender_name
             .clone()
             .unwrap_or_else(|| (context.name_of)(&quoted.sender, None));
-        #[cfg(feature = "swift")]
-        let summary = crate::markup::plain(&quoted.summary, &mentions(&quoted.mentions, context));
-        #[cfg(not(feature = "swift"))]
         let summary = &quoted.summary;
         let summary: String = summary.chars().take(120).collect();
         format!("{name}: {summary}")
@@ -467,6 +575,21 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
         name: (context.group && !message.from_me).then(|| who.clone()),
         name_hue: crate::util::hue(&message.sender),
         quote,
+        #[cfg(feature = "swift")]
+        flags: (u8::from(message.forwarded) << 2)
+            | (u8::from(message.reactions.iter().any(|r| r.from_me)) << 3)
+            | (u8::from(call.is_some()) << 4)
+            | (u8::from(call.is_some_and(|e| e.video)) << 5)
+            | (u8::from(call.is_some_and(|e| e.status.is_bad())) << 6)
+            | (u8::from(
+                slot.source > 0 && !crate::ui::conversation::last_of_run(_loaded, slot.source - 1),
+            ) << 7),
+        #[cfg(feature = "swift")]
+        revision: interaction_revision(message),
+        #[cfg(feature = "swift")]
+        call_detail: call
+            .and_then(|entry| entry.detail(context.locale))
+            .map(String::into_boxed_str),
         reactions: reaction_line(message),
         edited: message.edited,
         footer: if message.edited {
@@ -656,6 +779,10 @@ pub(super) mod tests {
             name_of,
             #[cfg(feature = "swift")]
             mention_name: &|id| id.to_owned(),
+            #[cfg(feature = "swift")]
+            me: Some("me"),
+            #[cfg(feature = "swift")]
+            chat_name: "Ada",
             my_name: "Me",
             starred: None,
             divider,
@@ -685,7 +812,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_swift_accepts_rich_text_and_neither_accepts_forwards() {
+    fn only_swift_accepts_rich_text_and_forwards() {
         assert_eq!(
             supported(&text("1", false, 1, "see https://example.com")),
             cfg!(feature = "swift")
@@ -696,7 +823,7 @@ pub(super) mod tests {
         );
         let mut forwarded = text("3", false, 1, "hi");
         forwarded.forwarded = true;
-        assert!(!supported(&forwarded));
+        assert_eq!(supported(&forwarded), cfg!(feature = "swift"));
         let mut mentioned = text("4", false, 1, "hi @1234");
         mentioned.mentions.push(crate::model::MentionRef {
             user: "1234".into(),
@@ -725,7 +852,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_simple_text_quotes_are_supported() {
+    fn swift_also_supports_labelled_and_legacy_quotes() {
         let mut quoted = text("1", false, 1, "yes");
         quoted.quoted = Some(Quoted {
             chat: None,
@@ -738,9 +865,9 @@ pub(super) mod tests {
         });
         assert!(supported(&quoted));
         quoted.quoted.as_mut().unwrap().labelled = Some(true);
-        assert!(!supported(&quoted), "a quote of a photo is not text");
+        assert_eq!(supported(&quoted), cfg!(feature = "swift"));
         quoted.quoted.as_mut().unwrap().labelled = None;
-        assert!(!supported(&quoted), "an old quote may hide a label");
+        assert_eq!(supported(&quoted), cfg!(feature = "swift"));
     }
 
     #[test]
@@ -784,7 +911,14 @@ pub(super) mod tests {
             ]
         );
         assert_eq!(rows[2].text, "2 unread messages");
-        assert_eq!(rows[3].reactions, "❤️ 2  😂");
+        assert_eq!(
+            rows[3].reactions,
+            if cfg!(feature = "swift") {
+                "❤️ 😂 3"
+            } else {
+                "❤️ 2  😂"
+            }
+        );
         assert_eq!(rows[1].tick, Tick::Read);
         assert_eq!(rows[3].tick, Tick::None);
         assert!(
@@ -825,6 +959,19 @@ pub(super) mod tests {
             Change::Prepend(_) | Change::Reset
         ));
         assert_eq!(diff(&old, &build_of(3..5)), Change::Reset);
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn continuing_a_run_does_not_reset_the_document() {
+        let name = |id: &str, _: Option<&str>| id.to_owned();
+        let ctx = context(&name, None);
+        let messages = [text("1", true, 1, "a"), text("2", true, 2, "b")];
+        let old = build(&messages[..1], &ctx).unwrap();
+        let new = build(&messages, &ctx).unwrap();
+        assert_eq!(diff(&old, &new), Change::Append(1));
+        assert_eq!(new[1].flags & 128, 0);
+        assert_ne!(new[2].flags & 128, 0);
     }
 
     #[test]
@@ -879,6 +1026,13 @@ pub(super) mod tests {
             cfg!(feature = "swift")
         );
         messages[0].forwarded = true;
+        assert_eq!(
+            index(&messages, ctx.locale, None).is_some(),
+            cfg!(feature = "swift")
+        );
+        messages[0].content = Content::Unsupported {
+            what: "fixture".into(),
+        };
         assert!(index(&messages, ctx.locale, None).is_none());
     }
 

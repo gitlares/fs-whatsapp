@@ -49,7 +49,7 @@ final class HistoryMedia: NSTextAttachmentCell {
     deinit { work?.cancel() }
 
     func fit(_ width: CGFloat) {
-        let limit = max(1, floor(width * 0.75) - 25)
+        let limit = max(1, floor(width * 0.65) - 27)
         switch kind {
         case .photo, .video:
             let w = min(320, limit, max(96, floor(440 * ratio)))

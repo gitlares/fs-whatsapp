@@ -6266,6 +6266,14 @@ pub(crate) fn callable(chat: &crate::model::Chat, me: Option<&str>) -> bool {
     }
 }
 
+pub(crate) fn can_call_back(kind: crate::model::ChatKind, group: bool) -> bool {
+    match kind {
+        crate::model::ChatKind::Group => crate::calls::group_calls_enabled(),
+        crate::model::ChatKind::Direct => !group,
+        _ => false,
+    }
+}
+
 /// A call's menu: calling back, in a chat that can take a call. A group's
 /// call is called back in its group while group calls are on; a call among
 /// several people with no group behind it cannot be started here.
@@ -6278,11 +6286,7 @@ fn call_menu(
 ) {
     let palette = view.palette;
     let chat = &view.chat.id;
-    let back = match view.chat.kind {
-        crate::model::ChatKind::Group => crate::calls::group_calls_enabled(),
-        crate::model::ChatKind::Direct => !group,
-        _ => false,
-    };
+    let back = can_call_back(view.chat.kind, group);
     if !back {
         let label = crate::i18n::gettext(view.locale, "Group calls happen on the phone");
         let keys_menu = ui
@@ -6525,7 +6529,7 @@ fn bubbleless(palette: &Palette, message: &Message) -> bool {
 
 /// Whether `messages[index]` ends its run: the next message is from the other
 /// side, another sender, or another day.
-fn last_of_run(messages: &[Message], index: usize) -> bool {
+pub(crate) fn last_of_run(messages: &[Message], index: usize) -> bool {
     let message = &messages[index];
     messages.get(index + 1).is_none_or(|next| {
         !same_run(message, next)
@@ -7400,15 +7404,21 @@ fn quoted_sender_name(view: &View<'_>, quoted: &crate::model::Quoted, you: &str)
         return you.to_owned();
     }
     let resolved = (view.names_or)(&quoted.sender, quoted.sender_name.as_deref());
-    if !direct_peer(view, quoted) {
+    preferred_quote_name(quoted, resolved, direct_peer(view, quoted), &view.chat.name)
+}
+
+pub(crate) fn preferred_quote_name(
+    quoted: &crate::model::Quoted,
+    resolved: String,
+    direct: bool,
+    chat_name: &str,
+) -> String {
+    if !direct {
         return resolved;
     }
     let name = resolved.strip_prefix('~').unwrap_or(&resolved);
     if crate::model::is_number_only(name) {
-        for candidate in [
-            view.chat.name.as_str(),
-            quoted.sender_name.as_deref().unwrap_or_default(),
-        ] {
+        for candidate in [chat_name, quoted.sender_name.as_deref().unwrap_or_default()] {
             let candidate = candidate.trim().trim_start_matches('~');
             if !candidate.is_empty() && !crate::model::is_number_only(candidate) {
                 return candidate.to_owned();
@@ -7430,11 +7440,19 @@ fn quote_preview<'a>(
     view: &View<'a>,
     quoted: &'a crate::model::Quoted,
 ) -> std::borrow::Cow<'a, str> {
+    loaded_quote_preview(view.loaded, &view.chat.id, view.locale, quoted)
+}
+
+pub(crate) fn loaded_quote_preview<'a>(
+    loaded: &'a [Message],
+    chat: &str,
+    locale: crate::i18n::Locale,
+    quoted: &'a crate::model::Quoted,
+) -> std::borrow::Cow<'a, str> {
     if !quoted.summary.is_empty()
         && !quoted.summary.contains('\n')
-        && quoted.chat.as_ref().is_none_or(|id| id == &view.chat.id)
-        && let Some(source) = view
-            .loaded
+        && quoted.chat.as_ref().is_none_or(|id| id == chat)
+        && let Some(source) = loaded
             .iter()
             .rev()
             .take(128)
@@ -7446,7 +7464,7 @@ fn quote_preview<'a>(
                 card: Some(card), ..
             } => &card.body,
             Content::Text { text, .. } => text,
-            _ => return quoted.summary_in(view.locale),
+            _ => return quoted.summary_in(locale),
         };
         if text.lines().next() == Some(&quoted.summary) {
             // Bound the work before parsing markup, even on a very long line.
@@ -7459,7 +7477,7 @@ fn quote_preview<'a>(
             return preview[..end].trim_end().into();
         }
     }
-    quoted.summary_in(view.locale)
+    quoted.summary_in(locale)
 }
 
 fn reply_panel(message: &Message) -> bool {
@@ -7468,6 +7486,31 @@ fn reply_panel(message: &Message) -> bool {
             message.content,
             Content::Text { preview: None, .. } | Content::Interactive { card: None, .. }
         )
+}
+
+pub(crate) fn quote_tint(
+    palette: &Palette,
+    bubble: Color32,
+    mine: bool,
+    direct: bool,
+    sender: &str,
+) -> Color32 {
+    theme::readable_on(
+        bubble,
+        if mine {
+            palette.accent
+        } else if direct {
+            if palette.dark {
+                Color32::from_rgb(255, 117, 144)
+            } else {
+                Color32::from_rgb(218, 0, 55)
+            }
+        } else {
+            palette.sender(crate::util::hue(sender))
+        },
+        palette.text,
+        3.0,
+    )
 }
 
 fn quote_block(
@@ -7488,21 +7531,12 @@ fn quote_block(
         palette.bubble_in
     };
     let colours = quote_colours(&palette, || {
-        theme::readable_on(
+        quote_tint(
+            &palette,
             bubble,
-            if mine {
-                palette.accent
-            } else if direct_peer(view, quoted) {
-                if palette.dark {
-                    Color32::from_rgb(255, 117, 144)
-                } else {
-                    Color32::from_rgb(218, 0, 55)
-                }
-            } else {
-                palette.sender(crate::util::hue(&quoted.sender))
-            },
-            palette.text,
-            3.0,
+            mine,
+            direct_peer(view, quoted),
+            &quoted.sender,
         )
     });
     // Extend just the background into the bubble padding. The reply text
@@ -8195,7 +8229,7 @@ fn footer(
 }
 
 /// Groups most-used emoji first; stable ties preserve their first-seen order.
-fn reaction_groups(message: &Message) -> Vec<(&str, Vec<&crate::model::Reaction>)> {
+pub(crate) fn reaction_groups(message: &Message) -> Vec<(&str, Vec<&crate::model::Reaction>)> {
     let mut groups: Vec<(&str, Vec<&crate::model::Reaction>)> = Vec::new();
     for reaction in &message.reactions {
         if let Some((_, people)) = groups

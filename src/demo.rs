@@ -2473,6 +2473,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "history-spike" => history_spike_sample(app),
             "history-rich" => history_rich_sample(app),
             "history-media" => history_media_sample(app),
+            "history-replies" => history_replies_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {
                 app.blocklist.ids = Some(if part == "block-confirm" {
@@ -4930,6 +4931,84 @@ fn history_rich_sample(app: &mut App) {
         user: "491701111111".into(),
         id: "491701111111@s.whatsapp.net".into(),
     }];
+}
+
+/// A single chat covering interactions that used to force the whole list to egui.
+fn history_replies_sample(app: &mut App) {
+    history_rich_sample(app);
+    let chat = SAMPLES[0].id;
+    let rows = &mut app.conversations.get_mut(chat).unwrap().messages;
+    let now = crate::util::now();
+    let mut add = |id: &str, own, content| {
+        let mut row = message(chat, id, own, now, content);
+        if id == "route" {
+            row.forwarded = true;
+        }
+        if id == "answer" || id == "confirmed" {
+            let mine = id == "confirmed";
+            row.quoted = Some(Quoted {
+                chat: None,
+                id: if mine { "answer" } else { "route" }.into(),
+                sender: if mine { ME } else { chat }.into(),
+                sender_name: None,
+                summary: if mine {
+                    "Perfecto, llevo la cámara 📷"
+                } else {
+                    "*Ruta del mirador*"
+                }
+                .into(),
+                labelled: Some(false),
+                mentions: Vec::new(),
+            });
+            row.reactions.push(Reaction {
+                sender: if mine { ME } else { chat }.into(),
+                from_me: mine,
+                emoji: if mine { "👍" } else { "❤️" }.into(),
+            });
+        }
+        rows.push(row);
+    };
+    add(
+        "route",
+        false,
+        Content::text(
+            "*Ruta del mirador*
+
+Salida a las 7:30 desde el parque.",
+        ),
+    );
+    add(
+        "answer",
+        true,
+        Content::text("Perfecto, llevo la cámara 📷"),
+    );
+    add(
+        "voice-log",
+        false,
+        Content::Call {
+            video: false,
+            status: crate::model::CallStatus::Answered,
+            duration: 94,
+            group: false,
+            participants: None,
+        },
+    );
+    add(
+        "confirmed",
+        false,
+        Content::text("¡Genial! Nos vemos en la entrada."),
+    );
+    add(
+        "video-log",
+        true,
+        Content::Call {
+            video: true,
+            status: crate::model::CallStatus::Missed,
+            duration: 0,
+            group: false,
+            participants: None,
+        },
+    );
 }
 
 /// Local files only. Exercise each attachment on top of the same long chat.

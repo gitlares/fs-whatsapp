@@ -133,6 +133,59 @@ struct HistoryTests {
         check(card(40).kind == .link)
     }
 
+    // Exercise the actual TextKit positions after the borrowed Rust buffers expire.
+    private static func panels(_ text: HistoryText, _ board: NSPasteboard) {
+        Array("Ada".utf8).withUnsafeBufferPointer { bytes in
+            let word = FSHStr(ptr: bytes.baseAddress, len: bytes.count)
+            var span = FSHSpan(text: word, link: 0, flags: 1)
+            withUnsafePointer(to: &span) { preview in
+                var reply = FSHItem()
+                reply.key = 70
+                reply.text = word
+                reply.quote = word
+                reply.quote_spans = preview
+                reply.quote_count = 1
+                reply.reactions = word
+                reply.own = 1
+                reply.flags = 8
+                var call = FSHItem()
+                call.key = 71
+                call.text = word
+                call.flags = 16 | 32 | 64
+                [reply, call].withUnsafeBufferPointer { items in
+                    var frame = FSHFrame()
+                    frame.items = items.baseAddress
+                    frame.item_count = items.count
+                    frame.mode = 1
+                    text.update(frame)
+                }
+            }
+        }
+        text.notify = { HistoryTests.event = ($0, $1) }
+        for width: CGFloat in [525, 460] {
+            text.setFrameSize(NSSize(width: width, height: 500))
+            text.rewrap()
+            text.layout.ensureLayout(for: text.textContainer!)
+            for kind in [HistoryPanel.Kind.quote, .reactions, .call] {
+                let x = kind == .call ? 40 : width - 35
+                let point = stride(from: CGFloat(0), to: text.bounds.height, by: 2)
+                    .map { NSPoint(x: x, y: $0) }.first { text.panelHit($0)?.1 == kind }
+                check(point != nil)
+                check(text.panelHit(point!)?.0 == (kind == .call ? 71 : 70))
+                if kind == .call { continue }
+                event = nil
+                text.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown,
+                    location: text.convert(point!, to: nil), modifierFlags: [], timestamp: 0,
+                    windowNumber: text.window!.windowNumber, context: nil, eventNumber: 1,
+                    clickCount: 1, pressure: 1)!)
+                check(event?.0 == (kind == .quote ? 20 : 21) && event?.1 == 70)
+            }
+        }
+        text.setSelectedRange(NSRange(location: 0, length: text.document.length))
+        check(text.writeSelection(to: board, types: [.string]))
+        check(board.string(forType: .string) == "Ada")
+    }
+
     private static func gallery(_ host: NSView) {
         let view = Unmanaged.passUnretained(host).toOpaque()
         let path = Array(URL(fileURLWithPath: "packaging/macos/FS-Wink-Plano.png").path.utf8)
@@ -299,6 +352,7 @@ struct HistoryTests {
         check(!scroll.isHidden && host.subviews.count == 2)
         richText(text, board)
         media(text, board)
+        panels(text, board)
         removeHistory(view)
         check(host.subviews.isEmpty)
         gallery(host)

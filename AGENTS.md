@@ -368,7 +368,11 @@ coding agent access to anyone's chats or enable a live integration.
   number through the same actions as egui. Exercise them with the offline
   `history-rich` demo. The Objective-C renderer still needs plain text.
   The native view draws the chat only when every loaded message is supported
-  (text, deleted messages and simple text quotes). Swift also supports link
+  (text, deleted messages and simple text quotes). Swift also handles forwards,
+  rich replies, reaction menus and call records. Try `history-replies` and
+  check that resizing preserves hit targets in `HistoryPanel.swift`.
+  Keep quote enrichment inside the source chat and resolve actions in Rust
+  against the current message. Swift also supports link
   cards, individual photos, ordinary video posters, files and audio in
   `HistoryMedia.swift`. Exercise these with `history-media`. Keep download
   limits and actions in Rust. When `App::media_overlay_up()` is true, hide

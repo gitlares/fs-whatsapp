@@ -104,6 +104,12 @@ chose different ones. In a chat you can send to, click an emoji in the
 summary at the top of that list to react with the same emoji (yours is
 ringed, and clicking it takes your reaction back), or click **You** in the
 list to remove your reaction.
+
+In the experimental Swift transcript, click the reaction badge to open a
+menu grouped by emoji. Choose an emoji to react or choose your current one
+to remove it. Click the quoted part of a reply to jump to its source.
+Right-click a call record for call options.
+
 Editing uses the composer. Press Escape to cancel. If WhatsApp refuses an
 edit, the message keeps its earlier text.
 
