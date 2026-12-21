@@ -67,6 +67,8 @@ pub struct Row {
     #[cfg(feature = "swift")]
     pub flags: u8,
     #[cfg(feature = "swift")]
+    pub album_len: u8,
+    #[cfg(feature = "swift")]
     pub revision: u64,
     #[cfg(feature = "swift")]
     pub call_detail: Option<Box<str>>,
@@ -121,19 +123,10 @@ fn has_card(content: &Content) -> bool {
             Content::Text {
                 preview: Some(_), ..
             } => true,
-            Content::Image {
-                media,
-                motion: None,
-                ..
-            }
-            | Content::Video {
-                media,
-                gif: false,
-                note: false,
-                ..
-            }
-            | Content::Document { media, .. }
-            | Content::Audio { media, .. } => media.album.is_none(),
+            Content::Image { motion: None, .. }
+            | Content::Video { note: false, .. }
+            | Content::Sticker { audio: None, .. } => true,
+            Content::Document { media, .. } | Content::Audio { media, .. } => media.album.is_none(),
             _ => false,
         }
 }
@@ -160,6 +153,7 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
             m.height,
             m.size,
             &m.mime,
+            &m.album,
             std::mem::discriminant(&m.state),
         )
             .hash(&mut hash);
@@ -176,8 +170,12 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
         } => (seconds, waveform, voice_note).hash(&mut hash),
         Content::Image { caption, .. } => caption.hash(&mut hash),
         Content::Video {
-            seconds, caption, ..
-        } => (seconds, caption).hash(&mut hash),
+            seconds,
+            caption,
+            gif,
+            ..
+        } => (seconds, caption, gif).hash(&mut hash),
+        Content::Sticker { animated, .. } => animated.hash(&mut hash),
         Content::Document {
             file_name,
             pages,
@@ -346,16 +344,55 @@ pub(crate) fn materialize(
     messages: &[Message],
     context: &Context<'_>,
 ) -> Option<Vec<Row>> {
-    slots
-        .iter()
-        .map(|slot| {
-            let message = messages.get(slot.source)?;
-            if slot.kind == Kind::Message && slot.key != key_of(&message.id) {
-                return None;
+    let mut rows = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let message = messages.get(slot.source)?;
+        if slot.kind == Kind::Message && slot.key != key_of(&message.id) {
+            return None;
+        }
+        rows.push(row(slot, message, messages, context));
+    }
+    #[cfg(feature = "swift")]
+    group_tiles(&mut rows, slots, messages);
+    Some(rows)
+}
+
+// The grid owns presentation only. Every tile keeps its own row key and
+// revision. Never fold a separator, second caption, quote or reaction away.
+#[cfg(feature = "swift")]
+fn group_tiles(rows: &mut [Row], slots: &[Slot], messages: &[Message]) {
+    let mut i = 0;
+    while i < rows.len() {
+        let slot = &slots[i];
+        if slot.kind == Kind::Message
+            && let Some(run) = crate::ui::conversation::album_run(messages, slot.source)
+        {
+            let count = rows[i..]
+                .iter()
+                .take(run.len().min(u8::MAX as usize))
+                .enumerate()
+                .take_while(|(offset, r)| {
+                    r.kind == Kind::Message
+                        && r.media.is_some()
+                        && (*offset == 0
+                            || (r.text.is_empty()
+                                && r.spans.is_empty()
+                                && r.quote.is_none()
+                                && r.reactions.is_empty()
+                                && r.flags & 4 == 0
+                                && !r.starred
+                                && !r.edited
+                                && r.tick != Tick::Failed))
+                })
+                .count();
+            if count > 1 {
+                rows[i].album_len = count as u8;
+                i += count;
+                continue;
             }
-            Some(row(slot, message, messages, context))
-        })
-        .collect()
+        }
+        i += 1;
+    }
 }
 
 #[cfg(feature = "swift")]
@@ -411,6 +448,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             #[cfg(feature = "swift")]
             flags: 0,
             #[cfg(feature = "swift")]
+            album_len: 0,
+            #[cfg(feature = "swift")]
             revision: 0,
             #[cfg(feature = "swift")]
             call_detail: None,
@@ -446,6 +485,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             quote: None,
             #[cfg(feature = "swift")]
             flags: 0,
+            #[cfg(feature = "swift")]
+            album_len: 0,
             #[cfg(feature = "swift")]
             revision: 0,
             #[cfg(feature = "swift")]
@@ -487,6 +528,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             #[cfg(feature = "swift")]
             flags: 0,
             #[cfg(feature = "swift")]
+            album_len: 0,
+            #[cfg(feature = "swift")]
             revision: 0,
             #[cfg(feature = "swift")]
             call_detail: None,
@@ -508,7 +551,7 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
         | Content::Document { caption, .. } => {
             styled_body(caption.as_deref().unwrap_or_default(), message, context)
         }
-        Content::Audio { .. } => (String::new(), Box::default()),
+        Content::Audio { .. } | Content::Sticker { .. } => (String::new(), Box::default()),
         Content::Call { .. } => (call.unwrap().title(context.locale), Box::default()),
         _ => (
             crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
@@ -576,6 +619,8 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
         name_hue: crate::util::hue(&message.sender),
         quote,
         #[cfg(feature = "swift")]
+        album_len: 0,
+        #[cfg(feature = "swift")]
         flags: (u8::from(message.forwarded) << 2)
             | (u8::from(message.reactions.iter().any(|r| r.from_me)) << 3)
             | (u8::from(call.is_some()) << 4)
@@ -636,7 +681,18 @@ pub fn diff(old: &[Row], new: &[Row]) -> Change {
         return Change::Append(new.len() - old.len());
     }
     if new.len() > old.len() && new[new.len() - old.len()..] == *old {
-        return Change::Prepend(new.len() - old.len());
+        let added = new.len() - old.len();
+        // A prepend sends only the new prefix over the ABI. An album that
+        // absorbs a previously standalone tile needs the old rows too.
+        #[cfg(feature = "swift")]
+        if new[..added]
+            .iter()
+            .enumerate()
+            .any(|(i, row)| usize::from(row.album_len) > added - i)
+        {
+            return Change::Reset;
+        }
+        return Change::Prepend(added);
     }
     Change::Reset
 }

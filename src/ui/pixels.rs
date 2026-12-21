@@ -23,7 +23,7 @@ pub(crate) fn shared(image: Arc<RgbaImage>) -> Arc<ColorImage> {
     Arc::new(crate::ui::pixels::display(Arc::unwrap_or_clone(image)))
 }
 
-#[cfg(any(test, feature = "demo"))]
+#[cfg(any(test, feature = "demo", feature = "swift"))]
 pub(crate) fn decoded(image: ColorImage) -> RgbaImage {
     RgbaImage {
         size: image.resolution(),

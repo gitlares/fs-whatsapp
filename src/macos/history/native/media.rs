@@ -29,6 +29,18 @@ impl<'a> Card<'a> {
     pub(super) fn new(message: &'a Message) -> Option<Self> {
         let (kind, title, detail) = match &message.content {
             Content::Image { media, .. } => (1, "", bytes(media.size)),
+            Content::Sticker { media, .. } => (6, "", bytes(media.size)),
+            Content::Video {
+                gif: true, media, ..
+            } => (
+                7,
+                "",
+                if media.path.is_some() {
+                    "GIF".into()
+                } else {
+                    bytes(media.size)
+                },
+            ),
             Content::Video { seconds, media, .. } => {
                 (2, "", seconds.map_or_else(|| bytes(media.size), duration))
             }
@@ -80,7 +92,7 @@ impl<'a> Card<'a> {
         };
         let data: &[u8] = match &self.message.content {
             Content::Audio { waveform, .. } => waveform,
-            Content::Image { .. } if path.is_some() => &[],
+            Content::Image { .. } | Content::Sticker { .. } if path.is_some() => &[],
             _ => self
                 .message
                 .thumbnail
@@ -111,7 +123,7 @@ impl<'a> Card<'a> {
             title: FfiStr::of(self.title),
             detail: FfiStr::of(&self.detail),
             path: path
-                .filter(|_| self.kind == 1)
+                .filter(|_| matches!(self.kind, 1 | 6 | 7))
                 .and_then(|p| p.to_str())
                 .map_or(FfiStr::EMPTY, FfiStr::of),
             data: data.as_ptr(),
@@ -214,7 +226,7 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
             && app.settings.auto_download
             && media.is_within_download_limit()
             && matches!(media.state, MediaState::Idle);
-        let play = kind == 17 && matches!(content, Content::Video { .. });
+        let play = kind == 17 && matches!(content, Content::Video { gif: false, .. });
         if (kind == 17 || auto) && !matches!(media.state, MediaState::Downloading) {
             app.actions.push(Action::Download {
                 chat: chat.into(),
@@ -239,7 +251,22 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
             crate::image_preview::OpenTarget::External => Action::OpenFile(path),
         },
         (17, Content::Document { .. }) => Action::OpenFile(path),
+        (17, Content::Sticker { .. }) => Action::PreviewSticker(path),
+        (17, Content::Video { gif: true, .. }) => Action::OpenFile(path),
         (17, Content::Video { .. }) => Action::PlayVideo { message: id, path },
+        (24, Content::Video { gif: false, .. }) => Action::ExpandVideo { message: id, path },
+        (25 | 26 | 3000..=4000, Content::Video { gif: false, .. })
+            if app.video.message() == Some(id.as_str()) && app.video.path() == Some(&path) =>
+        {
+            match kind {
+                25 => Action::ToggleVideoSound,
+                26 => Action::CycleVideoSpeed,
+                _ => Action::SeekVideo {
+                    message: id,
+                    fraction: (kind - 3000) as f32 / 1000.0,
+                },
+            }
+        }
         (17, Content::Audio { .. }) => Action::PlayVoice { message: id, path },
         (19, Content::Audio { .. }) => {
             let Some(current) = app.current_chat() else {
@@ -274,4 +301,105 @@ pub(super) fn playback(app: &App, ctx: &egui::Context) -> (u64, f32, u8) {
         (status.position.as_secs_f32() / status.total.as_secs_f32().max(0.001)).min(1.),
         u8::from(playing),
     )
+}
+
+// Re-resolve the whole visible group before saving/downloading anything.
+// The UI never supplies paths or an arbitrary set of message IDs.
+pub(super) fn album_action(app: &mut App, chat: &str, rows: &[Row], key: u64, kind: i32) {
+    let Some(index) = rows.iter().position(|r| r.key == key && r.album_len > 1) else {
+        return;
+    };
+    let count = usize::from(rows[index].album_len);
+    let Some(group) = rows.get(index..index + count) else {
+        return;
+    };
+    let Some(conv) = app.conversations.get(chat) else {
+        return;
+    };
+    let Some(start) = conv.messages.iter().position(|m| m.id == group[0].id) else {
+        return;
+    };
+    let Some(run) = crate::ui::conversation::album_run(&conv.messages, start)
+        .and_then(|messages| messages.get(..count))
+    else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut actions = Vec::new();
+    for (message, row) in run.iter().zip(group) {
+        if row.id != message.id
+            || row.media.is_none()
+            || row.media != history_rows::media_revision(message)
+        {
+            return;
+        }
+        let Some(media) = message.content.media() else {
+            return;
+        };
+        if let Some(path) = &media.path {
+            if kind == 22 {
+                files.push((
+                    path.clone(),
+                    crate::ui::conversation::attachment_name(&message.content, path),
+                ));
+            }
+        } else if kind == 23 && !matches!(media.state, MediaState::Downloading) {
+            actions.push(Action::Download {
+                manual: true,
+                chat: chat.into(),
+                message: message.id.clone(),
+                card: None,
+            });
+        }
+    }
+    if !files.is_empty() {
+        actions.push(Action::SaveAttachments { files });
+    }
+    app.actions.extend(actions);
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct Movie {
+    key: u64,
+    serial: u64,
+    surface: *const std::ffi::c_void,
+    rgba: *const u8,
+    width: u32,
+    height: u32,
+    progress: f32,
+    speed: f32,
+    playing: u8,
+    muted: u8,
+}
+
+// Borrowed for fs_history only. The Rust session owns the pixel buffer.
+pub(super) fn movie(app: &App) -> Movie {
+    use crate::video::InlinePixels;
+    let Some(id) = app.video.message() else {
+        return Movie::default();
+    };
+    let Some(status) = app.video.status(id) else {
+        return Movie::default();
+    };
+    let mut movie = Movie {
+        key: history_rows::key_of(id),
+        progress: status.fraction(),
+        speed: app.video.speed(),
+        playing: u8::from(app.video.is_active()),
+        muted: u8::from(app.video.muted()),
+        ..Movie::default()
+    };
+    if let Some((serial, pixels)) = app.video.inline_pixels() {
+        movie.serial = serial;
+        match pixels {
+            InlinePixels::Surface(p) => movie.surface = p,
+            InlinePixels::Image(image) => {
+                movie.rgba = image.words.as_ptr().cast();
+                movie.width = image.size[0] as u32;
+                movie.height = image.size[1] as u32;
+            }
+        }
+    }
+    movie
 }

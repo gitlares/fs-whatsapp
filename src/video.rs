@@ -611,6 +611,8 @@ struct Session {
     queue: VecDeque<(Duration, Picture)>,
     /// Every frame of the current decode has arrived.
     decoded: bool,
+    #[cfg(feature = "swift")]
+    inline: Option<Inline>,
     texture: Option<TextureHandle>,
     imported: Option<native::Imported>,
     /// The last frame can be uploaded again if the window is replaced.
@@ -712,6 +714,12 @@ impl Session {
     }
 
     fn show(&mut self, ctx: &egui::Context, frame: Picture) {
+        #[cfg(feature = "swift")]
+        if let Some(inline) = &mut self.inline {
+            inline.picture = Some(frame);
+            inline.serial = inline.serial.wrapping_add(1);
+            return;
+        }
         if let Picture::Native(pixels) = &frame
             && let Some(imported) = pixels.import(ctx)
         {
@@ -738,6 +746,57 @@ impl Session {
             }
         }
         self.last_frame = Some(image);
+    }
+}
+
+// The decoder and clock have a single owner. TextKit borrows the last due
+// frame directly, without also registering a texture in the egui renderer.
+#[cfg(feature = "swift")]
+#[derive(Default)]
+struct Inline {
+    picture: Option<Picture>,
+    serial: u64,
+}
+
+#[cfg(feature = "swift")]
+pub(crate) enum InlinePixels<'a> {
+    Surface(*const std::ffi::c_void),
+    Image(&'a RgbaImage),
+}
+
+#[cfg(feature = "swift")]
+impl Player {
+    pub(crate) fn route_inline(&mut self, enabled: bool, ctx: &egui::Context) {
+        let Some(s) = &mut self.session else { return };
+        if enabled && s.inline.is_none() {
+            let picture = s
+                .imported
+                .take()
+                .map(|frame| Picture::Native(frame.pixels.clone()))
+                .or_else(|| {
+                    s.last_frame.take().map(|image| {
+                        Picture::Cpu(crate::ui::pixels::decoded(Arc::unwrap_or_clone(image)))
+                    })
+                });
+            s.texture = None;
+            s.inline = Some(Inline { picture, serial: 1 });
+        } else if !enabled
+            && let Some(inline) = s.inline.take()
+            && let Some(picture) = inline.picture
+        {
+            s.show(ctx, picture);
+        }
+    }
+
+    pub(crate) fn inline_pixels(&self) -> Option<(u64, InlinePixels<'_>)> {
+        let inline = self.session.as_ref()?.inline.as_ref()?;
+        Some((
+            inline.serial,
+            match inline.picture.as_ref()? {
+                Picture::Native(surface) => InlinePixels::Surface(surface.borrowed_pixel_buffer()),
+                Picture::Cpu(image) => InlinePixels::Image(image),
+            },
+        ))
     }
 }
 
@@ -1061,6 +1120,8 @@ impl Player {
             frames: Some(spawn_decoder(path, from, self.side, self.waker.clone())),
             queue: VecDeque::new(),
             decoded: false,
+            #[cfg(feature = "swift")]
+            inline: None,
             texture: None,
             imported: None,
             last_frame: None,
@@ -1652,6 +1713,37 @@ mod tests {
         let playing = player.status("clip").unwrap();
         assert_eq!(playing.state, State::Playing);
         assert!(playing.position >= paused.position);
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn inline_player_hands_a_paused_frame_back_without_a_second_texture() {
+        let ctx = egui::Context::default();
+        let mut player = Player::new(Waker::default());
+        player.silence();
+        player.toggle("clip", Path::new(SAMPLE));
+        player.route_inline(true, &ctx);
+        let pixels = RgbaImage::filled([4, 3], [32, 64, 96, 255]);
+        player
+            .session
+            .as_mut()
+            .unwrap()
+            .show(&ctx, Picture::Cpu(pixels.clone()));
+        player.pause();
+        assert!(player.status("clip").unwrap().frame.is_none());
+        let (_, InlinePixels::Image(frame)) = player.inline_pixels().unwrap() else {
+            panic!()
+        };
+        assert_eq!(frame.words, pixels.words);
+        player.route_inline(false, &ctx);
+        assert!(player.inline_pixels().is_none());
+        assert_eq!(
+            player.status("clip").unwrap().frame.unwrap().resolution(),
+            [4, 3]
+        );
+        player.route_inline(true, &ctx);
+        assert!(player.session.as_ref().unwrap().texture.is_none());
+        assert!(player.inline_pixels().is_some());
     }
 
     #[test]

@@ -111,13 +111,14 @@ final class HistoryController: NSObject {
 
     var state: FSHState {
         FSHState(offset: offset, max_offset: maximum, messages: rows, at_bottom: pinned ? 1 : 0,
-                 exists: 1, top_key: visibleKey(), bottom_key: visibleKey(bottom: true))
+                 exists: 1, top_key: visibleKey(), bottom_key: visibleKey(bottom: true), video_visible: !scroll.isHidden && text.videoVisible ? 1 : 0)
     }
 
     @objc private func scrolled() {
         guard !applying, !scroll.isHidden, rows > 0 else { return }
         text.hideHover()
         text.discardCards()
+        text.stopMotion()
         scheduleFrost()
         let newPinned = offset >= maximum - 4
         if pinned != newPinned {
@@ -227,6 +228,8 @@ final class HistoryController: NSObject {
         } else if resized || changed || f.scroll_bottom != 0 || f.scroll_key != 0 || f.page != 0 {
             text.discardCards()
         }
+        if !scroll.isHidden { text.showMovie(f.movie) }
+        if scroll.window?.isKeyWindow != true { text.stopMotion() }
         pinned = offset >= maximum - 4
         overlay.frame = host.bounds
         let bandsChanged = overlay.apply(f, scale: scale, area: area, scroll: scroll)

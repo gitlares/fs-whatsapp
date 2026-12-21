@@ -1,6 +1,7 @@
 // Run with scripts/with-build as documented in PLAN-SWIFT.md.
 // The window stays offscreen and the pasteboard is private to this test.
 import AppKit
+import AVFoundation
 
 @main
 struct HistoryTests {
@@ -186,6 +187,92 @@ struct HistoryTests {
         check(board.string(forType: .string) == "Ada")
     }
 
+    private static func motion(_ text: HistoryText) {
+        var photo = FSHMedia()
+        photo.kind = 1
+        withUnsafePointer(to: &photo) { media in
+            var rows = (0..<4).map { i -> FSHItem in
+                var row = FSHItem()
+                row.key = UInt64(i + 90)
+                row.media = media
+                return row
+            }
+            rows[0].album_len = 4
+            rows.withUnsafeBufferPointer { items in
+                var f = FSHFrame()
+                f.mode = 1
+                f.item_count = items.count
+                f.items = items.baseAddress
+                text.update(f)
+            }
+        }
+        for width: CGFloat in [530, 390] {
+            text.setFrameSize(NSSize(width: width, height: 500))
+            text.rewrap()
+            text.layout.ensureLayout(for: text.textContainer!)
+            text.sizeToFit()
+            text.scrollToBeginningOfDocument(nil)
+            let image = NSImage(size: text.bounds.size)
+            image.lockFocusFlipped(true)
+            text.draw(text.visibleRect)
+            image.unlockFocus()
+            let tiles = text.visibleCards.sorted { $0.key < $1.key }
+            check(tiles.count == 4)
+            check(tiles[1].rect.minX > tiles[0].rect.maxX && tiles[2].rect.minY > tiles[0].rect.maxY)
+            for (i, tile) in tiles.enumerated() {
+                check(tile.key == UInt64(i + 90) && text.start(of: tile.key) == 0)
+                let point = NSPoint(x: tile.rect.midX, y: tile.rect.midY)
+                check(text.hit(point)?.0 == tile.key)
+                event = nil
+                text.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown,
+                    location: text.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+                    windowNumber: text.window!.windowNumber, context: nil, eventNumber: 1,
+                    clickCount: 1, pressure: 1)!)
+                check(event?.0 == 17 && event?.1 == Int64(tile.key))
+            }
+        }
+        // Decode the bundled WebP on demand. A second image must arrive
+        // without retaining a predecoded frame array.
+        let card = text.visibleCards.first!
+        let assets = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("assets/demo")
+        func waitFor(_ ready: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(4)
+            while !ready() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return ready()
+        }
+        var animation: HistoryMotion? = HistoryMotion(card: card, view: text,
+            path: assets.appendingPathComponent("stickers/astronaut-float.webp").path)
+        check(waitFor { animation?.image != nil })
+        let first = animation?.image
+        check(waitFor { animation?.image !== first })
+        animation = nil
+        var loop: HistoryMotion? = HistoryMotion(card: card, view: text,
+            path: assets.appendingPathComponent("videos/launch.mp4").path)
+        check(waitFor {
+            guard loop != nil, let player = text.layer?.sublayers?
+                .compactMap({ ($0 as? AVPlayerLayer)?.player }).first else { return false }
+            return player.isMuted && player.currentTime().seconds > 0.04
+        })
+        loop = nil
+        check(text.layer?.sublayers?.contains(where: { $0 is AVPlayerLayer }) != true)
+
+        var movie = FSHMovie()
+        movie.key = 10
+        movie.serial = 2
+        movie.width = 2
+        movie.height = 2
+        [UInt8](repeating: 255, count: 16).withUnsafeBufferPointer {
+            movie.rgba = $0.baseAddress
+            text.showMovie(movie)
+        }
+        check(text.movie.image?.size.width == 2)
+        text.discardCards(all: true)
+        check(text.movie.image == nil && text.visibleCards.isEmpty)
+    }
+
     private static func gallery(_ host: NSView) {
         let view = Unmanaged.passUnretained(host).toOpaque()
         let path = Array(URL(fileURLWithPath: "packaging/macos/FS-Wink-Plano.png").path.utf8)
@@ -353,6 +440,7 @@ struct HistoryTests {
         richText(text, board)
         media(text, board)
         panels(text, board)
+        motion(text)
         removeHistory(view)
         check(host.subviews.isEmpty)
         gallery(host)

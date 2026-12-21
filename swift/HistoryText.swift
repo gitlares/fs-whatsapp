@@ -22,6 +22,7 @@ func historyColor(_ c: HistoryRGBA) -> NSColor {
 }
 
 private extension NSAttributedString.Key {
+    static let sticker = Self("FSHSticker")
     static let continuesRun = Self("FSHContinuesRun")
     static let reaction = Self("FSHReaction")
     static let call = Self("FSHCall")
@@ -36,6 +37,19 @@ private extension NSAttributedString.Key {
 final class HistoryText: NSTextView {
     var notify: FSHNotify?
     var visibleCards = Set<HistoryMedia>()
+    let movie = HistoryMovie()
+    private var albumParents = [UInt64: UInt64]()
+    var videoVisible: Bool {
+        movie.key != 0 && visibleCards.contains { $0.key == movie.key && $0.rect.intersects(visibleRect) }
+    }
+
+    func showMovie(_ frame: FSHMovie) {
+        let previous = movie.key
+        guard movie.update(frame) else { return }
+        for cell in visibleCards where cell.key == previous || cell.key == movie.key {
+            setNeedsDisplay(cell.rect)
+        }
+    }
     var previewReady: (() -> Void)?
     private(set) var audioKey: UInt64 = 0
     private(set) var progress: Float = 0
@@ -43,6 +57,7 @@ final class HistoryText: NSTextView {
     private(set) var playing = false
 
     func discardCards(all: Bool = false) {
+        if all { showMovie(FSHMovie()) }
         for cell in visibleCards where all || !cell.rect.intersects(visibleRect) {
             visibleCards.remove(cell)
             cell.releasePreview()
@@ -121,6 +136,7 @@ final class HistoryText: NSTextView {
         p.headIndent = outgoing ? free : 30
         p.firstLineHeadIndent = p.headIndent
         p.tailIndent = outgoing ? -30 : -free
+        p.tabStops = [NSTextTab(textAlignment: .right, location: bounds.width + p.tailIndent)]
         styles[key] = p
         return p
     }
@@ -131,6 +147,7 @@ final class HistoryText: NSTextView {
             let cell = (value as? NSTextAttachment)?.attachmentCell
             (cell as? HistoryMedia)?.fit(self.bounds.width)
             (cell as? HistoryPanel)?.fit(self.bounds.width)
+            (cell as? HistoryAlbum)?.fit(self.bounds.width)
         }
         styles.removeAll(keepingCapacity: true)
         document.beginEditing()
@@ -172,7 +189,11 @@ final class HistoryText: NSTextView {
         ink = historyColor(f.text)
         fills = [historyColor(f.bubble_in), historyColor(f.bubble_out), historyColor(f.pill)]
         let chunk = NSMutableAttributedString()
-        for item in UnsafeBufferPointer(start: f.items, count: f.item_count) {
+        if f.mode == 1 { albumParents.removeAll(keepingCapacity: true) }
+        let items = UnsafeBufferPointer(start: f.items, count: f.item_count)
+        var next = 0
+        for (index, item) in items.enumerated() {
+            if index < next { continue }
             let key = NSNumber(value: item.key)
             if item.kind != 0 {
                 chunk.append(NSAttributedString(string: item.text.inline + "\n", attributes: [
@@ -218,11 +239,26 @@ final class HistoryText: NSTextView {
                 panel(.quote, body: preview)
                 add("\u{2028}", bodyFont, ink)
             }
+            var controls: HistoryAlbumControls?
             if let card = item.media {
                 let attachment = NSTextAttachment(data: nil, ofType: nil)
-                let cell = HistoryMedia(card.pointee, key: item.key, ink: ink, dim: dim, accent: accent)
-                cell.fit(bounds.width)
-                attachment.attachmentCell = cell
+                let end = min(items.count, index + max(1, Int(item.album_len)))
+                if end > index + 1 {
+                    let tiles = items[index..<end].compactMap { row -> HistoryMedia? in
+                        guard let m = row.media else { return nil }
+                        if row.key != item.key { albumParents[row.key] = item.key }
+                        return HistoryMedia(m.pointee, key: row.key, ink: ink, dim: dim, accent: accent)
+                    }
+                    let album = HistoryAlbum(tiles, frame: f)
+                    album.fit(bounds.width)
+                    attachment.attachmentCell = album
+                    if album.hasActions { controls = HistoryAlbumControls(album) }
+                    next = end
+                } else {
+                    let cell = HistoryMedia(card.pointee, key: item.key, ink: ink, dim: dim, accent: accent)
+                    cell.fit(bounds.width)
+                    attachment.attachmentCell = cell
+                }
                 p.append(NSAttributedString(attachment: attachment))
                 add("\u{2028}", bodyFont, ink)
             }
@@ -238,6 +274,16 @@ final class HistoryText: NSTextView {
                     }
                 }
                 p.addAttribute(.messageBody, value: true, range: NSRange(location: bodyStart, length: p.length - bodyStart))
+                if let controls {
+                    if p.length > bodyStart { add("\u{2028}", bodyFont, ink) }
+                    let attachment = NSTextAttachment(data: nil, ofType: nil)
+                    attachment.attachmentCell = controls
+                    p.append(NSAttributedString(attachment: attachment))
+                    add("\u{2028}", bodyFont, ink)
+                }
+                if controls != nil || item.media?.pointee.kind == HistoryMedia.Kind.sticker.rawValue {
+                    add("\t", timeFont, dim)
+                }
                 let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
                 add((item.flags & 2 == 0 ? "  " : "  ★ ") + time, timeFont, dim)
                 let ticks = ["", "◷", "✓", "✓✓", "✓✓", "!"]
@@ -253,6 +299,9 @@ final class HistoryText: NSTextView {
             let wrap = style(p, outgoing: item.own != 0)
             add("\n", bodyFont, ink)
             let range = NSRange(location: 0, length: p.length)
+            if item.media?.pointee.kind == HistoryMedia.Kind.sticker.rawValue {
+                p.addAttribute(.sticker, value: true, range: range)
+            }
             if item.flags & 128 != 0 { p.addAttribute(.continuesRun, value: true, range: range) }
             if call { p.addAttribute(.call, value: true, range: range) }
             if hasReactions { p.addAttribute(.reaction, value: true, range: range) }
@@ -290,6 +339,7 @@ final class HistoryText: NSTextView {
     }
 
     func start(of key: UInt64) -> Int? {
+        let key = albumParents[key] ?? key
         var result: Int?
         document.enumerateAttribute(.rowKey, in: all) { value, range, stop in
             if (value as? NSNumber)?.uint64Value == key {
@@ -359,6 +409,7 @@ final class HistoryText: NSTextView {
         paragraphs(in: layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)) { row, kind in
             let rect = bubble(row, kind: kind)
             guard rect.insetBy(dx: -6, dy: 0).intersects(dirtyRect) else { return }
+            guard document.attribute(.sticker, at: row.location, effectiveRange: nil) == nil else { return }
             fills[kind].setFill()
             let radius: CGFloat = kind == 2 ? rect.height / 2 : 16
             NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
@@ -384,6 +435,10 @@ final class HistoryText: NSTextView {
             let frame = self.attachmentFrame(cell, at: part.location)
             if let card = cell as? HistoryMedia, frame.intersects(dirtyRect) {
                 card.paint(frame, in: self)
+            } else if let bar = cell as? HistoryAlbumControls, frame.intersects(dirtyRect) {
+                bar.album.paintActions(frame)
+            } else if let grid = cell as? HistoryAlbum, frame.intersects(dirtyRect) {
+                grid.paint(frame, in: self)
             } else if let panel = cell as? HistoryPanel {
                 let row = self.document.mutableString.paragraphRange(for: part)
                 let rect = panel.panelRect(frame, bubble: self.bubble(row, kind: self.kind(at: part.location)))
@@ -421,7 +476,8 @@ final class HistoryText: NSTextView {
               kind != 2 else { return nil }
         let rect = bubble(row, kind: kind)
         guard point.y >= rect.minY, point.y <= rect.maxY, rect.contains(point) != beside else { return nil }
-        return (key(at: row.location), rect, kind)
+        let key = visibleCards.first { $0.rect.contains(point) }?.key ?? key(at: row.location)
+        return (key, rect, kind)
     }
 
     // Never open an address through AppKit. Rust validates the active account,
@@ -453,6 +509,18 @@ final class HistoryText: NSTextView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        if !albumParents.isEmpty, let row = row(at: point) {
+            var action: Int32?
+            document.enumerateAttribute(.attachment, in: row) { value, part, stop in
+                guard let bar = (value as? NSTextAttachment)?.attachmentCell as? HistoryAlbumControls else { return }
+                action = bar.album.action(at: point, in: self.attachmentFrame(bar, at: part.location))
+                stop.pointee = true
+            }
+            if let action {
+                if event.clickCount == 1 { notify?(action, Int64(bitPattern: key(at: row.location))) }
+                return
+            }
+        }
         if let (key, kind) = panelHit(point), kind != .call {
             if event.clickCount == 1 { notify?(kind == .quote ? 20 : 21, Int64(bitPattern: key)) }
             return
@@ -478,7 +546,13 @@ final class HistoryText: NSTextView {
 
     @objc private func action(_ button: NSButton) { notify?(Int32(button.tag), Int64(bitPattern: hoverKey)) }
     func hideHover() { hover?.isHidden = true }
-    override func mouseExited(with event: NSEvent) { hideHover() }
+    func stopMotion() {
+        for cell in visibleCards where cell.moving { cell.hover(false, in: self) }
+    }
+    override func mouseExited(with event: NSEvent) {
+        hideHover()
+        stopMotion()
+    }
 
     private func isCall(at point: NSPoint) -> Bool {
         guard let row = row(at: point), row.location < document.length else { return false }
@@ -487,8 +561,9 @@ final class HistoryText: NSTextView {
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
-        guard #available(macOS 26, *) else { return }
         let point = convert(event.locationInWindow, from: nil)
+        for cell in visibleCards { cell.hover(window?.isKeyWindow == true && cell.rect.contains(point), in: self) }
+        guard #available(macOS 26, *) else { return }
         if let hover, !hover.isHidden, hover.frame.insetBy(dx: -8, dy: -8).contains(point) { return }
         guard let (key, bubble, kind) = hit(point), !isCall(at: point) else { hideHover(); return }
         if hover == nil {

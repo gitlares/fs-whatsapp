@@ -178,6 +178,8 @@ mod native {
         forwarded: FfiStr,
         #[cfg(feature = "swift")]
         call_detail: FfiStr,
+        #[cfg(feature = "swift")]
+        album_len: u8,
     }
 
     #[repr(C)]
@@ -222,6 +224,12 @@ mod native {
         speed: f32,
         #[cfg(feature = "swift")]
         playing: u8,
+        #[cfg(feature = "swift")]
+        movie: media::Movie,
+        #[cfg(feature = "swift")]
+        save_all: FfiStr,
+        #[cfg(feature = "swift")]
+        download_all: FfiStr,
     }
 
     #[repr(C)]
@@ -277,6 +285,8 @@ mod native {
         exists: u8,
         top_key: u64,
         bottom_key: u64,
+        #[cfg(feature = "swift")]
+        video_visible: u8,
     }
 
     #[cfg(not(feature = "swift"))]
@@ -773,6 +783,8 @@ mod native {
                         FfiStr::EMPTY
                     },
                     #[cfg(feature = "swift")]
+                    album_len: row.album_len,
+                    #[cfg(feature = "swift")]
                     call_detail: row.call_detail.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
                     #[cfg(feature = "swift")]
                     tint: rgba(if let Some(q) = &row.quote {
@@ -921,6 +933,10 @@ mod native {
             .map_or(0.0, |end| (end - rect.max.y).max(0.0));
         #[cfg(feature = "swift")]
         let (audio_key, progress, playing) = media::playback(app, ctx);
+        #[cfg(feature = "swift")]
+        let save_all = crate::i18n::gettext(app.locale, "Save all…");
+        #[cfg(feature = "swift")]
+        let download_all = crate::i18n::gettext(app.locale, "Download all");
         let frame = FfiFrame {
             x: f64::from(rect.min.x),
             y: f64::from(rect.min.y - under),
@@ -962,11 +978,28 @@ mod native {
             speed: app.voice_speed_in(app.open_chat.as_deref()),
             #[cfg(feature = "swift")]
             playing,
+            #[cfg(feature = "swift")]
+            movie: media::movie(app),
+            #[cfg(feature = "swift")]
+            save_all: FfiStr::of(&save_all),
+            #[cfg(feature = "swift")]
+            download_all: FfiStr::of(&download_all),
         };
         let mut state = FfiState::default();
         // SAFETY: the pointers name locals that outlive the call, and the view
         // is the live window's content view.
         unsafe { fs_history(view, &raw const frame, &raw mut state, notify) };
+        #[cfg(feature = "swift")]
+        if state.video_visible != 0
+            && let Some(id) = app.video.message()
+        {
+            app.video.saw(id);
+            // Loading precedes the first playback clock tick. The demo has
+            // no backend wake and an idle cursor must still start the movie.
+            if app.video.is_active() && app.video.inline_pixels().is_none() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            }
+        }
         STATE.with_borrow_mut(|held| {
             held.top = (state.top_key != 0).then_some(state.top_key);
             held.bottom = (state.bottom_key != 0).then_some(state.bottom_key);
@@ -1029,7 +1062,16 @@ mod native {
     /// Decides, before the screen is laid out, whether the native history
     /// draws the open chat this frame, and indexes its rows. Everything that
     /// can make egui draw the transcript is checked here.
-    pub fn decide(app: &App, ctx: &Context) {
+    pub fn decide(app: &mut App, ctx: &Context) {
+        plan_history(app, ctx);
+        #[cfg(feature = "swift")]
+        {
+            let inline = covering() && !app.media_overlay_up();
+            app.video.route_inline(inline, ctx);
+        }
+    }
+
+    fn plan_history(app: &App, ctx: &Context) {
         COVERING.set(false);
         PLAN.with_borrow_mut(|plan| *plan = None);
         if !wanted()
@@ -1047,7 +1089,8 @@ mod native {
             || app.reveal_cursor
             || app.list_focus_deferred.is_some()
             || app.open_message_menu.is_some()
-            || app.video.message().is_some()
+            || (app.video.message().is_some()
+                && (!cfg!(feature = "swift") || app.media_overlay_up()))
         {
             return;
         }
@@ -1243,7 +1286,12 @@ mod native {
                     }
                 }
                 #[cfg(feature = "swift")]
-                17..=19 | 1000..=2000 => {
+                22 | 23 => {
+                    let sent = STATE.with_borrow(|s| s.sent.clone());
+                    media::album_action(app, &chat, &sent, value as u64, kind);
+                }
+                #[cfg(feature = "swift")]
+                17..=19 | 24..=26 | 1000..=2000 | 3000..=4000 => {
                     let sent = STATE.with_borrow(|s| s.sent.clone());
                     if app.current_chat().is_some()
                         && let Some(row) = sent.iter().find(|r| r.key == value as u64)
@@ -1628,6 +1676,67 @@ mod native {
         );
         STATE.with_borrow_mut(|s| s.account = None);
         click(&mut app, 20, "answer");
+        assert!(app.actions.is_empty());
+        close();
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn motion_album_routes_each_member_and_rejects_stale_downloads() {
+        use crate::model::Action;
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("history-motion"));
+        let chat = app.open_chat.clone().unwrap();
+        let slots =
+            history_rows::index(&app.conversations[&chat].messages, app.locale, None).unwrap();
+        let end = slots.len();
+        let plan = Plan {
+            account: app.core.id.clone(),
+            chat: chat.clone(),
+            revision: 1,
+            slots: Rc::new(slots),
+            divider: None,
+        };
+        let rows = plan.rows(&app, end - 6..end).unwrap();
+        assert_eq!(rows[1].album_len, 4);
+        assert_eq!(
+            history_rows::diff(&rows[4..], &rows),
+            history_rows::Change::Reset
+        );
+        assert_eq!(
+            history_rows::diff(&rows[5..], &rows),
+            history_rows::Change::Prepend(5)
+        );
+        app.actions.clear();
+        media::handle(&mut app, &chat, &rows[0], 17);
+        assert!(matches!(app.actions.pop(), Some(Action::OpenFile(_))));
+        media::handle(&mut app, &chat, &rows[5], 17);
+        assert!(matches!(app.actions.pop(), Some(Action::PreviewSticker(_))));
+        for row in &rows[1..5] {
+            media::handle(&mut app, &chat, row, 17);
+            assert!(
+                matches!(app.actions.pop(),Some(Action::PreviewImage{message,..}) if message == row.id)
+            );
+        }
+        media::album_action(&mut app, &chat, &rows, rows[1].key, 22);
+        assert!(matches!(app.actions.pop(),Some(Action::SaveAttachments{files}) if files.len()==4));
+        let messages = &mut app.conversations.get_mut(&chat).unwrap().messages;
+        let tile = messages.iter_mut().find(|m| m.id == "second").unwrap();
+        tile.content.media_mut().unwrap().path = None;
+        media::album_action(&mut app, &chat, &rows, rows[1].key, 22);
+        media::album_action(&mut app, &chat, &rows, rows[1].key, 23);
+        assert!(app.actions.is_empty());
+        let rows = plan.rows(&app, end - 6..end).unwrap();
+        media::album_action(&mut app, &chat, &rows, rows[1].key, 23);
+        assert!(
+            matches!(app.actions.pop(),Some(Action::Download{message,manual:true,..}) if message=="second")
+        );
         assert!(app.actions.is_empty());
         close();
     }

@@ -26,7 +26,16 @@ typedef struct {
     const FSHSpan *quote_spans; size_t quote_count;
     uint8_t tint[4];
     FSHStr forwarded, call_detail;
+    uint8_t album_len;
 } FSHItem;
+typedef struct {
+    uint64_t key, serial;
+    const void *surface;
+    const uint8_t *rgba;
+    uint32_t width, height;
+    float progress, speed;
+    uint8_t playing, muted;
+} FSHMovie;
 typedef struct {
     uint8_t shown;
     double glass[4], avatar[4], radius;
@@ -54,12 +63,15 @@ typedef struct {
     uint64_t audio_key;
     float progress, speed;
     uint8_t playing;
+    FSHMovie movie;
+    FSHStr save_all, download_all;
 } FSHFrame;
 typedef struct {
     double offset, max_offset;
     int64_t messages;
     uint8_t at_bottom, exists;
     uint64_t top_key, bottom_key;
+    uint8_t video_visible;
 } FSHState;
 typedef void (*FSHNotify)(int32_t kind, int64_t value);
 

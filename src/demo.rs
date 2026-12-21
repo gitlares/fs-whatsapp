@@ -2473,6 +2473,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "history-spike" => history_spike_sample(app),
             "history-rich" => history_rich_sample(app),
             "history-media" => history_media_sample(app),
+            "history-motion" => history_motion_sample(app),
             "history-replies" => history_replies_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {
@@ -5012,6 +5013,77 @@ Salida a las 7:30 desde el parque.",
 }
 
 /// Local files only. Exercise each attachment on top of the same long chat.
+fn history_motion_sample(app: &mut App) {
+    history_media_sample(app);
+    let chat = SAMPLES[0].id;
+    let dir = app.dirs.media_cache_dir();
+    let (_, sticker) = sample_files(app);
+    let rows = &mut app.conversations.get_mut(chat).unwrap().messages;
+    let now = crate::util::now();
+    let mut gif = media("video/mp4", stock::VIDEO.len() as u64, Some(640), Some(360));
+    gif.path = Some(stock::save(&dir, "loop.mp4", stock::VIDEO));
+    let mut clip = message(
+        chat,
+        "loop",
+        false,
+        now,
+        Content::Video {
+            media: gif,
+            caption: None,
+            seconds: Some(stock::CLIP_SECONDS),
+            gif: true,
+            note: false,
+        },
+    );
+    clip.thumbnail = Some(stock::thumbnail(stock::LAUNCH));
+    rows.push(clip);
+    for (id, photo) in [
+        ("first", stock::SPACEWALK),
+        ("second", stock::DUSK),
+        ("third", stock::ENGINE),
+        ("fourth", stock::LAUNCH),
+    ] {
+        let mut image = media(
+            "image/jpeg",
+            photo.bytes.len() as u64,
+            Some(photo.width),
+            Some(photo.height),
+        );
+        image.path = Some(stock::save_photo(&dir, photo));
+        image.album = Some("mission".into());
+        rows.push(message(
+            chat,
+            id,
+            false,
+            now,
+            Content::Image {
+                media: image,
+                motion: None,
+                caption: (id == "first").then(|| "Diario de la misión 🚀".into()),
+            },
+        ));
+    }
+    let mut decal = media(
+        "image/webp",
+        stock::ANIMATED_STICKER.len() as u64,
+        Some(512),
+        Some(512),
+    );
+    decal.path = Some(sticker);
+    rows.push(message(
+        chat,
+        "decal",
+        true,
+        now,
+        Content::Sticker {
+            media: decal,
+            animated: true,
+            audio: None,
+        },
+    ));
+    app.scroll_to_bottom = true;
+}
+
 fn history_media_sample(app: &mut App) {
     history_rich_sample(app);
     let chat = SAMPLES[0].id;

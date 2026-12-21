@@ -34,6 +34,25 @@ extension HistoryController {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                     if let self { NSLog("history: resize bottom=%d", Int(self.state.at_bottom)) }
                 }
+            case "motion":
+                // Locate the real movie by its attachment, independent of scroll position.
+                guard let doc = self.text.document else { return }
+                doc.enumerateAttribute(.attachment, in: NSRange(location: 0, length: doc.length)) { value, range, stop in
+                    guard let card = (value as? NSTextAttachment)?.attachmentCell as? HistoryMedia,
+                          card.kind == .video else { return }
+                    stop.pointee = true
+                    self.jump(self.text.lineY(range.location) - 80)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, weak card] in
+                        guard let self, let card, self.text.visibleCards.contains(card) else { return }
+                        let point = NSPoint(x: card.rect.midX, y: card.rect.midY)
+                        guard let click = NSEvent.mouseEvent(with: .leftMouseDown,
+                            location: self.text.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+                            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                        else { return }
+                        self.text.mouseDown(with: click)
+                        self.verifyPlayback(click, attempts: 40)
+                    }
+                }
             case "viewer", "viewer-back":
                 // Exercise the same hit testing and Rust routing as a real click.
                 guard let card = self.text.visibleCards.first(where: { $0.kind == .photo }) else { return }
@@ -71,6 +90,21 @@ extension HistoryController {
                 }
             default: break
             }
+        }
+    }
+
+    private func verifyPlayback(_ click: NSEvent, attempts: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self else { return }
+            let movie = self.text.movie
+            if attempts > 0 && (movie.image == nil || movie.progress < 0.04) {
+                self.verifyPlayback(click, attempts: attempts - 1)
+                return
+            }
+            NSLog("history: inline visible=%d frame=%d playing=%d progress=%.3f",
+                  self.text.videoVisible ? 1 : 0, movie.image == nil ? 0 : 1,
+                  movie.playing ? 1 : 0, movie.progress)
+            if movie.playing { self.text.mouseDown(with: click) }
         }
     }
 

@@ -110,6 +110,12 @@ menu grouped by emoji. Choose an emoji to react or choose your current one
 to remove it. Click the quoted part of a reply to jump to its source.
 Right-click a call record for call options.
 
+Click a photo in an album to open it. Press Escape to return to the chat.
+**Save all** saves the available files and **Download all** requests the
+missing ones. Hover over a downloaded sticker or GIF to animate it when
+Reduce Motion is off. Click a video to play or pause it in the conversation.
+Use the controls along its lower edge to adjust speed, seek or mute.
+
 Editing uses the composer. Press Escape to cancel. If WhatsApp refuses an
 edit, the message keeps its earlier text.
 

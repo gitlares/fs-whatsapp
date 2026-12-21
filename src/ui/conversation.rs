@@ -3529,7 +3529,7 @@ pub fn row_of(starts: &[usize], index: usize) -> usize {
 
 /// The consecutive messages belonging to the album beginning at `start`.
 /// A single marked item is rendered normally because there is nothing to group.
-fn album_run(messages: &[Message], start: usize) -> Option<&[Message]> {
+pub(crate) fn album_run(messages: &[Message], start: usize) -> Option<&[Message]> {
     let first = messages.get(start)?;
     if let Some(run) = loose_run(messages, start) {
         return (run.start == start).then(|| &messages[run]);

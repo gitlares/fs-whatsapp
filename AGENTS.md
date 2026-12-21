@@ -373,16 +373,21 @@ coding agent access to anyone's chats or enable a live integration.
   check that resizing preserves hit targets in `HistoryPanel.swift`.
   Keep quote enrichment inside the source chat and resolve actions in Rust
   against the current message. Swift also supports link
-  cards, individual photos, ordinary video posters, files and audio in
-  `HistoryMedia.swift`. Exercise these with `history-media`. Keep download
-  limits and actions in Rust. When `App::media_overlay_up()` is true, hide
+  cards, individual photos, ordinary videos, files and audio in
+  `HistoryMedia.swift`. Exercise these with `history-media`. Use
+  `history-motion` for albums, silent stickers, GIFs and inline playback.
+  Keep each tile's identity in `HistoryAlbum.swift`. `HistoryMotion.swift`
+  borrows the current video frame during the ABI call and animates hovered
+  stickers and GIFs on demand. Keep the playback clock, download limits
+  and actions in Rust. When `App::media_overlay_up()` is true, hide
   native chat controls before presenting the frame, including the opening
   frame of the gallery. Check that closing it restores the transcript.
   With the Swift feature, `PhotoViewer.swift` handles local still photos.
   Keep actions in `macos/photo_viewer.rs` bound to the original preview.
   Use `preview` to compare with `FS_WHATS_EGUI_VIEWER=1` in the offline
   demo. Clips, motion photos and pending or failed loads still need egui.
-  Any other content, inline video playback, a headless fixture, a popup, dialog, call
+  Video notes, stickers with sound, other unsupported content, a headless
+  fixture, a popup, dialog, call
   screen, app lock, a composer that is not native (`composer::usable`) or a
   selection with check boxes sends the whole chat to egui. Keyboard focus
   in the message list also keeps the egui navigation and accessibility nodes.

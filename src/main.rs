@@ -854,7 +854,7 @@ impl eframe::App for Shell {
         fs_whats::macos::emoji_panel::begin(ui.ctx());
         #[cfg(feature = "swift")]
         fs_whats::macos::photo_viewer::begin(&mut self.app, ui.ctx(), _frame);
-        fs_whats::macos::history::decide(&self.app, ui.ctx());
+        fs_whats::macos::history::decide(&mut self.app, ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         // Actions in window_ui may have opened a full-window viewer this frame.
         let media_overlay = self.app.media_overlay_up();
