@@ -594,10 +594,10 @@ struct HistoryTests {
         sync(0, 0..<0)
         check(!scroll.isHidden && host.subviews.count == 1)
         // Rust lends choice records for the duration of syncHistory only.
-        func ballot(_ mode: UInt8, blocked: Bool = false) {
+        func ballot(_ mode: UInt8, blocked: Bool = false, contact: Bool = false, width: Double = 700) {
             var f = FSHFrame()
             f.ppp = frame.ppp
-            f.w = 700
+            f.w = width
             f.h = 500
             f.inset_top = 60
             f.inset_bottom = 50
@@ -605,7 +605,8 @@ struct HistoryTests {
             f.blocked = blocked ? 1 : 0
             Array("Workshop".utf8).withUnsafeBufferPointer { bytes in
                 let title = FSHStr(ptr: bytes.baseAddress, len: bytes.count)
-                let choices = [(1, 36), (2, 5000), (2, 5001), (3, 0), (4, 37)].map { kind, code in
+                let specs = contact ? [(11, 0), (18, 38), (19, 39)] : [(1, 36), (2, 5000), (2, 5001), (3, 0), (4, 37)]
+                let choices = specs.map { kind, code in
                     var record = FSHChoice()
                     record.kind = UInt8(kind)
                     record.code = Int32(code)
@@ -649,6 +650,24 @@ struct HistoryTests {
         check(options().isEmpty)
         sync(1, 100..<180)
         check(options().isEmpty)
+        ballot(1, contact: true)
+        check(options().count == 2)
+        let chat = options().first { $0.tag == 38 }!
+        let add = options().first { $0.tag == 39 }!
+        check(!chat.frame.intersects(add.frame) && chat.frame.minY == add.frame.minY)
+        let bubble = text.hit(NSPoint(x: add.frame.midX, y: add.frame.midY))?.1
+        check((bubble?.maxX ?? 0) >= add.frame.maxX + 12)
+        chat.performClick(nil)
+        check(event?.0 == 38 && event?.1 == 405)
+        ballot(0, contact: true, width: 300)
+        check(chat.frame.maxY <= add.frame.minY)
+        add.performClick(nil)
+        check(event?.0 == 39 && event?.1 == 405)
+        ballot(0, blocked: true, contact: true)
+        check(options().isEmpty)
+        event = nil
+        chat.performClick(nil)
+        check(event == nil)
         func carousel(_ width: Double, mode: UInt8) {
             var f = FSHFrame()
             f.mode = mode

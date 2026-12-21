@@ -4,7 +4,7 @@ import ImageIO
 // These values match history/native/media.rs. A card never owns a URL to open
 // or a download token. Only Rust can resolve a click against the live chat.
 final class HistoryMedia: NSTextAttachmentCell {
-    enum Kind: UInt8 { case photo = 1, video, file, audio, link, sticker, gif, note }
+    enum Kind: UInt8 { case photo = 1, video, file, audio, link, sticker, gif, note, map }
     let key: UInt64
     let kind: Kind
     let downloadState: UInt8
@@ -81,6 +81,9 @@ final class HistoryMedia: NSTextAttachmentCell {
         case .photo, .video, .gif:
             let w = min(320, limit, max(96, floor(440 * ratio)))
             extent = NSSize(width: w, height: min(440, max(80, round(w / ratio))))
+        case .map:
+            let w = min(300, limit)
+            extent = NSSize(width: w, height: round(w * 0.56))
         case .audio: extent = NSSize(width: min(320, limit), height: 46)
         case .file: extent = NSSize(width: min(264, limit), height: 56)
         case .link: extent = NSSize(width: min(320, limit), height: 76)
@@ -130,7 +133,7 @@ final class HistoryMedia: NSTextAttachmentCell {
     }
 
     func action(at point: NSPoint) -> Int32? {
-        guard rect.contains(point) else { return nil }
+        guard kind != .map, rect.contains(point) else { return nil }
         if auxiliary != 0 && point.x < rect.minX + 36 && point.y < rect.minY + 36 { return 27 }
         if kind == .video, downloadState == 0 {
             if point.y < rect.minY+36 && point.x >= rect.maxX-36 { return 24 }
@@ -284,6 +287,7 @@ final class HistoryMedia: NSTextAttachmentCell {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8).addClip()
+        if kind == .map { photo(frame); return }
         if kind == .note { note(view); return }
         defer { if auxiliary != 0 { badge(view) } }
         if kind == .audio && downloadState == 0 { audio(view); return }

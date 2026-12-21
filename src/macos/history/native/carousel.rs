@@ -22,7 +22,7 @@ pub(super) fn action(app: &App, row: &Row, code: i32) -> Option<Action> {
     }
     let chat = &app.current_chat()?.id;
     let m = app.conversations.get(chat)?.message(&row.id)?;
-    if !history_rows::supported(m) || row.revision != history_rows::interaction_revision(m) {
+    if row.revision != history_rows::interaction_revision(m) {
         return None;
     }
     let Content::Interactive {

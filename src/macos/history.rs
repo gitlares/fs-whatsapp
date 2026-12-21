@@ -4,8 +4,7 @@
 //! `App::selection_view` tracks); AppKit draws the bubbles, scrolls anchored at
 //! the bottom, selects across rows and frosts the header and composer bands.
 //! The rows are plain data built from the open chat's real messages
-//! (`history_rows`). A chat uses it only while everything it has loaded is
-//! supported. Swift keeps this document mounted under menus and sheets.
+//! (`history_rows`). Swift keeps this document mounted under menus and sheets.
 //! Headless fixtures, calls, the lock and `FS_WHATS_EGUI_HISTORY=1` opt out.
 
 /// Synthetic, deterministic chat content shared by the native spike and the
@@ -91,9 +90,6 @@ pub mod synthetic {
         (own, now - age, text)
     }
 }
-
-/// Whether the native history is on unless `FS_WHATS_EGUI_HISTORY=1` says otherwise.
-const DEFAULT_ON: bool = false;
 
 mod native {
     #[cfg(feature = "swift")]
@@ -1394,7 +1390,7 @@ mod native {
                 .map(|message| (message.id.as_str(), divider.count))
             });
         let stars = app.stars.get(&chat.id);
-        let key = fingerprint(
+        let (key, expiry) = fingerprint(
             (&app.core.id, &chat.id, app.me_name.as_deref()),
             &conversation.messages,
             stars,
@@ -1402,6 +1398,9 @@ mod native {
             chat.is_group(),
             app.locale,
         );
+        if let Some(delay) = expiry {
+            ctx.request_repaint_after(delay);
+        }
         // Split albums into selectable messages only when entering selection.
         #[cfg(feature = "swift")]
         let key = choices::fingerprint(
@@ -1453,11 +1452,17 @@ mod native {
         divider: Option<(&str, u32)>,
         group: bool,
         locale: crate::i18n::Locale,
-    ) -> u64 {
+    ) -> (u64, Option<std::time::Duration>) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         chat.hash(&mut hasher);
         crate::util::today().hash(&mut hasher);
+        #[cfg(feature = "swift")]
+        let now = crate::util::now();
+        #[cfg(feature = "swift")]
+        let mut expiry = None;
+        #[cfg(not(feature = "swift"))]
+        let expiry = None;
         messages.len().hash(&mut hasher);
         for message in messages {
             message.id.hash(&mut hasher);
@@ -1495,6 +1500,25 @@ mod native {
                 crate::model::Content::Poll { .. } | crate::model::Content::Interactive { .. } => {
                     history_rows::interaction_revision(message).hash(&mut hasher)
                 }
+                #[cfg(feature = "swift")]
+                content if history_rows::shared_card(content) => {
+                    history_rows::interaction_revision(message).hash(&mut hasher);
+                    if matches!(content, crate::model::Content::LiveLocation { .. }) {
+                        let over = content.live_location_over(message.timestamp, now);
+                        over.hash(&mut hasher);
+                        if !over {
+                            // Wake once at the earliest expiration. Avoid a second
+                            // traversal of the chat and never poll for position changes.
+                            let end = message
+                                .timestamp
+                                .saturating_add(crate::model::LIVE_LOCATION_LIMIT + 1);
+                            let delay = std::time::Duration::from_secs(
+                                end.saturating_sub(now).max(1) as u64,
+                            );
+                            expiry = Some(expiry.map_or(delay, |current| delay.min(current)));
+                        }
+                    }
+                }
                 crate::model::Content::DisappearingTimer { seconds } => seconds.hash(&mut hasher),
                 crate::model::Content::Call {
                     video,
@@ -1512,15 +1536,17 @@ mod native {
         divider.hash(&mut hasher);
         group.hash(&mut hasher);
         (locale as u8).hash(&mut hasher);
-        hasher.finish()
+        (hasher.finish(), expiry)
     }
 
-    /// The native history is opt-in. An explicit egui request takes precedence.
+    /// Swift owns the transcript. The text-only Objective-C build opts in.
+    /// Only offline comparisons allow forcing the old renderer in Swift.
     fn wanted() -> bool {
+        #[cfg(any(not(feature = "swift"), test, feature = "demo"))]
         if std::env::var_os("FS_WHATS_EGUI_HISTORY").is_some_and(|value| value == "1") {
             return false;
         }
-        super::DEFAULT_ON
+        cfg!(feature = "swift")
             || std::env::var_os("FS_WHATS_NATIVE_HISTORY").is_some_and(|value| value == "1")
     }
 
@@ -1573,7 +1599,7 @@ mod native {
                     }
                 }
                 #[cfg(feature = "swift")]
-                36 | 37 | 5000.. => {
+                36..=41 | 5000.. => {
                     let sent = STATE.with_borrow(|state| state.sent.clone());
                     if let Some(row) = sent
                         .iter()
@@ -2122,6 +2148,43 @@ mod native {
             drain_events(app);
             app.actions.pop()
         };
+        let chat = show(&mut app, "live,shared-contact");
+        STATE.with_borrow(|s| {
+            let find = |id: &str| s.sent.iter().find(|r| r.id == id).unwrap();
+            assert!(find("ada-live-now").media.is_some());
+            assert!(find("ada-location-now").media.is_none());
+            assert_eq!(find("ada-live-now").choices[1].kind, 17);
+            assert_eq!(find("ada-view-once").choices[0].kind, 14);
+            assert!(find("ada-view-once").media.is_none());
+            assert!(
+                find("ada-view-once")
+                    .choices
+                    .iter()
+                    .all(|row| row.code == 0)
+            );
+            assert_eq!(find("shared-contact").choices[0].label, "Jordan Rivera");
+        });
+        assert!(
+            matches!(click(&mut app,"shared-contact",38),Some(Action::StartChat{id,name,..}) if id=="15550002222@s.whatsapp.net" && name=="Jordan Rivera")
+        );
+        assert!(
+            matches!(click(&mut app,"shared-contact",39),Some(Action::NewContact{phone,..}) if phone=="+15550002222")
+        );
+        assert!(
+            matches!(click(&mut app,"ada-live-now",40),Some(Action::OpenUrl(url)) if url==crate::geo::map_url(crate::geo::Spot{latitude:51.5226,longitude:-0.1571}))
+        );
+        assert!(click(&mut app, "ada-view-once", 40).is_none());
+        assert!(click(&mut app, "shared-contact", 40).is_none());
+        let messages = &mut app.conversations.get_mut(&chat).unwrap().messages;
+        for m in messages {
+            match &mut m.content {
+                Content::Contact { vcard, .. } => vcard.push(' '),
+                Content::LiveLocation { latitude, .. } => *latitude = 0.0,
+                _ => {}
+            }
+        }
+        assert!(click(&mut app, "shared-contact", 38).is_none());
+        assert!(click(&mut app, "ada-live-now", 40).is_none());
         let chat = show(&mut app, "poll-voted");
         let vote = |app: &mut App, code| click(app, "poll-demo", code);
         assert!(matches!(vote(&mut app,5001),Some(Action::VotePoll{choices,..}) if choices==[1]));
@@ -2297,6 +2360,13 @@ mod native {
             unreachable!()
         };
         c.carousel.swap(0, 2);
+        c.image = c.carousel[1].image.clone();
+        c.buttons = c.carousel[0].buttons.clone();
+        let mixed = render(&app);
+        assert!(mixed.media.is_some());
+        assert!(!mixed.choices.is_empty());
+        assert_eq!(mixed.slides.len(), 3);
+        assert!(mixed.choices.iter().all(|b| b.code >= 0));
         assert!(carousel::action(&app, &failed, failed.slides[0].buttons[0].code).is_none());
         close();
     }

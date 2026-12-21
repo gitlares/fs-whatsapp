@@ -116,7 +116,7 @@ fn slides(message: &Message, ctx: &Context<'_>) -> Box<[Slide]> {
                     ..Choice::default()
                 });
             }
-            if card.needs_phone {
+            if card.needs_phone || !card.carousel.is_empty() {
                 buttons.push(Choice {
                     kind: 10,
                     label: label("More content in WhatsApp Web or on your phone"),
@@ -210,31 +210,28 @@ pub fn key_of(text: &str) -> u64 {
 
 /// Whether `text` is plain: nothing egui would draw as a link, a mention or
 /// formatting.
+#[cfg(not(feature = "swift"))]
 fn plain(text: &str) -> bool {
     crate::markup::links(text).is_empty()
         && !text.chars().any(|c| matches!(c, '*' | '_' | '~' | '`'))
-}
-
-fn has_card(content: &Content) -> bool {
-    cfg!(feature = "swift")
-        && match content {
-            Content::Text {
-                preview: Some(_), ..
-            } => true,
-            Content::Interactive { card: Some(c), .. } => {
-                c.image.is_some() && c.carousel.is_empty()
-            }
-            Content::Image { .. } | Content::Video { .. } | Content::Sticker { .. } => true,
-            Content::Document { media, .. } | Content::Audio { media, .. } => media.album.is_none(),
-            _ => false,
-        }
 }
 
 #[cfg(feature = "swift")]
 pub(crate) fn media_revision(message: &Message) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let content = &message.content;
-    if !has_card(content) {
+    // Skip the hasher for ordinary text. This runs for every loaded message
+    // on a frame, even when no rows are sent to AppKit.
+    if content.media().is_none()
+        && !matches!(
+            content,
+            Content::Text {
+                preview: Some(_),
+                ..
+            } | Content::Location { .. }
+                | Content::LiveLocation { .. }
+        )
+    {
         return None;
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -269,12 +266,19 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
         } => (seconds, waveform, voice_note).hash(&mut hash),
         Content::Interactive {
             card: Some(card), ..
-        } => {
+        } if card.image.is_some() => {
             card.thumbnail
                 .as_ref()
                 .map(|v| (v.as_ptr(), v.len()))
                 .hash(&mut hash);
         }
+        // The preview identity is already hashed above. The current position,
+        // timestamp and label belong to the action revision.
+        Content::Location { .. } | Content::LiveLocation { .. }
+            if message
+                .thumbnail
+                .as_ref()
+                .is_some_and(|data| (1..=65536).contains(&data.len())) => {}
         Content::Image { caption, .. } => caption.hash(&mut hash),
         Content::Video {
             seconds,
@@ -305,44 +309,50 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
     Some(hash.finish())
 }
 
-/// Whether the native history can draw `message`.
-pub fn supported(message: &Message) -> bool {
-    if (!cfg!(feature = "swift") && (message.forwarded || !message.mentions.is_empty()))
-        || (message.thumbnail.is_some() && !has_card(&message.content))
-    {
-        return false;
-    }
-    let quote_ok = cfg!(feature = "swift")
-        || message.quoted.as_ref().is_none_or(|quoted| {
+#[cfg(feature = "swift")]
+pub fn shared_card(content: &Content) -> bool {
+    matches!(
+        content,
+        Content::Contact { .. }
+            | Content::Location { .. }
+            | Content::LiveLocation { .. }
+            | Content::PhoneOnly { .. }
+            | Content::Unsupported { .. }
+            | Content::StickerPack { .. }
+    )
+}
+
+// Only the old Objective-C experiment is text-only. Swift matches
+// Content exhaustively below and has no per-chat renderer switch.
+#[cfg(not(feature = "swift"))]
+fn plain_message(message: &Message) -> bool {
+    !message.forwarded
+        && message.mentions.is_empty()
+        && message.thumbnail.is_none()
+        && message.quoted.as_ref().is_none_or(|quoted| {
             quoted.chat.is_none()
                 && quoted.labelled == Some(false)
                 && quoted.mentions.is_empty()
                 && plain(&quoted.summary)
-        });
-    quote_ok
+        })
         && match &message.content {
-            Content::Text { text, preview } => {
-                cfg!(feature = "swift") || (preview.is_none() && plain(text))
-            }
+            Content::Text { text, preview } => preview.is_none() && plain(text),
             Content::Revoked | Content::DisappearingTimer { .. } => true,
-            Content::Interactive { card, .. } => {
-                cfg!(feature = "swift")
-                    && card.as_ref().is_none_or(|c| {
-                        c.carousel.is_empty()
-                            || (c.image.is_none()
-                                && c.buttons.is_empty()
-                                && c.carousel.iter().all(|s| s.carousel.is_empty()))
-                    })
-            }
-            Content::Poll { .. } | Content::Call { .. } => cfg!(feature = "swift"),
-            content if has_card(content) => true,
             _ => false,
         }
 }
 
-/// Whether the native history may draw a chat with these messages.
-pub fn chat_supported(messages: &[Message]) -> bool {
-    !messages.is_empty() && messages.iter().all(supported)
+fn chat_supported(messages: &[Message]) -> bool {
+    #[cfg(not(feature = "swift"))]
+    if !messages.iter().all(plain_message) {
+        return false;
+    }
+    !messages.is_empty()
+}
+
+#[cfg(test)]
+fn supported(message: &Message) -> bool {
+    chat_supported(std::slice::from_ref(message))
 }
 
 fn tick_of(message: &Message) -> Tick {
@@ -363,6 +373,7 @@ fn tick_of(message: &Message) -> Tick {
 pub fn interaction_revision(message: &Message) -> u64 {
     use std::hash::{Hash, Hasher};
     if message.quoted.is_none()
+        && !shared_card(&message.content)
         && message.reactions.is_empty()
         && !matches!(
             message.content,
@@ -373,6 +384,50 @@ pub fn interaction_revision(message: &Message) -> u64 {
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     match &message.content {
+        Content::Contact {
+            display_name,
+            vcard,
+        } => (display_name, vcard).hash(&mut h),
+        Content::StickerPack {
+            name,
+            publisher,
+            count,
+            caption,
+        } => (name, publisher, count, caption).hash(&mut h),
+        Content::Location {
+            latitude,
+            longitude,
+            name,
+            address,
+        } => (latitude.to_bits(), longitude.to_bits(), name, address).hash(&mut h),
+        Content::LiveLocation {
+            latitude,
+            longitude,
+            accuracy_m,
+            speed_mps,
+            updated,
+            sequence,
+            ended,
+            newer_on_phone,
+            ..
+        } => (
+            latitude.to_bits(),
+            longitude.to_bits(),
+            accuracy_m,
+            speed_mps.map(f32::to_bits),
+            updated,
+            sequence,
+            ended,
+            newer_on_phone,
+            message.timestamp,
+        )
+            .hash(&mut h),
+        Content::PhoneOnly {
+            view_once,
+            once,
+            live_location,
+        } => (view_once, once.map(|kind| kind as u8), live_location).hash(&mut h),
+        Content::Unsupported { what } => what.hash(&mut h),
         Content::Poll {
             question,
             options,
@@ -755,9 +810,16 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
         | Content::Document { caption, .. } => {
             styled_body(caption.as_deref().unwrap_or_default(), message, context)
         }
+        Content::Contact { .. }
+        | Content::Location { .. }
+        | Content::LiveLocation { .. }
+        | Content::StickerPack { .. }
+        | Content::PhoneOnly { .. }
+        | Content::Unsupported { .. } => (String::new(), Box::default()),
         Content::Audio { .. } | Content::Sticker { .. } => (String::new(), Box::default()),
         Content::Call { .. } => (call.unwrap().title(context.locale), Box::default()),
-        _ => (
+        Content::DisappearingTimer { .. } => unreachable!("timer rows are emitted above"),
+        Content::Revoked => (
             crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
             Box::default(),
         ),
@@ -1095,11 +1157,11 @@ pub(super) mod tests {
         });
         assert_eq!(supported(&mentioned), cfg!(feature = "swift"));
         let other = message("5", false, 1, Content::Unsupported { what: "x".into() });
-        assert!(!supported(&other));
+        assert_eq!(supported(&other), cfg!(feature = "swift"));
     }
 
     #[test]
-    fn one_unsupported_message_sends_the_whole_chat_to_egui() {
+    fn swift_renders_a_notice_for_unknown_messages() {
         let name = |id: &str, _: Option<&str>| id.to_owned();
         let mut rows = vec![text("1", false, 1, "a"), text("2", true, 2, "b")];
         assert!(build(&rows, &context(&name, None)).is_some());
@@ -1111,7 +1173,10 @@ pub(super) mod tests {
                 what: "media".into(),
             },
         ));
-        assert!(build(&rows, &context(&name, None)).is_none());
+        assert_eq!(
+            build(&rows, &context(&name, None)).is_some(),
+            cfg!(feature = "swift")
+        );
         assert!(!chat_supported(&[]), "an empty chat has nothing to draw");
     }
 
@@ -1297,7 +1362,10 @@ pub(super) mod tests {
         messages[0].content = Content::Unsupported {
             what: "fixture".into(),
         };
-        assert!(index(&messages, ctx.locale, None).is_none());
+        assert_eq!(
+            index(&messages, ctx.locale, None).is_some(),
+            cfg!(feature = "swift")
+        );
     }
 
     #[test]

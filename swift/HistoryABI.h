@@ -16,6 +16,9 @@ typedef struct {
     FSHStr clip;
 } FSHMedia;
 typedef struct {
+    // 11 contact, 12 map, 13 sticker pack, 14 phone, 15 unknown, 16 phone map.
+    // These headings use hint for the secondary line, followed by an optional
+    // 17 note, 18 Chat, 19 Add or 20 inline link. Codes are scoped to this row.
     FSHStr label, hint;
     uint8_t kind, enabled, selected;
     size_t count, voters;

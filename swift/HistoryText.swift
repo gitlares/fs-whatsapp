@@ -22,6 +22,7 @@ func historyColor(_ c: HistoryRGBA) -> NSColor {
 }
 
 private extension NSAttributedString.Key {
+    static let sharedOffset = Self("FSHSharedOffset")
     static let selectableMessage = Self("FSHSelectable")
     static let sticker = Self("FSHSticker")
     static let continuesRun = Self("FSHContinuesRun")
@@ -134,19 +135,7 @@ final class HistoryText: NSTextView {
         let local = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
         let glyphs = layout.glyphRange(forBoundingRect: local, in: textContainer!)
         let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        document.enumerateAttribute(.attachment, in: range) { value, part, _ in
-            guard let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryChoice,
-                  cell.code != 0 else { return }
-            let frame = self.attachmentFrame(cell, at: part.location)
-            guard frame.intersects(self.visibleRect) else { return }
-            let key = self.key(at: part.location)
-            if cell.code == 36 {
-                if !cell.requested {
-                    cell.requested = true
-                    self.notify?(36, Int64(bitPattern: key))
-                }
-                return
-            }
+        func mount(_ cell: AnyObject, _ key: UInt64, _ code: Int32, _ frame: NSRect) -> HistoryChoiceButton {
             let id = ObjectIdentifier(cell)
             stale.remove(id)
             let button: HistoryChoiceButton
@@ -160,9 +149,36 @@ final class HistoryText: NSTextView {
                 self.choiceButtons[id] = button
                 self.addSubview(button)
             }
-            button.frame = frame.insetBy(dx: -7, dy: 0)
+            button.frame = frame
             button.key = key
-            button.tag = Int(cell.code)
+            button.tag = Int(code)
+            return button
+        }
+        document.enumerateAttribute(.attachment, in: range) { value, part, _ in
+            guard let attachment = (value as? NSTextAttachment)?.attachmentCell else { return }
+            if let card = attachment as? HistorySharedCard {
+                let origin = self.attachmentFrame(card, at: part.location).origin
+                for action in card.actions {
+                    let box = action.frame.offsetBy(dx: origin.x, dy: origin.y)
+                    guard box.intersects(self.visibleRect) else { continue }
+                    let button = mount(action, self.key(at: part.location), action.code, box)
+                    button.setAccessibilityLabel(action.label.string)
+                }
+                return
+            }
+            guard let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryChoice,
+                  cell.code != 0 else { return }
+            let frame = self.attachmentFrame(cell, at: part.location)
+            guard frame.intersects(self.visibleRect) else { return }
+            let key = self.key(at: part.location)
+            if cell.code == 36 {
+                if !cell.requested {
+                    cell.requested = true
+                    self.notify?(36, Int64(bitPattern: key))
+                }
+                return
+            }
+            let button = mount(cell, key, cell.code, frame.insetBy(dx: -7, dy: 0))
             button.isEnabled = cell.available
             button.toolTip = cell.hint.isEmpty ? nil : cell.hint
             button.setAccessibilityRole(cell.kind == 2 ? .checkBox : .button)
@@ -309,10 +325,16 @@ final class HistoryText: NSTextView {
 
     private func style(_ paragraph: NSAttributedString, outgoing: Bool) -> NSParagraphStyle {
         var limit = max(1, min(floor(bounds.width * 0.65), 560) - 26)
+        var minimum: CGFloat = 0
         if hasChoices || hasCarousels {
             paragraph.enumerateAttribute(.attachment, in: NSRange(location: 0, length: paragraph.length)) { value, _, stop in
                 if let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryCarousel {
                     limit = cell.cellSize().width + 1
+                    stop.pointee = true
+                } else if let card = (value as? NSTextAttachment)?.attachmentCell as? HistorySharedCard {
+                    // TextKit can measure a tab after an attachment as narrower
+                    // than its cell. Keep the full card inside the bubble.
+                    minimum = card.cellSize().width + 1
                     stop.pointee = true
                 } else if (value as? NSTextAttachment)?.attachmentCell is HistoryChoice {
                     limit = min(limit, 321)
@@ -322,7 +344,7 @@ final class HistoryText: NSTextView {
         }
         let box = paragraph.boundingRect(with: NSSize(width: limit, height: CGFloat.greatestFiniteMagnitude),
                                          options: [.usesLineFragmentOrigin, .usesFontLeading])
-        let tight = min(ceil(box.width) + 1, limit)
+        let tight = min(max(minimum, ceil(box.width) + 1), limit)
         let key = Int(tight) * 2 + (outgoing ? 1 : 0)
         if let cached = styles[key] { return cached }
         let p = NSMutableParagraphStyle()
@@ -364,6 +386,7 @@ final class HistoryText: NSTextView {
             (cell as? HistoryMedia)?.fit(self.bounds.width)
             (cell as? HistoryPanel)?.fit(self.bounds.width)
             (cell as? HistoryChoice)?.fit(self.bounds.width)
+            (cell as? HistorySharedCard)?.fit(self.bounds.width)
             (cell as? HistoryCarousel)?.fit(self.bounds.width)
             (cell as? HistoryAlbum)?.fit(self.bounds.width)
         }
@@ -436,6 +459,7 @@ final class HistoryText: NSTextView {
             }
             let choices = UnsafeBufferPointer(start: item.choices, count: item.choice_count)
             let poll = choices.first?.kind == 1
+            let shared = choices.first.map { (11...16).contains($0.kind) } ?? false
             func choice(_ record: FSHChoice) {
                 hasChoices = true
                 let cell = HistoryChoice(record, ink: ink, dim: dim, accent: accent, link: link)
@@ -501,7 +525,12 @@ final class HistoryText: NSTextView {
                 panel(.call)
             } else {
                 let bodyStart = p.length
-                if item.span_count == 0 {
+                var card: HistorySharedCard?
+                if shared {
+                    hasChoices = true
+                    let cell = HistorySharedCard(choices, ink: ink, dim: dim, accent: accent, link: link)
+                    card = cell
+                } else if item.span_count == 0 {
                     add(item.text.inline, poll ? .systemFont(ofSize: 14, weight: .semibold) : bodyFont, ink)
                 } else {
                     for span in UnsafeBufferPointer(start: item.spans, count: item.span_count) {
@@ -540,9 +569,10 @@ final class HistoryText: NSTextView {
                     p.append(NSAttributedString(attachment: attachment))
                     add("\u{2028}", timeFont, dim)
                 }
-                if controls != nil || frameless || !choices.isEmpty {
+                if !shared && (controls != nil || frameless || !choices.isEmpty) {
                     add("\t", timeFont, dim)
                 }
+                let footerStart = p.length
                 let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
                 add((item.flags & 2 == 0 ? "  " : "  ★ ") + time, timeFont, dim)
                 let ticks = ["", "◷", "✓", "✓✓", "✓✓", "!"]
@@ -550,8 +580,19 @@ final class HistoryText: NSTextView {
                     add("\u{a0}" + ticks[Int(item.tick)], timeFont,
                         item.tick == 4 ? .systemBlue : item.tick == 5 ? .systemRed : dim)
                 }
+                if let card {
+                    let range = NSRange(location: footerStart, length: p.length - footerStart)
+                    card.footer = p.attributedSubstring(from: range)
+                    p.deleteCharacters(in: range)
+                    card.fit(bounds.width)
+                    let attachment = NSTextAttachment(data: nil, ofType: nil)
+                    attachment.attachmentCell = card
+                    let offset = p.length
+                    p.append(NSAttributedString(attachment: attachment))
+                    p.addAttribute(.sharedOffset, value: offset, range: NSRange(location: 0, length: p.length))
+                }
             }
-            for record in choices where record.kind >= 4 { choice(record) }
+            for record in choices where !shared && record.kind >= 4 { choice(record) }
             if hasReactions {
                 add("\u{2028}", bodyFont, ink)
                 panel(.reactions)
@@ -631,8 +672,17 @@ final class HistoryText: NSTextView {
         let glyphs = layout.glyphRange(forCharacterRange: content, actualCharacterRange: nil)
         var used = NSRect.null
         layout.enumerateLineFragments(forGlyphRange: glyphs) { _, rect, _, _, _ in used = used.union(rect) }
-        return used.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
-            .insetBy(dx: kind == 2 ? -10 : -13, dy: kind == 2 ? -3 : -8)
+        var rect = used.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+        // The final glyph can be an attachment. Its drawn bounds, including
+        // the rightmost button, must be inside the same padded hit target.
+        if let offset = document.attribute(.sharedOffset, at: row.location, effectiveRange: nil) as? Int {
+            let at = row.location + offset
+            if let card = (document.attribute(.attachment, at: at, effectiveRange: nil) as? NSTextAttachment)?
+                .attachmentCell as? HistorySharedCard {
+                rect = rect.union(attachmentFrame(card, at: at))
+            }
+        }
+        return rect.insetBy(dx: kind == 2 ? -10 : -13, dy: kind == 2 ? -3 : -8)
     }
 
     private func kind(at index: Int) -> Int {
@@ -707,6 +757,8 @@ final class HistoryText: NSTextView {
                 bar.album.paintActions(frame)
             } else if let grid = cell as? HistoryAlbum, frame.intersects(dirtyRect) {
                 grid.paint(frame, in: self)
+            } else if let card = cell as? HistorySharedCard, frame.intersects(dirtyRect) {
+                card.paint(frame)
             } else if let choice = cell as? HistoryChoice {
                 choice.paint(frame)
             } else if let panel = cell as? HistoryPanel {

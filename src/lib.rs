@@ -50,6 +50,7 @@ pub use fs_whats_core::proxy;
 pub mod qr;
 pub use fs_whats_core::safety;
 pub mod settings;
+mod shared_card;
 pub mod single_instance;
 pub use fs_whats_core::sticker_meta;
 pub mod sticker_search;

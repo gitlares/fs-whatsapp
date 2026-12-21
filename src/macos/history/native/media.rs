@@ -70,6 +70,7 @@ pub(super) struct Card<'a> {
 impl<'a> Card<'a> {
     pub(super) fn new(message: &'a Message) -> Option<Self> {
         let (kind, title, detail) = match &message.content {
+            Content::Location { .. } | Content::LiveLocation { .. } => (9, "", String::new()),
             Content::Image { media, .. } => (1, "", bytes(media.size)),
             Content::Interactive {
                 card: Some(card), ..
@@ -272,10 +273,7 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
     let Some(message) = app.conversations.get(chat).and_then(|c| c.message(&row.id)) else {
         return;
     };
-    if row.media.is_none()
-        || !history_rows::supported(message)
-        || row.media != history_rows::media_revision(message)
-    {
+    if row.media.is_none() || row.media != history_rows::media_revision(message) {
         return;
     }
     let id = row.id.clone();

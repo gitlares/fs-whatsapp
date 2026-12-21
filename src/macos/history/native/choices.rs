@@ -9,7 +9,7 @@ const FIRST: i32 = 5000;
 
 pub(super) fn fingerprint(key: u64, app: &App, writable: bool) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (key, app.is_connected(), writable).hash(&mut h);
+    (key, app.is_connected(), writable, app.contacts.len()).hash(&mut h);
     for pending in [&app.poll_voting, &app.interactive_sending] {
         pending.len().hash(&mut h);
         for entry in pending {
@@ -17,6 +17,26 @@ pub(super) fn fingerprint(key: u64, app: &App, writable: bool) -> u64 {
         }
     }
     h.finish()
+}
+
+// HistorySharedCard consumes a heading (11–16), optional note (17) and
+// actionable rows (18–20). The vCard and map target always stay in Rust.
+fn info(kind: u8, label: String, detail: Option<String>) -> Choice {
+    Choice {
+        kind,
+        label,
+        hint: detail.unwrap_or_default(),
+        ..Default::default()
+    }
+}
+fn button(kind: u8, label: String, code: i32) -> Choice {
+    Choice {
+        kind,
+        label,
+        enabled: true,
+        code,
+        ..Default::default()
+    }
 }
 
 pub(super) fn list(app: &App, m: &Message, writable: bool) -> Box<[Choice]> {
@@ -30,6 +50,94 @@ pub(super) fn list(app: &App, m: &Message, writable: bool) -> Box<[Choice]> {
             .unwrap_or_default()
     };
     match &m.content {
+        Content::Contact {
+            display_name,
+            vcard,
+        } => {
+            let contact = crate::shared_card::shared_contact_details(vcard, display_name);
+            let name = contact.as_ref().map_or(display_name, |c| &c.name);
+            rows.push(info(
+                11,
+                name.clone(),
+                contact
+                    .as_ref()
+                    .map(crate::shared_card::shared_contact_number),
+            ));
+            if let Some(account) = contact.and_then(|c| c.account) {
+                rows.push(button(18, label("Chat"), 38));
+                if !app
+                    .contacts
+                    .contains_key(&format!("{account}@s.whatsapp.net"))
+                {
+                    rows.push(button(19, label("Add"), 39));
+                }
+            }
+        }
+        Content::Location {
+            latitude,
+            longitude,
+            name,
+            address,
+        } => {
+            let spot = crate::geo::Spot {
+                latitude: *latitude,
+                longitude: *longitude,
+            };
+            rows.push(info(
+                12,
+                name.clone().unwrap_or_else(|| label("Location")),
+                Some(address.clone().unwrap_or_else(|| spot.text())),
+            ));
+            rows.push(button(20, label("Open in a map"), 40));
+        }
+        Content::LiveLocation { .. } => {
+            let (title, detail, note) =
+                crate::shared_card::live_text(app.locale, m, crate::util::now());
+            rows.push(info(12, title, detail));
+            if let Some(note) = note {
+                rows.push(info(17, note, None));
+            }
+            rows.push(button(20, label("Open in a map"), 40));
+        }
+        Content::StickerPack {
+            name,
+            publisher,
+            count,
+            caption,
+        } => {
+            rows.push(info(
+                13,
+                name.clone(),
+                Some(crate::shared_card::pack_detail(
+                    app.locale, publisher, *count,
+                )),
+            ));
+            if let Some(caption) = caption {
+                rows.push(info(17, caption.clone(), None));
+            }
+            rows.push(button(20, label("View stickers"), 41));
+        }
+        Content::PhoneOnly {
+            live_location: true,
+            ..
+        } => rows.push(info(
+            16,
+            label("Live location"),
+            Some(label("Open WhatsApp on your phone to follow it.")),
+        )),
+        Content::PhoneOnly {
+            view_once, once, ..
+        } => rows.push(info(
+            14,
+            crate::shared_card::phone_text(app.locale, *view_once, *once),
+            None,
+        )),
+        Content::Unsupported { what } => rows.push(info(
+            15,
+            label("Unsupported: {what}")
+                .replace("{what}", &crate::model::unsupported_kind(app.locale, what)),
+            None,
+        )),
         Content::Poll { options, state, .. } => {
             let pending = !app.poll_voting.is_empty()
                 && app.poll_voting.contains(&(m.chat.clone(), m.id.clone()));
@@ -81,7 +189,7 @@ pub(super) fn list(app: &App, m: &Message, writable: bool) -> Box<[Choice]> {
                 ..Choice::default()
             });
         }
-        Content::Interactive { card: Some(c), .. } if c.carousel.is_empty() => {
+        Content::Interactive { card: Some(c), .. } => {
             for (i, b) in c.buttons.iter().enumerate() {
                 let reason = conversation::interactive_blocker(
                     m,
@@ -134,8 +242,7 @@ pub(super) fn action(app: &App, chat: &str, row: &Row, code: i32) -> Option<Acti
         return None;
     }
     let m = app.conversations.get(chat)?.message(&row.id)?;
-    if !history_rows::supported(m)
-        || history_rows::interaction_revision(m) != row.revision
+    if history_rows::interaction_revision(m) != row.revision
         || !list(app, m, current.can_send())
             .iter()
             .any(|c| c.code == code && c.enabled)
@@ -144,6 +251,48 @@ pub(super) fn action(app: &App, chat: &str, row: &Row, code: i32) -> Option<Acti
     }
     let message = m.id.clone();
     match (&m.content, code) {
+        (
+            Content::Contact {
+                display_name,
+                vcard,
+            },
+            38 | 39,
+        ) => {
+            let c = crate::shared_card::shared_contact_details(vcard, display_name)?;
+            let account = c.account?;
+            if code == 38 {
+                Some(Action::StartChat {
+                    id: format!("{account}@s.whatsapp.net"),
+                    name: c.name,
+                    dismiss_dialog: true,
+                })
+            } else {
+                let (first, last) = crate::util::editor_names(&c.name, c.first_name.as_deref());
+                Some(Action::NewContact {
+                    phone: format!("+{account}"),
+                    first,
+                    last,
+                    to_phone: None,
+                })
+            }
+        }
+        (
+            Content::Location {
+                latitude,
+                longitude,
+                ..
+            }
+            | Content::LiveLocation {
+                latitude,
+                longitude,
+                ..
+            },
+            40,
+        ) => Some(Action::OpenUrl(crate::geo::map_url(crate::geo::Spot {
+            latitude: *latitude,
+            longitude: *longitude,
+        }))),
+        (Content::StickerPack { .. }, 41) => Some(Action::ViewStickerPack(message)),
         (Content::Poll { .. }, 36) => Some(Action::RefreshPoll {
             chat: chat.into(),
             message,

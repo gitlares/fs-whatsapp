@@ -100,7 +100,9 @@ scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-w
 
 Keep the display unlocked and the demo visible. The last column indicates whether the window was in front at all three checks. Pass two demo executables and `--rounds 2` to alternate the order of the builds. Use `--page label-chips` to measure both rows together. For the native label menu, pass `--page label-menu` and leave the menu open while sampling.
 
-Try the experimental Swift transcript in an offline chat with 5,000 messages. Scroll back, resize the window, select text across messages or right-click a bubble. Use `history-date` instead of `history-spike` to test a jump to a message. Use `history-rich` to try formatting, lists, mentions, web addresses, email and phone actions. Use `history-replies` to test forwarded messages, formatted quotes, reaction menus and call records. Click a quote to jump to the original message or right-click a call to see the available actions. Use `history-media` for local photos, a video, a voice note, a document and a link card. Click the photo and press Escape to check the gallery and return to the chat. Set `FS_WHATS_NATIVE_HISTORY_TEST=viewer` to click a visible photo automatically in the offline demo. Use `--demo-page preview` to open the Swift photo viewer directly. Try zooming, dragging and switching pictures with the arrow keys or the thumbnail strip. Set `FS_WHATS_EGUI_VIEWER=1` in the offline demo to compare the old viewer.
+With the `swift` feature, the native transcript is on by default. Use `--demo-page live,shared-contact` to check a live map preview, a pin and Chat and Add actions on a shared contact. Use `FS_WHATS_EGUI_HISTORY=1` in the demo to compare the previous layout. Other screens and the main event loop still use egui and eframe.
+
+Try the Swift transcript in an offline chat with 5,000 messages. Scroll back, resize the window, select text across messages or right-click a bubble. Use `history-date` instead of `history-spike` to test a jump to a message. Use `history-rich` to try formatting, lists, mentions, web addresses, email and phone actions. Use `history-replies` to test forwarded messages, formatted quotes, reaction menus and call records. Click a quote to jump to the original message or right-click a call to see the available actions. Use `history-media` for local photos, a video, a voice note, a document and a link card. Click the photo and press Escape to check the gallery and return to the chat. Set `FS_WHATS_NATIVE_HISTORY_TEST=viewer` to click a visible photo automatically in the offline demo. Use `--demo-page preview` to open the Swift photo viewer directly. Try zooming, dragging and switching pictures with the arrow keys or the thumbnail strip. Set `FS_WHATS_EGUI_VIEWER=1` in the offline demo to compare the old viewer.
 
 Use `poll-voted` for voting and results, `interactive-actions` for reply, list and copy buttons, and `interactive-media` for a card with a picture. Use `carousel` to review horizontal scrolling, card buttons and photos, or `carousel-pair` for two cards.
 
@@ -109,10 +111,10 @@ Use `history-motion` to try an album, a sticker, a GIF and inline video. Hover o
 Use `video-expanded` and `motion-viewer` to try the Swift gallery with a video and a motion photo. Press Space to pause or resume while the viewer has focus. Press Escape to return to the conversation.
 
 ```sh
-scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" FS_WHATS_NATIVE_HISTORY=1 "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page history-spike --demo-size 1096x781'
+scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page history-spike --demo-size 1096x781'
 ```
 
-Set `FS_WHATS_NATIVE_HISTORY=1` with `scripts/demo-memory.py --page history-spike` for the native measurement. Use `FS_WHATS_EGUI_HISTORY=1` for the reference.
+Run `scripts/demo-memory.py --page history-spike` with the Swift demo executable for the native measurement. Set `FS_WHATS_EGUI_HISTORY=1` for the reference.
 
 ## Signed Apple Silicon releases
 

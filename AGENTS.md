@@ -346,11 +346,10 @@ coding agent access to anyone's chats or enable a live integration.
   files still drop on the window. While a popup, a dialog, a viewer, the app
   lock or the recorder may draw over it, and in headless fixtures, the egui
   editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
-- The message history can be one AppKit text view (`src/macos/history.rs`,
-  `history_rows.rs`), off unless `FS_WHATS_NATIVE_HISTORY=1` while
-  it lacks full menu parity, media rows and an
-  anchor kept across a switch to egui (`FS_WHATS_EGUI_HISTORY=1` always keeps
-  egui's list). `history::decide` indexes the loaded messages before layout.
+- Swift builds use the AppKit transcript by default. The offline demo can
+  still compare against the reference renderer with `FS_WHATS_EGUI_HISTORY=1`.
+  Without Swift, `FS_WHATS_NATIVE_HISTORY=1` opts into the old Objective-C
+  experiment. `history::decide` indexes loaded messages before layout.
   After scroll requests, `history::sync` formats just the requested window
   (300 rows, up to 600 while appending). Keep the index free of message
   bodies and the window scoped to the originating account and chat.
@@ -368,8 +367,7 @@ coding agent access to anyone's chats or enable a live integration.
   the current account, chat and rows. Phone links offer Message and Copy
   number through the same actions as egui. Exercise them with the offline
   `history-rich` demo. The Objective-C renderer still needs plain text.
-  The native view draws the chat only when every loaded message is supported
-  (text, deleted messages and simple text quotes). Swift also handles forwards,
+  Swift matches every Content variant, including notices. It handles forwards,
   rich replies, reaction menus and call records. Try `history-replies` and
   check that resizing preserves hit targets in `HistoryPanel.swift`.
   For polls and non-carousel interactive messages, HistoryChoices.swift
@@ -385,7 +383,12 @@ coding agent access to anyone's chats or enable a live integration.
   child index in history/native/carousel.rs. Never interpret a child button
   as a reply to the parent. Check the carousel and carousel-pair demos,
   including horizontal scrolling, image preview and opening a modal.
-  Nested carousels and mixed parent attachments keep the reference view.
+  Keep parent attachments separate from child downloads. For nested
+  content the worker extracts text and flags the phone-only remainder.
+  HistorySharedCard.swift lays out contacts, locations, sticker packs and
+  notices. The live,shared-contact demo exercises map thumbnails, expiry
+  labels and contact buttons. Keep raw vCards and action targets in Rust.
+  View-once notices must never expose a preview or download action.
   Keep quote enrichment inside the source chat and resolve actions in Rust
   against the current message. Swift also supports link
   cards, individual photos, ordinary videos, files and audio in
@@ -412,7 +415,7 @@ coding agent access to anyone's chats or enable a live integration.
   With Swift, the transcript stays mounted under floating panels and during
   selection. Use the same cutouts for hit testing and compositing. Only visible
   rows get checkboxes. Resolve all selection changes against the live account
-  and chat in Rust. Unsupported content, a headless fixture, calls, app lock,
+  and chat in Rust. A headless fixture, calls, app lock,
   file drops and the gallery still exclude the transcript. Keyboard focus in
   the message list still uses egui navigation and accessibility nodes.
   When `history::covering()` is true, `history::reserve` records the clipped
