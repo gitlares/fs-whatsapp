@@ -139,7 +139,7 @@ fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
 }
 
 /// Called after layout: shows, moves or removes the column to match this frame.
-pub fn sync(ctx: &Context, frame: &eframe::Frame) {
+pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
@@ -147,7 +147,7 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
         return;
     };
     with(|state| state.host = view as usize);
-    let Some(pending) = with(|state| state.pending.take()) else {
+    let Some(pending) = with(|state| state.pending.take().filter(|_| !covered)) else {
         if with(|state| state.exists) {
             // SAFETY: takes the column this module added off the window.
             unsafe { fs_info_column_remove() };

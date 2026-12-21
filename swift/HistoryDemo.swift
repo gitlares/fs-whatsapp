@@ -34,6 +34,15 @@ extension HistoryController {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                     if let self { NSLog("history: resize bottom=%d", Int(self.state.at_bottom)) }
                 }
+            case "viewer":
+                // Exercise the same hit testing and Rust routing as a real click.
+                guard let card = self.text.visibleCards.first(where: { $0.kind == .photo }) else { return }
+                let point = NSPoint(x: card.rect.midX, y: card.rect.midY)
+                if let click = NSEvent.mouseEvent(with: .leftMouseDown,
+                    location: self.text.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                    self.text.mouseDown(with: click)
+                }
             case "menu":
                 let rect = self.text.visibleRect
                 for y in stride(from: rect.maxY - 40, through: rect.minY, by: -8) {

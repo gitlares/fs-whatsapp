@@ -7,12 +7,20 @@ typedef struct { const uint8_t *ptr; size_t len; } FSHStr;
 // link is an opaque token resolved against the current Rust message window.
 typedef struct { FSHStr text; uint64_t link; uint8_t flags; } FSHSpan;
 typedef struct {
+    uint8_t kind, state;
+    uint32_t width, height;
+    FSHStr title, detail, path, domain;
+    const uint8_t *data;
+    size_t len;
+} FSHMedia;
+typedef struct {
     uint64_t key;
     uint8_t kind, own, tick, flags;
     int64_t ts;
     FSHStr text, name, quote, reactions, footer, header;
     uint8_t name_rgba[4];
     const FSHSpan *spans; size_t span_count;
+    const FSHMedia *media;
 } FSHItem;
 typedef struct {
     uint8_t shown;
@@ -38,6 +46,9 @@ typedef struct {
     uint8_t scroll_bottom; uint64_t scroll_key; int8_t page;
     uint8_t background[4], bubble_in[4], bubble_out[4], text[4], dim[4], pill[4], pill_text[4];
     uint8_t link[4], mention[4];
+    uint64_t audio_key;
+    float progress, speed;
+    uint8_t playing;
 } FSHFrame;
 typedef struct {
     double offset, max_offset;

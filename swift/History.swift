@@ -49,6 +49,7 @@ final class HistoryController: NSObject {
 
     init(host: NSView) {
         super.init()
+        text.previewReady = { [weak self] in self?.scheduleFrost() }
         scroll.drawsBackground = false
         scroll.contentView.drawsBackground = false
         scroll.borderType = .noBorder
@@ -74,6 +75,7 @@ final class HistoryController: NSObject {
     func hide() {
         scroll.isHidden = true
         overlay.isHidden = true
+        text.discardCards(all: true)
         text.hideHover()
     }
 
@@ -115,6 +117,7 @@ final class HistoryController: NSObject {
     @objc private func scrolled() {
         guard !applying, !scroll.isHidden, rows > 0 else { return }
         text.hideHover()
+        text.discardCards()
         scheduleFrost()
         let newPinned = offset >= maximum - 4
         if pinned != newPinned {
@@ -169,6 +172,7 @@ final class HistoryController: NSObject {
         let top = f.inset_top * scale
         let bottom = f.inset_bottom * scale
         text.notify = notify
+        text.playback(f)
         overlay.notify = notify
         let reopening = scroll.isHidden && f.hidden == 0
         scroll.isHidden = f.hidden != 0
@@ -215,6 +219,13 @@ final class HistoryController: NSObject {
         } else if f.page != 0 {
             let step = scroll.contentView.bounds.height * 0.9 * CGFloat(f.page)
             jump(f.page == -2 ? minimum : f.page == 2 ? maximum : offset + step)
+        }
+        if scroll.isHidden {
+            text.discardCards(all: true)
+        } else if reopening {
+            text.setNeedsDisplay(text.visibleRect)
+        } else if resized || changed || f.scroll_bottom != 0 || f.scroll_key != 0 || f.page != 0 {
+            text.discardCards()
         }
         pinned = offset >= maximum - 4
         overlay.frame = host.bounds

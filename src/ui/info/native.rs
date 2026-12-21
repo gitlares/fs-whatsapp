@@ -425,8 +425,7 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: boo
     ui.allocate_rect(rect, Sense::hover());
     // A dialog or a popup of egui's would be under the column, so it steps aside.
     let covered = app.dialog.is_some()
-        || app.image_preview.is_some()
-        || app.sticker_view.is_some()
+        || app.media_overlay_up()
         || app.reaction_target.is_some()
         || (app.call.is_some() && !app.call_surface_hidden)
         || app.app_lock.is_locked()

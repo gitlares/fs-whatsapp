@@ -2740,6 +2740,12 @@ impl App {
             && self.status_viewer.is_some()
     }
 
+    /// These overlays own the whole content view. Native chat controls sit
+    /// above the Metal surface, including during the frame that opens a viewer.
+    pub fn media_overlay_up(&self) -> bool {
+        self.image_preview.is_some() || self.sticker_view.is_some() || self.picture_edit.is_some()
+    }
+
     pub fn current_chat(&self) -> Option<&Chat> {
         self.open_chat
             .as_deref()

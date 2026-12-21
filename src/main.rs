@@ -854,11 +854,13 @@ impl eframe::App for Shell {
         fs_whats::macos::emoji_panel::begin(ui.ctx());
         fs_whats::macos::history::decide(&self.app, ui.ctx());
         stalls.ui(|| self.window_ui(ui));
+        // Actions in window_ui may have opened a full-window viewer this frame.
+        let media_overlay = self.app.media_overlay_up();
         fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::chat_list::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::rail::sync(ui.ctx(), _frame);
-        fs_whats::macos::labels::sync(ui.ctx(), _frame);
+        fs_whats::macos::rail::sync(ui.ctx(), _frame, media_overlay);
+        fs_whats::macos::labels::sync(ui.ctx(), _frame, media_overlay);
         #[cfg(feature = "demo")]
         if self.open_label_menu
             && fs_whats::ui::labels::native_menu_available(ui.ctx())
@@ -873,8 +875,8 @@ impl eframe::App for Shell {
         fs_whats::macos::composer::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::label_manager::sync(&self.app, ui.ctx(), _frame);
         fs_whats::macos::settings::sync(ui.ctx(), _frame);
-        fs_whats::macos::info_column::sync(ui.ctx(), _frame);
-        fs_whats::macos::emoji_panel::sync(ui.ctx(), _frame);
+        fs_whats::macos::info_column::sync(ui.ctx(), _frame, media_overlay);
+        fs_whats::macos::emoji_panel::sync(ui.ctx(), _frame, media_overlay);
         let sheet = fs_whats::ui::native_dialogs::sheet_spec(&mut self.app);
         fs_whats::macos::sheet::sync(sheet.as_ref(), ui.ctx(), _frame);
         self.stalls = stalls;

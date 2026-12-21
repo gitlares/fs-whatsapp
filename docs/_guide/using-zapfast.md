@@ -567,6 +567,8 @@ Left and Right arrow keys, or hover over the viewer and click the previous and
 next arrows at the window’s edges to move between them. Hover over a thumbnail
 to magnify it without changing the open photo. The green outline marks the
 selection. On macOS, Reduce Motion makes the change instant.
+The chat list and conversation controls stay hidden while the viewer is
+open. Press Escape to return to the conversation.
 Downloaded photos and
 videos get a small local preview when the message did not include a thumbnail.
 Very large sources may keep a placeholder in the strip to limit memory use. In a

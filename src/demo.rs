@@ -2472,6 +2472,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "history-date" => history_date_sample(app),
             "history-spike" => history_spike_sample(app),
             "history-rich" => history_rich_sample(app),
+            "history-media" => history_media_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {
                 app.blocklist.ids = Some(if part == "block-confirm" {
@@ -4929,6 +4930,107 @@ fn history_rich_sample(app: &mut App) {
         user: "491701111111".into(),
         id: "491701111111@s.whatsapp.net".into(),
     }];
+}
+
+/// Local files only. Exercise each attachment on top of the same long chat.
+fn history_media_sample(app: &mut App) {
+    history_rich_sample(app);
+    let chat = SAMPLES[0].id;
+    let dir = app.dirs.media_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let now = crate::util::now();
+    let rows = &mut app.conversations.get_mut(chat).unwrap().messages;
+    let mut push = |id, own, content, thumb| {
+        let mut row = message(chat, id, own, now, content);
+        row.thumbnail = thumb;
+        rows.push(row);
+    };
+    let photo = |picture: stock::Photo, caption: Option<&str>| {
+        let mut m = media(
+            "image/jpeg",
+            picture.bytes.len() as u64,
+            Some(picture.width),
+            Some(picture.height),
+        );
+        m.path = Some(stock::save_photo(&dir, picture));
+        Content::Image {
+            media: m,
+            caption: caption.map(str::to_owned),
+            motion: None,
+        }
+    };
+    push("media-first", false, photo(stock::SPACEWALK, None), None);
+    let mut video = media("video/mp4", stock::VIDEO.len() as u64, Some(640), Some(360));
+    video.path = Some(stock::save(&dir, "demo-video.mp4", stock::VIDEO));
+    push(
+        "media-video",
+        true,
+        Content::Video {
+            media: video,
+            caption: None,
+            seconds: Some(stock::CLIP_SECONDS),
+            gif: false,
+            note: false,
+        },
+        Some(stock::thumbnail(stock::LAUNCH)),
+    );
+    let title = "La misión en imágenes";
+    let url = "https://example.org/mission";
+    push(
+        "media-link",
+        false,
+        Content::Text {
+            text: url.into(),
+            preview: Some(LinkPreview {
+                url: url.into(),
+                title: Some(title.into()),
+                description: Some("Fotos del lanzamiento y de la tripulación".into()),
+            }),
+        },
+        Some(stock::thumbnail(stock::ENGINE)),
+    );
+    push(
+        "media-photo",
+        true,
+        photo(stock::DUSK, Some("El *lanzamiento* al atardecer 🚀")),
+        None,
+    );
+    let name = "Itinerario.txt";
+    let bytes = b"FS Whats demo\n18:30 - Launch\n";
+    let mut file = media("text/plain", bytes.len() as u64, None, None);
+    file.path = Some(stock::save(&dir, name, bytes));
+    push(
+        "media-file",
+        false,
+        Content::Document {
+            media: file,
+            file_name: name.into(),
+            caption: None,
+            pages: None,
+        },
+        None,
+    );
+    let tone: Vec<f32> = (0..crate::voice::RATE * 6)
+        .map(|i| {
+            let t = i as f32 / crate::voice::RATE as f32;
+            (t * 220.0 * std::f32::consts::TAU).sin() * 0.15 * (t * 1.3).sin().abs()
+        })
+        .collect();
+    if let Ok(bytes) = crate::voice::encode(&tone) {
+        let mut audio = media("audio/ogg; codecs=opus", bytes.len() as u64, None, None);
+        audio.path = Some(stock::save(&dir, "demo-voice.ogg", &bytes));
+        push(
+            "media-audio",
+            false,
+            Content::Audio {
+                media: audio,
+                seconds: Some(6),
+                voice_note: true,
+                waveform: crate::voice::waveform(&tone),
+            },
+            None,
+        );
+    }
 }
 
 fn history_date_sample(app: &mut App) {

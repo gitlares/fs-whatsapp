@@ -38,7 +38,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 ## Pendiente, en orden
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial experimental usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. Con `swift` y `FS_WHATS_NATIVE_HISTORY=1` el historial de texto con formato, enlaces y menciones también está en Swift. La ventana y la distribución general siguen en egui. Las conversaciones con contenido aún incompatible vuelven completas a egui.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial experimental usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. Con `swift` y `FS_WHATS_NATIVE_HISTORY=1` el historial de texto con formato, enlaces, menciones y adjuntos individuales también está en Swift. La ventana y la distribución general siguen en egui. Las conversaciones con contenido aún incompatible vuelven completas a egui.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se retiran egui, eframe, winit y el renderizador de la ventana anterior.
 9. **Memoria y rendimiento.** Medir el cliente completamente nativo en uso y en reposo. Priorizar las optimizaciones según el coste observado y repetir las mediciones con el mismo contenido.
 
@@ -48,7 +48,7 @@ Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas
 
 - `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
 - Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
-- El historial nativo aún debe conservar la posición al cambiar de modo, admitir tarjetas de vista previa y adjuntos y reducir la huella frente a egui.
+- El historial nativo aún debe conservar la posición al cambiar de modo, admitir álbumes, stickers, GIF, notas de vídeo y reenvíos y reducir la huella frente a egui.
 
 ## Cómo se verifica cada paso
 
@@ -147,7 +147,7 @@ Con `history-date` las capturas situaron el mensaje 46 en el mismo lugar. La pru
 
 El binario con `swift` utiliza un único `NSTextView` para la ventana de mensajes de Rust. `swift/HistoryABI.h` describe los datos que se prestan durante cada llamada. El texto, la selección, la copia, los gestos y el desplazamiento pertenecen a Swift. Los controles flotantes usan el material del sistema en macOS 26. El difuminado de los extremos se calcula sobre dos franjas con Accelerate. El binario sin Swift conserva `history.m`.
 
-Falta mantener el punto de lectura al pasar entre ambas vistas. Los adjuntos, la selección con casillas y la navegación de mensajes con teclado aún requieren egui. La activación sigue siendo experimental hasta la revisión visual.
+Falta mantener el punto de lectura al pasar entre ambas vistas. Los álbumes, la selección con casillas y la navegación de mensajes con teclado aún requieren egui. La activación sigue siendo experimental hasta la revisión visual.
 
 Para comprobar el contrato sin abrir una ventana visible, usar el siguiente ensayo con datos ficticios y un portapapeles privado.
 
@@ -155,7 +155,7 @@ Para comprobar el contrato sin abrir una ventana visible, usar el siguiente ensa
 scripts/with-build sh -ec '
   swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
     -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryText.swift \
-    swift/HistoryOverlay.swift swift/HistoryFrost.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
+    swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
   HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/ht"
 '
 ```
@@ -180,6 +180,14 @@ Con `swift` y `FS_WHATS_NATIVE_HISTORY=1`, Rust interpreta únicamente las filas
 
 Swift muestra negrita, cursiva, tachado, monoespaciado, citas de texto, listas y menciones. Los destinos se conservan en Rust. Al hacer clic, Rust busca el enlace en las filas de la cuenta y el chat actuales. Los números ofrecen iniciar un mensaje o copiar el número. La copia de una selección y la del menú conservan el texto visible.
 
-La escena `--demo-page history-rich` incluye 5.000 mensajes ficticios y ocho ejemplos al final. Las pruebas comprueban enlaces distintos en la misma burbuja, el clic después de un emoji, la copia de correo y teléfono, el nombre de una mención y el descarte de eventos al cambiar de cuenta. Se mantienen en egui las tarjetas con vista previa, los reenvíos y las conversaciones con archivos.
+La escena `--demo-page history-rich` incluye 5.000 mensajes ficticios y ocho ejemplos al final. Las pruebas comprueban enlaces distintos en la misma burbuja, el clic después de un emoji, la copia de correo y teléfono, el nombre de una mención y el descarte de eventos al cambiar de cuenta. Los reenvíos siguen en egui.
 
 En la escena `history-rich` con ventana de 1096 × 781 puntos y perfil de desarrollo, el binario anterior al cambio dibujó las burbujas en egui. Con captura midió 126,64 MiB frente a 133,67 MiB del primer ensayo Swift. Sin captura, la pasada final midió 124,27 MiB en egui y 146,13 MiB en Swift. Los picos con arranque fueron 319,00 y 345,92 MiB. Seis muestras finales de CPU dieron medias de 2,62 % y 0,00 % respectivamente. Las ventanas no conservaron el primer plano en las tres comprobaciones. No se puede atribuir con precisión la diferencia a la implementación.
+
+### Adjuntos individuales y visor
+
+La escena `history-media` añade dos fotos, un vídeo, una vista previa de enlace, un documento y una nota de voz a la conversación larga. TextKit coloca los adjuntos junto al texto en el mismo orden que Rust. ImageIO reduce las fotos visibles en una cola de dos tareas. Al dejar la zona visible se cancela el trabajo pendiente y se libera la imagen decodificada. Las acciones se validan en la cuenta, conversación y versión del mensaje actuales. La reproducción de audio actualiza el progreso sin reconstruir las filas.
+
+El visor de fotos, los stickers ampliados y el editor cubren toda la ventana. Mientras estén abiertos se ocultan los controles nativos del chat. Para repetir la prueba se puede abrir `history-media` con `FS_WHATS_NATIVE_HISTORY_TEST=viewer` y volver al chat con Escape. El visor y la reproducción de vídeo siguen en egui.
+
+En la comparación con `history-media`, el mismo binario de desarrollo y la ventana de 1096 × 781 en primer plano durante los tres controles, la huella física mediana fue de 138,60 MiB con egui y 146,50 MiB con Swift (+7,91 MiB antes del redondeo). Los picos, incluido el arranque, fueron 333,45 y 398,08 MiB. Las 24 lecturas finales de CPU en reposo dieron 0,0 % en ambos casos. Es una pasada de la demo con ambos motores compilados. Falta medir una sesión real.

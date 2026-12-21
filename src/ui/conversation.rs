@@ -6462,7 +6462,7 @@ fn speed_pill(
 /// message, so 1.25x and 1.75x are reachable without cycling.
 /// Choosing `speed` for a voice message of `chat`: a chat with its own speed
 /// changes that, and any other changes the speed in Settings.
-fn speed_action(chat: &Chat, speed: f32) -> Action {
+pub(crate) fn speed_action(chat: &Chat, speed: f32) -> Action {
     if chat.voice_speed.is_some() {
         Action::SetChatVoiceSpeed {
             chat: chat.id.clone(),
@@ -8639,7 +8639,7 @@ fn quick_reactions<'a>(message: &'a Message, preferred: &'a [(String, u32)]) -> 
 /// to still be a file: a path the archive kept after the file was deleted or
 /// moved elsewhere would open a viewer with nothing to show, and the click
 /// would fall back to opening a file that is not there.
-fn viewer_file(message: &Message) -> Option<&Path> {
+pub(crate) fn viewer_file(message: &Message) -> Option<&Path> {
     message.content.gallery_kind()?;
     message
         .content
@@ -13616,7 +13616,7 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, chat: &str, selected: &[Strin
 /// documents, the cached file's name otherwise. Path separators are dropped so
 /// a crafted name cannot point the dialog somewhere else, and invisible
 /// controls so it cannot disguise its extension.
-fn attachment_name(content: &Content, path: &Path) -> String {
+pub(crate) fn attachment_name(content: &Content, path: &Path) -> String {
     let name = match content {
         Content::Document { file_name, .. } if !file_name.trim().is_empty() => file_name.clone(),
         _ => path

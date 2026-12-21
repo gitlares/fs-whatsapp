@@ -75,6 +75,64 @@ struct HistoryTests {
         check(board.string(forType: .string) == words.joined())
     }
 
+    // Build a mixed transcript, then prepend and append around a live card.
+    private static func media(_ text: HistoryText, _ board: NSPasteboard) {
+        func send(_ mode: UInt8, _ key: UInt64, _ kind: UInt8) {
+            var card = FSHMedia()
+            card.kind = kind
+            card.width = 640
+            card.height = 360
+            withUnsafePointer(to: &card) { media in
+                Array("Caption".utf8).withUnsafeBufferPointer { body in
+                    var row = FSHItem()
+                    row.key = key
+                    row.media = media
+                    row.text = FSHStr(ptr: body.baseAddress, len: body.count)
+                    withUnsafePointer(to: &row) { item in
+                        var f = FSHFrame()
+                        f.mode = mode
+                        f.item_count = 1
+                        f.items = item
+                        text.update(f)
+                    }
+                }
+            }
+        }
+        send(1, 20, 4)
+        send(3, 10, 1)
+        send(2, 30, 3)
+        text.layout.ensureLayout(for: text.textContainer!)
+        func card(_ key: UInt64) -> HistoryMedia {
+            let index = text.start(of: key)!
+            let a = text.document.attribute(.attachment, at: index, effectiveRange: nil) as! NSTextAttachment
+            let cell = a.attachmentCell as! HistoryMedia
+            check(cell.key == key)
+            return cell
+        }
+        let photo = card(10)
+        let audio = card(20)
+        check(photo.kind == .photo && audio.kind == .audio && card(30).kind == .file)
+        check(text.lineY(text.start(of: 20)!) - text.lineY(0) >= photo.cellSize().height)
+        check(text.lineY(text.start(of: 30)!) > text.lineY(text.start(of: 20)!))
+        text.setSelectedRange(NSRange(location: 0, length: text.start(of: 20)!))
+        check(text.writeSelection(to: board, types: [.string]))
+        check(board.string(forType: .string) == "Caption")
+        text.sizeToFit()
+        text.scrollToBeginningOfDocument(nil)
+        let image = NSImage(size: text.bounds.size)
+        image.lockFocusFlipped(true)
+        text.draw(text.visibleRect)
+        image.unlockFocus()
+        check(text.visibleCards.contains(audio))
+        let point = NSPoint(x: audio.rect.midX, y: audio.rect.midY)
+        check(text.hit(point)?.0 == 20 && audio.action(at: point) == 1500)
+        check(audio.action(at: NSPoint(x: audio.rect.minX+8, y: point.y)) == 17)
+        check(audio.action(at: NSPoint(x: audio.rect.maxX-8, y: point.y)) == 19)
+        send(1, 40, 5)
+        check(text.visibleCards.isEmpty && text.start(of: 20) == nil)
+        check(card(40).kind == .link)
+    }
+
     static func main() {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
@@ -140,6 +198,10 @@ struct HistoryTests {
         let anchor = state.top_key
         let y = text.lineY(text.start(of: anchor)!) - state.offset
         check(state.at_bottom == 0 && abs(text.lineY(text.start(of: 130)!) - state.offset - 68) <= 1)
+        let held = state.offset
+        check(syncHistory(view, nil, &state, { _, _ in }) && scroll.isHidden)
+        sync(0, 0..<0)
+        check(!scroll.isHidden && state.top_key == anchor && abs(state.offset - held) <= 1)
         sync(3, 90..<100)
         check(state.top_key == anchor && state.messages == 90)
         frame.w = 525
@@ -167,6 +229,7 @@ struct HistoryTests {
         sync(0, 0..<0)
         check(!scroll.isHidden && host.subviews.count == 2)
         richText(text, board)
+        media(text, board)
         removeHistory(view)
         check(host.subviews.isEmpty)
         print("History tests passed")

@@ -32,6 +32,28 @@ private extension NSAttributedString.Key {
 // one paragraph, including the newline. Line separators stay inside the row.
 final class HistoryText: NSTextView {
     var notify: FSHNotify?
+    var visibleCards = Set<HistoryMedia>()
+    var previewReady: (() -> Void)?
+    private(set) var audioKey: UInt64 = 0
+    private(set) var progress: Float = 0
+    private(set) var speed: Float = 1
+    private(set) var playing = false
+
+    func discardCards(all: Bool = false) {
+        for cell in visibleCards where all || !cell.rect.intersects(visibleRect) {
+            visibleCards.remove(cell)
+            cell.releasePreview()
+        }
+    }
+
+    func playback(_ f: FSHFrame) {
+        guard audioKey != f.audio_key || progress != f.progress || speed != f.speed || playing != (f.playing != 0) else { return }
+        audioKey = f.audio_key
+        progress = f.progress
+        speed = f.speed
+        playing = f.playing != 0
+        for cell in visibleCards where cell.kind == .audio { setNeedsDisplay(cell.rect) }
+    }
     private var fills: [NSColor] = [.white, .green, .gray]
     private var ink = NSColor.labelColor
     private var tracking: NSTrackingArea?
@@ -101,6 +123,10 @@ final class HistoryText: NSTextView {
     }
 
     func rewrap() {
+        discardCards(all: true)
+        document.enumerateAttribute(.attachment, in: all) { value, _, _ in
+            ((value as? NSTextAttachment)?.attachmentCell as? HistoryMedia)?.fit(self.bounds.width)
+        }
         styles.removeAll(keepingCapacity: true)
         document.beginEditing()
         defer { document.endEditing() }
@@ -160,6 +186,14 @@ final class HistoryText: NSTextView {
             if item.quote.len > 0 {
                 add("▎ " + item.quote.inline + "\u{2028}", .systemFont(ofSize: 12), dim)
             }
+            if let card = item.media {
+                let attachment = NSTextAttachment(data: nil, ofType: nil)
+                let cell = HistoryMedia(card.pointee, key: item.key, ink: ink, dim: dim, accent: accent)
+                cell.fit(bounds.width)
+                attachment.attachmentCell = cell
+                p.append(NSAttributedString(attachment: attachment))
+                add("\u{2028}", bodyFont, ink)
+            }
             let bodyStart = p.length
             if item.span_count == 0 {
                 add(item.text.inline, bodyFont, ink)
@@ -183,6 +217,7 @@ final class HistoryText: NSTextView {
                              .copyHeader: item.header.string], range: NSRange(location: 0, length: p.length))
             chunk.append(p)
         }
+        if f.mode != 2 { discardCards(all: true) }
         switch f.mode {
         case 2: document.append(chunk)
         case 3: document.insert(chunk, at: 0)
@@ -254,6 +289,18 @@ final class HistoryText: NSTextView {
             NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
         }
         super.draw(dirtyRect)
+        let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        document.enumerateAttribute(.attachment, in: range) { value, part, _ in
+            guard let cell = (value as? NSTextAttachment)?.attachmentCell as? HistoryMedia else { return }
+            let glyph = self.layout.glyphIndexForCharacter(at: part.location)
+            let line = self.layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let offset = self.layout.location(forGlyphAt: glyph)
+            let size = cell.cellSize()
+            let frame = NSRect(x: self.textContainerOrigin.x + line.minX + offset.x,
+                               y: self.textContainerOrigin.y + line.minY + offset.y - size.height,
+                               width: size.width, height: size.height)
+            if frame.intersects(dirtyRect) { cell.paint(frame, in: self) }
+        }
     }
 
     override func writeSelection(to board: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
@@ -316,7 +363,13 @@ final class HistoryText: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2, let (key, _, _) = hit(convert(event.locationInWindow, from: nil), beside: true) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let (key, _, _) = hit(point), let cell = visibleCards.first(where: { $0.key == key }),
+           let action = cell.action(at: point) {
+            if event.clickCount == 1 { notify?(action, Int64(bitPattern: key)) }
+            return
+        }
+        if event.clickCount == 2, let (key, _, _) = hit(point, beside: true) {
             notify?(10, Int64(bitPattern: key))
         } else { super.mouseDown(with: event) }
     }

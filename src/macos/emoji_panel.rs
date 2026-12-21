@@ -272,7 +272,7 @@ fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
 }
 
 /// Called after layout: shows, moves or hides the panel to match this frame.
-pub fn sync(ctx: &Context, frame: &eframe::Frame) {
+pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
@@ -281,7 +281,7 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
     };
     let pending = with(|state| {
         state.host = view as usize;
-        state.pending.take()
+        state.pending.take().filter(|_| !covered)
     });
     let mut out = FfiState::default();
     let Some(pending) = pending else {

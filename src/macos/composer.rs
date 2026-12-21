@@ -371,8 +371,7 @@ pub(crate) fn usable(app: &App, ctx: &Context) -> bool {
         && !app.app_lock.is_locked()
         && app.dialog.is_none()
         && !app.call_screen_up()
-        && app.image_preview.is_none()
-        && app.sticker_view.is_none()
+        && !app.media_overlay_up()
         && app.reaction_target.is_none()
         && !app.dropping
         && !egui::Popup::is_any_open(ctx)

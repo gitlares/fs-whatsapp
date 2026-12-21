@@ -1,0 +1,218 @@
+import AppKit
+import ImageIO
+
+// These values match history/native/media.rs. A card never owns a URL to open
+// or a download token. Only Rust can resolve a click against the live chat.
+final class HistoryMedia: NSTextAttachmentCell {
+    enum Kind: UInt8 { case photo = 1, video, file, audio, link }
+    let key: UInt64
+    let kind: Kind
+    let downloadState: UInt8
+    private let heading: String
+    private let detail: String
+    private let domain: String
+    private let path: String
+    private let ratio: CGFloat
+    private let bytes: Data
+    private let ink, dim, accent: NSColor
+    private(set) var rect = NSRect.zero
+    private var extent = NSSize.zero
+    private var previewImage: NSImage?
+    private var attempted = false
+    private var requested = false
+    private var work: Operation?
+    private static let decoders: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+
+    init(_ card: FSHMedia, key: UInt64, ink: NSColor, dim: NSColor, accent: NSColor) {
+        self.key = key
+        kind = Kind(rawValue: card.kind) ?? .file
+        downloadState = card.state
+        heading = card.title.string
+        detail = card.detail.string
+        domain = card.domain.string
+        path = card.path.string
+        self.ink = ink
+        self.dim = dim
+        self.accent = accent
+        ratio = card.width > 0 && card.height > 0 ? CGFloat(card.width) / CGFloat(card.height) : 1.5
+        if let data = card.data, card.len > 0, card.len <= 65536 {
+            bytes = Data(bytes: data, count: card.len)
+        } else { bytes = Data() }
+        super.init(textCell: "")
+    }
+    required init(coder: NSCoder) { fatalError() }
+    deinit { work?.cancel() }
+
+    func fit(_ width: CGFloat) {
+        let limit = max(1, floor(width * 0.75) - 25)
+        switch kind {
+        case .photo, .video:
+            let w = min(320, limit, max(96, floor(440 * ratio)))
+            extent = NSSize(width: w, height: min(440, max(80, round(w / ratio))))
+        case .audio: extent = NSSize(width: min(320, limit), height: 46)
+        case .file: extent = NSSize(width: min(264, limit), height: 56)
+        case .link: extent = NSSize(width: min(320, limit), height: 76)
+        }
+    }
+
+    override func cellSize() -> NSSize { extent }
+
+    func releasePreview() {
+        work?.cancel()
+        work = nil
+        previewImage = nil
+        attempted = false
+        rect = .zero
+    }
+
+    private func requestPreview(in view: HistoryText) {
+        guard !attempted, kind != .audio, !bytes.isEmpty || !path.isEmpty else { return }
+        attempted = true
+        let job = BlockOperation()
+        job.addExecutionBlock { [weak self, weak view, weak job, path, bytes] in
+            guard job?.isCancelled == false else { return }
+            let source = path.isEmpty
+                ? CGImageSourceCreateWithData(bytes as CFData, nil)
+                : CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil)
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 880,
+                kCGImageSourceShouldCacheImmediately: true]
+            guard let source, let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+                  job?.isCancelled == false else { return }
+            DispatchQueue.main.async { [weak self, weak view, weak job] in
+                guard let self, let view, let job, self.work === job, !job.isCancelled,
+                      view.visibleRect.intersects(self.rect) else { return }
+                self.previewImage = NSImage(cgImage: thumb, size: .zero)
+                view.setNeedsDisplay(self.rect)
+                view.previewReady?()
+            }
+        }
+        work = job
+        Self.decoders.addOperation(job)
+    }
+
+    func action(at point: NSPoint) -> Int32? {
+        guard rect.contains(point) else { return nil }
+        guard kind == .audio, downloadState == 0 else { return 17 }
+        let x = point.x - rect.minX
+        if x >= rect.width - 43 { return 19 }
+        if x >= 43, rect.width > 90 {
+            return 1000 + Int32(min(1000, (x - 43) * 1000 / (rect.width - 86)))
+        }
+        return 17
+    }
+
+    private func label(_ string: String, in box: NSRect, color: NSColor, size: CGFloat, bold: Bool = false) {
+        guard box.width > 0 else { return }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        (string as NSString).draw(in: box, withAttributes: [.paragraphStyle: style, .foregroundColor: color,
+            .font: NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)])
+    }
+
+    private func symbol(_ name: String, at center: NSPoint, color: NSColor) {
+        let config = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+            .applying(.init(paletteColors: [color]))
+        guard let icon = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else { return }
+        icon.draw(in: NSRect(x: center.x - icon.size.width/2, y: center.y - icon.size.height/2,
+                             width: icon.size.width, height: icon.size.height),
+                  from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    private func photo(_ box: NSRect) {
+        guard let previewImage else { return }
+        let scale = max(box.width/previewImage.size.width, box.height/previewImage.size.height)
+        let w = previewImage.size.width * scale, h = previewImage.size.height * scale
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7).addClip()
+        previewImage.draw(in: NSRect(x: box.midX-w/2, y: box.midY-h/2, width: w, height: h),
+                   from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func audio(_ view: HistoryText) {
+        let active = view.audioKey == key
+        let mid = NSPoint(x: rect.minX + 18, y: rect.midY)
+        accent.withAlphaComponent(0.20).setFill()
+        NSBezierPath(ovalIn: NSRect(x: rect.minX, y: rect.midY-18, width: 36, height: 36)).fill()
+        symbol(active && view.playing ? "pause" : "play", at: mid, color: accent)
+        let n = max(0, Int((rect.width - 86)/4))
+        for i in 0..<n {
+            let level = bytes.isEmpty ? 18 : CGFloat(bytes[i * bytes.count / n])
+            let h = min(24, max(3, level * 0.25))
+            (active && Float(i) < view.progress * Float(n) ? accent : dim.withAlphaComponent(0.5)).setFill()
+            NSBezierPath(roundedRect: NSRect(x: rect.minX+43+CGFloat(4*i), y: rect.midY-6-h/2,
+                width: 2.5, height: h), xRadius: 1, yRadius: 1).fill()
+        }
+        label(detail, in: NSRect(x: rect.minX+43, y: rect.maxY-15, width: 70, height: 15), color: dim, size: 11)
+        dim.withAlphaComponent(0.12).setFill()
+        let chip = NSRect(x: rect.maxX-43, y: rect.midY-10, width: 43, height: 20)
+        NSBezierPath(roundedRect: chip, xRadius: 10, yRadius: 10).fill()
+        let speed = String(format: "%g×", view.speed)
+        label(speed, in: chip.insetBy(dx: speed.count > 2 ? 7 : 13, dy: 3), color: dim, size: 11, bold: true)
+    }
+
+    // TextKit owns the attachment metrics. HistoryText draws the visible
+    // cells after glyphs, including when AppKit asks for an offscreen draw.
+    override func draw(withFrame frame: NSRect, in controlView: NSView?) {}
+
+    func paint(_ frame: NSRect, in view: HistoryText) {
+        guard frame.intersects(view.visibleRect) else { return }
+        rect = frame
+        view.visibleCards.insert(self)
+        if downloadState == 1 && !requested {
+            requested = true
+            view.notify?(18, Int64(bitPattern: key))
+        }
+        requestPreview(in: view)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8).addClip()
+        if kind == .audio && downloadState == 0 { audio(view); return }
+        dim.withAlphaComponent(0.045).setFill()
+        frame.fill()
+        let status = downloadState == 2 ? "hourglass" : downloadState == 3 ? "arrow.clockwise" : "arrow.down.circle"
+        if kind == .photo || kind == .video {
+            photo(frame)
+            if downloadState != 0 || kind == .video || previewImage == nil {
+                NSColor.black.withAlphaComponent(0.45).setFill()
+                NSBezierPath(ovalIn: NSRect(x: frame.midX-20, y: frame.midY-20, width: 40, height: 40)).fill()
+                symbol(downloadState != 0 ? status : kind == .video ? "play.fill" : "photo",
+                       at: NSPoint(x: frame.midX, y: frame.midY), color: .white)
+            }
+            if kind == .video || downloadState != 0 {
+                let badge = NSRect(x: frame.minX+7, y: frame.maxY-26, width: 65, height: 19)
+                NSColor.black.withAlphaComponent(0.48).setFill()
+                NSBezierPath(roundedRect: badge, xRadius: 9, yRadius: 9).fill()
+                label(detail, in: badge.insetBy(dx: 7, dy: 2), color: .white, size: 11)
+            }
+        } else {
+            let hasImage = previewImage != nil && downloadState == 0
+            if hasImage { photo(NSRect(x: frame.minX, y: frame.minY, width: frame.height, height: frame.height)) }
+            else {
+                accent.withAlphaComponent(0.20).setFill()
+                NSBezierPath(ovalIn: NSRect(x: frame.minX+5, y: frame.midY-18, width: 36, height: 36)).fill()
+                symbol(downloadState != 0 ? status : kind == .link ? "link" : "doc.text",
+                    at: NSPoint(x: frame.minX+22, y: frame.midY), color: accent)
+            }
+            let inset = hasImage ? frame.height+10 : 49
+            let file = kind == .file && downloadState == 0
+            if file { symbol("arrow.up.right.square", at: NSPoint(x: frame.maxX-20, y: frame.midY), color: dim) }
+            var line = NSRect(x: frame.minX+inset, y: frame.midY-(domain.isEmpty ? 18 : 28),
+                              width: frame.width-inset-(file ? 40 : 8), height: 18)
+            label(heading, in: line, color: ink, size: 13, bold: true)
+            line.origin.y += 20
+            label(detail, in: line, color: dim, size: 11.5)
+            if !domain.isEmpty {
+                line.origin.y += 18
+                label(domain, in: line, color: dim, size: 11.5)
+            }
+        }
+    }
+}

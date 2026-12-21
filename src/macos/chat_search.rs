@@ -48,6 +48,7 @@ fn available(app: &App, id: Id) -> bool {
         && !app.app_lock.is_locked()
         && app.dialog.is_none()
         && !app.call_screen_up()
+        && !app.media_overlay_up()
         && (id == list_field()
             || (id == pane::field_id() && app.chat_search_visible() && !app.chat_search_calendar))
 }
@@ -176,6 +177,7 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
                     && !app.app_lock.is_locked()
                     && app.dialog.is_none()
                     && !app.call_screen_up()
+                    && !app.media_overlay_up()
                     && (!conversation || app.chat_search_visible())
             });
         let Some(Placement(rect, color, hint)) = placement else {

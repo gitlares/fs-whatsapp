@@ -419,7 +419,7 @@ fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
 }
 
 /// Called after layout: shows, moves or hides the views to match this frame.
-pub fn sync(ctx: &Context, frame: &eframe::Frame) {
+pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
@@ -427,6 +427,9 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame) {
         return;
     };
     with(|state| state.host = view as usize);
+    if covered {
+        with(|state| state.pending.fill_with(|| None));
+    }
     for row in ROWS {
         sync_row(ctx, view, row);
     }

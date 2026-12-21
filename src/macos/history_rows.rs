@@ -2,7 +2,7 @@
 //! messages, and the decision whether it may draw a chat at all.
 //!
 //! Swift can also draw parsed spans. Keep the old text-only gate in builds
-//! with the Objective-C renderer. Neither renderer handles media previews.
+//! with the Objective-C renderer. Swift also accepts individual attachments.
 use crate::model::{Content, Delivery, Message};
 use std::collections::HashSet;
 
@@ -44,6 +44,9 @@ pub struct Row {
     /// Styled messages use these spans instead of a duplicate body string.
     #[cfg(feature = "swift")]
     pub spans: Box<[crate::markup::Span]>,
+    /// Revision only. No second copy of file contents or thumbnails.
+    #[cfg(feature = "swift")]
+    pub media: Option<u64>,
     /// The sender's name above an incoming group message.
     pub name: Option<String>,
     pub name_hue: f32,
@@ -90,10 +93,84 @@ fn plain(text: &str) -> bool {
         && !text.chars().any(|c| matches!(c, '*' | '_' | '~' | '`'))
 }
 
+fn has_card(content: &Content) -> bool {
+    cfg!(feature = "swift")
+        && match content {
+            Content::Text {
+                preview: Some(_), ..
+            } => true,
+            Content::Image {
+                media,
+                motion: None,
+                ..
+            }
+            | Content::Video {
+                media,
+                gif: false,
+                note: false,
+                ..
+            }
+            | Content::Document { media, .. }
+            | Content::Audio { media, .. } => media.album.is_none(),
+            _ => false,
+        }
+}
+
+#[cfg(feature = "swift")]
+pub(crate) fn media_revision(message: &Message) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let content = &message.content;
+    if !has_card(content) {
+        return None;
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(content).hash(&mut hash);
+    // Compressed thumbnails are immutable once attached. Avoid scanning every JPEG per frame.
+    message
+        .thumbnail
+        .as_ref()
+        .map(|v| (v.as_ptr(), v.len()))
+        .hash(&mut hash);
+    if let Some(m) = content.media() {
+        (
+            &m.path,
+            m.width,
+            m.height,
+            m.size,
+            &m.mime,
+            std::mem::discriminant(&m.state),
+        )
+            .hash(&mut hash);
+    }
+    match content {
+        Content::Text {
+            preview: Some(p), ..
+        } => (&p.url, &p.title, &p.description).hash(&mut hash),
+        Content::Audio {
+            seconds,
+            waveform,
+            voice_note,
+            ..
+        } => (seconds, waveform, voice_note).hash(&mut hash),
+        Content::Image { caption, .. } => caption.hash(&mut hash),
+        Content::Video {
+            seconds, caption, ..
+        } => (seconds, caption).hash(&mut hash),
+        Content::Document {
+            file_name,
+            pages,
+            caption,
+            ..
+        } => (file_name, pages, caption).hash(&mut hash),
+        _ => return None,
+    }
+    Some(hash.finish())
+}
+
 /// Whether the native history can draw `message`.
 pub fn supported(message: &Message) -> bool {
     if message.forwarded
-        || message.thumbnail.is_some()
+        || (message.thumbnail.is_some() && !has_card(&message.content))
         || (!cfg!(feature = "swift") && !message.mentions.is_empty())
     {
         return false;
@@ -106,9 +183,10 @@ pub fn supported(message: &Message) -> bool {
     quote_ok
         && match &message.content {
             Content::Text { text, preview } => {
-                preview.is_none() && (cfg!(feature = "swift") || plain(text))
+                cfg!(feature = "swift") || (preview.is_none() && plain(text))
             }
             Content::Revoked | Content::DisappearingTimer { .. } => true,
+            content if has_card(content) => true,
             _ => false,
         }
 }
@@ -162,7 +240,7 @@ fn reaction_line(message: &Message) -> String {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Slot {
     pub key: u64,
-    source: usize,
+    pub(crate) source: usize,
     pub kind: Kind,
 }
 
@@ -267,6 +345,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             text: crate::util::day_label(context.locale, message.timestamp),
             #[cfg(feature = "swift")]
             spans: Box::default(),
+            #[cfg(feature = "swift")]
+            media: None,
             name: None,
             name_hue: 0.0,
             quote: None,
@@ -295,6 +375,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             .replace("{}", &count.to_string()),
             #[cfg(feature = "swift")]
             spans: Box::default(),
+            #[cfg(feature = "swift")]
+            media: None,
             name: None,
             name_hue: 0.0,
             quote: None,
@@ -327,6 +409,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
             text: crate::util::disappearing_change(context.locale, &name, *seconds),
             #[cfg(feature = "swift")]
             spans: Box::default(),
+            #[cfg(feature = "swift")]
+            media: None,
             name: None,
             name_hue: 0.0,
             quote: None,
@@ -341,6 +425,12 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
     #[cfg(feature = "swift")]
     let (text, spans) = match &message.content {
         Content::Text { text, .. } => styled_body(text, message, context),
+        Content::Image { caption, .. }
+        | Content::Video { caption, .. }
+        | Content::Document { caption, .. } => {
+            styled_body(caption.as_deref().unwrap_or_default(), message, context)
+        }
+        Content::Audio { .. } => (String::new(), Box::default()),
         _ => (
             crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
             Box::default(),
@@ -372,6 +462,8 @@ fn row(slot: &Slot, message: &Message, context: &Context<'_>) -> Row {
         text,
         #[cfg(feature = "swift")]
         spans,
+        #[cfg(feature = "swift")]
+        media: media_revision(message),
         name: (context.group && !message.from_me).then(|| who.clone()),
         name_hue: crate::util::hue(&message.sender),
         quote,
@@ -593,7 +685,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_swift_accepts_rich_text_and_neither_accepts_forwards_or_media() {
+    fn only_swift_accepts_rich_text_and_neither_accepts_forwards() {
         assert_eq!(
             supported(&text("1", false, 1, "see https://example.com")),
             cfg!(feature = "swift")

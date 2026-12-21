@@ -368,9 +368,13 @@ coding agent access to anyone's chats or enable a live integration.
   number through the same actions as egui. Exercise them with the offline
   `history-rich` demo. The Objective-C renderer still needs plain text.
   The native view draws the chat only when every loaded message is supported
-  (text without preview cards, deleted messages, simple text quotes; the footer
-  has time, ticks, edited, star; reactions and the unread divider and day
-  pills are rows). Any other content, a headless fixture, a popup, dialog, call
+  (text, deleted messages and simple text quotes). Swift also supports link
+  cards, individual photos, ordinary video posters, files and audio in
+  `HistoryMedia.swift`. Exercise these with `history-media`. Keep download
+  limits and actions in Rust. When `App::media_overlay_up()` is true, hide
+  native chat controls before presenting the frame, including the opening
+  frame of the gallery. Check that closing it restores the transcript.
+  Any other content, inline video playback, a headless fixture, a popup, dialog, call
   screen, app lock, a composer that is not native (`composer::usable`) or a
   selection with check boxes sends the whole chat to egui. Keyboard focus
   in the message list also keeps the egui navigation and accessibility nodes.

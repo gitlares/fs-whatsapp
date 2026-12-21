@@ -97,6 +97,8 @@ pub mod synthetic {
 const DEFAULT_ON: bool = false;
 
 mod native {
+    #[cfg(feature = "swift")]
+    mod media;
     use crate::app::App;
     use crate::macos::chat_list::FfiStr;
     use crate::macos::history_rows::{self, Change, Held, Kind, Look, Row, Tick};
@@ -161,6 +163,8 @@ mod native {
         spans: *const FfiSpan,
         #[cfg(feature = "swift")]
         span_count: usize,
+        #[cfg(feature = "swift")]
+        media: *const media::FfiMedia,
     }
 
     #[repr(C)]
@@ -197,6 +201,14 @@ mod native {
         link: [u8; 4],
         #[cfg(feature = "swift")]
         mention: [u8; 4],
+        #[cfg(feature = "swift")]
+        audio_key: u64,
+        #[cfg(feature = "swift")]
+        progress: f32,
+        #[cfg(feature = "swift")]
+        speed: f32,
+        #[cfg(feature = "swift")]
+        playing: u8,
     }
 
     #[repr(C)]
@@ -545,6 +557,7 @@ mod native {
             app.accounts.get(app.active).is_some()
                 && plan.account == app.core.id
                 && app.open_chat.as_deref() == Some(&plan.chat)
+                && !app.media_overlay_up()
                 && !app.app_lock.is_locked()
         });
         let available = plan.is_some() && rect.is_some();
@@ -584,7 +597,13 @@ mod native {
                 created: std::time::Instant::now(),
             });
         }
+        let pending = app.actions.len();
         drain_events(app);
+        // App::frame_ui already consumed this frame's actions. A native click
+        // must take effect even when the mouse stops and no timer is running.
+        if app.actions.len() > pending {
+            ctx.request_repaint();
+        }
         // The native view holds only a window of rows around what is on screen: the
         // slice below, recentred when the reader nears its edge or jumps.
         let requests = REQUESTS.with_borrow_mut(std::mem::take);
@@ -612,7 +631,7 @@ mod native {
                 );
                 let ask_older = edge_up && first == 0;
                 if !new_chat && state.revision == plan.revision && state.held == Some(held) {
-                    return Some((0, 0, 0, ask_older));
+                    return Some((0, 0, 0, ask_older,first));
                 }
                 if std::env::var_os("FS_WHATS_NATIVE_HISTORY_TEST").is_some() {
                     eprintln!("history: window {first}..{last} of {}, edges {edge_up} {edge_down}, top {:?}", plan.slots.len(), look.top.and_then(|key| plan.slots.iter().position(|row| row.key == key)));
@@ -637,11 +656,11 @@ mod native {
                     state.account = Some(plan.account.clone());
                     state.sent = Rc::new(slice);
                 }
-                Some((result.0, result.1, result.2, ask_older))
+                Some((result.0, result.1, result.2, ask_older,first))
             }),
-            None => Some((0, 0, 0, false)),
+            None => Some((0, 0, 0, false,0)),
         };
-        let Some((mode, send_from, send_to, ask_older)) = update else {
+        let Some((mode, send_from, send_to, ask_older, _first)) = update else {
             MENU.with_borrow_mut(Option::take);
             hide(view);
             ctx.request_repaint();
@@ -656,6 +675,31 @@ mod native {
         let spans: Vec<_> = rows.iter().flat_map(runs).collect();
         #[cfg(feature = "swift")]
         let mut remaining = spans.as_slice();
+        // Resolve only the transmitted slice. Slot indices are valid for this
+        // revision and never cross the ABI or outlive a prepend.
+        #[cfg(feature = "swift")]
+        let cards: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                row.media?;
+                let plan = plan.as_ref()?;
+                let slot = plan.slots.get(_first + send_from + i)?;
+                let message = app
+                    .conversations
+                    .get(&plan.chat)?
+                    .messages
+                    .get(slot.source)?;
+                if row.id != message.id {
+                    return None;
+                }
+                Some((row.key, media::Card::new(message)?))
+            })
+            .collect();
+        #[cfg(feature = "swift")]
+        let records: Vec<_> = cards.iter().map(|(k, c)| (*k, c.ffi())).collect();
+        #[cfg(feature = "swift")]
+        let mut attachments = records.iter().peekable();
         let items: Vec<FfiItem> = rows
             .iter()
             .map(|row| {
@@ -694,6 +738,10 @@ mod native {
                     spans: row_spans.as_ptr(),
                     #[cfg(feature = "swift")]
                     span_count: row_spans.len(),
+                    #[cfg(feature = "swift")]
+                    media: attachments
+                        .next_if(|(k, _)| *k == row.key)
+                        .map_or(std::ptr::null(), |(_, card)| card),
                 }
             })
             .collect();
@@ -812,6 +860,8 @@ mod native {
         let bottom = FIELD_BOTTOM
             .get()
             .map_or(0.0, |end| (end - rect.max.y).max(0.0));
+        #[cfg(feature = "swift")]
+        let (audio_key, progress, playing) = media::playback(app, ctx);
         let frame = FfiFrame {
             x: f64::from(rect.min.x),
             y: f64::from(rect.min.y - under),
@@ -845,6 +895,14 @@ mod native {
             link: rgba(palette.link),
             #[cfg(feature = "swift")]
             mention: rgba(palette.accent),
+            #[cfg(feature = "swift")]
+            audio_key,
+            #[cfg(feature = "swift")]
+            progress,
+            #[cfg(feature = "swift")]
+            speed: app.voice_speed_in(app.open_chat.as_deref()),
+            #[cfg(feature = "swift")]
+            playing,
         };
         let mut state = FfiState::default();
         // SAFETY: the pointers name locals that outlive the call, and the view
@@ -930,6 +988,7 @@ mod native {
             || app.reveal_cursor
             || app.list_focus_deferred.is_some()
             || app.open_message_menu.is_some()
+            || app.video.message().is_some()
         {
             return;
         }
@@ -1019,6 +1078,8 @@ mod native {
             message.from_me.hash(&mut hasher);
             message.forwarded.hash(&mut hasher);
             message.thumbnail.is_some().hash(&mut hasher);
+            #[cfg(feature = "swift")]
+            history_rows::media_revision(message).hash(&mut hasher);
             hash_mentions(&message.mentions, &mut hasher);
             message.reactions.len().hash(&mut hasher);
             for reaction in &message.reactions {
@@ -1094,6 +1155,15 @@ mod native {
                 11 => app.scroll_to_bottom = false,
                 13 => EDGES.set((Some(value as u64), EDGES.get().1)),
                 14 => EDGES.set((EDGES.get().0, Some(value as u64))),
+                #[cfg(feature = "swift")]
+                17..=19 | 1000..=2000 => {
+                    let sent = STATE.with_borrow(|s| s.sent.clone());
+                    if app.current_chat().is_some()
+                        && let Some(row) = sent.iter().find(|r| r.key == value as u64)
+                    {
+                        media::handle(app, &chat, row, kind);
+                    }
+                }
                 #[cfg(feature = "swift")]
                 15 | 16 => {
                     let sent = STATE.with_borrow(|state| state.sent.clone());
@@ -1222,6 +1292,8 @@ mod native {
         {
             entries.push((label("Copy text"), Some(copy)));
         }
+        #[cfg(feature = "swift")]
+        media::menu(&mut entries, message, chat, locale);
         if !revoked {
             entries.push((
                 label(if starred { "Unstar" } else { "Star" }),
@@ -1321,6 +1393,126 @@ mod native {
         // to its end before returning.
         let chosen = unsafe { fs_history_menu(view, items.as_ptr(), items.len()) };
         usize::try_from(chosen).ok()
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn attachment_actions_are_scoped_to_the_visible_revision() {
+        use crate::model::Action;
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("history-media"));
+        let chat = app.open_chat.clone().unwrap();
+        let slots =
+            history_rows::index(&app.conversations[&chat].messages, app.locale, None).unwrap();
+        let end = slots.len();
+        let plan = Plan {
+            account: app.core.id.clone(),
+            chat: chat.clone(),
+            revision: 1,
+            slots: Rc::new(slots),
+            divider: None,
+        };
+        let rows = plan.rows(&app, end - 12..end).unwrap();
+        let ids: Vec<_> = rows
+            .iter()
+            .filter(|r| r.media.is_some())
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "media-first",
+                "media-video",
+                "media-link",
+                "media-photo",
+                "media-file",
+                "media-audio"
+            ]
+        );
+        STATE.with_borrow_mut(|s| {
+            s.account = Some(app.core.id.clone());
+            s.chat.clone_from(&chat);
+            s.sent = Rc::new(rows);
+        });
+        app.actions.clear();
+        let click = |app: &mut App, kind, id: &str| {
+            EVENTS.with_borrow_mut(|events| events.push((kind, history_rows::key_of(id) as i64)));
+            drain_events(app);
+            app.actions.pop()
+        };
+        assert!(
+            matches!(click(&mut app,17,"media-photo"),Some(Action::PreviewImage{message,..}) if message=="media-photo")
+        );
+        assert!(matches!(
+            click(&mut app, 17, "media-video"),
+            Some(Action::PlayVideo { .. })
+        ));
+        assert!(matches!(
+            click(&mut app, 17, "media-file"),
+            Some(Action::OpenFile(_))
+        ));
+        assert!(
+            matches!(click(&mut app,17,"media-link"),Some(Action::OpenUrl(url)) if url=="https://example.org/mission")
+        );
+        assert!(matches!(
+            click(&mut app, 17, "media-audio"),
+            Some(Action::PlayVoice { .. })
+        ));
+        assert!(
+            matches!(click(&mut app,1500,"media-audio"),Some(Action::SeekVoice{fraction,..}) if fraction==0.5)
+        );
+        let menu = message_menu(&app, &chat, "media-photo").unwrap();
+        assert!(
+            menu.iter()
+                .any(|(_, entry)| matches!(entry, Some(Action::CopyImage(_))))
+        );
+        assert!(
+            menu.iter()
+                .any(|(_, entry)| matches!(entry, Some(Action::SaveAttachmentAs { .. })))
+        );
+        assert!(
+            menu.iter()
+                .any(|(_, entry)| matches!(entry, Some(Action::ShowFileInFolder { .. })))
+        );
+        assert!(click(&mut app, 18, "media-file").is_none());
+        let refresh = |app: &mut App, size| {
+            let msg = app
+                .conversations
+                .get_mut(&chat)
+                .unwrap()
+                .messages
+                .last_mut()
+                .unwrap();
+            let media = msg.content.media_mut().unwrap();
+            media.path = None;
+            media.size = size;
+            assert!(click(app, 17, "media-audio").is_none());
+            STATE.with_borrow_mut(|s| s.sent = Rc::new(plan.rows(app, end - 1..end).unwrap()));
+        };
+        refresh(&mut app, u64::MAX);
+        app.settings.auto_download = true;
+        assert!(click(&mut app, 18, "media-audio").is_none());
+        refresh(&mut app, 32);
+        app.settings.auto_download = false;
+        assert!(click(&mut app, 18, "media-audio").is_none());
+        assert!(matches!(
+            click(&mut app, 17, "media-audio"),
+            Some(Action::Download { manual: true, .. })
+        ));
+        app.settings.auto_download = true;
+        assert!(matches!(
+            click(&mut app, 18, "media-audio"),
+            Some(Action::Download { manual: false, .. })
+        ));
+        STATE.with_borrow_mut(|s| s.account = None);
+        assert!(click(&mut app, 17, "media-audio").is_none());
+        close();
     }
 
     #[cfg(feature = "swift")]
