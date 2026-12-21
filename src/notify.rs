@@ -298,13 +298,74 @@ impl Notifications {
     }
 }
 
-/// Pidgin's message and alert sounds (GPL-2.0, see `assets/sounds/README.md`).
-const RECEIVE: &[u8] = include_bytes!("../assets/sounds/receive.wav");
-const ALERT: &[u8] = include_bytes!("../assets/sounds/alert.wav");
+/// Short in-app sounds. Incoming calls have their own interruptible loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cue {
+    Received,
+    Sent,
+    SendError,
+    Reaction,
+    Typing,
+    Connected,
+    Ended,
+    Alert,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static PLAYED: std::cell::RefCell<Vec<Cue>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Cue {
+    fn wav(self) -> &'static [u8] {
+        match self {
+            Self::Received => include_bytes!("../assets/sounds/fieltro/message-received.wav"),
+            Self::Sent => include_bytes!("../assets/sounds/fieltro/message-sent.wav"),
+            Self::SendError => include_bytes!("../assets/sounds/fieltro/send-error.wav"),
+            Self::Reaction => include_bytes!("../assets/sounds/fieltro/reaction.wav"),
+            Self::Typing => include_bytes!("../assets/sounds/fieltro/typing.wav"),
+            Self::Connected => include_bytes!("../assets/sounds/fieltro/call-connected.wav"),
+            Self::Ended => include_bytes!("../assets/sounds/fieltro/call-ended.wav"),
+            Self::Alert => include_bytes!("../assets/sounds/alert.wav"),
+        }
+    }
+
+    pub fn play(self) {
+        #[cfg(test)]
+        PLAYED.with_borrow_mut(|played| played.push(self));
+        #[cfg(not(test))]
+        if let Some(guard) = PlayingCue::claim(self) {
+            play_on_output(Some(guard), move || Ok(std::io::Cursor::new(self.wav())));
+        }
+    }
+}
+
+// Coalesce bursts before spawning a worker. The guard is also released
+// when spawning, decoding or opening the shared audio device fails.
+struct PlayingCue(u32);
+static PLAYING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+impl PlayingCue {
+    fn claim(cue: Cue) -> Option<Self> {
+        let mask = 1 << (cue as u32);
+        let previous = PLAYING.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+        if previous & mask == 0 {
+            Some(Self(mask))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PlayingCue {
+    fn drop(&mut self) {
+        PLAYING.fetch_and(!self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Whether the notification itself plays the sound, instead of FS Whats. On
 /// macOS a sound the notification plays is silenced along with the banner by
-/// Do Not Disturb, Focus, and the app's notification settings, so Pidgin's
+/// Do Not Disturb, Focus, and the app's notification settings, so built-in
 /// sounds go with it when the application bundle carries them.
 fn sound_file(sound: &NotificationSound) -> Option<&'static str> {
     match sound {
@@ -331,38 +392,33 @@ fn native_sound(sound: &NotificationSound) -> fastframe_notifications::Sound {
     }
 }
 
-/// Plays a notification sound on its own thread, for notifications and
-/// their preview in Settings. System sounds and silence play nothing here.
+/// Preview and foreground feedback share the same choices as notifications.
+/// System sounds are reserved for banners delivered by macOS.
 pub fn play_sound(sound: NotificationSound) {
-    let source: Box<dyn Fn() -> std::io::Result<Box<dyn ReadSeek>> + Send> = match sound {
-        NotificationSound::Receive => Box::new(|| Ok(Box::new(std::io::Cursor::new(RECEIVE)))),
-        NotificationSound::Alert => Box::new(|| Ok(Box::new(std::io::Cursor::new(ALERT)))),
-        NotificationSound::Custom(path) => Box::new(move || {
-            Ok(Box::new(std::io::BufReader::new(std::fs::File::open(
-                &path,
-            )?)))
-        }),
-        NotificationSound::System | NotificationSound::None => return,
+    let path = match sound {
+        NotificationSound::Receive => return Cue::Received.play(),
+        NotificationSound::Alert => return Cue::Alert.play(),
+        NotificationSound::Custom(path) if !cfg!(test) => path,
+        _ => return,
     };
+    play_on_output(None, move || {
+        std::fs::File::open(path).map(std::io::BufReader::new)
+    });
+}
+
+fn play_on_output<R>(
+    guard: Option<PlayingCue>,
+    source: impl FnOnce() -> std::io::Result<R> + Send + 'static,
+) where
+    R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+{
     let spawned = std::thread::Builder::new()
         .name("notification-sound".into())
         .spawn(move || {
-            let played = (|| -> Result<(), String> {
-                let reader = source().map_err(|error| error.to_string())?;
-                let decoder = rodio::Decoder::new(reader).map_err(|error| error.to_string())?;
-                let device = crate::audio::open_output(None)?;
-                let player = rodio::Player::connect_new(device.mixer());
-                player.append(decoder);
-                // Not `sleep_until_end`: a stream that keeps failing plays nothing, so the
-                // sound would never end and the stream would stay open (#507).
-                while !player.empty() {
-                    if device.failed() {
-                        return Err("the sound output failed".to_owned());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Ok(())
-            })();
+            let guard_until_finished = guard;
+            let played = source()
+                .map_err(|error| error.to_string())
+                .and_then(|reader| play_reader(reader, guard_until_finished.is_some()));
             if let Err(error) = played {
                 log::debug!("notification sound not played: {error}");
             }
@@ -372,8 +428,25 @@ pub fn play_sound(sound: NotificationSound) {
     }
 }
 
-trait ReadSeek: std::io::Read + std::io::Seek + Send + Sync {}
-impl<T: std::io::Read + std::io::Seek + Send + Sync> ReadSeek for T {}
+fn play_reader(
+    reader: impl std::io::Read + std::io::Seek + Send + Sync + 'static,
+    short: bool,
+) -> Result<(), String> {
+    let decoder = rodio::Decoder::new(reader).map_err(|error| error.to_string())?;
+    let device = crate::audio::open_output(None)?;
+    let player = rodio::Player::connect_new(device.mixer());
+    player.append(decoder);
+    // A disconnected stream may never drain (#507). Built-in cues are
+    // shorter than a second, so a stalled device must not hold one forever.
+    let start = Instant::now();
+    while !player.empty() {
+        if device.failed() || (short && start.elapsed() > Duration::from_secs(3)) {
+            return Err("the sound output failed".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
 
 /// The title and body of a notification while the app lock is on, or with
 /// notification content turned off, which name neither the chat nor the
@@ -545,6 +618,38 @@ mod tests {
             native_sound(&NotificationSound::None),
             fastframe_notifications::Sound::Silent
         );
+    }
+
+    #[test]
+    #[ignore = "plays one Fieltro cue on this machine"]
+    fn fieltro_sent_drains_on_the_shared_output() {
+        play_reader(std::io::Cursor::new(Cue::Sent.wav()), true).unwrap();
+    }
+
+    #[test]
+    fn overlapping_cues_only_suppress_the_same_sound_until_drop() {
+        let playing = PlayingCue::claim(Cue::Sent).unwrap();
+        assert!(PlayingCue::claim(Cue::Sent).is_none());
+        assert!(PlayingCue::claim(Cue::Reaction).is_some());
+        drop(playing);
+        assert!(PlayingCue::claim(Cue::Sent).is_some());
+    }
+
+    #[test]
+    fn short_cues_decode_and_have_audible_samples() {
+        for cue in [
+            Cue::Received,
+            Cue::Sent,
+            Cue::SendError,
+            Cue::Reaction,
+            Cue::Typing,
+            Cue::Connected,
+            Cue::Ended,
+            Cue::Alert,
+        ] {
+            let mut decoded = rodio::Decoder::new(std::io::Cursor::new(cue.wav())).unwrap();
+            assert!(decoded.any(|sample| sample.abs() > 0.001), "{cue:?}");
+        }
     }
 
     #[test]

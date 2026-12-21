@@ -383,11 +383,11 @@ impl NotificationLimit {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationSound {
-    /// Pidgin's message sound, the default for new messages.
+    /// Fieltro's message sound, the default for new messages.
     #[default]
     #[serde(alias = "chime")]
     Receive,
-    /// Pidgin's alert sound, the default for mentions and replies to us.
+    /// Pidgin's optional legacy alert.
     #[serde(alias = "ripple")]
     Alert,
     /// Whatever the operating system plays for notifications.
@@ -727,7 +727,7 @@ pub struct Settings<ThemeCache> {
     /// Sound for new messages, in one-to-one chats and groups alike.
     pub message_sound: NotificationSound,
     /// Sound for group messages that mention us or reply to one of ours, as
-    /// Pidgin alerts when someone says your name in a chat.
+    /// Sound for group mentions and replies.
     pub mention_sound: NotificationSound,
     /// Play the message sound for ordinary group messages. Mentions and
     /// replies to us sound either way.
@@ -822,7 +822,7 @@ impl<ThemeCache> Default for Settings<ThemeCache> {
             notifications: true,
             notification_content: true,
             message_sound: NotificationSound::Receive,
-            mention_sound: NotificationSound::Alert,
+            mention_sound: NotificationSound::Receive,
             group_sounds: true,
             download_folder: None,
             keep_chats_archived: true,

@@ -191,7 +191,7 @@ pub(crate) fn chat_menu(app: &App, chat: &Chat) -> ChatMenu {
     let sound = menu.submenu(&gettext(locale, "Notification sound"), "speaker.wave.2");
     for (value, title) in [
         (None, gettext(locale, "Default")),
-        (Some(NotificationSound::Receive), "Pidgin".into()),
+        (Some(NotificationSound::Receive), "Fieltro".into()),
         (Some(NotificationSound::Alert), "Pidgin alert".into()),
         (
             Some(NotificationSound::System),

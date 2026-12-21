@@ -122,7 +122,7 @@ mod tests {
         let settings: Settings =
             serde_json::from_str(r#"{"message_sound":"system","group_sound":"none"}"#).unwrap();
         assert_eq!(settings.message_sound, NotificationSound::System);
-        assert_eq!(settings.mention_sound, NotificationSound::Alert);
+        assert_eq!(settings.mention_sound, NotificationSound::Receive);
         assert!(settings.group_sounds);
     }
 

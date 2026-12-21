@@ -2416,6 +2416,8 @@ impl Worker {
                     | Event::ChatUpdated(_)
                     | Event::Messages { .. }
                     | Event::MessageUpdated(_)
+                    | Event::SendCompleted { .. }
+                    | Event::ReactionReceived(_)
                     | Event::Incoming { .. }
                     | Event::Contacts(_)
                     | Event::SearchHits { .. }
@@ -6382,13 +6384,17 @@ impl Worker {
         reaction: WaitingReaction,
         secrets: Option<&HashMap<String, Vec<u8>>>,
     ) {
-        if matches!(
-            self.archive.message(&reaction.chat, &reaction.target),
-            Ok(None)
-        ) {
-            self.early.wait_reaction(reaction);
-            return;
-        }
+        let previous = match self.archive.message(&reaction.chat, &reaction.target) {
+            Ok(None) => {
+                self.early.wait_reaction(reaction);
+                return;
+            }
+            Ok(Some(message)) => message
+                .reactions
+                .into_iter()
+                .find(|r| r.sender == reaction.sender),
+            Err(_) => None,
+        };
         let WaitingReaction {
             chat,
             target,
@@ -6410,9 +6416,14 @@ impl Worker {
                     .reactions
                     .iter()
                     .any(|reaction| reaction.sender == sender && !reaction.emoji.is_empty());
+            let changed = raised && !previous.is_some_and(|r| updated.reactions.contains(&r));
             self.emit(Event::MessageUpdated(Box::new(updated)));
             if raised {
-                let at = (sent_at / 1000).min(crate::util::now());
+                let now = crate::util::now();
+                let at = (sent_at / 1000).min(now);
+                if changed && !self.syncing && now.saturating_sub(at) <= 60 {
+                    self.emit(Event::ReactionReceived(chat.clone()));
+                }
                 if let Err(error) = self.archive.touch_activity(&chat, at) {
                     log::warn!("could not date a chat by its reaction: {error}");
                 }
@@ -10002,6 +10013,10 @@ impl Worker {
                     .set_status(&chat, &id, status, crate::util::now());
                 self.emit_message(&chat, &id);
                 self.emit_chat(&chat);
+                self.emit(Event::SendCompleted {
+                    chat: chat.clone(),
+                    success: error.is_none(),
+                });
                 self.advance_serial_forward(&id);
                 if let Some(error) = error {
                     self.emit(Event::Error(
@@ -24744,7 +24759,7 @@ mod receipt_tests {
 
     #[test]
     fn a_reaction_to_our_message_raises_the_chat() {
-        let (mut worker, _events, _inbox, _wa) = worker();
+        let (mut worker, events, _inbox, _wa) = worker();
         worker.archive.ensure_chat(PEER, "Ada").unwrap();
         worker
             .archive
@@ -24788,6 +24803,47 @@ mod receipt_tests {
                 .emoji,
             "❤️"
         );
+
+        let now = crate::util::now();
+        worker.syncing = false;
+        react(&mut worker, "ours", "👍", now);
+        react(&mut worker, "ours", "👍", now);
+        react(&mut worker, "ours", "", now);
+        worker.syncing = true;
+        react(&mut worker, "ours", "❤️", now);
+        assert_eq!(
+            events
+                .try_iter()
+                .filter(|event| matches!(event, Event::ReactionReceived(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn only_local_message_completions_report_send_feedback() {
+        let (mut worker, events, _, _) = worker();
+        for (id, error) in [
+            ("ok", None),
+            ("failure", Some("offline".into())),
+            ("", None),
+        ] {
+            worker
+                .handle_command(Command::Sent {
+                    chat: PEER.into(),
+                    id: id.into(),
+                    error,
+                })
+                .await;
+        }
+        let results: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::SendCompleted { success, .. } => Some(success),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, vec![true, false]);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::backend::{Backend, Command};
 use crate::call_tones::Tone;
 use crate::calls::{CallPhase, CallUpdate};
 use crate::model::{AccountId, Action, CallDirection, Chat, ChatId};
+use crate::notify::Cue;
 use crate::settings::NotificationSound;
 
 /// One person on a group call, as the call screen draws them.
@@ -348,6 +349,15 @@ impl App {
             .retain(|member, _| sending.contains(&member.as_str()));
         self.call_member_textures
             .retain(|member, _| sending.contains(&member.as_str()));
+        let was_active = !other_account
+            && self.call.as_ref().is_some_and(|current| {
+                current.generation == update.generation && current.phase == CallPhase::Active
+            });
+        if !was_active && update.phase == CallPhase::Active {
+            self.call_feedback(&update.chat, Cue::Connected);
+        } else if was_active && finished {
+            self.call_feedback(&update.chat, Cue::Ended);
+        }
         self.call = Some(update);
         self.call_account = Some(account);
         if finished {
@@ -451,6 +461,10 @@ impl App {
         let Some(call) = self.call.take() else {
             return;
         };
+        if call.phase == CallPhase::Active && self.call_account.as_ref() == Some(&self.account().id)
+        {
+            self.call_feedback(&call.chat, Cue::Ended);
+        }
         self.call_dismissed = Some(call.generation);
         if self.call_notified == Some(call.generation) {
             self.call_notified = None;
@@ -465,6 +479,21 @@ impl App {
         self.drop_call_frames();
         self.sync_call_tone();
         self.request_call_repaint();
+    }
+
+    fn call_feedback(&self, chat: &str, cue: Cue) {
+        let row = self.chat(chat);
+        if self.account().settings.notifications
+            && row.is_none_or(|row| call_notification_eligible(row, crate::util::now()))
+            && notification_sound(
+                &self.settings,
+                row.and_then(|row| row.notification_sound.clone()),
+                false,
+                false,
+            ) != NotificationSound::None
+        {
+            cue.play();
+        }
     }
 
     /// Plays the tone the call's phase calls for, and stops the one it no
@@ -866,6 +895,26 @@ mod tests {
         // Stepping back to the chat gives the window back to its AppKit views.
         app.call_surface_hidden = true;
         assert!(!app.call_screen_up());
+    }
+
+    #[test]
+    fn active_call_feedback_is_once_per_transition() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = app(directory.path());
+        for local in [false, true] {
+            let generation = if local { 2 } else { 1 };
+            for phase in [CallPhase::Incoming, CallPhase::Active, CallPhase::Active] {
+                app.handle_call_update(update(generation, phase));
+            }
+            if local {
+                app.dismiss_call();
+            }
+            app.handle_call_update(update(generation, CallPhase::Ended));
+            assert_eq!(
+                crate::notify::PLAYED.take(),
+                vec![Cue::Connected, Cue::Ended]
+            );
+        }
     }
 
     #[test]

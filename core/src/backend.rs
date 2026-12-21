@@ -1478,6 +1478,13 @@ pub enum Event {
         error: String,
     },
     MessageUpdated(Box<Message>),
+    /// Live local send completion, independent of replayed rows and device receipts.
+    SendCompleted {
+        chat: ChatId,
+        success: bool,
+    },
+    /// A live peer reaction on our message, excluding removals and history.
+    ReactionReceived(ChatId),
     ChatExportProgress {
         request: u64,
         counts: crate::archive::chat_export::Counts,

@@ -204,11 +204,13 @@ name or description, in the interface language or in English.
   sender, the text, or a picture, as behind the app lock, and plays only the
   message sound. Clicking one still opens the message. Applies to every
   account.
-- **Message sound** and **Mention sound**: Pidgin's sounds, the system sound,
-  none, or an audio file. On macOS, Pidgin's sounds and the system sound play
-  with the notification, so Do Not Disturb, Focus, and the notification
-  settings for ZapFast silence them; an audio file of your own plays
-  regardless.
+- **Message sound** and **Mention sound** default to Fieltro. You can choose
+  the Pidgin alert, the system sound, silence or your own file. macOS handles
+  bundled and system sounds with the banner, so Focus and notification
+  settings apply. A custom audio file plays through the app.
+- In the focused chat, FS Whats plays the selected built-in or custom sound
+  without a banner. Fieltro also signals a send, a send error, a reaction
+  and the start of typing. Muting the chat silences these sounds.
 - **Play sounds for group messages**: when off, only mentions and replies to
   you make a sound in groups.
 - **Limit repeat notifications**: off by default. Choose **Direct messages**,

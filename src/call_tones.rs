@@ -1,15 +1,10 @@
 //! The tones a call makes on this side: the ringback heard while the peer's phone rings, and the
 //! ringtone of an incoming call.
 //!
-//! Both are synthesised here rather than bundled. Pidgin, whose message sounds FS Whats plays,
-//! ships no call or ring sound (its `share/sounds/` holds only alert, login, logout, receive and
-//! send), and a tone made in code needs no licence note of its own.
-//!
 //! - The ringback is the ETSI one (ETSI ES 201 970, ITU-T E.180): 425 Hz, one second on and four
 //!   off. It is what most of Europe hears from a ringing line, and WhatsApp's own clients play a
 //!   ringback of that shape while the other phone rings.
-//! - The ringtone is two soft bell notes, E5 then B4, played twice and followed by a rest, every
-//!   [`RINGTONE_CYCLE`]: the cadence the ring of an unanswered call already had.
+//! - The incoming ringtone is the original three-second Fieltro loop.
 //!
 //! One cycle of each is rendered once into a buffer and repeated by rodio on the default output,
 //! on a thread of its own, so opening the device never waits on the interface thread. Each tone
@@ -23,7 +18,7 @@ use std::time::Duration;
 use rodio::Source as _;
 use rodio::buffer::SamplesBuffer;
 
-/// The rate the tones are rendered at.
+/// Sample rate for the synthesized ringback.
 const RATE: u32 = 48_000;
 /// The ETSI ringback: frequency, then how long it sounds and how long it rests.
 const RINGBACK_HZ: f32 = 425.0;
@@ -31,14 +26,14 @@ const RINGBACK_ON: f32 = 1.0;
 const RINGBACK_OFF: f32 = 4.0;
 /// How loud the ringback is: a line tone, quieter than the ringtone.
 const RINGBACK_LEVEL: f32 = 0.18;
-/// How long one ring of the ringtone takes, rest included.
-pub const RINGTONE_CYCLE: Duration = Duration::from_secs(3);
-/// The ringtone's notes: E5 and B4, a fourth apart, and when each starts within the cycle.
-const RINGTONE_NOTES: [(f32, f32); 4] =
-    [(0.0, 659.25), (0.4, 493.88), (0.9, 659.25), (1.3, 493.88)];
-/// How long each note may ring before it is faded out, in seconds.
-const NOTE_LENGTH: f32 = 0.6;
-const RINGTONE_LEVEL: f32 = 0.28;
+const RINGTONE: &[u8] = include_bytes!("../assets/sounds/fieltro/incoming-call.wav");
+
+fn sample_rate(tone: Tone) -> u32 {
+    match tone {
+        Tone::Ringback => RATE,
+        Tone::Ringtone => 44_100,
+    }
+}
 /// The fade at either end of a tone, which keeps it from clicking.
 const EDGE: f32 = 0.02;
 /// How long a stopped tone takes to fade out.
@@ -130,7 +125,7 @@ impl Playing {
                     player.append(
                         SamplesBuffer::new(
                             NonZero::<u16>::MIN,
-                            NonZero::new(RATE).expect("48 kHz is not zero"),
+                            NonZero::new(sample_rate(tone)).expect("nonzero sample rate"),
                             cycle(tone),
                         )
                         .repeat_infinite(),
@@ -186,7 +181,7 @@ fn wait_for_stop(
     }
 }
 
-/// One cycle of `tone`, mono at 48 kHz, ready to repeat.
+/// One cycle of `tone`, mono at its original rate, ready to repeat.
 pub fn cycle(tone: Tone) -> Vec<f32> {
     match tone {
         Tone::Ringback => ringback(),
@@ -211,28 +206,9 @@ fn ringback() -> Vec<f32> {
 }
 
 fn ringtone() -> Vec<f32> {
-    let rate = RATE as f32;
-    let total = (RINGTONE_CYCLE.as_secs_f32() * rate) as usize;
-    let mut samples = vec![0.0f32; total];
-    for (start, frequency) in RINGTONE_NOTES {
-        let first = (start * rate) as usize;
-        let length = (NOTE_LENGTH * rate) as usize;
-        for (offset, sample) in samples[first..(first + length).min(total)]
-            .iter_mut()
-            .enumerate()
-        {
-            let t = offset as f32 / rate;
-            // A struck bell: a quick rise, a decay, and a fade at the end of its slot so the
-            // next note starts from silence. Two quiet overtones give it some body.
-            let attack = (t / 0.008).min(1.0);
-            let decay = (-t / 0.18).exp();
-            let envelope = attack * decay * edge(t, NOTE_LENGTH);
-            let phase = TAU * frequency * t;
-            let bell = phase.sin() + 0.25 * (2.0 * phase).sin() + 0.08 * (3.0 * phase).sin();
-            *sample += RINGTONE_LEVEL * envelope * bell / 1.33;
-        }
-    }
-    samples
+    rodio::Decoder::new(std::io::Cursor::new(RINGTONE))
+        .expect("validated Fieltro ringtone")
+        .collect()
 }
 
 /// A raised-cosine fade over [`EDGE`] at both ends of a span of `length` seconds.
@@ -281,8 +257,8 @@ mod tests {
             assert!(jump < 0.05, "{tone:?} jumps by {jump}");
         }
         assert_eq!(
-            cycle(Tone::Ringtone).len() as f32,
-            RINGTONE_CYCLE.as_secs_f32() * RATE as f32
+            cycle(Tone::Ringtone).len(),
+            3 * sample_rate(Tone::Ringtone) as usize
         );
     }
 

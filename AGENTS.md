@@ -609,8 +609,9 @@ coding agent access to anyone's chats or enable a live integration.
   is the peer's `<preaccept>`. A call hung up or declined here leaves the
   screen at once, any other end after `CALL_FAREWELL` (1.5 s).
   `src/call_tones.rs` synthesises the ETSI ringback (while `Ringing`) and
-  the incoming ringtone (while the call's notification may sound) on the
-  default output, and only tracks them in tests and demos;
+  loops Fieltro for eligible incoming calls on the shared output. Tests and
+  demos only track those tones. Short cues use `src/notify.rs` and the same
+  output. Bundled background notification sounds are handled by macOS.
   `core/src/call_audio.rs` bridges the engine's 16 kHz frames to a
   fastframe-audio microphone and a speaker output of the call's own behind
   stable channels, so a device change rebinds a stream instead of the call;

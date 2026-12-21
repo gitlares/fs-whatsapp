@@ -2384,8 +2384,7 @@ fn account_toggle(
 }
 
 /// Title and description of the sound for new messages or for mentions and
-/// replies to us, as Pidgin plays one sound for messages and alerts when a
-/// chat says your name.
+/// replies to us.
 fn sound_text(locale: Locale, mention: bool) -> (Text, Text) {
     if mention {
         (
@@ -2409,7 +2408,7 @@ fn sound_control(ui: &mut egui::Ui, app: &mut App, mention: bool) {
         app.settings.message_sound.clone()
     };
     let choices = [
-        (NotificationSound::Receive, "Pidgin".into()),
+        (NotificationSound::Receive, "Fieltro".into()),
         (NotificationSound::Alert, gettext(locale, "Pidgin alert")),
         (NotificationSound::System, gettext(locale, "System default")),
         // Translators: no notification sound.
@@ -2712,7 +2711,7 @@ fn sound_native(app: &App, mention: bool) -> Vec<NativeCtl> {
         app.settings.message_sound.clone()
     };
     let mut sounds: Vec<(NotificationSound, String)> = vec![
-        (NotificationSound::Receive, "Pidgin".into()),
+        (NotificationSound::Receive, "Fieltro".into()),
         (
             NotificationSound::Alert,
             gettext(locale, "Pidgin alert").into_owned(),

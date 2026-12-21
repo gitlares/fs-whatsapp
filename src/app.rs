@@ -18,6 +18,7 @@ use crate::model::{
     StickerPack, StickerShelf, Toast, ToastKind,
 };
 use crate::nav::{History, Location};
+use crate::notify::Cue;
 use crate::paths::AppDirs;
 use crate::settings::{AccountRoster, NotificationSound, Settings, ThemeChoice, WindowSettings};
 use crate::single_instance::{ControlCommand, Guard};
@@ -2365,7 +2366,35 @@ impl App {
         self.notifications.reset_throttle(&account, chat);
     }
 
-    /// Sends a desktop notification for an unseen incoming message.
+    fn reading_chat(&self, chat: &str) -> bool {
+        !self.events_hidden
+            && !self.window_hidden
+            && self.window_focused
+            && self.chat_view()
+            && self.open_chat.as_deref() == Some(chat)
+    }
+
+    /// Activity sounds are confined to the visible conversation. Inactive
+    /// accounts, hidden windows and muted conversations remain quiet.
+    fn chat_feedback(&self, chat: &str, cue: Cue) {
+        if self.reading_chat(chat)
+            && !self.app_lock.is_locked()
+            && self.account().settings.notifications
+            && !self.power.conditions().display_off
+            && let Some(row) = self.chat(chat)
+            && calls::call_notification_eligible(row, crate::util::now())
+            && notification_sound(
+                &self.settings,
+                row.notification_sound.clone(),
+                row.is_group(),
+                false,
+            ) != NotificationSound::None
+        {
+            cue.play();
+        }
+    }
+
+    /// A live message has one sound owner, the foreground chat or its banner.
     fn maybe_notify(&mut self, chat_id: &str, message: &Message) {
         if !self.account().settings.notifications || self.power.conditions().display_off {
             return;
@@ -2374,20 +2403,24 @@ impl App {
             return;
         };
         let now = crate::util::now();
-        if !notification_eligible(chat, now, message.timestamp) {
+        let reading = self.reading_chat(chat_id);
+        if !notification_eligible(chat, now, message.timestamp, reading) {
             return;
         }
-        let reading = !self.events_hidden
-            && !self.window_hidden
-            && self.window_focused
-            && self.chat_view()
-            && self.open_chat.as_deref() == Some(chat_id);
+        let for_us = chat.is_group() && self.addresses_us(message);
         if reading {
+            if !self.app_lock.is_locked() {
+                crate::notify::play_sound(notification_sound(
+                    &self.settings,
+                    chat.notification_sound.clone(),
+                    chat.is_group(),
+                    for_us,
+                ));
+            }
             return;
         }
         // A limited chat notifies once, then waits; opening it ends the wait.
         // A mention of us or a reply to us always notifies and leaves the wait alone.
-        let for_us = chat.is_group() && self.addresses_us(message);
         let limited = !for_us
             && self
                 .account()
@@ -4447,6 +4480,10 @@ impl App {
                     }
                 }
             }
+            Event::SendCompleted { chat, success } => {
+                self.chat_feedback(&chat, if success { Cue::Sent } else { Cue::SendError })
+            }
+            Event::ReactionReceived(chat) => self.chat_feedback(&chat, Cue::Reaction),
             Event::MessageUpdated(message) => {
                 let message = *message;
                 // The starred panel holds its own copy. An edit has to
@@ -4542,6 +4579,17 @@ impl App {
                 sender,
                 activity,
             } => {
+                if activity == Some(crate::model::ChatActivity::Typing)
+                    && !self.typing.get(&chat).is_some_and(|typers| {
+                        typers.iter().any(|(who, previous, since)| {
+                            *who == sender
+                                && Some(*previous) == activity
+                                && since.elapsed() < TYPING_TIMEOUT
+                        })
+                    })
+                {
+                    self.chat_feedback(&chat, Cue::Typing);
+                }
                 let typers = self.typing.entry(chat).or_default();
                 typers.retain(|(who, _, _)| *who != sender);
                 if let Some(activity) = activity {
@@ -6118,6 +6166,7 @@ impl App {
         unsent: Unsent,
         reason: Refusal,
     ) {
+        self.chat_feedback(&chat, Cue::SendError);
         // A private reply quotes another chat, so its recovery needs the
         // destination chat to still exist.
         if quoting.as_ref().is_some_and(|target| target.chat.is_some())
@@ -7059,6 +7108,13 @@ impl App {
     /// Keeps following outgoing messages only when the reader was already at
     /// the newest edge. Sending from older history must not lose their place.
     fn follow_outgoing(&mut self) {
+        // The offline demo has no worker to acknowledge a simulated send.
+        #[cfg(feature = "demo")]
+        if self.backend.is_offline()
+            && let Some(chat) = &self.open_chat
+        {
+            self.chat_feedback(chat, Cue::Sent);
+        }
         self.follow_sent_chat();
         if self.at_bottom {
             self.scroll_to_bottom = true;
@@ -9729,6 +9785,7 @@ impl App {
                         .sort_by_key(|(_, count)| std::cmp::Reverse(*count));
                     self.settings.reaction_emoji.truncate(36);
                     self.remember_emoji(&emoji);
+                    self.chat_feedback(&chat, Cue::Reaction);
                 }
                 host.dismiss_message_menu(&chat, &message);
                 self.reaction_target = None;
@@ -13148,11 +13205,11 @@ fn is_user_input(event: &egui::Event) -> bool {
     )
 }
 
-fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
-    if chat.archived || chat.unread == 0 || chat.muted(now) || chat.locked {
-        return false;
-    }
-    now - message_at <= 60
+fn notification_eligible(chat: &Chat, now: i64, message_at: i64, reading: bool) -> bool {
+    // Reading the open chat can reset its unread count before Incoming arrives.
+    (reading || chat.unread != 0)
+        && calls::call_notification_eligible(chat, now)
+        && now.saturating_sub(message_at) <= 60
 }
 
 mod calls;
@@ -18381,10 +18438,16 @@ mod tests {
             chat.unread = 1;
 
             chat.archived = true;
-            assert!(!notification_eligible(&chat, now, now), "{id} archived");
+            assert!(
+                !notification_eligible(&chat, now, now, false),
+                "{id} archived"
+            );
 
             chat.archived = false;
-            assert!(notification_eligible(&chat, now, now), "{id} unarchived");
+            assert!(
+                notification_eligible(&chat, now, now, false),
+                "{id} unarchived"
+            );
         }
     }
 
@@ -21077,8 +21140,8 @@ mod tests {
         let sound = |settings: &Settings, chat, group, for_us| {
             notification_sound(settings, chat, group, for_us)
         };
-        // Pidgin's model: the message sound everywhere, the alert when
-        // someone addresses us in a group.
+        // Mentions can have their own sound, even in quiet groups.
+        settings.mention_sound = NotificationSound::Alert;
         assert_eq!(
             sound(&settings, None, false, false),
             NotificationSound::Receive
@@ -29198,6 +29261,61 @@ mod app_lock_tests {
                 .iter()
                 .any(|command| matches!(command, egui::ViewportCommand::RequestUserAttention(_)))
         })
+    }
+
+    #[test]
+    fn foreground_feedback_plays_once_and_respects_silence() {
+        use crate::notify::PLAYED;
+        let mut app = unlocked_app();
+        let message = incoming(&mut app);
+        app.open_chat = Some(CHAT.into());
+        app.window_hidden = false;
+        app.window_focused = true;
+        app.chats[0].unread = 0;
+        app.maybe_notify(CHAT, &message);
+        assert!(app.notifications.shown.is_empty());
+        let typing = || Event::Typing {
+            chat: CHAT.into(),
+            sender: CHAT.into(),
+            activity: Some(crate::model::ChatActivity::Typing),
+        };
+        app.apply_backend_event(typing(), true);
+        app.apply_backend_event(typing(), true);
+        app.apply_backend_event(Event::ReactionReceived(CHAT.into()), true);
+        for success in [true, false] {
+            app.apply_backend_event(
+                Event::SendCompleted {
+                    chat: CHAT.into(),
+                    success,
+                },
+                true,
+            );
+        }
+        assert_eq!(
+            PLAYED.take(),
+            vec![
+                Cue::Received,
+                Cue::Typing,
+                Cue::Reaction,
+                Cue::Sent,
+                Cue::SendError
+            ]
+        );
+
+        app.chats[0].notification_sound = Some(NotificationSound::None);
+        app.maybe_notify(CHAT, &message);
+        app.chat_feedback(CHAT, Cue::Sent);
+        app.chats[0].notification_sound = None;
+        app.chats[0].muted_until = Some(crate::util::now() + 60);
+        app.maybe_notify(CHAT, &message);
+        app.chat_feedback(CHAT, Cue::Reaction);
+        app.chats[0].muted_until = None;
+        app.window_focused = false;
+        app.chats[0].unread = 1;
+        app.maybe_notify(CHAT, &message);
+        assert_eq!(app.notifications.shown.len(), 1);
+        assert_eq!(app.notifications.shown[0].sound, NotificationSound::Receive);
+        assert!(PLAYED.take().is_empty());
     }
 
     /// Notifications and badges announce new messages without taking focus.

@@ -2,8 +2,8 @@
 
 ## Pidgin notification sounds
 
-`assets/sounds/receive.wav` and `assets/sounds/alert.wav`, built into FS Whats,
-are Pidgin's message sounds from the Pidgin 2.14.14 source release
+`assets/sounds/alert.wav`, built into FS Whats,
+is Pidgin's alert sound from the Pidgin 2.14.14 source release
 (<https://pidgin.im>), unmodified, distributed under the GNU General Public
 License, version 2:
 
