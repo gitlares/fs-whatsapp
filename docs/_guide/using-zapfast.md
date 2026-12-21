@@ -110,6 +110,13 @@ menu grouped by emoji. Choose an emoji to react or choose your current one
 to remove it. Click the quoted part of a reply to jump to its source.
 Right-click a call record for call options.
 
+Command-click a message to start selecting. Use the boxes or click a row
+to toggle it. Shift-click to extend the range or drag across rows. An album
+splits into individual pictures while selecting. Right-click for deletion
+options. Each one opens a confirmation. Press Escape to leave selection.
+Command-F opens search in the current chat. Choosing a result briefly
+highlights its message.
+
 Click a photo in an album to open it. Press Escape to return to the chat.
 **Save all** saves the available files and **Download all** requests the
 missing ones. Hover over a downloaded sticker or GIF to animate it when

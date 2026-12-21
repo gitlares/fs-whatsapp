@@ -467,6 +467,7 @@ struct HistoryTests {
                         var item = FSHItem()
                         item.key = UInt64(key)
                         item.own = UInt8(key % 2)
+                        item.selectable = key == 131 ? 0 : 1
                         item.tick = 4
                         item.text = FSHStr(ptr: bytes.baseAddress, len: bytes.count)
                         item.header = FSHStr(ptr: prefix.baseAddress, len: prefix.count)
@@ -486,7 +487,8 @@ struct HistoryTests {
 
         sync(1, 100..<180)
         check(state.messages == 80 && state.at_bottom == 1 && state.bottom_key == 179)
-        let scroll = host.subviews.compactMap { $0 as? NSScrollView }.first!
+        let surface = host.subviews.compactMap { $0 as? HistorySurface }.first!
+        let scroll = surface.subviews.compactMap { $0 as? NSScrollView }.first!
         let text = scroll.documentView as! HistoryText
         let start = text.start(of: 110)!
         func copied(until key: UInt64) -> String? {
@@ -508,6 +510,60 @@ struct HistoryTests {
         let y = text.lineY(text.start(of: anchor)!) - state.offset
         check(state.at_bottom == 0 && abs(text.lineY(text.start(of: 130)!) - state.offset - 68) <= 1)
         let held = state.offset
+        frame.selecting = 1
+        [UInt64(130)].withUnsafeBufferPointer { ids in
+            frame.selected = ids.baseAddress
+            frame.selected_count = ids.count
+            sync(0, 0..<0)
+            frame.selected = nil
+            frame.selected_count = 0
+        }
+        let checks = text.subviews.compactMap { $0 as? NSButton }
+        check(!checks.isEmpty && checks.count < 20)
+        check(!checks.contains { $0.identifier?.rawValue == "131" })
+        let selected = checks.first { $0.identifier?.rawValue == "130" }!
+        check(selected.state == .on && state.top_key == anchor)
+        text.notify = { kind, key in HistoryTests.event = (kind, key) }
+        selected.performClick(nil)
+        check(event?.0 == 29 && event?.1 == 130)
+        func pointer(_ type: NSEvent.EventType, at key: Int, shift: Bool = false) -> NSEvent {
+            let button = checks.first { $0.identifier?.rawValue == String(key) }!
+            let target = NSPoint(x: 120, y: button.frame.midY)
+            return NSEvent.mouseEvent(with: type, location: text.convert(target, to: nil),
+                modifierFlags: shift ? [.shift] : [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        text.mouseDown(with: pointer(.leftMouseDown, at: 132, shift: true))
+        text.mouseUp(with: pointer(.leftMouseUp, at: 132, shift: true))
+        check(event?.0 == 30 && event?.1 == 132)
+        text.mouseDown(with: pointer(.leftMouseDown, at: 130))
+        text.mouseDragged(with: pointer(.leftMouseDragged, at: 132))
+        check(event?.0 == 33 && event?.1 == 132)
+        text.mouseUp(with: pointer(.leftMouseUp, at: 132))
+        check(event?.0 == 34)
+        event = nil
+        frame.blocked = 1
+        sync(0, 0..<0)
+        check(!selected.isEnabled && surface.hitTest(NSPoint(x: 80, y: 250)) == nil)
+        frame.blocked = 0
+        frame.selecting = 0
+        [80.0, 200, 120, 90, 120, 210, 100, 80].withUnsafeBufferPointer { holes in
+            frame.cutouts = holes.baseAddress
+            frame.cutout_count = 2
+            sync(0, 0..<0)
+            frame.cutout_count = 0
+            frame.cutouts = nil
+        }
+        check(selected.superview == nil && surface.layer?.mask != nil)
+        let overlap = NSPoint(x: 150, y: 250)
+        check(surface.hitTest(overlap) == nil)
+        let clip = (surface.layer?.mask as! CAShapeLayer).path!
+        check(!clip.contains(overlap) && clip.contains(NSPoint(x: 340, y: 250)))
+        check(scroll.layer?.mask is CAGradientLayer)
+        check(surface.hitTest(NSPoint(x: 300, y: 250)) != nil)
+        sync(0, 0..<0)
+        check(surface.layer?.mask == nil && surface.hitTest(overlap) != nil)
+        check(state.top_key == anchor && abs(state.offset - held) <= 1)
         check(syncHistory(view, nil, &state, { _, _ in }) && scroll.isHidden)
         sync(0, 0..<0)
         check(!scroll.isHidden && state.top_key == anchor && abs(state.offset - held) <= 1)
@@ -536,7 +592,7 @@ struct HistoryTests {
         frame.scroll_bottom = 0
         check(syncHistory(view, nil, &state, { _, _ in }) && scroll.isHidden)
         sync(0, 0..<0)
-        check(!scroll.isHidden && host.subviews.count == 2)
+        check(!scroll.isHidden && host.subviews.count == 1)
         richText(text, board)
         media(text, board)
         panels(text, board)

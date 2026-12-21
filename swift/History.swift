@@ -33,8 +33,51 @@ public func removeHistory(_ view: UnsafeMutableRawPointer) {
     objc_setAssociatedObject(host, &historyAssociation, nil, .OBJC_ASSOCIATION_ASSIGN)
 }
 
+// The host still draws floating panels. Use the very same regions for
+// compositing and hit testing, including when two panels overlap.
+// Keep the cutout above the scroll view's own gradient mask. Changing the
+// header or composer geometry must never replace the mask for a popup.
+final class HistorySurface: NSView {
+    private var holes = [NSRect]()
+    private var blocked = false
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard !blocked, !holes.contains(where: { $0.contains(local) }) else { return nil }
+        let target = super.hitTest(point)
+        return target === self ? nil : target
+    }
+
+    func apply(_ f: FSHFrame, scale: CGFloat, frame rect: NSRect) {
+        blocked = f.blocked != 0
+        let opacity = 1 - CGFloat(f.shade.3) / 255
+        if alphaValue != opacity { alphaValue = opacity }
+        var regions = [NSRect]()
+        if let raw = f.cutouts {
+            for i in 0..<f.cutout_count {
+                let p = raw.advanced(by: i * 4)
+                regions.append(historyRect((p[0], p[1], p[2], p[3]), scale))
+            }
+        }
+        guard regions != holes || frame != rect else { return }
+        holes = regions
+        frame = rect
+        guard !holes.isEmpty else { layer?.mask = nil; return }
+        var path = CGPath(rect: bounds, transform: nil)
+        for hole in holes {
+            path = path.subtracting(CGPath(rect: hole, transform: nil))
+        }
+        let mask = CAShapeLayer()
+        mask.frame = bounds
+        mask.path = path
+        layer?.mask = mask
+    }
+}
+
 final class HistoryController: NSObject {
     let scroll = NSScrollView(frame: .zero)
+    private let surface = HistorySurface()
     let text = HistoryText()
     private let overlay = HistoryOverlay()
     private var applying = false
@@ -63,8 +106,10 @@ final class HistoryController: NSObject {
         scroll.setAccessibilityElement(true)
         scroll.setAccessibilityLabel("Mensajes")
         scroll.wantsLayer = true
-        host.addSubview(scroll, positioned: .below, relativeTo: nil)
-        host.addSubview(overlay, positioned: .above, relativeTo: scroll)
+        surface.wantsLayer = true
+        surface.addSubview(scroll)
+        surface.addSubview(overlay)
+        host.addSubview(surface, positioned: .below, relativeTo: nil)
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification,
                            object: scroll.contentView)
@@ -86,6 +131,7 @@ final class HistoryController: NSObject {
         overlay.notify = nil
         overlay.removeFromSuperview()
         scroll.removeFromSuperview()
+        surface.removeFromSuperview()
     }
 
     var offset: CGFloat { scroll.contentView.bounds.minY }
@@ -119,6 +165,7 @@ final class HistoryController: NSObject {
         text.hideHover()
         text.discardCards()
         text.stopMotion()
+        text.refreshChecks()
         scheduleFrost()
         let newPinned = offset >= maximum - 4
         if pinned != newPinned {
@@ -168,8 +215,8 @@ final class HistoryController: NSObject {
             f.bottom_band.ease = 24
         }
         let area = historyRect((f.x, f.y, f.w, f.h), scale)
-        var rect = area
-        if !host.isFlipped { rect.origin.y = host.bounds.height - area.maxY }
+        let rect = area
+        surface.apply(f, scale: scale, frame: host.bounds)
         let top = f.inset_top * scale
         let bottom = f.inset_bottom * scale
         text.notify = notify
@@ -178,11 +225,11 @@ final class HistoryController: NSObject {
         let reopening = scroll.isHidden && f.hidden == 0
         scroll.isHidden = f.hidden != 0
         overlay.isHidden = scroll.isHidden
-        if host.subviews.first !== scroll {
-            host.addSubview(scroll, positioned: .below, relativeTo: nil)
-            host.addSubview(overlay, positioned: .above, relativeTo: scroll)
+        if host.subviews.first !== surface {
+            host.addSubview(surface, positioned: .below, relativeTo: nil)
         }
-        let resized = scroll.frame != rect || top != scroll.contentInsets.top || bottom != scroll.contentInsets.bottom
+        let selectionChanged = text.interaction(f)
+        let resized = selectionChanged || scroll.frame != rect || top != scroll.contentInsets.top || bottom != scroll.contentInsets.bottom
         let changed = f.mode != 0
         if resized || changed {
             let anchor = pinned ? nil : visibleRow().map { (text.key(at: $0), text.lineY($0) - offset) }
@@ -192,7 +239,7 @@ final class HistoryController: NSObject {
                 scroll.frame = rect
                 scroll.tile()
                 text.setFrameSize(NSSize(width: scroll.contentSize.width, height: text.frame.height))
-                if abs(width - text.bounds.width) >= 1 { text.rewrap() }
+                if selectionChanged || abs(width - text.bounds.width) >= 1 { text.rewrap() }
             }
             if changed {
                 if f.mode == 1 {
@@ -231,7 +278,13 @@ final class HistoryController: NSObject {
         if !scroll.isHidden { text.showMovie(f.movie) }
         if scroll.window?.isKeyWindow != true { text.stopMotion() }
         pinned = offset >= maximum - 4
-        overlay.frame = host.bounds
+        overlay.frame = surface.bounds
+        if !scroll.isHidden {
+            if resized || changed || text.selecting || f.scroll_bottom != 0 || f.scroll_key != 0 || f.page != 0 {
+                text.refreshChecks()
+            }
+            if f.highlight != 0 { text.flash(f.highlight) }
+        }
         let bandsChanged = overlay.apply(f, scale: scale, area: area, scroll: scroll)
         if reopening || resized || changed || bandsChanged || f.scroll_bottom != 0 || f.scroll_key != 0 || f.page != 0 {
             scheduleFrost()

@@ -5,9 +5,8 @@
 //! the bottom, selects across rows and frosts the header and composer bands.
 //! The rows are plain data built from the open chat's real messages
 //! (`history_rows`). A chat uses it only while everything it has loaded is
-//! supported, and never in headless fixtures, behind a popup, dialog, call or
-//! the app lock, while selecting with check boxes, or with
-//! `FS_WHATS_EGUI_HISTORY=1`; then egui draws the transcript as it always did.
+//! supported. Swift keeps this document mounted under menus and sheets.
+//! Headless fixtures, calls, the lock and `FS_WHATS_EGUI_HISTORY=1` opt out.
 
 /// Synthetic, deterministic chat content shared by the native spike and the
 /// egui baseline (`--demo-page history-spike`), so both draw the same text.
@@ -180,6 +179,8 @@ mod native {
         call_detail: FfiStr,
         #[cfg(feature = "swift")]
         album_len: u8,
+        #[cfg(feature = "swift")]
+        selectable: u8,
     }
 
     #[repr(C)]
@@ -234,6 +235,22 @@ mod native {
         motion_key: u64,
         #[cfg(feature = "swift")]
         elapsed: u32,
+        #[cfg(feature = "swift")]
+        selected: *const u64,
+        #[cfg(feature = "swift")]
+        selected_count: usize,
+        #[cfg(feature = "swift")]
+        cutouts: *const f64,
+        #[cfg(feature = "swift")]
+        cutout_count: usize,
+        #[cfg(feature = "swift")]
+        selecting: u8,
+        #[cfg(feature = "swift")]
+        blocked: u8,
+        #[cfg(feature = "swift")]
+        shade: [u8; 4],
+        #[cfg(feature = "swift")]
+        highlight: u64,
     }
 
     #[repr(C)]
@@ -413,6 +430,8 @@ mod native {
         bottom: bool,
         key: u64,
         page: i8,
+        #[cfg(feature = "swift")]
+        highlight: u64,
     }
 
     /// Only AppKit lays out the native transcript. Keep the screen's clipping,
@@ -462,6 +481,10 @@ mod native {
             .is_some_and(|jump| jump.chat == chat)
             && app.scroll_anchor.is_none()
         {
+            #[cfg(feature = "swift")]
+            if let Some(jump) = &app.jump_highlight {
+                REQUESTS.with_borrow_mut(|r| r.highlight = history_rows::key_of(&jump.message));
+            }
             app.jump_highlight = None;
         }
         let forced = std::mem::take(&mut app.scroll_to_bottom_forced);
@@ -501,7 +524,7 @@ mod native {
 
     extern "C" fn notify(kind: i32, value: i64) {
         #[cfg(feature = "swift")]
-        if matches!(kind, 9 | 15 | 16 | 21) {
+        if matches!(kind, 9 | 15 | 16 | 21 | 35) {
             crate::swift_bridge::history_menu_host().remember_click();
         }
         EVENTS.with_borrow_mut(|events| events.push((kind, value)));
@@ -562,6 +585,50 @@ mod native {
 
     /// Called after layout: hosts, moves or hides the history over the
     /// transcript's rectangle.
+    #[cfg(feature = "swift")]
+    fn blocked(app: &App, ctx: &Context) -> bool {
+        app.dialog.is_some()
+            || app.reaction_target.is_some()
+            || app.chat_search_calendar
+            || app.picker.is_some()
+            || egui::Popup::is_any_open(ctx)
+    }
+
+    // Only cut through for floating surfaces painted in this pass. The previous
+    // frame's area list also contains menus that were just dismissed.
+    #[cfg(feature = "swift")]
+    fn foreground_rects(
+        ctx: &Context,
+        bounds: egui::Rect,
+        rect4: impl Fn(egui::Rect) -> [f64; 4],
+    ) -> Vec<[f64; 4]> {
+        let areas: Vec<_> = ctx.memory(|m| {
+            m.layer_ids()
+                .filter(|layer| {
+                    matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip)
+                        && m.areas().is_visible(layer)
+                })
+                .filter_map(|layer| Some((layer, m.area_rect(layer.id)?)))
+                .collect()
+        });
+        areas
+            .into_iter()
+            .filter_map(|(layer, rect)| {
+                let rect = ctx.layer_transform_to_global(layer).unwrap_or_default() * rect;
+                if !rect.is_positive() || !bounds.intersects(rect) {
+                    return None;
+                }
+                ctx.graphics(|g| {
+                    g.get(layer).is_some_and(|list| {
+                        list.all_entries()
+                            .any(|entry| !matches!(entry.shape, egui::Shape::Noop))
+                    })
+                })
+                .then(|| rect4(rect))
+            })
+            .collect()
+    }
+
     pub fn sync(app: &mut App, ctx: &Context, frame: &eframe::Frame) {
         if objc2::MainThreadMarker::new().is_none() {
             return;
@@ -629,6 +696,19 @@ mod native {
             });
         }
         let pending = app.actions.len();
+        #[cfg(feature = "swift")]
+        if blocked(app, ctx) {
+            EVENTS.with_borrow_mut(Vec::clear);
+            MENU.with_borrow_mut(Option::take);
+        } else if available && let Some((chat, id)) = app.open_message_menu.take() {
+            app.reveal_cursor = false;
+            if app.open_chat.as_ref() == Some(&chat)
+                && let Some(entries) = message_menu(app, &chat, &id)
+            {
+                crate::swift_bridge::history_menu_host().remember_click();
+                MENU.with_borrow_mut(|menu| *menu = Some(entries));
+            }
+        }
         drain_events(app);
         // App::frame_ui already consumed this frame's actions. A native click
         // must take effect even when the mouse stops and no timer is running.
@@ -662,12 +742,22 @@ mod native {
                 );
                 let ask_older = edge_up && first == 0;
                 if !new_chat && state.revision == plan.revision && state.held == Some(held) {
-                    return Some((0, 0, 0, ask_older,first));
+                    return Some((0, 0, 0, ask_older, first));
                 }
                 if std::env::var_os("FS_WHATS_NATIVE_HISTORY_TEST").is_some() {
                     eprintln!("history: window {first}..{last} of {}, edges {edge_up} {edge_down}, top {:?}", plan.slots.len(), look.top.and_then(|key| plan.slots.iter().position(|row| row.key == key)));
                 }
                 let slice = plan.rows(app, first..last)?;
+                #[cfg(feature = "swift")]
+                let slice = if app.selection.is_some() {
+                    let mut split = slice;
+                    for row in &mut split {
+                        row.album_len = 0;
+                    }
+                    split
+                } else {
+                    slice
+                };
                 state.held = Some(held);
                 state.revision = plan.revision;
                 let change = if new_chat {
@@ -687,9 +777,9 @@ mod native {
                     state.account = Some(plan.account.clone());
                     state.sent = Rc::new(slice);
                 }
-                Some((result.0, result.1, result.2, ask_older,first))
+                Some((result.0, result.1, result.2, ask_older, first))
             }),
-            None => Some((0, 0, 0, false,0)),
+            None => Some((0, 0, 0, false, 0)),
         };
         let Some((mode, send_from, send_to, ask_older, _first)) = update else {
             MENU.with_borrow_mut(Option::take);
@@ -735,7 +825,8 @@ mod native {
         let forwarded = crate::i18n::gettext(app.locale, "Forwarded");
         let items: Vec<FfiItem> = rows
             .iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(_index, row)| {
                 // One contiguous run buffer for the entire update. No allocation
                 // for plain messages, including the common no-change frame.
                 #[cfg(feature = "swift")]
@@ -788,6 +879,19 @@ mod native {
                     },
                     #[cfg(feature = "swift")]
                     album_len: row.album_len,
+                    #[cfg(feature = "swift")]
+                    selectable: u8::from(
+                        row.kind == Kind::Message
+                            && plan
+                                .as_ref()
+                                .and_then(|p| {
+                                    let slot = p.slots.get(_first + send_from + _index)?;
+                                    app.conversations.get(&p.chat)?.messages.get(slot.source)
+                                })
+                                .is_some_and(|m| {
+                                    m.id == row.id && crate::app::can_select(&m.content)
+                                }),
+                    ),
                     #[cfg(feature = "swift")]
                     call_detail: row.call_detail.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
                     #[cfg(feature = "swift")]
@@ -941,6 +1045,29 @@ mod native {
         let save_all = crate::i18n::gettext(app.locale, "Save all…");
         #[cfg(feature = "swift")]
         let download_all = crate::i18n::gettext(app.locale, "Download all");
+        #[cfg(feature = "swift")]
+        let selection = app
+            .selection
+            .as_ref()
+            .filter(|(chat, _)| Some(chat) == app.open_chat.as_ref());
+        #[cfg(feature = "swift")]
+        let selected: Vec<u64> = selection.map_or_else(Vec::new, |(_, ids)| {
+            let ids: HashSet<_> = ids.iter().collect();
+            sent.iter()
+                .filter(|row| ids.contains(&row.id))
+                .map(|row| row.key)
+                .collect()
+        });
+        #[cfg(feature = "swift")]
+        let cutouts = foreground_rects(ctx, rect.expand2(egui::vec2(0., under.max(bottom))), rect4);
+        #[cfg(feature = "swift")]
+        let modal = ctx.graphics(|g| {
+            g.get(egui::LayerId::new(
+                egui::Order::Foreground,
+                crate::ui::dialogs::modal_id(),
+            ))
+            .is_some_and(|list| list.all_entries().next().is_some())
+        });
         let frame = FfiFrame {
             x: f64::from(rect.min.x),
             y: f64::from(rect.min.y - under),
@@ -994,6 +1121,22 @@ mod native {
                 .as_ref()
                 .filter(|(chat, _)| app.open_chat.as_ref() == Some(chat))
                 .map_or(0, |(_, id)| history_rows::key_of(id)),
+            #[cfg(feature = "swift")]
+            selected: selected.as_ptr(),
+            #[cfg(feature = "swift")]
+            selected_count: selected.len(),
+            #[cfg(feature = "swift")]
+            cutouts: cutouts.as_ptr().cast(),
+            #[cfg(feature = "swift")]
+            cutout_count: cutouts.len(),
+            #[cfg(feature = "swift")]
+            selecting: u8::from(selection.is_some()),
+            #[cfg(feature = "swift")]
+            blocked: u8::from(blocked(app, ctx) || modal),
+            #[cfg(feature = "swift")]
+            shade: if modal { rgba(palette.shadow) } else { [0; 4] },
+            #[cfg(feature = "swift")]
+            highlight: requests.highlight,
             #[cfg(feature = "swift")]
             elapsed: app
                 .video
@@ -1057,7 +1200,11 @@ mod native {
                 }
             }
         }
+        let pending = app.actions.len();
         pop_menu(app, view);
+        if app.actions.len() > pending {
+            ctx.request_repaint();
+        }
     }
 
     fn should_load_older(conversation: &crate::app::Conversation, explicit: bool) -> bool {
@@ -1096,16 +1243,17 @@ mod native {
             || app.accounts.get(app.active).is_none()
             || app.page != Page::Chats
             || app.app_lock.is_locked()
-            || app.dialog.is_some()
             || app.call_screen_up()
-            || egui::Popup::is_any_open(ctx)
-            || !crate::macos::composer::usable(app, ctx)
-            || app.selection.is_some()
+            || app.dropping
+            || app.media_overlay_up()
+            || !crate::macos::composer::hosted(ctx)
+            || (!cfg!(feature = "swift")
+                && (!crate::macos::composer::usable(app, ctx) || app.selection.is_some()))
             || app.focus_messages
             || app.messages_focused
-            || app.reveal_cursor
+            || (app.reveal_cursor && (!cfg!(feature = "swift") || app.open_message_menu.is_none()))
             || app.list_focus_deferred.is_some()
-            || app.open_message_menu.is_some()
+            || (!cfg!(feature = "swift") && app.open_message_menu.is_some())
             || (app.video.message().is_some()
                 && (!cfg!(feature = "swift") || app.media_overlay_up()))
         {
@@ -1137,6 +1285,9 @@ mod native {
             chat.is_group(),
             app.locale,
         );
+        // Split albums into selectable messages only when entering selection.
+        #[cfg(feature = "swift")]
+        let key = key ^ u64::from(app.selection.is_some());
         let slots = CACHE.with_borrow_mut(|cache| {
             if cache.revision != Some(key) {
                 cache.slots = history_rows::index(
@@ -1275,8 +1426,81 @@ mod native {
                     .map(|row| row.id.clone())
             })
         };
+        #[cfg(feature = "swift")]
+        let mut sweep_anchor = None;
         for (kind, value) in EVENTS.with_borrow_mut(std::mem::take) {
+            #[cfg(feature = "swift")]
+            if app.selection.is_some() && !matches!(kind, 2..=5 | 11..=14 | 29..=35) {
+                continue;
+            }
             match kind {
+                #[cfg(feature = "swift")]
+                28..=30 | 32..=33 => {
+                    let Some(id) = id_of(value) else { continue };
+                    if !app
+                        .conversations
+                        .get(&chat)
+                        .and_then(|c| c.message(&id))
+                        .is_some_and(|m| crate::app::can_select(&m.content))
+                    {
+                        continue;
+                    }
+                    let selecting = app.selection.as_ref().is_some_and(|(c, _)| c == &chat);
+                    let action = match kind {
+                        28 if !selecting => Action::SelectMessage(id),
+                        29 if selecting => Action::ToggleSelected(id),
+                        30 if selecting => Action::SelectRange(id),
+                        32 if selecting => {
+                            sweep_anchor = Some(id);
+                            continue;
+                        }
+                        33 if selecting => {
+                            let Some(anchor) = sweep_anchor.take() else {
+                                continue;
+                            };
+                            Action::SweepMessages { anchor, to: id }
+                        }
+                        _ => continue,
+                    };
+                    app.actions.push(action);
+                }
+                #[cfg(feature = "swift")]
+                31 if app.selection.is_some() => app.actions.push(Action::CancelSelection),
+                #[cfg(feature = "swift")]
+                34 if app.selection.is_some() => app.actions.push(Action::EndSweep),
+                #[cfg(feature = "swift")]
+                35 => {
+                    let Some((active, ids)) = &app.selection else {
+                        continue;
+                    };
+                    if active != &chat || ids.is_empty() {
+                        continue;
+                    }
+                    let Some(c) = app.conversations.get(&chat) else {
+                        continue;
+                    };
+                    let revoke = crate::ui::conversation::selection_can_revoke(
+                        &c.messages,
+                        ids,
+                        crate::util::now(),
+                    );
+                    let entries = [("Delete for everyone", true), ("Delete for me", false)]
+                        .into_iter()
+                        .map(|(label, for_everyone)| {
+                            (
+                                crate::i18n::gettext(app.locale, label).into_owned(),
+                                (revoke || !for_everyone).then(|| {
+                                    Action::ShowDialog(Dialog::ConfirmDeleteSelection {
+                                        chat: chat.clone(),
+                                        messages: ids.clone(),
+                                        for_everyone,
+                                    })
+                                }),
+                            )
+                        })
+                        .collect();
+                    MENU.with_borrow_mut(|menu| *menu = Some(entries));
+                }
                 // The reader scrolled away from the end: egui's list would have stopped following it too.
                 11 => app.scroll_to_bottom = false,
                 13 => EDGES.set((Some(value as u64), EDGES.get().1)),
@@ -1693,6 +1917,78 @@ mod native {
         );
         STATE.with_borrow_mut(|s| s.account = None);
         click(&mut app, 20, "answer");
+        assert!(app.actions.is_empty());
+        close();
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_selection_validates_rows_and_current_chat() {
+        use crate::model::Action;
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("history-replies"));
+        let chat = app.open_chat.clone().unwrap();
+        let slots =
+            history_rows::index(&app.conversations[&chat].messages, app.locale, None).unwrap();
+        let end = slots.len();
+        let plan = Plan {
+            account: app.core.id.clone(),
+            chat: chat.clone(),
+            revision: 1,
+            slots: Rc::new(slots),
+            divider: None,
+        };
+        let rows = plan.rows(&app, end - 5..end).unwrap();
+        STATE.with_borrow_mut(|s| {
+            s.account = Some(app.core.id.clone());
+            s.chat.clone_from(&chat);
+            s.sent = Rc::new(rows);
+        });
+        let click = |app: &mut App, kind, id: &str| {
+            EVENTS.with_borrow_mut(|events| events.push((kind, history_rows::key_of(id) as i64)));
+            drain_events(app);
+        };
+        app.actions.clear();
+        click(&mut app, 28, "absent");
+        click(&mut app, 28, "voice-log");
+        click(&mut app, 29, "answer");
+        assert!(app.actions.is_empty());
+        click(&mut app, 28, "route");
+        assert!(matches!(app.actions.pop(), Some(Action::SelectMessage(id)) if id=="route"));
+        app.selection = Some((chat, vec!["route".into()]));
+        click(&mut app, 35, "");
+        let menu = MENU.with_borrow_mut(Option::take).unwrap();
+        assert!(matches!(
+            &menu[1].1,
+            Some(Action::ShowDialog(
+                crate::model::Dialog::ConfirmDeleteSelection {
+                    for_everyone: false,
+                    ..
+                }
+            ))
+        ));
+        EVENTS.with_borrow_mut(|events| events.push((32, history_rows::key_of("route") as i64)));
+        click(&mut app, 33, "confirmed");
+        assert!(
+            matches!(app.actions.pop(), Some(Action::SweepMessages{anchor,to}) if anchor=="route" && to=="confirmed")
+        );
+        click(&mut app, 34, "");
+        assert!(matches!(app.actions.pop(), Some(Action::EndSweep)));
+        click(&mut app, 29, "answer");
+        click(&mut app, 30, "confirmed");
+        click(&mut app, 31, "");
+        assert!(
+            matches!(app.actions.as_slice(), [Action::ToggleSelected(a),Action::SelectRange(b),Action::CancelSelection] if a=="answer" && b=="confirmed")
+        );
+        app.actions.clear();
+        STATE.with_borrow_mut(|s| s.chat.clear());
+        click(&mut app, 29, "answer");
         assert!(app.actions.is_empty());
         close();
     }

@@ -393,11 +393,14 @@ coding agent access to anyone's chats or enable a live integration.
   after the first few frames. The reference renderer builds only for
   demos, tests and configurations without Swift.
   Use `history-clips` to review motion photos, stickers with sound and
-  video notes in the transcript. Other unsupported content, a headless
-  fixture, a popup, dialog, call
-  screen, app lock, a composer that is not native (`composer::usable`) or a
-  selection with check boxes sends the whole chat to egui. Keyboard focus
-  in the message list also keeps the egui navigation and accessibility nodes.
+  video notes in the transcript. Use `history-clips,select`, `history-search`
+  and `history-clips,shortcuts` to check selection, search and modal stacking.
+  With Swift, the transcript stays mounted under floating panels and during
+  selection. Use the same cutouts for hit testing and compositing. Only visible
+  rows get checkboxes. Resolve all selection changes against the live account
+  and chat in Rust. Unsupported content, a headless fixture, calls, app lock,
+  file drops and the gallery still exclude the transcript. Keyboard focus in
+  the message list still uses egui navigation and accessibility nodes.
   When `history::covering()` is true, `history::reserve` records the clipped
   rectangle in `App::selection_view`, releases cached egui heights and takes
   scroll commands. Return before building any egui transcript rows. AppKit

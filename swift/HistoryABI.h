@@ -28,7 +28,7 @@ typedef struct {
     const FSHSpan *quote_spans; size_t quote_count;
     uint8_t tint[4];
     FSHStr forwarded, call_detail;
-    uint8_t album_len;
+    uint8_t album_len, selectable;
 } FSHItem;
 typedef struct {
     uint64_t key, serial;
@@ -69,6 +69,13 @@ typedef struct {
     FSHStr save_all, download_all;
     uint64_t motion_key;
     uint32_t elapsed;
+    const uint64_t *selected;
+    size_t selected_count;
+    const double *cutouts; // x, y, width, height in host points
+    size_t cutout_count;
+    uint8_t selecting, blocked;
+    uint8_t shade[4];
+    uint64_t highlight;
 } FSHFrame;
 typedef struct {
     double offset, max_offset;

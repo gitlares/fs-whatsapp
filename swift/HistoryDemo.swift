@@ -34,12 +34,12 @@ extension HistoryController {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                     if let self { NSLog("history: resize bottom=%d", Int(self.state.at_bottom)) }
                 }
-            case "motion":
+            case "motion", "note":
                 // Locate the real movie by its attachment, independent of scroll position.
                 guard let doc = self.text.document else { return }
                 doc.enumerateAttribute(.attachment, in: NSRange(location: 0, length: doc.length)) { value, range, stop in
                     guard let card = (value as? NSTextAttachment)?.attachmentCell as? HistoryMedia,
-                          card.kind == .video else { return }
+                          card.kind == (mode == "note" ? .note : .video) else { return }
                     stop.pointee = true
                     self.jump(self.text.lineY(range.location) - 80)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, weak card] in

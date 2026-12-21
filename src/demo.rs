@@ -2475,6 +2475,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "history-media" => history_media_sample(app),
             "history-motion" => history_motion_sample(app),
             "history-clips" => history_clips_sample(app),
+            "history-search" => {
+                history_clips_sample(app);
+                chat_search_sample(app, "lanzamiento");
+            }
             "history-replies" => history_replies_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {

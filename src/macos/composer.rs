@@ -363,10 +363,15 @@ pub fn input(ctx: &Context, input: &mut RawInput) {
     });
 }
 
+/// The transcript shares the native host even when a sheet covers the editor.
+pub(super) fn hosted(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(key()).unwrap_or(false))
+}
+
 /// Whether the composer may be AppKit's this frame: the window hosts it, and
 /// nothing draws over it.
 pub(crate) fn usable(app: &App, ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(key()).unwrap_or(false))
+    hosted(ctx)
         && app.accounts.get(app.active).is_some()
         && !app.app_lock.is_locked()
         && app.dialog.is_none()

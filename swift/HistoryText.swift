@@ -22,6 +22,7 @@ func historyColor(_ c: HistoryRGBA) -> NSColor {
 }
 
 private extension NSAttributedString.Key {
+    static let selectableMessage = Self("FSHSelectable")
     static let sticker = Self("FSHSticker")
     static let continuesRun = Self("FSHContinuesRun")
     static let reaction = Self("FSHReaction")
@@ -36,6 +37,92 @@ private extension NSAttributedString.Key {
 // one paragraph, including the newline. Line separators stay inside the row.
 final class HistoryText: NSTextView {
     var notify: FSHNotify?
+    private(set) var selecting = false
+    private var blocked = false
+    private var accent = NSColor.controlAccentColor
+    private var press: (key: UInt64, shift: Bool)?
+    private var sweepTo: UInt64?
+    private var selectedKeys = Set<UInt64>()
+    private var checks = [UInt64: NSButton]()
+    private var highlighted: UInt64?
+    private var flashID: UInt64 = 0
+
+    func flash(_ key: UInt64) {
+        highlighted = albumParents[key] ?? key
+        setNeedsDisplay(visibleRect)
+        flashID &+= 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, flashID] in
+            guard let self, self.flashID == flashID else { return }
+            self.highlighted = nil
+            self.setNeedsDisplay(self.visibleRect)
+        }
+    }
+
+    func interaction(_ frame: FSHFrame) -> Bool {
+        let modeChanged = selecting != (frame.selecting != 0)
+        let keys = Set(UnsafeBufferPointer(start: frame.selected, count: frame.selected_count))
+        let disabled = frame.blocked != 0
+        guard modeChanged || selectedKeys != keys || blocked != disabled else { return false }
+        if modeChanged || disabled {
+            press = nil
+            sweepTo = nil
+        }
+        selecting = frame.selecting != 0
+        selectedKeys = keys
+        blocked = disabled
+        if selecting || blocked {
+            hideHover()
+            stopMotion()
+            if let window, window.firstResponder === self { window.makeFirstResponder(nil) }
+        }
+        if modeChanged { setSelectedRange(NSRange(location: 0, length: 0)) }
+        setNeedsDisplay(visibleRect)
+        return modeChanged
+    }
+
+    @objc private func toggleRow(_ sender: NSButton) {
+        guard selecting, !blocked, let id = sender.identifier?.rawValue, let key = UInt64(id),
+              checks[key] === sender else { return }
+        notify?(NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? 30 : 29, Int64(bitPattern: key))
+    }
+
+    // Only visible rows need controls. Rust owns the complete set, including
+    // messages outside the TextKit window and the anchor for Shift-click.
+    func refreshChecks() {
+        guard selecting || !checks.isEmpty else { return }
+        var stale = Set(checks.keys)
+        if selecting, !visibleRect.isEmpty, document.length > 0 {
+            let local = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+            let glyphs = layout.glyphRange(forBoundingRect: local, in: textContainer!)
+            paragraphs(in: layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)) { row, kind in
+                guard document.attribute(.selectableMessage, at: row.location, effectiveRange: nil) != nil else { return }
+                let id = key(at: row.location)
+                stale.remove(id)
+                let button: NSButton
+                if let old = checks[id] {
+                    button = old
+                } else {
+                    button = historyButton("square", "Seleccionar mensaje", target: self, action: #selector(toggleRow), tag: 0)
+                    button.setButtonType(.toggle)
+                    button.alternateImage = NSImage(systemSymbolName: "checkmark.square.fill", accessibilityDescription: nil)
+                    button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+                    button.setAccessibilityRole(.checkBox)
+                    button.identifier = NSUserInterfaceItemIdentifier(String(id))
+                    button.setAccessibilityLabel("Seleccionar mensaje")
+                    button.setFrameSize(NSSize(width: 24, height: 24))
+                    checks[id] = button
+                    addSubview(button)
+                }
+                button.contentTintColor = selectedKeys.contains(id) ? accent : NSColor.secondaryLabelColor
+                button.isEnabled = !blocked
+                button.state = selectedKeys.contains(id) ? .on : .off
+                let y = bubble(row, kind: kind).midY - button.frame.height / 2
+                button.setFrameOrigin(NSPoint(x: 14, y: y.rounded()))
+            }
+        }
+        for id in stale { checks.removeValue(forKey: id)?.removeFromSuperview() }
+    }
+
     var visibleCards = Set<HistoryMedia>()
     let movie = HistoryMovie()
     private var albumParents = [UInt64: UInt64]()
@@ -141,8 +228,9 @@ final class HistoryText: NSTextView {
         let p = NSMutableParagraphStyle()
         p.paragraphSpacingBefore = 19
         p.lineBreakMode = .byWordWrapping
-        let free = max(0, bounds.width - 30 - tight)
-        p.headIndent = outgoing ? free : 30
+        let margin: CGFloat = selecting && !outgoing ? 62 : 30
+        let free = max(0, bounds.width - margin - tight)
+        p.headIndent = outgoing ? free : margin
         p.firstLineHeadIndent = p.headIndent
         p.tailIndent = outgoing ? -30 : -free
         p.tabStops = [NSTextTab(textAlignment: .right, location: bounds.width + p.tailIndent)]
@@ -194,8 +282,8 @@ final class HistoryText: NSTextView {
         hideHover()
         let dim = historyColor(f.dim)
         let link = historyColor(f.link)
-        let accent = historyColor(f.mention)
         ink = historyColor(f.text)
+        accent = historyColor(f.mention)
         fills = [historyColor(f.bubble_in), historyColor(f.bubble_out), historyColor(f.pill)]
         let chunk = NSMutableAttributedString()
         if f.mode == 1 { albumParents.removeAll(keepingCapacity: true) }
@@ -310,6 +398,7 @@ final class HistoryText: NSTextView {
             let wrap = style(p, outgoing: item.own != 0)
             add("\n", bodyFont, ink)
             let range = NSRange(location: 0, length: p.length)
+            if item.selectable != 0 { p.addAttribute(.selectableMessage, value: true, range: range) }
             if frameless {
                 p.addAttribute(.sticker, value: true, range: range)
             }
@@ -419,6 +508,13 @@ final class HistoryText: NSTextView {
         let glyphs = layout.glyphRange(forBoundingRect: local.insetBy(dx: 0, dy: -40), in: textContainer!)
         paragraphs(in: layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)) { row, kind in
             let rect = bubble(row, kind: kind)
+            if selecting || highlighted != nil {
+                let id = key(at: row.location)
+                if selectedKeys.contains(id) || highlighted == id {
+                    accent.withAlphaComponent(0.16).setFill()
+                    NSRect(x: 0, y: rect.minY, width: bounds.width, height: rect.height).fill()
+                }
+            }
             guard rect.insetBy(dx: -6, dy: 0).intersects(dirtyRect) else { return }
             guard document.attribute(.sticker, at: row.location, effectiveRange: nil) == nil else { return }
             fills[kind].setFill()
@@ -509,7 +605,14 @@ final class HistoryText: NSTextView {
         return UInt64(id)
     }
 
+    override func keyDown(with event: NSEvent) {
+        if selecting && !blocked && event.keyCode == 53 { notify?(31, 0); return }
+        super.keyDown(with: event)
+    }
+
     override func rightMouseDown(with event: NSEvent) {
+        guard !blocked else { return }
+        if selecting { notify?(35, 0); return }
         let point = convert(event.locationInWindow, from: nil)
         if let token = linkToken(at: point) {
             notify?(16, Int64(bitPattern: token))
@@ -520,6 +623,18 @@ final class HistoryText: NSTextView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        guard !blocked else { return }
+        if selecting || event.modifierFlags.contains(.command) {
+            guard event.clickCount == 1, let row = row(at: point), row.location < document.length,
+                  document.attribute(.selectableMessage, at: row.location, effectiveRange: nil) != nil,
+                  let hit = hit(point) ?? (selecting ? hit(point, beside: true) : nil) else { return }
+            if selecting {
+                press = (hit.0, event.modifierFlags.contains(.shift))
+            } else {
+                notify?(28, Int64(bitPattern: hit.0))
+            }
+            return
+        }
         if !albumParents.isEmpty, let row = row(at: point) {
             var action: Int32?
             document.enumerateAttribute(.attachment, in: row) { value, part, stop in
@@ -544,6 +659,30 @@ final class HistoryText: NSTextView {
         if event.clickCount == 2, let (key, _, _) = hit(point, beside: true), !isCall(at: point) {
             notify?(10, Int64(bitPattern: key))
         } else { super.mouseDown(with: event) }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !blocked else { return }
+        guard selecting else { super.mouseDragged(with: event); return }
+        guard let press else { return }
+        autoscroll(with: event)
+        let point = convert(event.locationInWindow, from: nil)
+        guard let row = row(at: point), row.location < document.length,
+              document.attribute(.selectableMessage, at: row.location, effectiveRange: nil) != nil else { return }
+        let id = key(at: row.location)
+        guard id != sweepTo else { return }
+        sweepTo = id
+        notify?(32, Int64(bitPattern: press.key))
+        notify?(33, Int64(bitPattern: id))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard !blocked else { return }
+        guard selecting else { super.mouseUp(with: event); return }
+        guard let press else { return }
+        notify?(sweepTo == nil ? (press.shift ? 30 : 29) : 34, Int64(bitPattern: press.key))
+        self.press = nil
+        sweepTo = nil
     }
 
     override func updateTrackingAreas() {
@@ -571,6 +710,7 @@ final class HistoryText: NSTextView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        guard !selecting, !blocked else { return }
         super.mouseMoved(with: event)
         let point = convert(event.locationInWindow, from: nil)
         for cell in visibleCards { cell.hover(window?.isKeyWindow == true && cell.rect.contains(point), in: self) }
