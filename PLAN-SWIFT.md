@@ -188,13 +188,13 @@ En la escena `history-rich` con ventana de 1096 × 781 puntos y perfil de desarr
 
 La escena `history-media` añade dos fotos, un vídeo, una vista previa de enlace, un documento y una nota de voz a la conversación larga. TextKit coloca los adjuntos junto al texto en el mismo orden que Rust. ImageIO reduce las fotos visibles en una cola de dos tareas. Al dejar la zona visible se cancela el trabajo pendiente y se libera la imagen decodificada. Las acciones se validan en la cuenta, conversación y versión del mensaje actuales. La reproducción de audio actualiza el progreso sin reconstruir las filas.
 
-El visor de fotos, los stickers ampliados y el editor cubren toda la ventana. Mientras estén abiertos se ocultan los controles nativos del chat. Para repetir la prueba se puede abrir `history-media` con `FS_WHATS_NATIVE_HISTORY_TEST=viewer` y volver al chat con Escape. El visor de vídeo ampliado y las fotos con movimiento siguen en egui.
+El visor de fotos, los stickers ampliados y el editor cubren toda la ventana. Mientras estén abiertos se ocultan los controles nativos del chat. Para repetir la prueba se puede abrir `history-media` con `FS_WHATS_NATIVE_HISTORY_TEST=viewer` y volver al chat con Escape. El apartado de la galería describe cómo probar vídeos y fotos con movimiento en AppKit.
 
 En la comparación con `history-media`, el mismo binario de desarrollo y la ventana de 1096 × 781 en primer plano durante los tres controles, la huella física mediana fue de 138,60 MiB con egui y 146,50 MiB con Swift (+7,91 MiB antes del redondeo). Los picos, incluido el arranque, fueron 333,45 y 398,08 MiB. Las 24 lecturas finales de CPU en reposo dieron 0,0 % en ambos casos. Es una pasada de la demo con ambos motores compilados. Falta medir una sesión real.
 
 ### Visor de fotos en Swift
 
-Con la característica `swift`, AppKit muestra la foto local, los controles, el zoom y la tira de miniaturas. ImageIO decodifica en segundo plano y Core Animation compone la foto. Rust envía hasta 48 elementos por tanda. Solo las miniaturas visibles se decodifican. El visor conserva en Rust la identidad de la cuenta, el chat, el mensaje y la tarjeta para descartar acciones tardías. La ventana aún usa el modal de egui para aislar el foco. Si falta el archivo, ImageIO falla o se abre contenido que necesita reproducción, se conserva el visor anterior.
+Con la característica `swift`, AppKit muestra la foto local, los controles, el zoom y la tira de miniaturas. ImageIO decodifica en segundo plano y Core Animation compone la foto. Rust envía hasta 48 elementos por tanda. Solo las miniaturas visibles se decodifican. El visor conserva en Rust la identidad de la cuenta, el chat, el mensaje y la tarjeta para descartar acciones tardías. La ventana usa el modal de egui para aislar el foco durante las transiciones. La galería de AppKit también gestiona las descargas pendientes y los errores de lectura.
 
 Para comparar, usar `--demo-page preview` con `demo,swift` y alternar `FS_WHATS_EGUI_VIEWER=1` (referencia) y `0` (AppKit). Comprobar flechas, zoom, teclado, cambio de tamaño, edición y Escape. En `history-media`, comprobar que al abrir la foto desaparezcan todos los controles de la conversación y al cerrar vuelvan en su sitio. La prueba sin conexión con `FS_WHATS_NATIVE_HISTORY_TEST=viewer-back` abre la foto, verifica que el visor reciba el foco y pulsa Escape.
 
@@ -239,3 +239,13 @@ En la demo de desarrollo `demo,swift` de 1096 × 781 se alternó el orden de los
 | 2 | egui | 120,95 | 332,81 | 0,00 % | Sí |
 
 La diferencia de huella en reposo fue de +34,58 MiB y +21,08 MiB con Swift. Ambas compilaciones incluyen los dos motores. La segunda pasada incluye los ajustes de arranque del vídeo y detección de MP4. Las mediciones corresponden a la demo en reposo y no estiman la huella durante la reproducción o con una cuenta real.
+
+### Galería de fotos y vídeos en AppKit
+
+Con `--features swift`, el visor ampliado mantiene una sola vista AppKit al cambiar entre fotos, vídeos, fotos con movimiento y elementos pendientes. La compilación con Swift excluye el dibujo anterior de la galería y su efecto de cristal en egui salvo en pruebas y demos. La ventana principal todavía es de eframe. La aplicación sin la característica `swift` mantiene el visor de referencia.
+
+Rust gestiona reproducción, sonido, posición y descargas. AppKit presenta el fotograma del mismo reproductor que usa el chat, mediante IOSurface cuando está disponible. Durante la reproducción ampliada se evita generar la textura de egui. Mientras el visor cubre la ventana se omite el dibujo de la conversación. Las acciones que cierran la galería permiten reconstruir el chat para recuperar el foco.
+
+Con `demo,swift` y `FS_WHATS_NATIVE_HISTORY=1`, abrir `--demo-page video-expanded` o `--demo-page motion-viewer`. Probar pausa con la barra espaciadora, posición, velocidad, silencio, cambio de miniatura y regreso con Escape. Alternar entre la foto fija y su clip con el botón superior. En la demo, `FS_WHATS_NATIVE_HISTORY_TEST=viewer-motion` pausa tras el primer tramo reproducido para inspeccionar el fotograma. Comprobar en el Mac los ajustes de accesibilidad, VoiceOver y pantalla completa antes de cerrar la revisión.
+
+En una pasada con el mismo binario de desarrollo, `video-expanded`, 1096 × 781 puntos y el historial Swift activado, se alternó `FS_WHATS_EGUI_VIEWER=0` y `1`. La mediana de las 24 muestras finales fue de 91,24 MiB con AppKit y 98,14 MiB con egui (−6,91 MiB antes del redondeo). Los picos con arranque fueron de 298,33 y 306,83 MiB. La CPU media final fue de 0,0 % en ambos casos. Ambas demos perdieron el primer plano en los tres controles finales. Estas medidas corresponden al reposo tras la reproducción con datos ficticios. No estiman la diferencia con una cuenta real ni en primer plano.

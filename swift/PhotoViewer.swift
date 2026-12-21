@@ -79,6 +79,16 @@ private class PhotoButton: NSButton {
     }
 }
 
+private func videoPoster(_ path: String, side: CGFloat) -> AVAssetImageGenerator {
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path), options: [
+        AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+    ])
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.maximumSize = CGSize(width: side, height: side)
+    generator.appliesPreferredTrackTransform = true
+    return generator
+}
+
 private final class PhotoTile: PhotoButton {
     let key: UInt64
     private var loader: PhotoRequest?
@@ -114,9 +124,7 @@ private final class PhotoTile: PhotoButton {
         let path = item.path.string
         if video && data == nil {
             // A downloaded clip may have arrived without a WhatsApp poster.
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: path)))
-            generator.maximumSize = CGSize(width: 160, height: 160)
-            generator.appliesPreferredTrackTransform = true
+            let generator = videoPoster(path, side: 160)
             poster = generator
             generator.generateCGImageAsynchronously(for: .zero) { [weak self] image, _, _ in
                 DispatchQueue.main.async { [weak self] in self?.square.contents = image }
@@ -165,7 +173,250 @@ private final class PhotoTile: PhotoButton {
     }
 }
 
+// The Rust player owns decoding, audio and timing. The viewer only holds
+// the currently displayed buffer. Never give the video path to ImageIO.
+private final class ViewerPlayer: PhotoPlane {
+    private let display = CALayer()
+    private var retained: CVPixelBuffer?
+    private var serial: UInt64 = 0
+    private var aspect: CGFloat = 16/9
+    private let bar = PhotoPlane()
+    private let toggle = PhotoButton()
+    private let mute = PhotoButton()
+    private let speed = PhotoButton()
+    private let close = PhotoButton()
+    private let clock = NSTextField(labelWithString: "")
+    private let seek = NSSlider()
+    private let center = PhotoButton()
+    private let spinner = NSProgressIndicator()
+    private let notice = NSTextField(labelWithString: "")
+    private var poster: CGImage?
+    private var generator: AVAssetImageGenerator?
+    deinit { generator?.cancelAllCGImageGeneration() }
+    private var request: PhotoRequest?
+    private weak var owner: PhotoViewer?
+    private var enabled = false
+    #if FS_WHATS_DEMO
+    private var verify = ProcessInfo.processInfo.environment["FS_WHATS_NATIVE_HISTORY_TEST"] == "viewer-motion"
+    #endif
+    var controls: [NSControl] {
+        if !center.isHidden { return [center] }
+        return bar.isHidden ? [] : [toggle, seek, speed, mute, close].filter { !$0.isHidden }
+    }
+
+    init(owner: PhotoViewer) {
+        self.owner = owner
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.12).cgColor
+        display.masksToBounds = true
+        layer?.addSublayer(display)
+        bar.appearance = NSAppearance(named: .darkAqua)
+        bar.wantsLayer = true
+        bar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.59).cgColor
+        addSubview(bar)
+        for (button, tag) in [(toggle,20), (mute,21), (speed,22), (close,0), (center,20)] {
+            button.tag = tag
+            button.target = owner
+            button.action = #selector(PhotoViewer.pressed(_:))
+            button.isBordered = false
+            button.title = ""
+            button.contentTintColor = .white
+            if button !== speed { button.imagePosition = .imageOnly }
+            (button === center ? self : bar).addSubview(button)
+        }
+        center.wantsLayer = true
+        center.layer?.cornerRadius = 32
+        center.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.24).cgColor
+        speed.wantsLayer = true
+        speed.layer?.cornerRadius = 9
+        speed.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        clock.textColor = .white
+        clock.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        bar.addSubview(clock)
+        seek.minValue = 0
+        seek.maxValue = 1
+        seek.controlSize = .small
+        seek.isContinuous = false
+        seek.target = self
+        seek.action = #selector(seekTo)
+        bar.addSubview(seek)
+        addSubview(notice)
+        notice.textColor = .systemRed
+        notice.alignment = .center
+        notice.lineBreakMode = .byTruncatingTail
+        spinner.style = .spinning
+        spinner.isDisplayedWhenStopped = false
+        addSubview(spinner)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func seekTo() { owner?.emit(23, 0, seek.doubleValue) }
+
+    override func mouseDown(with event: NSEvent) {
+        guard enabled else { return }
+        if event.clickCount > 1 { owner?.emit(0) }
+        else { owner?.emit(20) }
+    }
+
+    private func symbol(_ button: NSButton, _ name: String, _ title: String) {
+        if button.identifier?.rawValue != name {
+            button.identifier = NSUserInterfaceItemIdentifier(name)
+            button.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: button === center ? 24 : 15, weight: .regular))
+        }
+        if title != button.toolTip {
+            button.toolTip = title
+            button.setAccessibilityLabel(title)
+        }
+    }
+
+    private func paint(_ contents: Any?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        display.contentsGravity = serial == 0 ? .resizeAspectFill : .resize
+        display.contents = contents
+        CATransaction.commit()
+    }
+
+    private func setPoster(_ image: CGImage?) {
+        poster = image
+        if serial == 0 { paint(image) }
+    }
+
+    private func present(_ movie: FSHMovie) {
+        guard serial != movie.serial else { return }
+        serial = movie.serial
+        retained = nil
+        if let ptr = movie.surface {
+            let buffer = Unmanaged<CVPixelBuffer>.fromOpaque(ptr).takeUnretainedValue()
+            if CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+               let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() {
+                retained = buffer
+                aspect = CGFloat(CVPixelBufferGetWidth(buffer)) / CGFloat(CVPixelBufferGetHeight(buffer))
+                paint(surface)
+                return
+            }
+        }
+        if let cg = HistoryMovie.frame(movie)?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            aspect = CGFloat(cg.width) / CGFloat(cg.height)
+            paint(cg)
+        } else {
+            paint(poster)
+        }
+    }
+
+    func apply(_ f: FSPhotoFrame, stage: NSRect, changed: Bool) {
+        guard let labels = f.labels else { return }
+        let movie = f.movie
+        if changed {
+            request = nil
+            retained = nil
+            serial = 0
+            aspect = 16/9
+            poster = nil
+            paint(nil)
+            generator?.cancelAllCGImageGeneration()
+            generator = nil
+        }
+        // A motion clip has its own still. For ordinary videos prefer the
+        // supplied thumbnail, even if it arrived after the viewer opened.
+        if request == nil && generator == nil && poster == nil {
+            if f.motion == 2 && f.path.len > 0 {
+                request = PhotoRequest(path: f.path.string, limit: 1280) { [weak self] image, _ in
+                    self?.setPoster(image)
+                }
+            } else if f.selected >= f.first, f.selected - f.first < f.length, let tiles = f.tiles {
+                let item = tiles[f.selected - f.first]
+                if let bytes = item.bytes, item.len > 0 {
+                    request = PhotoRequest(path: "", data: Data(bytes: bytes, count: item.len), limit: 720) {
+                        [weak self] image, _ in self?.setPoster(image)
+                    }
+                }
+            }
+            if request == nil && f.path.len > 0 && movie.key == 0 {
+                let job = videoPoster(f.path.string, side: 720)
+                generator = job
+                job.generateCGImageAsynchronously(for: .zero) { [weak self, weak job] image, _, _ in
+                    DispatchQueue.main.async { [weak self, weak job] in
+                        guard let self, let job, self.generator === job else { return }
+                        self.setPoster(image)
+                        if image != nil { self.generator = nil }
+                    }
+                }
+            }
+        }
+        present(movie)
+        let width = min(stage.width, stage.height * aspect)
+        let height = width/aspect
+        let target = NSRect(x: stage.midX-width/2, y: stage.midY-height/2, width: width, height: height)
+        let active = movie.key != 0
+        if frame != target {
+            frame = target
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            display.frame = bounds
+            CATransaction.commit()
+            center.frame = NSRect(x: bounds.midX-32, y: bounds.midY-32, width: 64, height: 64)
+            spinner.frame = NSRect(x: bounds.midX-14, y: bounds.midY-14, width: 28, height: 28)
+            notice.frame = NSRect(x: 6, y: height-36, width: max(1,width-12), height: 24)
+            bar.frame = NSRect(x: 0, y: height-32, width: width, height: 32)
+            toggle.frame = NSRect(x: 4, y: 2, width: 28, height: 28)
+            close.frame = NSRect(x: width-32, y: 2, width: 28, height: 28)
+            mute.frame = NSRect(x: width-64, y: 2, width: 28, height: 28)
+            speed.frame = NSRect(x: width-110, y: 7, width: 42, height: 18)
+            speed.isHidden = width < 146
+            mute.isHidden = width < 101
+            clock.isHidden = width < 310
+            clock.frame = NSRect(x: 36, y: 8, width: 110, height: 17)
+            let x: CGFloat = clock.isHidden ? 36 : 148
+            seek.frame = NSRect(x: x, y: 6, width: max(1,width-x-117), height: 20)
+            seek.isHidden = seek.frame.width < 24
+        }
+        let waiting = f.downloading != 0 || (active && movie.serial == 0)
+        enabled = f.downloading == 0
+        bar.isHidden = !active
+        center.isHidden = active || waiting
+        notice.stringValue = f.error.string
+        notice.isHidden = notice.stringValue.isEmpty
+        if waiting { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        let missing = f.path.len == 0 && f.unreadable == 0
+        symbol(center, missing ? "arrow.down.to.line" : "play", labels[missing ? 23 : 17].string)
+        center.contentTintColor = historyColor(f.ink)
+        guard active else { return }
+        symbol(toggle, movie.playing != 0 ? "pause.fill" : "play.fill", labels[movie.playing != 0 ? 18 : 17].string)
+        symbol(mute, movie.muted != 0 ? "speaker.slash" : "speaker.wave.2", labels[movie.muted != 0 ? 20 : 19].string)
+        symbol(close, "arrow.down.right.and.arrow.up.left", labels[22].string)
+        speed.attributedTitle = NSAttributedString(string: String(format: "%g×", movie.speed),
+            attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 12, weight: .medium)])
+        speed.toolTip = labels[21].string
+        speed.setAccessibilityLabel(speed.toolTip)
+        clock.stringValue = f.time.string
+        seek.setAccessibilityLabel(labels[26].string)
+        seek.trackFillColor = historyColor(f.accent)
+        if seek.cell?.isHighlighted != true { seek.doubleValue = Double(movie.progress) }
+        #if FS_WHATS_DEMO
+        if verify && movie.serial > 0 && movie.progress > 0.18 && movie.playing != 0 {
+            verify = false
+            NSLog("history: viewer frame=%d surface=%d progress=%.3f",
+                  display.contents == nil ? 0 : 1, retained == nil ? 0 : 1, movie.progress)
+            owner?.emit(20)
+        }
+        #endif
+    }
+}
+
+
 final class PhotoViewer: NSView {
+    private var player: ViewerPlayer?
+    private let motion = PhotoButton()
+    private let action = PhotoButton()
+    private let notice = NSTextField(labelWithString: "")
+    private let placeholder = NSImageView()
+    private var unreadable = false
+    private var canZoom: Bool { player == nil && !path.isEmpty && !unreadable }
     private var send: FSPhotoNotify?
     private var token: UInt64 = 0
     private let viewport = CALayer()
@@ -228,6 +479,24 @@ final class PhotoViewer: NSView {
         heading.lineBreakMode = .byTruncatingTail
         heading.maximumNumberOfLines = 1
         addSubview(heading)
+        for button in [motion, action] {
+            button.target = self
+            button.action = #selector(pressed(_:))
+            button.isHidden = true
+            addSubview(button)
+        }
+        motion.tag = 24
+        motion.title = ""
+        motion.isBordered = false
+        motion.imagePosition = .imageOnly
+        action.bezelStyle = .rounded
+        notice.alignment = .center
+        notice.lineBreakMode = .byTruncatingTail
+        notice.isHidden = true
+        addSubview(notice)
+        placeholder.imageScaling = .scaleProportionallyUpOrDown
+        placeholder.isHidden = true
+        addSubview(placeholder)
         let names = ["xmark", "arrow.up.right.square", "square.on.square", "plus", "", "minus", "pencil",
                      "arrowshape.turn.up.left", "face.smiling", "arrowshape.turn.up.right", "arrow.down.to.line",
                      "bubble.left", "chevron.left", "chevron.right"]
@@ -260,10 +529,10 @@ final class PhotoViewer: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private func emit(_ kind: Int, _ key: UInt64 = 0, _ factor: Double = 0) {
+    fileprivate func emit(_ kind: Int, _ key: UInt64 = 0, _ factor: Double = 0) {
         send?(token, Int32(kind), key, factor)
     }
-    @objc private func pressed(_ button: NSButton) { emit(button.tag) }
+    @objc fileprivate func pressed(_ button: NSButton) { emit(button.tag) }
     @objc fileprivate func pick(_ tile: PhotoTile) { emit(14, tile.key) }
 
     private func load(_ limit: Int) {
@@ -271,7 +540,15 @@ final class PhotoViewer: NSView {
         loaded = limit
         request = PhotoRequest(path: path, limit: limit) { [weak self] cg, original in
             guard let self else { return }
-            guard let cg else { self.emit(19); return }
+            guard let cg else {
+                if self.picture.contents == nil {
+                    self.unreadable = true
+                    self.action.isHidden = false
+                    self.notice.isHidden = false
+                    self.tools[2...6].forEach { $0.isHidden = true }
+                }
+                return
+            }
             self.source = original
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -344,6 +621,12 @@ final class PhotoViewer: NSView {
         let changed = token != f.token
         if changed {
             token = f.token
+            unreadable = f.unreadable != 0
+            placeholder.image = nil
+            anchor = nil
+            if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) {
+                window?.makeFirstResponder(self)
+            }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             picture.contents = nil
@@ -373,11 +656,50 @@ final class PhotoViewer: NSView {
         fit = f.fit != 0
         background = historyColor(f.background)
         stage = NSRect(x: 0, y: 56, width: width, height: max(1, bounds.height-56-(count > 1 ? 98 : 0)))
-        updateScale(zoom: CGFloat(f.zoom))
+        let clip = f.clip != 0
+        let pending = path.isEmpty && !unreadable
+        if clip {
+            if player == nil {
+                let video = ViewerPlayer(owner: self)
+                addSubview(video, positioned: .below, relativeTo: heading)
+                player = video
+            }
+            player?.apply(f, stage: stage, changed: changed)
+        } else if let video = player {
+            video.removeFromSuperview()
+            player = nil
+        }
+        viewport.isHidden = clip || pending
+        if canZoom { updateScale(zoom: CGFloat(f.zoom)) }
         if changed || previous != imageRect || oldStage != stage || oldBackground != background {
             positionPicture()
         }
         guard let labels = f.labels else { return }
+        action.isHidden = clip || (!pending && !unreadable)
+        action.tag = pending ? 20 : 1
+        action.isEnabled = f.downloading == 0
+        action.title = labels[pending ? (action.isEnabled ? 23 : 27) : 25].string
+        action.frame = NSRect(x: stage.midX-94, y: stage.midY+52, width: 188, height: 32)
+        notice.stringValue = pending ? f.error.string : labels[24].string
+        notice.frame = NSRect(x: 12, y: stage.midY+26, width: max(1,stage.width-24), height: 22)
+        notice.textColor = .systemRed
+        notice.isHidden = action.isHidden || notice.stringValue.isEmpty
+        placeholder.isHidden = !pending || clip
+        if !placeholder.isHidden {
+            placeholder.frame = NSRect(x: stage.midX-60, y: stage.midY-98, width: 120, height: 120)
+            if changed {
+                placeholder.image = NSImage(systemSymbolName: "photo", accessibilityDescription: labels[15].string)
+                if f.selected >= f.first, f.selected - f.first < f.length, let items = f.tiles {
+                    let item = items[f.selected - f.first]
+                    if let ptr = item.bytes, item.len > 0 {
+                        request = PhotoRequest(path: "", data: Data(bytes: ptr, count: item.len), limit: 240) {
+                            [weak self] image, _ in
+                            if let image { self?.placeholder.image = NSImage(cgImage: image, size: .zero) }
+                        }
+                    }
+                }
+            }
+        }
         heading.stringValue = f.title.string
         heading.textColor = historyColor(f.ink)
         setAccessibilityLabel(heading.stringValue)
@@ -385,7 +707,21 @@ final class PhotoViewer: NSView {
         var x = width-14
         let secondary = historyColor(f.secondary)
         let compact = width-left < 565
+        motion.isHidden = f.motion == 0
+        motion.isEnabled = f.motion != 3
+        if !motion.isHidden {
+            motion.toolTip = f.motion_hint.string
+            motion.setAccessibilityLabel(motion.toolTip)
+            motion.contentTintColor = secondary
+            motion.image = NSImage(systemSymbolName: f.motion == 2 ? "photo" : f.motion == 3 ? "hourglass" : "livephoto",
+                                   accessibilityDescription: nil)
+        }
         for (i, button) in tools.enumerated() {
+            if i == 3 && !motion.isHidden {
+                let side: CGFloat = compact ? 24 : 38
+                x -= side
+                motion.frame = NSRect(x: x, y: 13, width: side, height: 30)
+            }
             button.contentTintColor = secondary
             button.toolTip = labels[i].string
             button.setAccessibilityLabel(button.toolTip)
@@ -394,6 +730,8 @@ final class PhotoViewer: NSView {
                 continue
             }
             button.isHidden = (i >= 7 && selected < 0) || (i == 6 && f.markup == 0)
+                || (i == 1 && pending) || ((2...6).contains(i) && !canZoom)
+            button.isEnabled = i != 10 || f.downloading == 0
             if button.isHidden { continue }
             if i == 4 {
                 button.title = fit ? labels[14].string : String(format: "%.0f%%", 100*f.zoom)
@@ -491,6 +829,11 @@ final class PhotoViewer: NSView {
             else { emit(0) }
             return
         }
+        if let player {
+            if !player.frame.contains(pt) { emit(0) }
+            return
+        }
+        guard canZoom else { return }
         guard imageRect.contains(pt) else { emit(0); return }
         if event.clickCount == 2 { anchor = pt; emit(4) }
         else { drag = pt }
@@ -507,7 +850,7 @@ final class PhotoViewer: NSView {
     }
     override func scrollWheel(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        guard stage.contains(point) else { return }
+        guard canZoom, stage.contains(point) else { return }
         if event.hasPreciseScrollingDeltas && event.modifierFlags.intersection([.control,.command]).isEmpty {
             pan.x += event.scrollingDeltaX
             pan.y += event.scrollingDeltaY
@@ -519,6 +862,7 @@ final class PhotoViewer: NSView {
         }
     }
     override func magnify(with event: NSEvent) {
+        guard canZoom else { return }
         anchor = convert(event.locationInWindow, from: nil)
         emit(15, 0, max(0.1, 1+event.magnification))
     }
@@ -528,14 +872,18 @@ final class PhotoViewer: NSView {
         case 123: emit(12)
         case 124: emit(13)
         case 48:
-            let controls = tools.filter { !$0.isHidden } + tiles.sorted { $0.key < $1.key }.map(\.value)
+            var controls: [NSControl] = (tools + [motion, action]).filter { !$0.isHidden && $0.isEnabled }
+            controls += player?.controls ?? []
+            controls += tiles.sorted { $0.key < $1.key }.map(\.value)
             guard !controls.isEmpty else { return }
             let offset = event.modifierFlags.contains(.shift) ? -1 : 1
             let index = controls.firstIndex { $0 === window?.firstResponder } ?? (offset == 1 ? -1 : 0)
             window?.makeFirstResponder(controls[(index+offset+controls.count) % controls.count])
         case 36, 49:
             if let button = window?.firstResponder as? NSButton { button.performClick(nil) }
+            else if player != nil { emit(20) }
         default:
+            guard canZoom else { return }
             switch event.charactersIgnoringModifiers {
             case "+","=": emit(3)
             case "-": emit(5)
@@ -544,10 +892,10 @@ final class PhotoViewer: NSView {
             }
         }
     }
-    @objc func copy(_ sender: Any?) { emit(2) }
+    @objc func copy(_ sender: Any?) { if canZoom { emit(2) } }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command) {
+        if canZoom && event.modifierFlags.contains(.command) {
             switch event.charactersIgnoringModifiers {
             case "c": emit(2)
             case "+","=": emit(3)

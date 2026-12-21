@@ -273,10 +273,12 @@ struct HistoryTests {
         check(text.movie.image == nil && text.visibleCards.isEmpty)
     }
 
+    private static var expectedGalleryToken: UInt64 = 0
+
     private static func gallery(_ host: NSView) {
         let view = Unmanaged.passUnretained(host).toOpaque()
         let path = Array(URL(fileURLWithPath: "packaging/macos/FS-Wink-Plano.png").path.utf8)
-        let labels = Array(repeating: FSHStr(), count: 17)
+        let labels = Array(repeating: FSHStr(), count: 28)
         var frame = FSPhotoFrame()
         frame.token = 9
         frame.fit = 1
@@ -286,9 +288,10 @@ struct HistoryTests {
         frame.length = 3
         frame.selected = 1
         frame.lights = 78
-        func present() {
+        func present(missing: Bool = false) {
+            expectedGalleryToken = frame.token
             path.withUnsafeBufferPointer { p in
-                frame.path = FSHStr(ptr: p.baseAddress, len: p.count)
+                frame.path = missing ? FSHStr() : FSHStr(ptr: p.baseAddress, len: p.count)
                 var items = [FSPhotoTile]()
                 for index in 0..<3 {
                     var tile = FSPhotoTile()
@@ -301,7 +304,7 @@ struct HistoryTests {
                     items.withUnsafeBufferPointer { tiles in
                         frame.tiles = tiles.baseAddress
                         showNativePhoto(view, &frame, { token, kind, value, _ in
-                            HistoryTests.check(token == 9)
+                            HistoryTests.check(token == HistoryTests.expectedGalleryToken)
                             HistoryTests.event = (kind, Int64(bitPattern: value))
                         })
                     }
@@ -316,7 +319,7 @@ struct HistoryTests {
         }
         check(event?.0 == 16)
         let viewer = host.subviews.first as! PhotoViewer
-        let buttons = viewer.subviews.compactMap { $0 as? NSButton }
+        let buttons = viewer.subviews.compactMap { $0 as? NSButton }.filter { $0.tag < 14 && !$0.isBordered }
         check(buttons.count == 14)
         check(buttons[6].isHidden)
         buttons[3].performClick(nil)
@@ -336,6 +339,85 @@ struct HistoryTests {
         check(host.window!.firstResponder === buttons[0])
         press(124)
         check(event?.0 == 13)
+        press(53)
+        check(event?.0 == 0)
+        // One AppKit viewer throughout photo, motion clip and pending download.
+        func controls(_ parent: NSView) -> [NSButton] {
+            parent.subviews.flatMap { child in
+                if let button = child as? NSButton { return [button] }
+                return controls(child)
+            }
+        }
+        frame.motion = 1
+        present()
+        let motion = controls(viewer).first { $0.tag == 24 }!
+        check(!motion.isHidden)
+        motion.performClick(nil)
+        check(event?.0 == 24)
+        frame.clip = 1
+        frame.motion = 2
+        frame.token = 10
+        present()
+        check(host.subviews.first === viewer && buttons[2...6].allSatisfy(\.isHidden))
+        event = nil
+        viewer.copy(nil)
+        check(event == nil)
+        press(49)
+        check(event?.0 == 20)
+        frame.movie.key = 42
+        frame.movie.serial = 1
+        frame.movie.playing = 1
+        frame.movie.speed = 1
+        frame.movie.width = 3
+        frame.movie.height = 2
+        [UInt8](repeating: 200, count: 24).withUnsafeBufferPointer { rgba in
+            var movie = frame.movie
+            movie.rgba = rgba.baseAddress
+            frame.movie = movie
+            present()
+        }
+        frame.movie.rgba = nil
+        for tag in [21, 22] {
+            let button = controls(viewer).first { $0.tag == tag }!
+            check(!button.isHiddenOrHasHiddenAncestor)
+            button.performClick(nil)
+            check(event?.0 == Int32(tag))
+        }
+        // End playback without changing the item. The poster must be the
+        // original still, even if its asynchronous load finishes later.
+        let play = controls(viewer).first { $0.tag == 20 && $0.superview?.superview === viewer }!
+        let display = play.superview!.layer!.sublayers!.first { $0.contents != nil && $0.delegate == nil }!
+        frame.movie = FSHMovie()
+        present()
+        let deadline = Date(timeIntervalSinceNow: 3)
+        while display.contents == nil && Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        check(!play.isHidden && display.contents != nil)
+        let poster = display.contents as! CGImage
+        check(poster.width > 3 && poster.width == poster.height)
+        frame.motion = 0
+        frame.clip = 0
+        frame.token = 11
+        frame.downloading = 1
+        present(missing: true)
+        check(controls(viewer).allSatisfy { $0.tag != 21 })
+        let download = controls(viewer).first { $0.tag == 20 }!
+        check(!download.isHidden && !download.isEnabled && buttons[1].isHidden)
+        frame.downloading = 0
+        present(missing: true)
+        download.performClick(nil)
+        check(event?.0 == 20)
+        frame.token = 12
+        frame.unreadable = 1
+        present(missing: true)
+        check(!download.isHidden && download.tag == 1 && !buttons[1].isHidden)
+        download.performClick(nil)
+        check(event?.0 == 1)
+        frame.unreadable = 0
+        frame.token = 13
+        present()
+        check(download.isHidden && !buttons[2].isHidden && !buttons[6].isHidden)
         press(53)
         check(event?.0 == 0)
         showNativePhoto(view, nil, { _,_,_,_ in })

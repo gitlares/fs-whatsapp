@@ -225,7 +225,7 @@ mod native {
         #[cfg(feature = "swift")]
         playing: u8,
         #[cfg(feature = "swift")]
-        movie: media::Movie,
+        movie: crate::macos::movie::Movie,
         #[cfg(feature = "swift")]
         save_all: FfiStr,
         #[cfg(feature = "swift")]
@@ -979,7 +979,7 @@ mod native {
             #[cfg(feature = "swift")]
             playing,
             #[cfg(feature = "swift")]
-            movie: media::movie(app),
+            movie: crate::macos::movie::frame(app),
             #[cfg(feature = "swift")]
             save_all: FfiStr::of(&save_all),
             #[cfg(feature = "swift")]
@@ -1066,8 +1066,9 @@ mod native {
         plan_history(app, ctx);
         #[cfg(feature = "swift")]
         {
-            let inline = covering() && !app.media_overlay_up();
-            app.video.route_inline(inline, ctx);
+            let native = (covering() && !app.media_overlay_up())
+                || crate::macos::photo_viewer::owns_video(app, ctx);
+            app.video.route_inline(native, ctx);
         }
     }
 

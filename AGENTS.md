@@ -382,10 +382,15 @@ coding agent access to anyone's chats or enable a live integration.
   and actions in Rust. When `App::media_overlay_up()` is true, hide
   native chat controls before presenting the frame, including the opening
   frame of the gallery. Check that closing it restores the transcript.
-  With the Swift feature, `PhotoViewer.swift` handles local still photos.
-  Keep actions in `macos/photo_viewer.rs` bound to the original preview.
-  Use `preview` to compare with `FS_WHATS_EGUI_VIEWER=1` in the offline
-  demo. Clips, motion photos and pending or failed loads still need egui.
+  With the Swift feature, `PhotoViewer.swift` handles the full-window
+  gallery including clips, motion photos, downloads and errors. Keep
+  playback in Rust. Both the transcript and the viewer borrow frames
+  through `macos/movie.rs`. Bind actions to the original preview in
+  `macos/photo_viewer.rs`. Compare `preview`, `video-expanded` and
+  `motion-viewer` with `FS_WHATS_EGUI_VIEWER=1` in the offline demo.
+  Use `FS_WHATS_NATIVE_HISTORY_TEST=viewer-motion` to pause the clip
+  after the first few frames. The reference renderer builds only for
+  demos, tests and configurations without Swift.
   Video notes, stickers with sound, other unsupported content, a headless
   fixture, a popup, dialog, call
   screen, app lock, a composer that is not native (`composer::usable`) or a

@@ -28,7 +28,7 @@ final class HistoryMovie {
         return true
     }
 
-    private static func frame(_ movie: FSHMovie) -> NSImage? {
+    static func frame(_ movie: FSHMovie) -> NSImage? {
         if let ptr = movie.surface {
             let buffer = Unmanaged<CVPixelBuffer>.fromOpaque(ptr).takeUnretainedValue()
             let rep = NSCIImageRep(ciImage: CIImage(cvPixelBuffer: buffer))

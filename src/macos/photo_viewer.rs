@@ -1,9 +1,9 @@
-//! AppKit still-photo viewer. Only a window of album thumbnails crosses the
+//! AppKit media viewer. Only a window of album thumbnails crosses the
 //! bridge. Rust resolves every queued click against the current preview.
 use super::chat_list::FfiStr;
 use crate::app::App;
 use crate::image_preview::PreviewState;
-use crate::model::{Action, Content, Dialog, MediaItem};
+use crate::model::{Action, Content, Dialog, MediaItem, MediaState, Motion};
 use egui::Context;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -43,6 +43,14 @@ struct Frame {
     first: usize,
     length: usize,
     tiles: *const Tile,
+    movie: super::movie::Movie,
+    time: FfiStr,
+    error: FfiStr,
+    motion_hint: FfiStr,
+    clip: u8,
+    motion: u8,
+    downloading: u8,
+    unreadable: u8,
 }
 
 unsafe extern "C" {
@@ -59,7 +67,6 @@ struct State {
     host: usize,
     requested: bool,
     shown: u64,
-    failed: u64,
     first: usize,
     events: Vec<(u64, i32, u64, f64)>,
 }
@@ -86,21 +93,6 @@ fn identity(app: &App) -> Option<u64> {
         || app.picture_edit.is_some()
         || app.sticker_view.is_some()
         || app.dialog.is_some()
-        || p.shows_video(&app.viewer_media)
-        || p.path()?.to_str().is_none()
-        || app
-            .conversations
-            .get(p.chat())
-            .and_then(|c| c.message(p.message()))
-            .is_some_and(|m| {
-                matches!(
-                    &m.content,
-                    Content::Image {
-                        motion: Some(_),
-                        ..
-                    }
-                )
-            })
     {
         return None;
     }
@@ -110,6 +102,8 @@ fn identity(app: &App) -> Option<u64> {
         p.message(),
         p.card(),
         p.path(),
+        p.shows_video(&app.viewer_media),
+        p.motion(),
     )))
 }
 
@@ -122,20 +116,53 @@ extern "C" fn notify(token: u64, kind: i32, value: u64, factor: f64) {
     });
 }
 
+fn motion<'a>(app: &'a App, p: &PreviewState) -> Option<&'a Motion> {
+    let row = app.conversations.get(p.chat())?.message(p.message())?;
+    if let Content::Image { motion, .. } = &row.content {
+        return motion.as_ref();
+    }
+    None
+}
+
+fn playing_item(app: &App, p: &PreviewState) -> bool {
+    p.shows_video(&app.viewer_media)
+        && p.clip_path().is_some()
+        && app.video.message() == Some(p.message())
+        && app.video.path() == p.clip_path()
+}
+
+fn downloading(app: &App, p: &PreviewState) -> bool {
+    matches!(
+        app.viewer_media_state.get(p.message()),
+        Some(MediaState::Downloading)
+    )
+}
+
 fn can_edit(app: &App, p: &PreviewState) -> bool {
-    !p.stands_alone() && app.open_chat.as_deref() == Some(p.chat()) && !app.pending_view_once
+    p.path().is_some()
+        && !p.shows_video(&app.viewer_media)
+        && !p.stands_alone()
+        && app.open_chat.as_deref() == Some(p.chat())
+        && !app.pending_view_once
 }
 
 fn dispatch(app: &mut App, kind: i32, value: u64, factor: f64) {
     let Some(p) = app.image_preview.as_ref() else {
         return;
     };
-    let Some(path) = p.path() else { return };
+    let clip = p.shows_video(&app.viewer_media);
+    let photo = !clip && p.path().is_some();
+    if !photo && matches!(kind, 2..=6 | 15 | 16 | 18) {
+        return;
+    }
     let mut close = false;
     let action = match kind {
         0 => Action::CloseImagePreview,
-        1 => Action::OpenFile(path.to_owned()),
-        2 => Action::CopyImage(path.to_owned()),
+        1 => match p.path() {
+            Some(path) => Action::OpenFile(path.to_owned()),
+            None => return,
+        },
+        2 => Action::CopyImage(p.path().unwrap().to_owned()),
         3 => Action::ZoomImageIn,
         4 if p.is_fit() => Action::ImageActualSize,
         4 | 18 => Action::FitImage,
@@ -170,6 +197,7 @@ fn dispatch(app: &mut App, kind: i32, value: u64, factor: f64) {
                             .unwrap_or("attachment")
                             .into(),
                     },
+                    None if downloading(app, p) => return,
                     None => Action::Download {
                         chat,
                         message,
@@ -178,6 +206,45 @@ fn dispatch(app: &mut App, kind: i32, value: u64, factor: f64) {
                     },
                 },
                 _ => Action::ScrollTo(message),
+            }
+        }
+        20 if p.path().is_none() && !downloading(app, p) => Action::Download {
+            chat: p.chat().into(),
+            message: p.message().into(),
+            manual: true,
+            card: p.card(),
+        },
+        20 if clip => {
+            let Some(path) = p.clip_path() else { return };
+            Action::PlayVideo {
+                message: p.message().into(),
+                path: path.to_owned(),
+            }
+        }
+        21 if playing_item(app, p) => Action::ToggleVideoSound,
+        22 if playing_item(app, p) => Action::CycleVideoSpeed,
+        23 if playing_item(app, p) && (0.0..=1.0).contains(&factor) => Action::SeekVideo {
+            message: p.message().into(),
+            fraction: factor as f32,
+        },
+        24 => {
+            let Some(m) = motion(app, p) else { return };
+            if matches!(m.state, MediaState::Downloading) {
+                return;
+            }
+            match (p.motion(), &m.path) {
+                (Some(_), _) => Action::ViewImage {
+                    message: p.message().into(),
+                    card: None,
+                },
+                (None, Some(path)) => Action::ExpandVideo {
+                    message: p.message().into(),
+                    path: path.clone(),
+                },
+                (None, None) => Action::DownloadMotion {
+                    chat: p.chat().into(),
+                    message: p.message().into(),
+                },
             }
         }
         12 => Action::ViewerStep(-1),
@@ -238,28 +305,34 @@ fn handle_events(app: &mut App, events: Vec<(u64, i32, u64, f64)>) {
         }
         match kind {
             17 => STATE.with_borrow_mut(|s| s.first = value as usize),
-            19 => STATE.with_borrow_mut(|s| s.failed = token),
             _ => dispatch(app, kind, value, factor),
         }
         // Ignore any remaining clicks from the previous photo.
-        if matches!(kind, 0 | 7..=14 | 19) {
+        if matches!(kind, 0 | 7..=14 | 24) {
             break;
         }
     }
 }
 
-pub(crate) fn reserve(app: &App, ctx: &Context) -> bool {
+pub(super) fn owns_video(app: &App, ctx: &Context) -> bool {
+    app.image_preview
+        .as_ref()
+        .is_some_and(|p| playing_item(app, p))
+        && available(app, ctx)
+}
+
+fn available(app: &App, ctx: &Context) -> bool {
     #[cfg(feature = "demo")]
     if std::env::var_os("FS_WHATS_EGUI_VIEWER").is_some_and(|v| v == "1") {
         return false;
     }
-    let Some(token) = identity(app) else {
-        return false;
-    };
-    STATE.with_borrow_mut(|s| {
-        s.requested = s.host != 0 && s.failed != token && s.ctx.as_ref() == Some(ctx);
-        s.requested
-    })
+    identity(app).is_some() && STATE.with_borrow(|s| s.host != 0 && s.ctx.as_ref() == Some(ctx))
+}
+
+pub(crate) fn reserve(app: &App, ctx: &Context) -> bool {
+    let requested = available(app, ctx);
+    STATE.with_borrow_mut(|s| s.requested = requested);
+    requested
 }
 
 fn hide(view: *mut c_void) {
@@ -278,12 +351,7 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
     let Some(view) = host(frame) else { return };
     let requested = STATE.with_borrow(|s| s.requested);
     let Some(token) = identity(app).filter(|_| requested) else {
-        let visible = STATE.with_borrow_mut(|s| {
-            if app.image_preview.is_none() {
-                s.failed = 0;
-            }
-            std::mem::take(&mut s.shown) != 0
-        });
+        let visible = STATE.with_borrow_mut(|s| std::mem::take(&mut s.shown) != 0);
         if visible {
             hide(view);
             ctx.request_repaint();
@@ -326,6 +394,44 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
         .collect();
     let title = crate::ui::image_preview::photo_title(app, p, current);
     let saved = current.is_some_and(|i| i.path.is_some());
+    let clip = p.shows_video(album);
+    let active = playing_item(app, p);
+    let time = if active {
+        app.video.saw(p.message());
+        if app.video.inline_pixels().is_none() && app.video.is_active() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+        app.video
+            .status(p.message())
+            .map(|status| {
+                format!(
+                    "{} / {}",
+                    crate::util::duration(status.position.as_secs() as u32),
+                    crate::util::duration(status.total.as_secs() as u32)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let error = match app.viewer_media_state.get(p.message()) {
+        Some(MediaState::Failed(reason)) if p.path().is_none() => reason.as_str(),
+        _ => "",
+    };
+    let (motion_state, motion_hint) = match motion(app, p) {
+        None => (0, std::borrow::Cow::Borrowed("")),
+        Some(m) if matches!(m.state, MediaState::Downloading) => {
+            (3, crate::i18n::gettext(app.locale, "Downloading…"))
+        }
+        Some(_) if p.motion().is_some() => (2, crate::i18n::gettext(app.locale, "Show the photo")),
+        Some(m) => (
+            1,
+            match &m.state {
+                MediaState::Failed(reason) => std::borrow::Cow::Borrowed(reason.as_str()),
+                _ => crate::i18n::gettext(app.locale, "Play motion photo"),
+            },
+        ),
+    };
     let labels = [
         "Close preview (Esc)",
         "Open in another app",
@@ -348,13 +454,27 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
         "Fit",
         "Photo",
         "Video",
+        "Play",
+        "Pause",
+        "Mute",
+        "Unmute",
+        "Playback speed",
+        "Back to the message (Esc)",
+        "Download",
+        "This image could not be displayed in FS Whats.",
+        "Open externally",
+        "Seek",
+        "Downloading…",
     ]
     .map(|label| crate::i18n::gettext(app.locale, label));
     let strings = labels.each_ref().map(|s| FfiStr::of(s));
     let palette = &app.palette;
     let data = Frame {
         token,
-        path: FfiStr::of(p.path().unwrap().to_str().unwrap()),
+        path: p
+            .path()
+            .and_then(|path| path.to_str())
+            .map_or(FfiStr::EMPTY, FfiStr::of),
         title: FfiStr::of(&title),
         labels: strings.as_ptr(),
         background: palette.overlay.to_srgba_unmultiplied(),
@@ -371,6 +491,18 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
         first,
         length: tiles.len(),
         tiles: tiles.as_ptr(),
+        movie: if active {
+            super::movie::frame(app)
+        } else {
+            Default::default()
+        },
+        time: FfiStr::of(&time),
+        error: FfiStr::of(error),
+        motion_hint: FfiStr::of(&motion_hint),
+        clip: u8::from(clip),
+        motion: motion_state,
+        downloading: u8::from(p.path().is_none() && downloading(app, p)),
+        unreadable: u8::from(p.path().is_some_and(|path| path.to_str().is_none())),
     };
     // SAFETY: the live window and all inputs outlive this synchronous call.
     // AppKit copies the strings and visible thumbnail data before returning.
@@ -380,6 +512,94 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_keeps_downloads_and_controls_bound_to_the_current_clip() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("video"));
+        let chat = app.open_chat.clone().unwrap();
+        let path = app.dirs.media_cache_dir().join("demo-video.mp4");
+        app.image_preview = Some(PreviewState::new_clip(
+            path.clone(),
+            chat.clone(),
+            "demo-video".into(),
+        ));
+        app.actions.clear();
+        let token = identity(&app).unwrap();
+        STATE.with_borrow_mut(|s| s.shown = token);
+        for kind in [2, 3, 4, 5, 6, 15, 16, 18, 21, 22, 23, 24] {
+            dispatch(&mut app, kind, 0, 0.5);
+        }
+        assert!(app.actions.is_empty());
+        dispatch(&mut app, 20, 0, 0.);
+        assert!(
+            matches!(app.actions.pop(), Some(Action::PlayVideo { message, path: p })
+            if message == "demo-video" && p == path)
+        );
+        app.video.toggle("demo-video", &path);
+        assert!(playing_item(&app, app.image_preview.as_ref().unwrap()));
+        for fraction in [f64::NAN, -1.0, 2.0] {
+            dispatch(&mut app, 23, 0, fraction);
+        }
+        dispatch(&mut app, 21, 0, 0.);
+        dispatch(&mut app, 22, 0, 0.);
+        dispatch(&mut app, 23, 0, 0.5);
+        assert!(matches!(app.actions.as_slice(), [Action::ToggleVideoSound,
+            Action::CycleVideoSpeed, Action::SeekVideo { message, fraction: 0.5 }] if message == "demo-video"));
+        app.actions.clear();
+        app.image_preview
+            .as_mut()
+            .unwrap()
+            .show_album_item(None, "next".into(), Some(2));
+        assert!(identity(&app).is_some()); // The album may still be loading.
+        handle_events(&mut app, vec![(token, 21, 0, 0.0)]);
+        app.viewer_media_state
+            .insert("next".into(), MediaState::Downloading);
+        dispatch(&mut app, 20, 0, 0.);
+        assert!(app.actions.is_empty());
+        app.viewer_media_state
+            .insert("next".into(), MediaState::Failed("retry".into()));
+        dispatch(&mut app, 20, 0, 0.);
+        assert!(matches!(app.actions.pop(),Some(Action::Download {
+            message, chat: c, card: Some(2), manual: true
+        }) if c == chat && message == "next"));
+        STATE.with_borrow_mut(|s| *s = State::default());
+    }
+
+    #[test]
+    fn motion_control_returns_to_the_same_still() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("motion"));
+        let chat = app.open_chat.clone().unwrap();
+        app.image_preview = Some(PreviewState::new(
+            Some("photo.jpg".into()),
+            chat,
+            "demo-motion".into(),
+        ));
+        app.actions.clear();
+        let still = identity(&app).unwrap();
+        dispatch(&mut app, 24, 0, 0.);
+        let Some(Action::ExpandVideo { message, path }) = app.actions.pop() else {
+            panic!()
+        };
+        assert_eq!(message, "demo-motion");
+        app.image_preview.as_mut().unwrap().play_motion(path);
+        assert_ne!(identity(&app), Some(still));
+        dispatch(&mut app, 24, 0, 0.);
+        assert!(
+            matches!(app.actions.pop(), Some(Action::ViewImage {message, card: None}) if message == "demo-motion")
+        );
+    }
 
     #[test]
     fn photo_viewer_routes_only_current_actions_in_order() {
@@ -422,7 +642,7 @@ mod tests {
         ));
         app.actions.clear();
         app.viewer_media[1].video = true;
-        assert_eq!(identity(&app), None);
+        assert_ne!(identity(&app), Some(token));
         handle_events(&mut app, vec![(token, 2, 0, 0.)]);
         assert!(app.actions.is_empty());
         STATE.with_borrow_mut(|s| *s = State::default());

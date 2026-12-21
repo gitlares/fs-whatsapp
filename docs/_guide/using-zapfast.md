@@ -115,6 +115,10 @@ Click a photo in an album to open it. Press Escape to return to the chat.
 missing ones. Hover over a downloaded sticker or GIF to animate it when
 Reduce Motion is off. Click a video to play or pause it in the conversation.
 Use the controls along its lower edge to adjust speed, seek or mute.
+Expand the video to watch it in the gallery. With the viewer focused,
+press Space to pause or resume. Use the arrow keys to move through
+the album and Escape to return to the chat. For a motion photo, use
+the button at the top to switch between the still and its clip.
 
 Editing uses the composer. Press Escape to cancel. If WhatsApp refuses an
 edit, the message keeps its earlier text.
