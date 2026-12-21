@@ -374,6 +374,10 @@ coding agent access to anyone's chats or enable a live integration.
   limits and actions in Rust. When `App::media_overlay_up()` is true, hide
   native chat controls before presenting the frame, including the opening
   frame of the gallery. Check that closing it restores the transcript.
+  With the Swift feature, `PhotoViewer.swift` handles local still photos.
+  Keep actions in `macos/photo_viewer.rs` bound to the original preview.
+  Use `preview` to compare with `FS_WHATS_EGUI_VIEWER=1` in the offline
+  demo. Clips, motion photos and pending or failed loads still need egui.
   Any other content, inline video playback, a headless fixture, a popup, dialog, call
   screen, app lock, a composer that is not native (`composer::usable`) or a
   selection with check boxes sends the whole chat to egui. Keyboard focus

@@ -71,7 +71,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="+", type=Path)
     parser.add_argument("--rounds", type=int, default=1)
-    parser.add_argument("--page", choices=(*PAGES, "label-menu", "history-spike", "history-rich", "history-date", "history-media"), action="append")
+    parser.add_argument("--page", choices=(*PAGES, "label-menu", "history-spike", "history-rich", "history-date", "history-media", "preview"), action="append")
     args = parser.parse_args()
     if "FS_WHATS_WORK" not in os.environ:
         parser.error("run inside scripts/with-build")

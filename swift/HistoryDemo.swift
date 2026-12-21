@@ -34,7 +34,7 @@ extension HistoryController {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                     if let self { NSLog("history: resize bottom=%d", Int(self.state.at_bottom)) }
                 }
-            case "viewer":
+            case "viewer", "viewer-back":
                 // Exercise the same hit testing and Rust routing as a real click.
                 guard let card = self.text.visibleCards.first(where: { $0.kind == .photo }) else { return }
                 let point = NSPoint(x: card.rect.midX, y: card.rect.midY)
@@ -42,6 +42,22 @@ extension HistoryController {
                     location: self.text.convert(point, to: nil), modifierFlags: [], timestamp: 0,
                     windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
                     self.text.mouseDown(with: click)
+                    if mode == "viewer-back" {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak window] in
+                            guard let window, let viewer = window.firstResponder as? PhotoViewer,
+                                  let escape = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                                    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                    context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                    isARepeat: false, keyCode: 53) else {
+                                NSLog("history: photo did not take focus")
+                                return
+                            }
+                            viewer.keyDown(with: escape)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak viewer] in
+                                NSLog("history: viewer dismissed=%d", viewer?.window == nil ? 1 : 0)
+                            }
+                        }
+                    }
                 }
             case "menu":
                 let rect = self.text.visibleRect

@@ -57,3 +57,24 @@ typedef struct {
     uint64_t top_key, bottom_key;
 } FSHState;
 typedef void (*FSHNotify)(int32_t kind, int64_t value);
+
+// Full-window still viewer. All buffers are borrowed for a single call.
+typedef struct {
+    uint64_t key;
+    FSHStr path;
+    const uint8_t *bytes;
+    size_t len;
+    uint8_t video;
+} FSPhotoTile;
+typedef struct {
+    uint64_t token;
+    FSHStr path, title;
+    const FSHStr *labels;
+    uint8_t background[4], ink[4], secondary[4], accent[4];
+    double lights, scale;
+    float zoom;
+    uint8_t fit, markup;
+    size_t selected, count, first, length;
+    const FSPhotoTile *tiles;
+} FSPhotoFrame;
+typedef void (*FSPhotoNotify)(uint64_t token, int32_t kind, uint64_t value, double factor);

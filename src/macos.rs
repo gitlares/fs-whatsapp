@@ -16,6 +16,8 @@ pub mod label_manager;
 pub mod labels;
 pub(crate) mod markup;
 pub mod new_chat;
+#[cfg(feature = "swift")]
+pub mod photo_viewer;
 pub mod rail;
 pub mod settings;
 pub mod sheet;

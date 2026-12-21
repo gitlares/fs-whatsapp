@@ -155,7 +155,7 @@ Para comprobar el contrato sin abrir una ventana visible, usar el siguiente ensa
 scripts/with-build sh -ec '
   swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
     -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryText.swift \
-    swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
+    swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift swift/PhotoViewer.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
   HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/ht"
 '
 ```
@@ -188,6 +188,16 @@ En la escena `history-rich` con ventana de 1096 × 781 puntos y perfil de desarr
 
 La escena `history-media` añade dos fotos, un vídeo, una vista previa de enlace, un documento y una nota de voz a la conversación larga. TextKit coloca los adjuntos junto al texto en el mismo orden que Rust. ImageIO reduce las fotos visibles en una cola de dos tareas. Al dejar la zona visible se cancela el trabajo pendiente y se libera la imagen decodificada. Las acciones se validan en la cuenta, conversación y versión del mensaje actuales. La reproducción de audio actualiza el progreso sin reconstruir las filas.
 
-El visor de fotos, los stickers ampliados y el editor cubren toda la ventana. Mientras estén abiertos se ocultan los controles nativos del chat. Para repetir la prueba se puede abrir `history-media` con `FS_WHATS_NATIVE_HISTORY_TEST=viewer` y volver al chat con Escape. El visor y la reproducción de vídeo siguen en egui.
+El visor de fotos, los stickers ampliados y el editor cubren toda la ventana. Mientras estén abiertos se ocultan los controles nativos del chat. Para repetir la prueba se puede abrir `history-media` con `FS_WHATS_NATIVE_HISTORY_TEST=viewer` y volver al chat con Escape. La reproducción de vídeo y las fotos con movimiento siguen en egui.
 
 En la comparación con `history-media`, el mismo binario de desarrollo y la ventana de 1096 × 781 en primer plano durante los tres controles, la huella física mediana fue de 138,60 MiB con egui y 146,50 MiB con Swift (+7,91 MiB antes del redondeo). Los picos, incluido el arranque, fueron 333,45 y 398,08 MiB. Las 24 lecturas finales de CPU en reposo dieron 0,0 % en ambos casos. Es una pasada de la demo con ambos motores compilados. Falta medir una sesión real.
+
+### Visor de fotos en Swift
+
+Con la característica `swift`, AppKit muestra la foto local, los controles, el zoom y la tira de miniaturas. ImageIO decodifica en segundo plano y Core Animation compone la foto. Rust envía hasta 48 elementos por tanda. Solo las miniaturas visibles se decodifican. El visor conserva en Rust la identidad de la cuenta, el chat, el mensaje y la tarjeta para descartar acciones tardías. La ventana aún usa el modal de egui para aislar el foco. Si falta el archivo, ImageIO falla o se abre contenido que necesita reproducción, se conserva el visor anterior.
+
+Para comparar, usar `--demo-page preview` con `demo,swift` y alternar `FS_WHATS_EGUI_VIEWER=1` (referencia) y `0` (AppKit). Comprobar flechas, zoom, teclado, cambio de tamaño, edición y Escape. En `history-media`, comprobar que al abrir la foto desaparezcan todos los controles de la conversación y al cerrar vuelvan en su sitio. La prueba sin conexión con `FS_WHATS_NATIVE_HISTORY_TEST=viewer-back` abre la foto, verifica que el visor reciba el foco y pulsa Escape.
+
+En la última pasada de `preview` sin capturas, con el mismo binario de desarrollo de 1096 × 781 puntos, la mediana de huella física fue de 103,28 MiB con egui y 121,89 MiB con AppKit (+18,61 MiB). Los picos con arranque fueron 320,61 y 331,55 MiB y las medias de las últimas 24 lecturas de CPU fueron 0,06 % y 1,38 %. La ventana de AppKit estuvo al frente en dos de tres controles y la de egui en ninguno. Otras pasadas variaron con los cambios de foco. Las cifras describen la demo con ambos motores compilados y no permiten aislar el coste del visor.
+
+Se probó `viewer-back` en la ventana de la demo. La foto recibió el foco y Escape devolvió la conversación con su lista y controles. La prueba de AppKit sin ventana visible cubre además Tab, flechas, cambio de tamaño y retirada del visor. Quedan pendientes la revisión visual, VoiceOver, pantalla completa y los ajustes de accesibilidad en la Mac.

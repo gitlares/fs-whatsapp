@@ -133,6 +133,75 @@ struct HistoryTests {
         check(card(40).kind == .link)
     }
 
+    private static func gallery(_ host: NSView) {
+        let view = Unmanaged.passUnretained(host).toOpaque()
+        let path = Array(URL(fileURLWithPath: "packaging/macos/FS-Wink-Plano.png").path.utf8)
+        let labels = Array(repeating: FSHStr(), count: 17)
+        var frame = FSPhotoFrame()
+        frame.token = 9
+        frame.fit = 1
+        frame.zoom = 1
+        frame.scale = 1
+        frame.count = 3
+        frame.length = 3
+        frame.selected = 1
+        frame.lights = 78
+        func present() {
+            path.withUnsafeBufferPointer { p in
+                frame.path = FSHStr(ptr: p.baseAddress, len: p.count)
+                var items = [FSPhotoTile]()
+                for index in 0..<3 {
+                    var tile = FSPhotoTile()
+                    tile.key = UInt64(index + 7)
+                    tile.path = frame.path
+                    items.append(tile)
+                }
+                labels.withUnsafeBufferPointer { strings in
+                    frame.labels = strings.baseAddress
+                    items.withUnsafeBufferPointer { tiles in
+                        frame.tiles = tiles.baseAddress
+                        showNativePhoto(view, &frame, { token, kind, value, _ in
+                            HistoryTests.check(token == 9)
+                            HistoryTests.event = (kind, Int64(bitPattern: value))
+                        })
+                    }
+                }
+            }
+        }
+        event = nil
+        present()
+        let timeout = Date(timeIntervalSinceNow: 3)
+        while event == nil && Date() < timeout {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        check(event?.0 == 16)
+        let viewer = host.subviews.first as! PhotoViewer
+        let buttons = viewer.subviews.compactMap { $0 as? NSButton }
+        check(buttons.count == 14)
+        check(buttons[6].isHidden)
+        buttons[3].performClick(nil)
+        check(event?.0 == 3)
+        host.window!.setContentSize(NSSize(width: 510, height: 460))
+        frame.markup = 1
+        present()
+        check(host.subviews.count == 1 && viewer.frame == host.bounds)
+        check(!buttons[6].isHidden && buttons[11].frame.minX >= frame.lights)
+        func press(_ key: UInt16) {
+            let stroke = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: host.window!.windowNumber, context: nil, characters: "",
+                charactersIgnoringModifiers: "", isARepeat: false, keyCode: key)!
+            host.window!.firstResponder!.keyDown(with: stroke)
+        }
+        press(48)
+        check(host.window!.firstResponder === buttons[0])
+        press(124)
+        check(event?.0 == 13)
+        press(53)
+        check(event?.0 == 0)
+        showNativePhoto(view, nil, { _,_,_,_ in })
+        check(host.subviews.isEmpty)
+    }
+
     static func main() {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
@@ -232,6 +301,7 @@ struct HistoryTests {
         media(text, board)
         removeHistory(view)
         check(host.subviews.isEmpty)
+        gallery(host)
         print("History tests passed")
     }
 }

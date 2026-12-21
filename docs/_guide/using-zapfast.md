@@ -568,7 +568,10 @@ next arrows at the window’s edges to move between them. Hover over a thumbnail
 to magnify it without changing the open photo. The green outline marks the
 selection. On macOS, Reduce Motion makes the change instant.
 The chat list and conversation controls stay hidden while the viewer is
-open. Press Escape to return to the conversation.
+open. Press Escape to return to the conversation. In builds with the Swift
+viewer, press ⌘0 to fit a photo to the window, ⌘+ or ⌘− to zoom, and
+drag the enlarged picture to move around it. The viewer limits the displayed
+copy to 4096 pixels on its longer side. Saving or copying uses the original.
 Downloaded photos and
 videos get a small local preview when the message did not include a thumbnail.
 Very large sources may keep a placeholder in the strip to limit memory use. In a

@@ -36,6 +36,16 @@ pub(crate) fn modal_id() -> egui::Id {
 /// picture or clip, the album strip along the bottom, and the clicks that
 /// move between items or close it.
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    // Keep the existing modal focus boundary while AppKit owns the entire
+    // photo viewer. Do not run the legacy image loader or build its controls.
+    #[cfg(feature = "swift")]
+    if crate::macos::photo_viewer::reserve(app, ctx) {
+        egui::Modal::new(modal_id())
+            .frame(egui::Frame::NONE)
+            .backdrop_color(egui::Color32::TRANSPARENT)
+            .show(ctx, |_| {});
+        return;
+    }
     // The album carries every thumbnail of the chat, so it is moved out for
     // the frame and put back at the end instead of being copied: a copy per
     // repaint is megabytes of bytes nobody reads. The preview holds two ids and
@@ -253,17 +263,8 @@ fn viewer_title(chat_title: String, sender: Option<&str>, group: bool) -> String
     }
 }
 
-/// Title, the actions that reach the message, and the zoom controls.
-fn header(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    preview: &PreviewState,
-    item: Option<&MediaItem>,
-    chat: &str,
-    clip: bool,
-    actions: &mut Vec<Action>,
-) {
-    let palette = app.palette;
+pub(crate) fn photo_title(app: &App, preview: &PreviewState, item: Option<&MediaItem>) -> String {
+    let chat = preview.chat();
     // The chat's name is the useful title once the viewer browses an album;
     // the file name is all there is for a picture opened on its own.
     let title = app
@@ -303,11 +304,25 @@ fn header(
                     }
                 })
         });
-    let title = viewer_title(
+    viewer_title(
         title,
         sender.as_deref(),
         app.chat(chat).is_some_and(|known| known.is_group()),
-    );
+    )
+}
+
+/// Title, the actions that reach the message, and the zoom controls.
+fn header(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    preview: &PreviewState,
+    item: Option<&MediaItem>,
+    chat: &str,
+    clip: bool,
+    actions: &mut Vec<Action>,
+) {
+    let palette = app.palette;
+    let title = photo_title(app, preview, item);
     let message = preview.message().to_owned();
     // The file already on the computer, when the item has one: the header
     // offers Save as for it, as the message menu does, instead of fetching it

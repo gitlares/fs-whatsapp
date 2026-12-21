@@ -852,6 +852,8 @@ impl eframe::App for Shell {
         fs_whats::macos::sheet::begin(ui.ctx());
         fs_whats::macos::info_column::begin(ui.ctx());
         fs_whats::macos::emoji_panel::begin(ui.ctx());
+        #[cfg(feature = "swift")]
+        fs_whats::macos::photo_viewer::begin(&mut self.app, ui.ctx(), _frame);
         fs_whats::macos::history::decide(&self.app, ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         // Actions in window_ui may have opened a full-window viewer this frame.
@@ -877,6 +879,8 @@ impl eframe::App for Shell {
         fs_whats::macos::settings::sync(ui.ctx(), _frame);
         fs_whats::macos::info_column::sync(ui.ctx(), _frame, media_overlay);
         fs_whats::macos::emoji_panel::sync(ui.ctx(), _frame, media_overlay);
+        #[cfg(feature = "swift")]
+        fs_whats::macos::photo_viewer::sync(&self.app, ui.ctx(), _frame);
         let sheet = fs_whats::ui::native_dialogs::sheet_spec(&mut self.app);
         fs_whats::macos::sheet::sync(sheet.as_ref(), ui.ctx(), _frame);
         self.stalls = stalls;
@@ -890,6 +894,8 @@ impl eframe::App for Shell {
         fs_whats::macos::rail::close();
         fs_whats::macos::labels::close();
         fs_whats::macos::header::close();
+        #[cfg(feature = "swift")]
+        fs_whats::macos::photo_viewer::close();
         fs_whats::macos::history::close();
         fs_whats::macos::call_controls::close();
         fs_whats::macos::composer::close();
