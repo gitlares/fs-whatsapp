@@ -51,6 +51,8 @@ final class HistoryText: NSTextView {
         }
     }
     var previewReady: (() -> Void)?
+    private(set) var motionKey: UInt64 = 0
+    private(set) var elapsed: UInt32 = 0
     private(set) var audioKey: UInt64 = 0
     private(set) var progress: Float = 0
     private(set) var speed: Float = 1
@@ -65,12 +67,19 @@ final class HistoryText: NSTextView {
     }
 
     func playback(_ f: FSHFrame) {
+        elapsed = f.elapsed
+        if motionKey != f.motion_key {
+            for cell in visibleCards where cell.key == motionKey || cell.key == f.motion_key {
+                setNeedsDisplay(cell.rect)
+            }
+            motionKey = f.motion_key
+        }
         guard audioKey != f.audio_key || progress != f.progress || speed != f.speed || playing != (f.playing != 0) else { return }
         audioKey = f.audio_key
         progress = f.progress
         speed = f.speed
         playing = f.playing != 0
-        for cell in visibleCards where cell.kind == .audio { setNeedsDisplay(cell.rect) }
+        for cell in visibleCards where cell.kind == .audio || cell.kind == .sticker { setNeedsDisplay(cell.rect) }
     }
     private var fills: [NSColor] = [.white, .green, .gray]
     private var ink = NSColor.labelColor
@@ -202,6 +211,8 @@ final class HistoryText: NSTextView {
                     .rowKey: key, .rowKind: 2]))
                 continue
             }
+            let frameless = item.media?.pointee.kind == HistoryMedia.Kind.sticker.rawValue ||
+                item.media?.pointee.kind == HistoryMedia.Kind.note.rawValue
             let p = NSMutableAttributedString()
             func add(_ value: String, _ font: NSFont, _ color: NSColor) {
                 p.append(NSAttributedString(string: value, attributes: [.font: font, .foregroundColor: color]))
@@ -281,7 +292,7 @@ final class HistoryText: NSTextView {
                     p.append(NSAttributedString(attachment: attachment))
                     add("\u{2028}", bodyFont, ink)
                 }
-                if controls != nil || item.media?.pointee.kind == HistoryMedia.Kind.sticker.rawValue {
+                if controls != nil || frameless {
                     add("\t", timeFont, dim)
                 }
                 let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
@@ -299,7 +310,7 @@ final class HistoryText: NSTextView {
             let wrap = style(p, outgoing: item.own != 0)
             add("\n", bodyFont, ink)
             let range = NSRange(location: 0, length: p.length)
-            if item.media?.pointee.kind == HistoryMedia.Kind.sticker.rawValue {
+            if frameless {
                 p.addAttribute(.sticker, value: true, range: range)
             }
             if item.flags & 128 != 0 { p.addAttribute(.continuesRun, value: true, range: range) }

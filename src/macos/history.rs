@@ -230,6 +230,10 @@ mod native {
         save_all: FfiStr,
         #[cfg(feature = "swift")]
         download_all: FfiStr,
+        #[cfg(feature = "swift")]
+        motion_key: u64,
+        #[cfg(feature = "swift")]
+        elapsed: u32,
     }
 
     #[repr(C)]
@@ -984,6 +988,18 @@ mod native {
             save_all: FfiStr::of(&save_all),
             #[cfg(feature = "swift")]
             download_all: FfiStr::of(&download_all),
+            #[cfg(feature = "swift")]
+            motion_key: app
+                .motion_playing
+                .as_ref()
+                .filter(|(chat, _)| app.open_chat.as_ref() == Some(chat))
+                .map_or(0, |(_, id)| history_rows::key_of(id)),
+            #[cfg(feature = "swift")]
+            elapsed: app
+                .video
+                .message()
+                .and_then(|id| app.video.status(id))
+                .map_or(0, |s| s.position.as_secs() as u32),
         };
         let mut state = FfiState::default();
         // SAFETY: the pointers name locals that outlive the call, and the view
@@ -1292,7 +1308,7 @@ mod native {
                     media::album_action(app, &chat, &sent, value as u64, kind);
                 }
                 #[cfg(feature = "swift")]
-                17..=19 | 24..=26 | 1000..=2000 | 3000..=4000 => {
+                17..=19 | 24..=27 | 1000..=2000 | 3000..=4000 => {
                     let sent = STATE.with_borrow(|s| s.sent.clone());
                     if app.current_chat().is_some()
                         && let Some(row) = sent.iter().find(|r| r.key == value as u64)
@@ -1677,6 +1693,55 @@ mod native {
         );
         STATE.with_borrow_mut(|s| s.account = None);
         click(&mut app, 20, "answer");
+        assert!(app.actions.is_empty());
+        close();
+    }
+
+    #[cfg(feature = "swift")]
+    #[test]
+    fn swift_clips_keep_distinct_controls_and_reject_changed_files() {
+        use crate::model::Action;
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("history-clips"));
+        let chat = app.open_chat.clone().unwrap();
+        let slots =
+            history_rows::index(&app.conversations[&chat].messages, app.locale, None).unwrap();
+        let end = slots.len();
+        let plan = Plan {
+            account: app.core.id.clone(),
+            chat: chat.clone(),
+            revision: 1,
+            slots: Rc::new(slots),
+            divider: None,
+        };
+        let rows = plan.rows(&app, end - 3..end).unwrap();
+        assert!(rows.iter().all(|row| row.media.is_some()));
+        app.actions.clear();
+        for (i, kind) in [(0, 27), (1, 27), (2, 17), (2, 24), (2, 27)] {
+            media::handle(&mut app, &chat, &rows[i], kind);
+        }
+        assert!(matches!(app.actions.as_slice(),[
+            Action::ToggleMotion{message:m,..}, Action::SeekVoice{message:a,fraction:0.,..},
+            Action::PlayVideo{message:v,..}
+        ] if m=="clip-photo" && a=="clip-audio" && v=="clip-note"));
+        app.actions.clear();
+        let msgs = &mut app.conversations.get_mut(&chat).unwrap().messages;
+        let pos = msgs.len() - 3;
+        let crate::model::Content::Image {
+            motion: Some(motion),
+            ..
+        } = &mut msgs[pos].content
+        else {
+            panic!()
+        };
+        motion.path = None;
+        media::handle(&mut app, &chat, &rows[0], 27);
         assert!(app.actions.is_empty());
         close();
     }

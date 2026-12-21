@@ -12,6 +12,8 @@ typedef struct {
     FSHStr title, detail, path, domain;
     const uint8_t *data;
     size_t len;
+    uint8_t auxiliary; // 0 none, 1 remote, 2 loading, 3 failed, 4 local
+    FSHStr clip;
 } FSHMedia;
 typedef struct {
     uint64_t key;
@@ -65,6 +67,8 @@ typedef struct {
     uint8_t playing;
     FSHMovie movie;
     FSHStr save_all, download_all;
+    uint64_t motion_key;
+    uint32_t elapsed;
 } FSHFrame;
 typedef struct {
     double offset, max_offset;

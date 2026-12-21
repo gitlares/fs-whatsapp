@@ -51,6 +51,7 @@ final class HistoryMovie {
 // Only the card under the pointer can animate. Never decode a whole sequence
 // into an NSImage array, or let playback intercept the click on the card.
 final class HistoryMotion {
+    private let live: Bool
     private weak var card: HistoryMedia?
     private weak var view: HistoryText?
     private var player: AVQueuePlayer?
@@ -60,7 +61,8 @@ final class HistoryMotion {
     private static let queue = DispatchQueue(label: "FSWhats.history.hover", qos: .userInitiated)
     private(set) var image: NSImage?
 
-    init(card: HistoryMedia, view: HistoryText, path: String) {
+    init(card: HistoryMedia, view: HistoryText, path: String, live: Bool = false) {
+        self.live = live
         self.card = card
         self.view = view
         let url = URL(fileURLWithPath: path)
@@ -94,11 +96,29 @@ final class HistoryMotion {
         layer.videoGravity = .resizeAspectFill
         layer.cornerRadius = 8
         layer.masksToBounds = true
-        layer.frame = card.rect
+        self.layer = layer
+        place(card.rect)
         view.wantsLayer = true
         view.layer?.addSublayer(layer)
-        self.layer = layer
         player.play()
+    }
+
+    func place(_ rect: NSRect) {
+        guard let layer, layer.frame != rect else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.frame = rect
+        if live {
+            // Keep the painted pause button above the video, including in albums.
+            let mask = CAShapeLayer()
+            let path = CGMutablePath()
+            path.addRect(layer.bounds)
+            path.addEllipse(in: CGRect(x: 4, y: 4, width: 28, height: 28))
+            mask.fillRule = .evenOdd
+            mask.path = path
+            layer.mask = mask
+        }
+        CATransaction.commit()
     }
 
     private func decode(_ source: CGImageSource, index: Int, count: Int) {

@@ -110,6 +110,24 @@ struct HistoryTests {
             check(cell.key == key)
             return cell
         }
+        var sample = FSHMedia()
+        sample.kind = 8
+        let note = HistoryMedia(sample, key: 80, ink: .black, dim: .gray, accent: .green)
+        note.fit(740)
+        check(note.cellSize() == NSSize(width: 220, height: 220))
+        sample.auxiliary = 1
+        for kind: UInt8 in [1, 6] {
+            sample.kind = kind
+            let extra = HistoryMedia(sample, key: 81, ink: .black, dim: .gray, accent: .green)
+            let rect = NSRect(x: 10, y: text.visibleRect.minY + 10, width: 130, height: 100)
+            let surface = NSImage(size: text.bounds.size)
+            surface.lockFocusFlipped(true)
+            extra.paint(rect, in: text)
+            surface.unlockFocus()
+            check(extra.action(at: NSPoint(x: rect.minX+18, y: rect.minY+18)) == 27)
+            check(extra.action(at: NSPoint(x: rect.midX, y: rect.midY)) == 17)
+            text.visibleCards.remove(extra)
+        }
         let photo = card(10)
         let audio = card(20)
         check(photo.kind == .photo && audio.kind == .audio && card(30).kind == .file)

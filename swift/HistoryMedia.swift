@@ -4,10 +4,14 @@ import ImageIO
 // These values match history/native/media.rs. A card never owns a URL to open
 // or a download token. Only Rust can resolve a click against the live chat.
 final class HistoryMedia: NSTextAttachmentCell {
-    enum Kind: UInt8 { case photo = 1, video, file, audio, link, sticker, gif }
+    enum Kind: UInt8 { case photo = 1, video, file, audio, link, sticker, gif, note }
     let key: UInt64
     let kind: Kind
     let downloadState: UInt8
+    private let auxiliary: UInt8
+    private let clip: String
+    private var soundPlaying = false
+    private var hovered = false
     private let heading: String
     private let detail: String
     private let domain: String
@@ -23,7 +27,11 @@ final class HistoryMedia: NSTextAttachmentCell {
     var moving: Bool { motion != nil }
 
     func hover(_ inside: Bool, in view: HistoryText) {
-        guard kind == .sticker || kind == .gif, downloadState == 0, !path.isEmpty else { return }
+        if hovered != inside {
+            hovered = inside
+            if kind == .note { view.setNeedsDisplay(rect) }
+        }
+        guard !soundPlaying, kind == .sticker || kind == .gif, downloadState == 0, !path.isEmpty else { return }
         if inside && motion == nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             motion = HistoryMotion(card: self, view: view, path: path)
         } else if !inside && motion != nil {
@@ -46,6 +54,8 @@ final class HistoryMedia: NSTextAttachmentCell {
         self.key = key
         kind = Kind(rawValue: card.kind) ?? .file
         downloadState = card.state
+        auxiliary = card.auxiliary
+        clip = card.clip.string
         heading = card.title.string
         detail = card.detail.string
         domain = card.domain.string
@@ -65,8 +75,8 @@ final class HistoryMedia: NSTextAttachmentCell {
     func fit(_ width: CGFloat) {
         let limit = max(1, floor(width * 0.65) - 27)
         switch kind {
-        case .sticker:
-            let side = min(180, limit)
+        case .sticker, .note:
+            let side = min(kind == .note ? 220 : 180, limit)
             extent = NSSize(width: side, height: side)
         case .photo, .video, .gif:
             let w = min(320, limit, max(96, floor(440 * ratio)))
@@ -82,6 +92,8 @@ final class HistoryMedia: NSTextAttachmentCell {
     func releasePreview() {
         motion = nil
         movie = nil
+        soundPlaying = false
+        hovered = false
         work?.cancel()
         work = nil
         previewImage = nil
@@ -119,6 +131,7 @@ final class HistoryMedia: NSTextAttachmentCell {
 
     func action(at point: NSPoint) -> Int32? {
         guard rect.contains(point) else { return nil }
+        if auxiliary != 0 && point.x < rect.minX + 36 && point.y < rect.minY + 36 { return 27 }
         if kind == .video, downloadState == 0 {
             if point.y < rect.minY+36 && point.x >= rect.maxX-36 { return 24 }
             if movie?.key == key && point.y > rect.maxY-32 && rect.width > 115 {
@@ -188,6 +201,71 @@ final class HistoryMedia: NSTextAttachmentCell {
         label(speed, in: chip.insetBy(dx: speed.count > 2 ? 7 : 13, dy: 3), color: dim, size: 11, bold: true)
     }
 
+    private func badge(_ view: HistoryText) {
+        let sound = kind == .sticker
+        let active = sound ? view.audioKey == key && view.playing : view.motionKey == key
+        if sound && soundPlaying != active {
+            soundPlaying = active
+            motion = nil
+            if (active || hovered) && downloadState == 0 && !path.isEmpty &&
+                !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                motion = HistoryMotion(card: self, view: view, path: path)
+            }
+        } else if !sound {
+            if active && !clip.isEmpty {
+                if motion == nil { motion = HistoryMotion(card: self, view: view, path: clip, live: true) }
+                motion?.place(rect)
+            } else { motion = nil }
+        }
+        let icon = auxiliary == 2 ? "hourglass" : auxiliary == 3 ? "exclamationmark.circle" :
+            sound ? (active ? "speaker.wave.2" : "speaker.slash") : (active ? "pause.fill" : "play.fill")
+        NSColor.black.withAlphaComponent(0.55).setFill()
+        NSBezierPath(ovalIn: NSRect(x: rect.minX+4, y: rect.minY+4, width: 28, height: 28)).fill()
+        symbol(icon, at: NSPoint(x: rect.minX+18, y: rect.minY+18), color: .white)
+    }
+
+    private func note(_ view: HistoryText) {
+        let active = view.movie.key == key
+        let playing = active && view.movie.playing
+        let mid = NSPoint(x: rect.midX, y: rect.midY)
+        let picture = rect.insetBy(dx: 5, dy: 5)
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(ovalIn: picture).addClip()
+        dim.withAlphaComponent(0.1).setFill()
+        picture.fill()
+        photo(picture)
+        if !playing {
+            NSColor.black.withAlphaComponent(0.16).setFill()
+            picture.fill()
+        }
+        NSColor.black.withAlphaComponent(0.55).setFill()
+        if !playing || hovered {
+            NSBezierPath(ovalIn: NSRect(x: mid.x-24, y: mid.y-24, width: 48, height: 48)).fill()
+            let name = downloadState == 2 || (active && view.movie.image == nil) ? "hourglass" :
+                downloadState == 3 ? "exclamationmark.circle" : playing ? "pause.fill" : "play.fill"
+            symbol(name, at: mid, color: .white)
+        }
+        let time = active ? String(format: "%d:%02d", view.elapsed/60, view.elapsed%60) : detail
+        let w = ceil((time as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5)]).width) + 14
+        let labelRect = NSRect(x: mid.x-w/2, y: picture.maxY-36, width: w, height: 20)
+        NSColor.black.withAlphaComponent(0.55).setFill()
+        NSBezierPath(roundedRect: labelRect, xRadius: 10, yRadius: 10).fill()
+        label(time, in: labelRect.insetBy(dx: 6, dy: 3), color: .white, size: 11.5)
+        NSGraphicsContext.restoreGraphicsState()
+        if active {
+            let track = NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2))
+            track.lineWidth = 3
+            dim.withAlphaComponent(0.35).setStroke()
+            track.stroke()
+            let arc = NSBezierPath()
+            arc.appendArc(withCenter: mid, radius: rect.width/2-2, startAngle: -90,
+                          endAngle: -90 + 360 * view.movie.progress)
+            arc.lineWidth = 3
+            accent.setStroke()
+            arc.stroke()
+        }
+    }
+
     // TextKit owns the attachment metrics. HistoryText draws the visible
     // cells after glyphs, including when AppKit asks for an offscreen draw.
     override func draw(withFrame frame: NSRect, in controlView: NSView?) {}
@@ -195,7 +273,7 @@ final class HistoryMedia: NSTextAttachmentCell {
     func paint(_ frame: NSRect, in view: HistoryText) {
         guard frame.intersects(view.visibleRect) else { return }
         rect = frame
-        if kind == .video { movie = view.movie }
+        if kind == .video || kind == .note { movie = view.movie }
         view.visibleCards.insert(self)
         if downloadState == 1 && !requested {
             requested = true
@@ -205,6 +283,8 @@ final class HistoryMedia: NSTextAttachmentCell {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8).addClip()
+        if kind == .note { note(view); return }
+        defer { if auxiliary != 0 { badge(view) } }
         if kind == .audio && downloadState == 0 { audio(view); return }
         if kind == .sticker && (previewImage != nil || motion?.image != nil) {
             photo(frame)

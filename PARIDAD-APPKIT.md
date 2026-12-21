@@ -2,14 +2,14 @@
 
 La referencia es la interfaz completa de FS Whats en egui y Metal de `ae4e379`. La aplicación y la demo sin conexión vuelven a compartir esa interfaz. El prototipo independiente quedó archivado en Git en `df2f7a4`.
 
-## Un control por cambio
+## Revisión por fase
 
 1. Identificar el control, su código original y los estados que debe conservar. Registrar una referencia con datos ficticios antes de modificarlo.
-2. Sustituir solo ese control en la pantalla existente. Conservar el modelo de Rust, el foco, los atajos, los eventos, los estilos y la disposición del resto de la pantalla.
+2. Sustituir los controles relacionados en la pantalla existente. Conservar el modelo de Rust, el foco, los atajos, los eventos, los estilos y la disposición del resto de la pantalla.
 3. Repetir la misma prueba con la misma compilación de desarrollo o de distribución, tamaño de ventana y datos. Documentar diferencias visuales, funcionales y de memoria.
 4. Si hay regresiones, corregirlas o conservar el control original. Cerrar el cambio en un commit independiente antes de pasar al siguiente.
 
-5. Dejar abierta la demo para revisión de Daniel. Indicar qué cambió, la huella antes y después y la diferencia. Esperar su aprobación visual antes de pasar al siguiente control. Respetar el material del sistema y sus ajustes de transparencia.
+5. Dejar abierta la demo para revisión de Daniel. Indicar qué cambió, la huella antes y después y la diferencia. Agrupar la revisión visual por fase. Si Daniel autoriza varias fases, comprobar cada una y dejar abierta la demo conjunta. Respetar el material del sistema y sus ajustes de transparencia.
 
 ### Primer candidato para comparar
 

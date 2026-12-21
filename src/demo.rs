@@ -2474,6 +2474,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             "history-rich" => history_rich_sample(app),
             "history-media" => history_media_sample(app),
             "history-motion" => history_motion_sample(app),
+            "history-clips" => history_clips_sample(app),
             "history-replies" => history_replies_sample(app),
             "chat" | "" => {}
             "blocked" | "blocked-contacts" | "block-confirm" => {
@@ -5013,6 +5014,76 @@ Salida a las 7:30 desde el parque.",
 }
 
 /// Local files only. Exercise each attachment on top of the same long chat.
+fn history_clips_sample(app: &mut App) {
+    history_media_sample(app);
+    let chat = SAMPLES[0].id;
+    let dir = app.dirs.media_cache_dir();
+    let (_, sticker) = sample_files(app);
+    let clip = stock::save(&dir, "demo-video.mp4", stock::VIDEO);
+    let now = crate::util::now();
+    let rows = &mut app.conversations.get_mut(chat).unwrap().messages;
+    let mut picture = media(
+        "image/jpeg",
+        stock::LAUNCH.bytes.len() as u64,
+        Some(640),
+        Some(360),
+    );
+    picture.path = Some(stock::save_photo(&dir, stock::LAUNCH));
+    rows.push(message(
+        chat,
+        "clip-photo",
+        false,
+        now,
+        Content::Image {
+            media: picture,
+            caption: None,
+            motion: Some(crate::model::Motion {
+                path: Some(clip.clone()),
+                ..Default::default()
+            }),
+        },
+    ));
+    let mut decal = media(
+        "image/webp",
+        stock::ANIMATED_STICKER.len() as u64,
+        Some(512),
+        Some(512),
+    );
+    decal.path = Some(sticker);
+    rows.push(message(
+        chat,
+        "clip-audio",
+        true,
+        now,
+        Content::Sticker {
+            media: decal,
+            animated: true,
+            audio: Some(crate::model::Motion {
+                path: Some(dir.join("demo-voice.ogg")),
+                ..Default::default()
+            }),
+        },
+    ));
+    let mut video = media("video/mp4", stock::VIDEO.len() as u64, Some(256), Some(256));
+    video.path = Some(clip);
+    let mut note = message(
+        chat,
+        "clip-note",
+        false,
+        now,
+        Content::Video {
+            media: video,
+            gif: false,
+            note: true,
+            seconds: Some(stock::CLIP_SECONDS),
+            caption: None,
+        },
+    );
+    note.thumbnail = Some(stock::thumbnail(stock::LAUNCH));
+    rows.push(note);
+    app.scroll_to_bottom = true;
+}
+
 fn history_motion_sample(app: &mut App) {
     history_media_sample(app);
     let chat = SAMPLES[0].id;

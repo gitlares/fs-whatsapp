@@ -123,9 +123,7 @@ fn has_card(content: &Content) -> bool {
             Content::Text {
                 preview: Some(_), ..
             } => true,
-            Content::Image { motion: None, .. }
-            | Content::Video { note: false, .. }
-            | Content::Sticker { audio: None, .. } => true,
+            Content::Image { .. } | Content::Video { .. } | Content::Sticker { .. } => true,
             Content::Document { media, .. } | Content::Audio { media, .. } => media.album.is_none(),
             _ => false,
         }
@@ -173,8 +171,9 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
             seconds,
             caption,
             gif,
+            note,
             ..
-        } => (seconds, caption, gif).hash(&mut hash),
+        } => (seconds, caption, gif, note).hash(&mut hash),
         Content::Sticker { animated, .. } => animated.hash(&mut hash),
         Content::Document {
             file_name,
@@ -183,6 +182,16 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
             ..
         } => (file_name, pages, caption).hash(&mut hash),
         _ => return None,
+    }
+    if let Content::Image {
+        motion: Some(extra),
+        ..
+    }
+    | Content::Sticker {
+        audio: Some(extra), ..
+    } = content
+    {
+        (&extra.path, std::mem::discriminant(&extra.state)).hash(&mut hash);
     }
     Some(hash.finish())
 }

@@ -149,19 +149,20 @@ coding agent access to anyone's chats or enable a live integration.
   on the native path. Keep fallbacks only for remaining gaps and document
   what still needs them. Verify the final dependency tree and compare the
   native app against the baseline under the same workload.
-- Keep the complete FS Whats interface as the reference. Replace one control
-  at a time in its existing screen, with the same Rust state, actions and
-  events. Do not build a second application shell or simulate missing actions.
+- Keep the complete FS Whats interface as the reference. Group related
+  changes into migration phases on the existing screens, with the same
+  Rust state, actions and events. Do not build a second application shell or simulate missing actions.
 - Before changing a control, record its appearance, interactions and memory
   footprint with offline fixtures. Compare the same window size, build
   profile, content and interaction sequence before and after the change.
   Check focus, shortcuts, resizing, accessibility and adjacent controls.
   Verify glass in a live window because a cached capture can flatten it.
 - Launch the offline build for Daniel and leave it open for visual review.
-  Report the single change, baseline, memory delta and any unverified states.
-  Wait for his visual approval before replacing another control.
-- Keep each replacement independently reversible. Resolve regressions or
-  keep the original control before starting the next replacement. See
+  Report changes, baseline, memory delta and unverified states for each
+  phase. Review related controls together. When Daniel authorizes several
+  phases, run the checks for each and leave the combined demo open.
+- Keep changes independently reversible. Resolve regressions within the
+  phase before moving on. See
   [PARIDAD-APPKIT.md](PARIDAD-APPKIT.md) for the comparison checklist.
 
 ## Architecture
@@ -391,7 +392,8 @@ coding agent access to anyone's chats or enable a live integration.
   Use `FS_WHATS_NATIVE_HISTORY_TEST=viewer-motion` to pause the clip
   after the first few frames. The reference renderer builds only for
   demos, tests and configurations without Swift.
-  Video notes, stickers with sound, other unsupported content, a headless
+  Use `history-clips` to review motion photos, stickers with sound and
+  video notes in the transcript. Other unsupported content, a headless
   fixture, a popup, dialog, call
   screen, app lock, a composer that is not native (`composer::usable`) or a
   selection with check boxes sends the whole chat to egui. Keyboard focus

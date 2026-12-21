@@ -16,6 +16,8 @@ pub(super) struct FfiMedia {
     domain: FfiStr,
     data: *const u8,
     len: usize,
+    auxiliary: u8,
+    clip: FfiStr,
 }
 
 pub(super) struct Card<'a> {
@@ -30,6 +32,12 @@ impl<'a> Card<'a> {
         let (kind, title, detail) = match &message.content {
             Content::Image { media, .. } => (1, "", bytes(media.size)),
             Content::Sticker { media, .. } => (6, "", bytes(media.size)),
+            Content::Video {
+                note: true,
+                seconds,
+                media,
+                ..
+            } => (8, "", seconds.map_or_else(|| bytes(media.size), duration)),
             Content::Video {
                 gif: true, media, ..
             } => (
@@ -100,7 +108,22 @@ impl<'a> Card<'a> {
                 .filter(|v| v.len() <= 64 * 1024)
                 .unwrap_or_default(),
         };
+        let extra = match &self.message.content {
+            Content::Image { motion, .. } => motion.as_ref(),
+            Content::Sticker { audio, .. } => audio.as_ref(),
+            _ => None,
+        };
         FfiMedia {
+            auxiliary: extra.map_or(0, |m| match m.state {
+                _ if m.path.is_some() => 4,
+                MediaState::Idle => 1,
+                MediaState::Downloading => 2,
+                MediaState::Failed(_) => 3,
+            }),
+            clip: extra
+                .filter(|_| self.kind == 1)
+                .and_then(|m| m.path.as_deref()?.to_str())
+                .map_or(FfiStr::EMPTY, FfiStr::of),
             kind: self.kind,
             state,
             width: media.and_then(|m| m.width).unwrap_or_default(),
@@ -220,6 +243,29 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
         }
         return;
     }
+    if kind == 27 {
+        let action = match content {
+            Content::Image {
+                motion: Some(_), ..
+            } => Action::ToggleMotion {
+                chat: chat.into(),
+                message: id,
+            },
+            Content::Sticker {
+                audio: Some(audio), ..
+            } if !matches!(audio.state, MediaState::Downloading) => {
+                crate::ui::conversation::sound_action(
+                    chat,
+                    &id,
+                    audio,
+                    app.player.status(&id).state,
+                )
+            }
+            _ => return,
+        };
+        app.actions.push(action);
+        return;
+    }
     let Some(media) = content.media() else { return };
     let Some(path) = media.path.clone() else {
         let auto = kind == 18
@@ -254,10 +300,22 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
         (17, Content::Sticker { .. }) => Action::PreviewSticker(path),
         (17, Content::Video { gif: true, .. }) => Action::OpenFile(path),
         (17, Content::Video { .. }) => Action::PlayVideo { message: id, path },
-        (24, Content::Video { gif: false, .. }) => Action::ExpandVideo { message: id, path },
-        (25 | 26 | 3000..=4000, Content::Video { gif: false, .. })
-            if app.video.message() == Some(id.as_str()) && app.video.path() == Some(&path) =>
-        {
+        (
+            24,
+            Content::Video {
+                gif: false,
+                note: false,
+                ..
+            },
+        ) => Action::ExpandVideo { message: id, path },
+        (
+            25 | 26 | 3000..=4000,
+            Content::Video {
+                gif: false,
+                note: false,
+                ..
+            },
+        ) if app.video.message() == Some(id.as_str()) && app.video.path() == Some(&path) => {
             match kind {
                 25 => Action::ToggleVideoSound,
                 26 => Action::CycleVideoSpeed,
