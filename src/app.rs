@@ -190,6 +190,7 @@ const VOICE_FETCH_HOLD: Duration = Duration::from_secs(10);
 pub(crate) const PICTURE_CHECK: Duration = Duration::from_secs(5);
 
 pub use crate::domain::{Conversation, Presence};
+#[cfg(test)]
 pub(crate) use crate::domain::{KeyScroll, RowHeight};
 
 /// Messages swept by dragging over them (#246): everything from the row
@@ -2514,6 +2515,7 @@ impl App {
                 std::sync::Arc::clone(&self.copy_rows),
             );
         });
+        #[cfg(test)]
         ctx.add_plugin(crate::ui::conversation::SelectionLeash::new(
             std::sync::Arc::clone(&self.selection_view),
         ));
@@ -6733,6 +6735,7 @@ impl App {
             self.pending_follow = None;
             // A page request belongs to the chat it was pressed in.
             self.scroll_page = None;
+            #[cfg(test)]
             if let Some(conversation) = self.conversations.get_mut(&id) {
                 conversation.key_scroll = None;
             }
@@ -7581,7 +7584,10 @@ impl App {
                 {
                     continue;
                 }
-                chat.rows = HashMap::new();
+                #[cfg(test)]
+                {
+                    chat.rows = HashMap::new();
+                }
                 if !account.core.backend.is_offline()
                     && !account.core.download_progress.contains_key(id)
                     && !account.core.uploads.iter().any(|upload| &upload.chat == id)
@@ -12171,14 +12177,20 @@ impl App {
         }
     }
 
-    /// About how many messages fill the open chat's view: its height over
-    /// the median height of the rows laid out so far, at least one. PgUp and
-    /// PgDn move the message list's cursor by this many; 8 before the list
-    /// has been measured.
-    pub fn message_page_rows(&self, ctx: &egui::Context, chat: &str) -> usize {
+    /// AppKit counts visible message rows, excluding dividers. Before the
+    /// first layout use the same eight-row step as the windowless fixture.
+    pub fn message_page_rows(&self, _ctx: &egui::Context, chat: &str) -> usize {
         if let Some(rows) = crate::macos::history::page_rows(self, chat) {
             return rows;
         }
+        #[cfg(test)]
+        return self.fixture_page_rows(_ctx, chat);
+        #[cfg(not(test))]
+        8
+    }
+
+    #[cfg(test)]
+    fn fixture_page_rows(&self, ctx: &egui::Context, chat: &str) -> usize {
         let viewport = ctx
             .data(|data| {
                 data.get_temp::<(f32, f32)>(crate::ui::conversation::scroll_metrics_id(

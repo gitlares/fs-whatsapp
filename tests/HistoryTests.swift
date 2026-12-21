@@ -806,6 +806,30 @@ struct HistoryTests {
         check(syncHistory(view, nil, &state, { _, _ in }) && scroll.isHidden)
         sync(0, 0..<0)
         check(!scroll.isHidden && host.subviews.count == 1)
+        // Dragging must leave the existing transcript and scroll position
+        // intact. An empty chat clears it without inserting a fake message.
+        let overlay = surface.subviews.compactMap { $0 as? HistoryOverlay }.first!
+        func hasNotice() -> Bool { overlay.subviews.contains { $0 is HistoryNotice } }
+        let beforeDrop = state.offset
+        Array("Test".utf8).withUnsafeBufferPointer { bytes in
+            frame.blocked = 1
+            frame.drop_title = FSHStr(ptr: bytes.baseAddress, len: bytes.count)
+            frame.drop_chat = frame.drop_title
+            sync(0, 0..<0)
+            check(hasNotice() && state.messages == 97 && abs(state.offset - beforeDrop) <= 1)
+            check(surface.hitTest(NSPoint(x: 300, y: 250)) == nil)
+            frame.blocked = 0
+            frame.drop_title = FSHStr()
+            frame.drop_chat = FSHStr()
+            sync(0, 0..<0)
+            check(!hasNotice() && state.bottom_key == 181)
+            frame.status = FSHStr(ptr: bytes.baseAddress, len: bytes.count)
+            sync(1, 0..<0)
+            check(hasNotice() && state.messages == 0 && text.string.isEmpty)
+            frame.status = FSHStr()
+        }
+        sync(1, 200..<203)
+        check(!hasNotice() && state.messages == 3 && state.bottom_key == 202)
         // Rust lends choice records for the duration of syncHistory only.
         func ballot(_ mode: UInt8, blocked: Bool = false, contact: Bool = false, width: Double = 700) {
             var f = FSHFrame()

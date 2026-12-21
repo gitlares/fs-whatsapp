@@ -19,6 +19,7 @@ pub enum Stop {
     ReviewMarkup,
     ReviewEdit,
     ReviewClose,
+    #[cfg(test)]
     PhoneLink(u32),
     ChatNotes,
     ChatMedia,
@@ -115,6 +116,7 @@ impl TabStop for Response {
 
 /// Register each phone link in draw order so Tab can reach every link,
 /// including multiple wrapped hit regions in a conversation.
+#[cfg(test)]
 pub(crate) fn phone_link(response: Response) -> Response {
     let index = response.ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Order>(order_id())

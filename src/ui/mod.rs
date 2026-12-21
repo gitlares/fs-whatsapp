@@ -193,7 +193,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui) {
                 }
                 Page::Wallpaper => settings::wallpaper_show(app, ui),
             }
-            if app.dropping {
+            if app.dropping && !crate::macos::history::covering() {
                 drop_target(app, ui, top);
             }
         });

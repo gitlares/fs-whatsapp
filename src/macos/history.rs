@@ -224,6 +224,9 @@ mod native {
         shade: [u8; 4],
         highlight: u64,
         cursor: u64,
+        status: FfiStr,
+        drop_title: FfiStr,
+        drop_chat: FfiStr,
     }
 
     #[repr(C)]
@@ -464,11 +467,18 @@ mod native {
         let Some(conversation) = app.conversations.get_mut(chat) else {
             return;
         };
-        // Heights from a previous egui pass (e.g. a selection) are obsolete.
-        if conversation.rows.capacity() != 0 {
-            conversation.rows = Default::default();
+        #[cfg(test)]
+        {
+            if conversation.rows.capacity() != 0 {
+                conversation.rows = Default::default();
+            }
+            conversation.key_scroll = None;
         }
-        conversation.key_scroll = None;
+        // The initial request is driven by opening the chat. A pending jump
+        // belongs to the first populated window, not to the loading state.
+        if conversation.messages.is_empty() {
+            return;
+        }
         let waiting = conversation.loading_older || conversation.fetching_phone;
         if !waiting {
             conversation.keep_place = None;
@@ -592,7 +602,8 @@ mod native {
     /// Called after layout: hosts, moves or hides the history over the
     /// transcript's rectangle.
     fn blocked(app: &App, ctx: &Context) -> bool {
-        app.dialog.is_some()
+        app.dropping
+            || app.dialog.is_some()
             || app.reaction_target.is_some()
             || app.chat_search_calendar
             || app.picker.is_some()
@@ -660,6 +671,7 @@ mod native {
                 && plan.account == app.core.id
                 && app.open_chat.as_deref() == Some(&plan.chat)
                 && !app.media_overlay_up()
+                && !app.call_screen_up()
                 && !app.app_lock.is_locked()
         });
         let available = plan.is_some() && rect.is_some();
@@ -726,6 +738,21 @@ mod native {
         let update = match &plan {
             Some(plan) => STATE.with_borrow_mut(|state| {
                 let new_chat = !plan.matches(state);
+                if plan.slots.is_empty() {
+                    // Clear the preceding chat exactly once. No synthetic row,
+                    // scroll anchor or request for an older page in an empty chat.
+                    let reset = new_chat || !state.sent.is_empty();
+                    if reset {
+                        state.account = Some(plan.account.clone());
+                        state.chat.clone_from(&plan.chat);
+                        state.sent = Rc::default();
+                        state.held = None;
+                        state.top = None;
+                        state.bottom = None;
+                    }
+                    state.revision = plan.revision;
+                    return Some((u8::from(reset), 0, 0, false, 0));
+                }
                 let look = Look {
                     top: up_key.or(state.top),
                     bottom: down_key.or(state.bottom),
@@ -1124,7 +1151,21 @@ mod native {
             ))
             .is_some_and(|list| list.all_entries().next().is_some())
         });
+        let status = plan
+            .as_ref()
+            .and_then(|plan| app.conversations.get(&plan.chat))
+            .filter(|conversation| conversation.messages.is_empty())
+            .map(|conversation| crate::i18n::gettext(app.locale, empty_status(conversation)));
+        let drop_title = (available && app.dropping)
+            .then(|| crate::i18n::gettext(app.locale, "Add attachments"));
+        let drop_chat = drop_title
+            .as_ref()
+            .and_then(|_| app.current_chat())
+            .map(|chat| app.chat_title(chat));
         let frame = FfiFrame {
+            status: status.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+            drop_title: drop_title.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
+            drop_chat: drop_chat.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
             x: f64::from(rect.min.x),
             y: f64::from(rect.min.y - under),
             w: f64::from(rect.width()),
@@ -1259,9 +1300,18 @@ mod native {
         unsafe { fs_history(view, std::ptr::null(), &raw mut state, notify) };
     }
 
-    /// Decides, before the screen is laid out, whether the native history
-    /// draws the open chat this frame, and indexes its rows. Everything that
-    /// can make egui draw the transcript is checked here.
+    fn empty_status(conversation: &crate::app::Conversation) -> &'static str {
+        if conversation.fetching_phone {
+            "Loading messages from your phone…"
+        } else if !conversation.complete || conversation.loading_older {
+            "Loading chat history…"
+        } else {
+            "No messages here yet"
+        }
+    }
+
+    /// Index the chat before layout. Dragging blocks input but keeps its rows
+    /// visible. Full-window presentations take the transcript off screen.
     pub fn decide(app: &mut App, ctx: &Context) {
         plan_history(app, ctx);
         {
@@ -1279,9 +1329,8 @@ mod native {
             || !app.chat_view()
             || app.app_lock.is_locked()
             || app.call_screen_up()
-            || app.dropping
             || app.media_overlay_up()
-            || !crate::macos::composer::hosted(ctx)
+            || (cfg!(test) && !crate::macos::composer::hosted(ctx))
         {
             return;
         }
@@ -1322,12 +1371,16 @@ mod native {
         );
         let slots = CACHE.with_borrow_mut(|cache| {
             if cache.revision != Some(key) {
-                cache.slots = history_rows::index(
-                    &conversation.messages,
-                    app.locale,
-                    divider.map(|(id, _)| id),
-                )
-                .map(Rc::new);
+                cache.slots = if conversation.messages.is_empty() {
+                    Some(Rc::default())
+                } else {
+                    history_rows::index(
+                        &conversation.messages,
+                        app.locale,
+                        divider.map(|(id, _)| id),
+                    )
+                    .map(Rc::new)
+                };
                 cache.revision = Some(key);
             }
             cache.slots.clone()
@@ -2731,6 +2784,17 @@ mod native {
         close();
         render(&mut app);
         assert!(!app.conversations[&chat].rows.is_empty());
+    }
+
+    #[test]
+    fn empty_history_distinguishes_initial_load_phone_and_completion() {
+        let mut chat = crate::app::Conversation::default();
+        assert_eq!(empty_status(&chat), "Loading chat history…");
+        chat.complete = true;
+        chat.fetching_phone = true;
+        assert_eq!(empty_status(&chat), "Loading messages from your phone…");
+        chat.fetching_phone = false;
+        assert_eq!(empty_status(&chat), "No messages here yet");
     }
 
     #[test]

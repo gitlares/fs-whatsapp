@@ -135,6 +135,7 @@ pub(crate) fn followed(ctx: &egui::Context) -> bool {
 /// stays on the item until the overlay takes it (`settle`), and `list` is
 /// where the overlay gives it back: going by way of the list, the reader
 /// would hear it before the overlay.
+#[cfg(test)]
 pub fn hand_back(ctx: &egui::Context, list: Id, item: Option<Id>) {
     ctx.memory_mut(|memory| memory.request_focus(list));
     ctx.data_mut(|data| data.insert_temp(handed_back_id(), (list, item)));

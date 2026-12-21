@@ -68,6 +68,7 @@ final class HistoryOverlay: NSView {
     private struct Toast: Equatable { let text: String; let error: Bool }
     private var messages = [Toast]()
     private var toastArea = NSRect.zero
+    private var notice: HistoryNotice?
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -125,6 +126,17 @@ final class HistoryOverlay: NSView {
         applyChip(f.chip, scale)
         applyHint(f.hint, scale)
         applyToasts(f, scale)
+        if f.hidden == 0 && (f.drop_title.len > 0 || f.status.len > 0) {
+            let view = notice ?? HistoryNotice()
+            if notice == nil {
+                addSubview(view)
+                notice = view
+            }
+            view.apply(f, area: area, scale: scale)
+        } else if let notice {
+            notice.removeFromSuperview()
+            self.notice = nil
+        }
         return frost.apply(f, scale: scale, area: area, scroll: scroll)
     }
 
@@ -240,5 +252,66 @@ final class HistoryOverlay: NSView {
             toasts.append(toast)
             y -= h + 8
         }
+    }
+}
+
+// An empty chat and a file drag need no synthetic message or second list.
+// All strings are copied before the borrowed frame returns to Rust.
+final class HistoryNotice: NSView {
+    private let body = TopDown()
+    private lazy var card = surface(body)
+    private let icon = NSImageView()
+    private let title = label(15, .semibold)
+    private let destination = label(13)
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        addSubview(card)
+        icon.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        body.addSubview(icon)
+        for field in [title, destination] {
+            field.alignment = .center
+            body.addSubview(field)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func apply(_ f: FSHFrame, area: NSRect, scale: CGFloat) {
+        let drop = f.drop_title.len > 0
+        let accent = historyColor(f.mention)
+        frame = area.insetBy(dx: 4 * scale, dy: 4 * scale)
+        layer?.cornerRadius = 20 * scale
+        layer?.borderColor = accent.withAlphaComponent(0.65).cgColor
+        layer?.borderWidth = drop ? 1.5 * scale : 0
+        layer?.backgroundColor = drop ? accent.withAlphaComponent(0.055).cgColor : nil
+        let tall = drop && bounds.height >= 152 * scale
+        title.stringValue = drop ? f.drop_title.string : f.status.string
+        title.font = .systemFont(ofSize: (drop ? 15 : 12.5) * scale,
+                                 weight: drop ? .semibold : .medium)
+        title.textColor = historyColor(drop ? f.text : f.dim)
+        destination.stringValue = f.drop_chat.string
+        destination.textColor = historyColor(f.dim)
+        destination.font = .systemFont(ofSize: 13 * scale)
+        destination.isHidden = !drop
+        icon.isHidden = !tall
+        icon.contentTintColor = accent
+        let w = min(max(0, bounds.width - 16 * scale),
+                    drop ? 256 * scale : ceil(title.intrinsicContentSize.width) + 28 * scale)
+        let h = (tall ? 132 : drop ? 68 : 32) * scale
+        let y = drop ? bounds.midY - h / 2 : (f.inset_top + 24) * scale
+        card.frame = NSRect(x: bounds.midX - w / 2, y: y, width: w, height: h)
+        body.frame = card.bounds
+        roundSurface(card, min(h / 2, 22 * scale))
+        icon.frame = NSRect(x: w / 2 - 22 * scale, y: 18 * scale,
+                            width: 44 * scale, height: 44 * scale)
+        let center = h / 2 + (tall ? 26 : 0) * scale
+        title.frame = NSRect(x: 12 * scale, y: center - (drop ? 21 : 9) * scale,
+                             width: max(0, w - 24 * scale), height: 20 * scale)
+        destination.frame = title.frame.offsetBy(dx: 0, dy: 22 * scale)
     }
 }

@@ -94,6 +94,7 @@ typedef struct {
     uint8_t selecting, blocked;
     uint8_t shade[4];
     uint64_t highlight, cursor;
+    FSHStr status, drop_title, drop_chat;
 } FSHFrame;
 typedef struct {
     double offset, max_offset;

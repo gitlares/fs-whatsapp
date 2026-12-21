@@ -46,7 +46,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 
 | Zona | Ya funciona con AppKit | Qué depende todavía de egui |
 | --- | --- | --- |
-| Conversación | Historial Swift, selección, teclado, menús, burbujas y medios | Reserva de espacio, acciones compartidas y dibujo alternativo en el host |
+| Conversación | Historial, selección, teclado, menús, burbujas, medios, chat vacío y aviso de arrastre sobre los mensajes | Reserva de espacio, foco de teclado y coordinación con los demás paneles |
 | Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host y traducción de algunos atajos. El editor y la tarjeta de sticker son vistas aparte |
 | Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas. Las filas bajo menús y sin ventana conservan dibujo alternativo |
 | Lista y navegación | Tabla de chats, menú contextual con submenús, barra de navegación, campos de búsqueda y controles del encabezado | Tamaño y posición de los paneles, resultados, destacados, carpeta bloqueada y comunidades |
@@ -57,7 +57,7 @@ La verificación del núcleo y la del ejecutable son independientes. Eliminar un
 
 ## Próximos pasos para retirar egui
 
-1. Retirar la segunda ruta de dibujo del historial en `src/ui/conversation.rs`. Separar primero las acciones, la selección, la accesibilidad y las pruebas sin ventana que aún consultan coordenadas de egui. Mantener el orden de los mensajes y los saltos desde búsqueda.
+1. Llevar a las pruebas AppKit los casos que aún usan coordenadas de egui para la selección, la accesibilidad, los menús y los saltos desde búsqueda. Borrar la referencia de pruebas `src/ui/conversation/headless.rs` y las estructuras de geometría que conserva `test-support` al cubrir esos casos.
 2. Pasar a AppKit la distribución de la lista de chats, los paneles y sus atajos. Los controles nativos aún reciben geometría y foco de egui. La lista de chats permanece visible y redimensionable.
 3. Completar los selectores, los diálogos pendientes, la edición, las llamadas, el bloqueo y el acceso. Cambiar el punto de entrada y verificar el árbol de dependencias del ejecutable.
 
@@ -68,6 +68,32 @@ Para comparar versiones, ejecutar dos binarios de revisiones distintas. Las vari
 - El ejecutable de distribución y la demo deben iniciar en `NSApplication` y ofrecer la interfaz completa sin selectores de motor.
 - Revisar fuentes, pruebas, manifiestos, archivo de bloqueo y scripts. Eliminar el código anterior incluso si está desactivado por una característica de compilación. Conservar en Swift o en el núcleo las pruebas de comportamiento.
 - Verificar con `scripts/with-build cargo tree --locked -p fs-whats --edges normal,build --prefix none` y repetir con las características de distribución y demo. Deben desaparecer egui, eframe y winit, incluidas dependencias transitivas. Llevar esta comprobación a `scripts/check` cuando se retire la ventana antigua.
+
+### Comprobación del historial en el ejecutable
+
+La aplicación y la demo dibujan el historial exclusivamente en AppKit. El módulo `headless` se compila solo con `cfg(test)`. Las pruebas de Rust que usan esa referencia conservan el comportamiento anterior como comparación. Para verificar la vista que se entrega, ejecutar también las pruebas de AppKit de este documento. Estas cubren el cambio a una conversación vacía, la llegada del primer mensaje y la posición de lectura durante el arrastre de archivos.
+
+Comprobar ambos ejecutables de desarrollo antes de quitar los símbolos. La prueba falla si falta la superficie nativa o si encuentra el dibujo de egui o su controlador de selección. El resto de la ventana todavía enlaza egui.
+
+```sh
+scripts/with-build sh -ec '
+  cargo build --locked --bin fs-whats
+  scripts/check-native-history "$CARGO_TARGET_DIR/debug/fs-whats"
+  cargo build --locked --features demo --bin fs-whats
+  scripts/check-native-history "$CARGO_TARGET_DIR/debug/fs-whats"
+'
+```
+
+### Medición al retirar el dibujo alternativo del historial
+
+El 21 de diciembre de 2026 se comparó la demo de `b416df6` con la de este cambio en desarrollo, con `history-rich` a 1096 × 781. La misma comprobación de símbolos detectó el renderizador anterior en la base y solo el historial AppKit en los dos ejecutables nuevos. La demo pasó de 211 783 480 a 210 092 104 bytes en disco.
+
+Cada ejecución usó un perfil nuevo, captura de la ventana, 74 muestras de huella física a intervalos de 250 ms más el tiempo de las comprobaciones de foco, y tres lecturas de CPU con `ps` al final. Se verificó el primer plano en las cuatro ejecuciones. Las cifras de RAM son las medianas de las últimas 24 muestras y las de CPU son medianas de tres lecturas.
+
+- Primera ronda, nueva primero. Base 153,49 MiB, pico 361,52 MiB y CPU 0,1 %. Nueva 144,38 MiB, pico 333,00 MiB y CPU 10,1 %.
+- Segunda ronda, base primero. Base 98,19 MiB, pico 299,92 MiB y CPU 3,9 %. Nueva 152,66 MiB, pico 359,44 MiB y CPU 4,5 %.
+
+La diferencia de RAM cambió de signo. La CPU observada subió en ambas rondas. El muestreo incluye reactivaciones de la ventana y no establece el coste en reposo ni el de una cuenta real.
 
 ## Cómo se verifica cada paso
 

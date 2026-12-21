@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, LinkStatus};
+#[cfg(any(test, feature = "test-support"))]
+use crate::model::Scroll;
 use crate::model::{
     AccountId, Chat, ChatActivity, ChatId, ComposerMention, Contact, Delivery, Label, MediaState,
-    Message, PAGE, Scroll, StatusUpdate, StickerPack,
+    Message, PAGE, StatusUpdate, StickerPack,
 };
 use crate::paths::AccountDirs;
 use crate::settings::AccountSettings;
@@ -35,10 +37,13 @@ pub struct Conversation {
     pub phone_misses: u32,
     /// Whether messages arrived after the latest phone request.
     pub phone_delivered: bool,
-    /// The height each row last took, keyed by message id, so the transcript
+    /// Only the windowless fixture caches egui geometry. The height each
+    /// row last took, keyed by message id, so the transcript
     /// can skip rows far from the viewport instead of laying them out.
+    #[cfg(any(test, feature = "test-support"))]
     pub rows: HashMap<String, RowHeight>,
     /// The keyboard page, Home, or End scroll under way in the message list.
+    #[cfg(any(test, feature = "test-support"))]
     pub key_scroll: Option<KeyScroll>,
     /// The message that was first when older history was asked for, so the
     /// transcript can keep it where the reader was looking when the page
@@ -51,6 +56,7 @@ pub struct Conversation {
     pub reader_moved: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A keyboard scroll the message list eases through, one instant step per
 /// frame.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +71,7 @@ pub struct KeyScroll {
     progress: f32,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl KeyScroll {
     pub fn new(kind: Scroll, remaining: f32, start: f64, duration: f32) -> Self {
         Self {
@@ -97,6 +104,7 @@ impl KeyScroll {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A transcript row's height as last laid out or estimated.
 #[derive(Clone, Copy, Debug)]
 pub struct RowHeight {
@@ -207,7 +215,10 @@ impl Conversation {
         self.messages.drain(..cut);
         self.complete = false;
         self.keep_place = None;
-        self.key_scroll = None;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.key_scroll = None;
+        }
     }
 
     fn refresh(existing: &mut Message, message: Message) {
@@ -242,6 +253,7 @@ pub struct Presence {
     pub last_seen: Option<i64>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The cubic ease-out curve (the same curve the interface's toolkit uses).
 fn cubic_out(t: f32) -> f32 {
     let t = 1.0 - t;
