@@ -4,8 +4,8 @@
 
 [Download alpha 7 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.7/FS-Whats-0.1.0-alpha.7-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
-FS Whats is a native desktop WhatsApp client written in Rust with
-[egui](https://www.egui.rs) and [fastframe](https://fastframe.dev). It links to
+FS Whats uses a Rust core and a macOS interface in Swift and AppKit. The window
+and remaining views still use [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev). It links to
 your phone as a companion device through
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and ships no browser
 engine: chats, media, calls, notifications and settings are drawn natively.
@@ -89,22 +89,22 @@ scripts/with-build cargo run --features demo -- --demo
 To test the Swift label manager with sample chats and temporary, in-memory edits, run the command below. Close the sheet to try the Swift chat filters and label chips. Click the coloured dots under the chat name to change its labels. To open the menu on launch, replace `labels-dialog` with `label-menu`.
 
 ```sh
-scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" FS_WHATS_SWIFT_LABELS=1 "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page labels-dialog'
+scripts/with-build sh -ec 'cargo build --locked --features demo --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page labels-dialog'
 ```
 
 To sample physical memory for the same demo scenes, run
 
 ```sh
-scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && python3 -B scripts/demo-memory.py "$CARGO_TARGET_DIR/debug/fs-whats"'
+scripts/with-build sh -ec 'cargo build --locked --features demo --bin fs-whats && python3 -B scripts/demo-memory.py "$CARGO_TARGET_DIR/debug/fs-whats"'
 ```
 
 Keep the display unlocked and the demo visible. The last column indicates whether the window was in front at all three checks. Pass two demo executables and `--rounds 2` to alternate the order of the builds. Use `--page label-chips` to measure both rows together. For the native label menu, pass `--page label-menu` and leave the menu open while sampling.
 
-With the `swift` feature, the native transcript is on by default. Use `--demo-page live,shared-contact` to check a live map preview, a pin and Chat and Add actions on a shared contact. Use `FS_WHATS_EGUI_HISTORY=1` in the demo to compare the previous layout. Other screens and the main event loop still use egui and eframe.
+All application builds include the Swift transcript. Use `--demo-page live,shared-contact` to check a live map preview, a pin and Chat and Add actions on a shared contact. Other screens and the main event loop still use egui and eframe.
 
 Press Control+2 to focus the conversation. Move between messages with the arrow keys, Page Up, Page Down, Home and End. Shift+F10 opens the current message’s menu. On a Mac keyboard without dedicated navigation keys, use Fn with the arrow keys.
 
-Try the Swift transcript in an offline chat with 5,000 messages. Scroll back, resize the window, select text across messages or right-click a bubble. Use `history-date` instead of `history-spike` to test a jump to a message. Use `history-rich` to try formatting, lists, mentions, web addresses, email and phone actions. Use `history-replies` to test forwarded messages, formatted quotes, reaction menus and call records. Click a quote to jump to the original message or right-click a call to see the available actions. Use `history-media` for local photos, a video, a voice note, a document and a link card. Click the photo and press Escape to check the gallery and return to the chat. Set `FS_WHATS_NATIVE_HISTORY_TEST=viewer` to click a visible photo automatically in the offline demo. Use `--demo-page preview` to open the Swift photo viewer directly. Try zooming, dragging and switching pictures with the arrow keys or the thumbnail strip. Set `FS_WHATS_EGUI_VIEWER=1` in the offline demo to compare the old viewer.
+Try the Swift transcript in an offline chat with 5,000 messages. Scroll back, resize the window, select text across messages or right-click a bubble. Use `history-date` instead of `history-spike` to test a jump to a message. Use `history-rich` to try formatting, lists, mentions, web addresses, email and phone actions. Use `history-replies` to test forwarded messages, formatted quotes, reaction menus and call records. Click a quote to jump to the original message or right-click a call to see the available actions. Use `history-media` for local photos, a video, a voice note, a document and a link card. Click the photo and press Escape to check the gallery and return to the chat. Set `FS_WHATS_NATIVE_HISTORY_TEST=viewer` to click a visible photo automatically in the offline demo. Use `--demo-page preview` to open the Swift photo viewer directly. Try zooming, dragging and switching pictures with the arrow keys or the thumbnail strip.
 
 Use `poll-voted` for voting and results, `interactive-actions` for reply, list and copy buttons, and `interactive-media` for a card with a picture. Use `carousel` to review horizontal scrolling, card buttons and photos, or `carousel-pair` for two cards.
 
@@ -113,10 +113,10 @@ Use `history-motion` to try an album, a sticker, a GIF and inline video. Hover o
 Use `video-expanded` and `motion-viewer` to try the Swift gallery with a video and a motion photo. Press Space to pause or resume while the viewer has focus. Press Escape to return to the conversation.
 
 ```sh
-scripts/with-build sh -ec 'cargo build --locked --features demo,swift --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page history-spike --demo-size 1096x781'
+scripts/with-build sh -ec 'cargo build --locked --features demo --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page history-spike --demo-size 1096x781'
 ```
 
-Run `scripts/demo-memory.py --page history-spike` with the Swift demo executable for the native measurement. Set `FS_WHATS_EGUI_HISTORY=1` for the reference.
+Run `scripts/demo-memory.py --page history-spike` with the Swift demo executable for the native measurement. Compare two revisions by passing both demo executables.
 
 ## Signed Apple Silicon releases
 
@@ -146,7 +146,7 @@ read what FS Whats has already stored.
 |---|---|
 | `core/src/` | The Rust library `fs-whats-core` handles accounts, protocol, storage, media decoding and calls. |
 | `src/` | The window host draws the current interface, applies actions and adapts macOS services. |
-| `swift/` | Native Swift views and generated UniFFI bindings. The `swift` feature enables the chat filters, custom label row, chat label menu and experimental text transcript with its context menu. The label manager also needs `FS_WHATS_SWIFT_LABELS=1`. |
+| `swift/` | Native Swift views and generated UniFFI bindings. All builds use Swift for the transcript, photo and video viewer, filters, label menu and label manager. |
 | `assets/i18n/` | Gettext catalogs compiled at build time. |
 | `packaging/` | macOS bundle, release scripts and version notes. |
 | `docs/` | The documentation site sources (still branded as ZapFast, to be reworked). |

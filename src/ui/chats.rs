@@ -3279,7 +3279,6 @@ mod tests {
         assert!(app.scroll_chat_into_view.is_none(), "reveal was consumed");
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_filter_clicks_select_toggle_and_reject_unknown_ids() {
         let directory = tempfile::tempdir().unwrap();

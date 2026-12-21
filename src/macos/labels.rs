@@ -1,6 +1,5 @@
 //! The chat list's chip rows (the built-in filters, then the labels) as AppKit
-//! views of one type, the chat menu's labels as a native menu, and the system
-//! colour panel for a label's custom colour. Rust still
+//! views of one type, the chat menu's labels as a native menu. Rust still
 //! owns the labels, the selection and every action: `ui::labels` lays the chip
 //! row out and scrolls it as before and describes each chip as plain data, one
 //! transparent view draws them with CoreGraphics and answers the pointer, the
@@ -18,48 +17,6 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-#[cfg(not(feature = "swift"))]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FfiStr {
-    ptr: *const u8,
-    len: usize,
-}
-
-#[cfg(not(feature = "swift"))]
-impl FfiStr {
-    fn of(text: &str) -> Self {
-        Self {
-            ptr: text.as_ptr(),
-            len: text.len(),
-        }
-    }
-
-    fn of_bytes(bytes: &'static [u8]) -> Self {
-        Self {
-            ptr: bytes.as_ptr(),
-            len: bytes.len(),
-        }
-    }
-}
-
-#[cfg(not(feature = "swift"))]
-#[repr(C)]
-struct FfiItem {
-    kind: u8,
-    selected: u8,
-    focus: u8,
-    has_dot: u8,
-    rect: [f64; 4],
-    dot: [u8; 4],
-    id: FfiStr,
-    name: FfiStr,
-    count: FfiStr,
-    tooltip: FfiStr,
-    access: FfiStr,
-    icon: FfiStr,
-}
-
 /// The colours the chips paint with.
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
@@ -70,67 +27,6 @@ pub(crate) struct Style {
     pub selected_fill: [u8; 4],
     pub hover_fill: [u8; 4],
     pub edge: [u8; 4],
-}
-
-#[cfg(not(feature = "swift"))]
-#[repr(C)]
-struct FfiFrame {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    ppp: f64,
-    hidden: u8,
-    signature: u64,
-    fade: f64,
-    fade_left: f64,
-    items: *const FfiItem,
-    count: usize,
-    style: Style,
-}
-
-#[cfg(not(feature = "swift"))]
-#[repr(C)]
-struct FfiMenuLabel {
-    id: FfiStr,
-    name: FfiStr,
-    rgba: [u8; 4],
-    worn: u8,
-}
-
-type Notify = extern "C" fn(i32, *const u8, usize, *const u8, usize);
-
-unsafe extern "C" {
-    #[cfg(not(feature = "swift"))]
-    fn fs_labels(view: *mut c_void, slot: i32, frame: *const FfiFrame, notify: Notify) -> bool;
-    #[cfg(not(feature = "swift"))]
-    fn fs_labels_remove(view: *mut c_void);
-    #[cfg(not(feature = "swift"))]
-    fn fs_label_menu(
-        chat: *const u8,
-        chat_len: usize,
-        labels: *const FfiMenuLabel,
-        count: usize,
-        new_title: *const u8,
-        new_len: usize,
-        manage_title: *const u8,
-        manage_len: usize,
-        notify: Notify,
-    );
-    fn fs_color_panel(target: *const u8, target_len: usize, rgb: *const u8, notify: Notify);
-    fn fs_color_panel_close();
-    #[cfg(all(feature = "demo", not(feature = "swift")))]
-    fn fs_labels_snapshot(
-        view: *mut c_void,
-        slot: i32,
-        rgba: *mut *mut u8,
-        width: *mut i32,
-        height: *mut i32,
-        x: *mut i32,
-        y: *mut i32,
-    ) -> bool;
-    #[cfg(all(feature = "demo", not(feature = "swift")))]
-    fn fs_labels_free(rgba: *mut u8);
 }
 
 /// One chip, or the manage button, as the view draws it. Rectangles are in
@@ -194,7 +90,7 @@ pub(crate) struct Frame {
     pub style: Style,
 }
 
-/// What the view, the menu or the colour panel sent back.
+/// What the view or menu sent back.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Click {
     /// A label's chip, by its id.
@@ -205,29 +101,15 @@ pub(crate) enum Click {
 }
 
 /// A choice in the chat menu's labels.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "swift", derive(uniffi::Enum))]
+#[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum LabelMenuChoice {
     Toggle { label: String },
     New,
     Manage,
 }
 
-/// A change in the colour panel, for the colour the manager asked about.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ColorEvent {
-    /// `rrggbb`.
-    Changed {
-        target: String,
-        hex: String,
-    },
-    Closed {
-        target: String,
-    },
-}
-
 /// One label in the chat menu.
-#[cfg_attr(feature = "swift", derive(uniffi::Record))]
+#[derive(uniffi::Record)]
 pub struct LabelMenuItem {
     pub id: String,
     pub name: String,
@@ -249,15 +131,10 @@ struct State {
     clicks: Vec<Click>,
     menu: Option<MenuRequest>,
     choice: Option<(MenuRequest, LabelMenuChoice)>,
-    colors: Vec<ColorEvent>,
     pending: [Option<Frame>; 2],
     exists: [bool; 2],
-    #[cfg(feature = "swift")]
     filter_frames: [Option<(usize, u64)>; 2],
-    /// The demo draws the filters with egui, to compare them with AppKit's.
-    egui_filters: bool,
     host: usize,
-    panel_open: bool,
 }
 
 thread_local! {
@@ -274,31 +151,22 @@ fn bridge() -> egui::Id {
 
 /// Only live windows can host AppKit. Headless fixtures keep the egui chips.
 pub fn begin(ctx: &Context) {
-    // The demo can draw the egui chips, to compare them with AppKit's.
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_LABELS").is_some() {
-        return;
-    }
     ctx.data_mut(|data| data.insert_temp(bridge(), true));
     with(|state| {
-        #[cfg(feature = "demo")]
-        {
-            state.egui_filters = std::env::var_os("FS_WHATS_EGUI_CHIPS").is_some();
-        }
         if state.ctx.is_none() {
             state.ctx = Some(ctx.clone());
         }
     });
 }
 
-/// Whether this window can host the chips, the menu and the panel at all.
+/// Whether this window can host the chips and menu at all.
 pub(crate) fn hosted(ctx: &Context) -> bool {
     ctx.data(|data| data.get_temp::<bool>(bridge()).unwrap_or(false))
 }
 
 /// Whether the row's view exists, so that a frame may leave the chips to it.
 pub(crate) fn ready(row: Row) -> bool {
-    with(|state| state.exists[row as usize] && !(row == Row::Filters && state.egui_filters))
+    with(|state| state.exists[row as usize])
 }
 
 /// Hands the view this frame's chips.
@@ -347,53 +215,8 @@ pub(crate) fn take_choice(account: &AccountId) -> Option<(String, LabelMenuChoic
         .map(|(menu, choice)| (menu.chat, choice))
 }
 
-pub(crate) fn take_colors() -> Vec<ColorEvent> {
-    with(|state| std::mem::take(&mut state.colors))
-}
-
-fn text(ptr: *const u8, len: usize) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    // SAFETY: AppKit keeps the UTF-8 string alive for this call only.
-    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) }).into_owned()
-}
-
-extern "C" fn notify(kind: i32, a: *const u8, alen: usize, b: *const u8, blen: usize) {
-    let (a, b) = (text(a, alen), text(b, blen));
-    #[cfg(not(feature = "swift"))]
-    if matches!(kind, 3..=5) {
-        if let Ok(token) = a.parse() {
-            let choice = match kind {
-                3 => LabelMenuChoice::Toggle { label: b },
-                4 => LabelMenuChoice::New,
-                _ => LabelMenuChoice::Manage,
-            };
-            finish_menu(token, Some(choice));
-        }
-        return;
-    }
-    with(|state| {
-        match kind {
-            1 => state.clicks.push(Click::Chip(a)),
-            2 => state.clicks.push(Click::Manage),
-            8 => state.clicks.push(Click::Filter(a)),
-            6 => state.colors.push(ColorEvent::Changed { target: a, hex: b }),
-            7 => {
-                state.panel_open = false;
-                state.colors.push(ColorEvent::Closed { target: a });
-            }
-            _ => return,
-        }
-        if let Some(ctx) = &state.ctx {
-            ctx.request_repaint();
-        }
-    });
-}
-
 /// Swift sends a filter or label id, or the manage action. Like other native
 /// controls, these clicks are processed on the next frame.
-#[cfg(feature = "swift")]
 pub(crate) fn push_click(click: Click) {
     with(|state| {
         state.clicks.push(click);
@@ -435,59 +258,6 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
     }
 }
 
-#[cfg(not(feature = "swift"))]
-fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
-    let slot = row as usize;
-    let pending = with(|state| state.pending[slot].take());
-    let Some(pending) = pending else {
-        if with(|state| state.exists[slot]) {
-            // SAFETY: a null frame only hides the view.
-            unsafe { fs_labels(view, slot as i32, std::ptr::null(), notify) };
-        }
-        return;
-    };
-    let items: Vec<FfiItem> = pending
-        .items
-        .iter()
-        .map(|item| FfiItem {
-            kind: u8::from(item.manage),
-            selected: u8::from(item.selected),
-            focus: u8::from(item.focus),
-            has_dot: u8::from(item.dot.is_some()),
-            rect: unpack(item.rect),
-            dot: item.dot.unwrap_or([0; 4]),
-            id: FfiStr::of(&item.id),
-            name: FfiStr::of(&item.name),
-            count: FfiStr::of(&item.count),
-            tooltip: FfiStr::of(&item.tooltip),
-            access: FfiStr::of(&item.access),
-            icon: FfiStr::of_bytes(item.icon),
-        })
-        .collect();
-    let call = FfiFrame {
-        x: f64::from(pending.rect.left()),
-        y: f64::from(pending.rect.top()),
-        w: f64::from(pending.rect.width()),
-        h: f64::from(pending.rect.height()),
-        ppp: f64::from(ctx.pixels_per_point()),
-        hidden: u8::from(pending.hidden),
-        signature: signature(&pending)
-            ^ pending.fade.map_or(0, |fade| fade.to_bits().into())
-            ^ pending
-                .fade_left
-                .map_or(0, |fade| u64::from(fade.to_bits()) << 32),
-        fade: f64::from(pending.fade.unwrap_or(0.0)),
-        fade_left: f64::from(pending.fade_left.unwrap_or(0.0)),
-        items: items.as_ptr(),
-        count: items.len(),
-        style: pending.style,
-    };
-    // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
-    // during the call and retains only the static callback.
-    let ok = unsafe { fs_labels(view, slot as i32, &raw const call, notify) };
-    mark_ready(ctx, slot, ok);
-}
-
 fn mark_ready(ctx: &Context, slot: usize, ok: bool) {
     let created = with(|state| {
         let created = ok && !state.exists[slot];
@@ -500,7 +270,6 @@ fn mark_ready(ctx: &Context, slot: usize, ok: bool) {
     }
 }
 
-#[cfg(feature = "swift")]
 fn filter_key(frame: &Frame, ppp: f32) -> u64 {
     let mut hash = DefaultHasher::new();
     signature(frame).hash(&mut hash);
@@ -519,7 +288,6 @@ fn filter_key(frame: &Frame, ppp: f32) -> u64 {
     hash.finish()
 }
 
-#[cfg(feature = "swift")]
 fn filter_data(frame: Frame, ppp: f32) -> crate::swift_bridge::FilterRowSnapshot {
     use crate::swift_bridge::{FilterChip, FilterRowSnapshot};
     let x = f64::from(frame.rect.left());
@@ -566,7 +334,6 @@ fn filter_data(frame: Frame, ppp: f32) -> crate::swift_bridge::FilterRowSnapshot
     }
 }
 
-#[cfg(feature = "swift")]
 fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
     let slot = row as usize;
     let pending = with(|state| state.pending[slot].take());
@@ -592,19 +359,12 @@ fn sync_row(ctx: &Context, view: *mut c_void, row: Row) {
 pub fn close() {
     let host = with(|state| std::mem::take(&mut state.host));
     if host != 0 && objc2::MainThreadMarker::new().is_some() {
-        #[cfg(feature = "swift")]
         for row in ROWS {
             if with(|state| state.exists[row as usize]) {
                 crate::swift_bridge::filter_row_host(row).remove();
             }
         }
-        #[cfg(not(feature = "swift"))]
-        // SAFETY: the view lives as long as the window being closed.
-        unsafe {
-            fs_labels_remove(host as *mut c_void)
-        };
     }
-    close_color_panel();
     STATE.take();
 }
 
@@ -621,58 +381,7 @@ pub(crate) fn open_menu(
         return;
     }
     let token = begin_menu(account, chat);
-    #[cfg(feature = "swift")]
     crate::swift_bridge::label_menu_host().present(token, labels, new, manage);
-    #[cfg(not(feature = "swift"))]
-    legacy_menu(token, &labels, &new, &manage);
-}
-
-#[cfg(not(feature = "swift"))]
-fn legacy_menu(token: u64, labels: &[LabelMenuItem], new: &str, manage: &str) {
-    // The old callback echoes its first string. Keep chat ids on this side.
-    let request = token.to_string();
-    let rows: Vec<FfiMenuLabel> = labels
-        .iter()
-        .map(|label| FfiMenuLabel {
-            id: FfiStr::of(&label.id),
-            name: FfiStr::of(&label.name),
-            rgba: label.rgba.to_be_bytes(),
-            worn: u8::from(label.worn),
-        })
-        .collect();
-    // SAFETY: AppKit copies every string before the call returns.
-    unsafe {
-        fs_label_menu(
-            request.as_ptr(),
-            request.len(),
-            rows.as_ptr(),
-            rows.len(),
-            new.as_ptr(),
-            new.len(),
-            manage.as_ptr(),
-            manage.len(),
-            notify,
-        );
-    }
-}
-
-/// Shows the system colour panel on `rgb`, reporting its changes under `target`.
-pub(crate) fn open_color_panel(target: &str, rgb: [u8; 3]) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    with(|state| state.panel_open = true);
-    // SAFETY: AppKit copies the target before the call returns.
-    unsafe { fs_color_panel(target.as_ptr(), target.len(), rgb.as_ptr(), notify) };
-}
-
-pub(crate) fn close_color_panel() {
-    if with(|state| std::mem::take(&mut state.panel_open))
-        && objc2::MainThreadMarker::new().is_some()
-    {
-        // SAFETY: closing the shared panel from the main thread.
-        unsafe { fs_color_panel_close() };
-    }
 }
 
 /// The chips as drawn, premultiplied RGBA at the window's pixel scale, with
@@ -682,44 +391,13 @@ pub fn snapshot() -> Vec<(image::RgbaImage, i64, i64)> {
     ROWS.into_iter().filter_map(snapshot_row).collect()
 }
 
-#[cfg(all(feature = "demo", feature = "swift"))]
+#[cfg(feature = "demo")]
 fn snapshot_row(row: Row) -> Option<(image::RgbaImage, i64, i64)> {
     if !with(|state| state.exists[row as usize]) {
         return None;
     }
     let image = crate::swift_bridge::filter_row_host(row).capture()?;
     screenshot(image.rgba, image.width, image.height, image.x, image.y)
-}
-
-#[cfg(all(feature = "demo", not(feature = "swift")))]
-fn snapshot_row(row: Row) -> Option<(image::RgbaImage, i64, i64)> {
-    let slot = row as i32;
-    let host = with(|state| state.host);
-    if host == 0 {
-        return None;
-    }
-    let (mut pixels, mut width, mut height, mut x, mut y) = (std::ptr::null_mut(), 0, 0, 0, 0);
-    // SAFETY: the pointers name locals; the buffer is freed below.
-    let drawn = unsafe {
-        fs_labels_snapshot(
-            host as *mut c_void,
-            slot,
-            &raw mut pixels,
-            &raw mut width,
-            &raw mut height,
-            &raw mut x,
-            &raw mut y,
-        )
-    };
-    if !drawn || pixels.is_null() {
-        return None;
-    }
-    // SAFETY: AppKit allocated width * height * 4 bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(pixels, width as usize * height as usize * 4) }
-        .to_vec();
-    // SAFETY: the buffer came from the call above.
-    unsafe { fs_labels_free(pixels) };
-    screenshot(bytes, width as u32, height as u32, x, y)
 }
 
 #[cfg(feature = "demo")]
@@ -763,7 +441,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_filter_layout_tracks_clipping_visibility_style_and_scale() {
         let mut chip = item(true);
@@ -799,7 +476,6 @@ mod tests {
         assert_eq!(chip.count, "12");
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_label_row_preserves_the_dot_and_manage_button() {
         let mut manage = item(false);
@@ -864,13 +540,7 @@ mod tests {
         let toggle = LabelMenuChoice::Toggle {
             label: "label-2".into(),
         };
-        #[cfg(feature = "swift")]
         crate::swift_bridge::label_menu_emit(token, Some(toggle.clone()));
-        #[cfg(not(feature = "swift"))]
-        {
-            let key = token.to_string();
-            notify(3, key.as_ptr(), key.len(), b"label-2".as_ptr(), 7);
-        }
         finish_menu(token, Some(LabelMenuChoice::New));
         assert_eq!(take_choice(&a), Some(("chat".into(), toggle)));
         assert_eq!(take_choice(&a), None);
@@ -879,29 +549,15 @@ mod tests {
     #[test]
     fn what_the_view_sends_waits_for_the_next_frame() {
         close();
-        notify(1, b"label-2".as_ptr(), 7, std::ptr::null(), 0);
-        notify(2, std::ptr::null(), 0, std::ptr::null(), 0);
-        notify(8, b"1".as_ptr(), 1, std::ptr::null(), 0);
-        notify(6, b"new".as_ptr(), 3, b"22c55e".as_ptr(), 6);
-        notify(7, b"new".as_ptr(), 3, std::ptr::null(), 0);
+        push_click(Click::Chip("label-2".into()));
+        push_click(Click::Manage);
+        push_click(Click::Filter("1".into()));
         assert_eq!(
             take_clicks(),
             vec![
                 Click::Chip("label-2".into()),
                 Click::Manage,
                 Click::Filter("1".into())
-            ]
-        );
-        assert_eq!(
-            take_colors(),
-            vec![
-                ColorEvent::Changed {
-                    target: "new".into(),
-                    hex: "22c55e".into()
-                },
-                ColorEvent::Closed {
-                    target: "new".into()
-                }
             ]
         );
         assert!(take_clicks().is_empty());

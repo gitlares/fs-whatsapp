@@ -31,10 +31,8 @@ pub mod image_cache;
 pub mod image_preview;
 pub use fs_whats_core::lottie;
 pub mod macos;
-#[cfg(feature = "swift")]
 pub mod swift_bridge;
 // UniFFI wants its scaffolding at the crate root.
-#[cfg(feature = "swift")]
 uniffi::setup_scaffolding!();
 pub mod markup;
 pub use fs_whats_core::mentions;

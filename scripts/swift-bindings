@@ -11,7 +11,7 @@ if [[ $# -gt 1 || ( $# -eq 1 && $1 != --check ) ]]; then
     exit 2
 fi
 # The Rust library is built without linking Swift, which does not exist yet.
-FS_WHATS_SKIP_SWIFT=1 cargo build --locked --lib --features swift
+FS_WHATS_SKIP_SWIFT=1 cargo build --locked --lib
 cargo build --locked --manifest-path tools/uniffi-bindgen/Cargo.toml
 out=$(mktemp -d "$FS_WHATS_WORK/bindings.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT

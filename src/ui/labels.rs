@@ -7,13 +7,13 @@
 use fs_whats_core::labels::Action as Edit;
 use std::borrow::Cow;
 
-use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Color32, Rect, Sense, pos2, vec2};
 
 use crate::app::App;
-use crate::i18n::{Locale, gettext, ngettext, pgettext};
+use crate::i18n::{Locale, gettext, pgettext};
 use crate::macos::label_manager;
 use crate::macos::labels as native;
-use crate::model::{Action, Chat, Dialog, Label};
+use crate::model::{Action, Chat, Dialog};
 use crate::theme::{self, Icon, Palette};
 
 use super::focus::{Stop, TabStop};
@@ -31,8 +31,6 @@ pub const PRESET_COLORS: [&str; 7] = [
     "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#007aff", "#af52de", "#8e8e93",
 ];
 
-const ROW_HEIGHT: f32 = 34.0;
-
 /// A chip's height and the row spacing under it: the native view's height.
 pub(super) const CHIP_ROW_HEIGHT: f32 = 34.0;
 
@@ -44,21 +42,6 @@ pub fn chip_id(label: &str) -> egui::Id {
 /// Stable id for the label chip row, used by interaction tests.
 pub fn chip_row_id() -> egui::Id {
     egui::Id::unique("label-chip-row")
-}
-
-/// Stable id for the manager's name field.
-pub fn name_field_id() -> egui::Id {
-    egui::Id::unique("label-name-field")
-}
-
-/// Stable id for one row of the manager.
-pub fn label_row_id(id: &str) -> egui::Id {
-    egui::Id::unique(("label-row", id))
-}
-
-/// Stable id for a colour swatch, in the manager and in a row being edited.
-pub fn swatch_id(hex: &str) -> egui::Id {
-    egui::Id::unique(("label-swatch", hex))
 }
 
 /// Reads a `#rrggbb` colour, falling back to the theme accent.
@@ -325,52 +308,6 @@ pub fn apply_native(app: &mut App) {
             }
         }
     }
-    for event in native::take_colors() {
-        match event {
-            native::ColorEvent::Changed { target, hex } => {
-                if target == NEW_LABEL {
-                    app.label_color = format!("#{hex}");
-                } else {
-                    PICKED.with_borrow_mut(|picked| *picked = Some((target, format!("#{hex}"))));
-                }
-            }
-            native::ColorEvent::Closed { target } => {
-                if target != NEW_LABEL
-                    && let Some((id, hex)) = PICKED.with_borrow_mut(Option::take)
-                    && let Some(label) = app.labels.iter().find(|label| label.id == id)
-                {
-                    let name = app
-                        .label_editing
-                        .as_ref()
-                        .filter(|(editing, draft)| editing == &id && !draft.trim().is_empty())
-                        .map_or_else(|| label.name.clone(), |(_, draft)| draft.trim().to_owned());
-                    queue(
-                        app,
-                        Edit::Update {
-                            id,
-                            name,
-                            color_hex: hex,
-                        },
-                    );
-                }
-            }
-        }
-    }
-    // The panel belongs to the manager: it goes with it.
-    if !matches!(app.dialog, Some(Dialog::Labels)) {
-        native::close_color_panel();
-        PICKED.with_borrow_mut(|picked| *picked = None);
-    }
-}
-
-/// The colour panel's target while it edits the new label's colour.
-const NEW_LABEL: &str = "new";
-
-thread_local! {
-    /// The colour the panel last showed for a label being edited, kept until
-    /// the panel closes, so that one drag makes one save.
-    static PICKED: std::cell::RefCell<Option<(String, String)>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 /// The labels a chat wears after one is switched on or off.
@@ -549,410 +486,11 @@ pub fn header_labels_id(chat: &str) -> egui::Id {
     egui::Id::unique(("header-labels", chat))
 }
 
-/// The manager: create, rename, recolour and delete labels.
-pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let locale = app.locale;
-    ui.horizontal(|ui| {
-        theme::text(
-            ui,
-            gettext(locale, "Labels"),
-            theme::bold(18.0),
-            palette.text,
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::icon_button(
-                ui,
-                Icon::X,
-                16.0,
-                palette.secondary,
-                palette.text,
-                &gettext(locale, "Close"),
-            )
-            .clicked()
-            {
-                app.actions.push(Action::CloseDialog);
-            }
-        });
-    });
-    theme::paragraph(
-        ui,
-        gettext(
-            locale,
-            "Labels stay on this computer. They do not reach your phone or anyone you chat with.",
-        ),
-        theme::regular(12.5),
-        palette.dim,
-    );
-    ui.add_space(14.0);
-
-    let full = app.labels.len() >= crate::archive::LABEL_LIMIT;
-    if full {
-        theme::paragraph(
-            ui,
-            gettext(locale, "You have {limit} labels, the most FS Whats keeps.")
-                .replace("{limit}", &crate::archive::LABEL_LIMIT.to_string()),
-            theme::regular(12.5),
-            palette.warning,
-        );
-    } else {
-        ui.horizontal(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut app.label_name)
-                    .id(name_field_id())
-                    .hint_text(gettext(locale, "New label"))
-                    .char_limit(crate::archive::NAME_LIMIT)
-                    .desired_width(160.0)
-                    .font(theme::regular(14.0)),
-            );
-            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                create(app);
-            }
-            swatches(app, ui, palette);
-            if !app.label_name.trim().is_empty()
-                && theme::soft_button(
-                    ui,
-                    palette,
-                    Some(Icon::Plus),
-                    &gettext(locale, "Create"),
-                    false,
-                )
-                .clicked()
-            {
-                create(app);
-            }
-        });
-    }
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let wearing: Vec<(Label, usize)> = app
-        .labels
-        .iter()
-        .map(|label| {
-            let count = app
-                .chats
-                .iter()
-                .filter(|chat| app.chat_wears(chat, &label.id))
-                .count();
-            (label.clone(), count)
-        })
-        .collect();
-    if wearing.is_empty() {
-        theme::paragraph(
-            ui,
-            gettext(
-                locale,
-                "No labels yet. Create one above, then add chats to it from their right-click menu.",
-            ),
-            theme::regular(13.0),
-            palette.dim,
-        );
-        return;
-    }
-    let mut save: Option<(String, String, String)> = None;
-    let mut delete: Option<String> = None;
-    for (label, count) in wearing {
-        let rect = ui
-            .allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover())
-            .0;
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(label_row_id(&label.id), rect));
-        let editing = app
-            .label_editing
-            .as_ref()
-            .is_some_and(|(id, _)| id == &label.id);
-        if editing {
-            let mut draft = app.label_editing.take().expect("editing a label");
-            let field = ui.put(
-                Rect::from_min_size(rect.left_center() + vec2(0.0, -12.0), vec2(180.0, 24.0)),
-                egui::TextEdit::singleline(&mut draft.1)
-                    .id(rename_field_id(&label.id))
-                    .char_limit(crate::archive::NAME_LIMIT)
-                    .font(theme::regular(13.5)),
-            );
-            let swatch_rect =
-                Rect::from_min_size(rect.left_center() + vec2(190.0, -9.0), vec2(18.0, 18.0));
-            let swatch = ui.interact(swatch_rect, swatch_id(&label.id), Sense::click());
-            swatch.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, gettext(locale, "Next colour"))
-            });
-            // The colour panel's latest pick shows while it is open.
-            let shown = PICKED
-                .with_borrow(|picked| picked.clone())
-                .filter(|(id, _)| id == &label.id)
-                .map_or_else(|| label.color_hex.clone(), |(_, hex)| hex);
-            ui.painter().rect_filled(
-                swatch_rect,
-                CornerRadius::same(4),
-                color_of(palette, &shown),
-            );
-            if native::hosted(ui.ctx()) {
-                let custom_rect =
-                    Rect::from_min_size(rect.left_center() + vec2(214.0, -9.0), vec2(18.0, 18.0));
-                if custom_swatch(ui, palette, locale, custom_rect, None, &label.id).clicked() {
-                    open_panel(palette, &label.id, &shown);
-                }
-            }
-            let typed = draft.1.trim().to_owned();
-            let name = if typed.is_empty() {
-                label.name.clone()
-            } else {
-                typed
-            };
-            if swatch.clicked() {
-                // A new colour keeps the row open, with what is typed so far.
-                save = Some((label.id.clone(), name, next_color(&label.color_hex)));
-                app.label_editing = Some(draft);
-            } else if field.lost_focus() {
-                // Enter saves; Escape or a click elsewhere keeps the old name.
-                if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                    save = Some((label.id.clone(), name, label.color_hex.clone()));
-                }
-            } else {
-                app.label_editing = Some(draft);
-            }
-            continue;
-        }
-        let swatch_rect =
-            Rect::from_min_size(rect.left_center() + vec2(0.0, -7.0), vec2(14.0, 14.0));
-        ui.painter().rect_filled(
-            swatch_rect,
-            CornerRadius::same(4),
-            color_of(palette, &label.color_hex),
-        );
-        let name = widgets::line(
-            ui,
-            &label.name,
-            theme::medium(13.5),
-            palette.text,
-            (rect.width() - 140.0).max(40.0),
-            1,
-        );
-        name.paint(
-            ui,
-            pos2(rect.left() + 24.0, rect.center().y - 8.0),
-            palette.text,
-        );
-        let worn =
-            ngettext(locale, "{} chat", "{} chats", count as u32).replace("{}", &count.to_string());
-        let worn_width = ui
-            .painter()
-            .layout_no_wrap(worn.clone(), theme::regular(12.0), palette.dim)
-            .size()
-            .x;
-        let worn_line = widgets::line(ui, &worn, theme::regular(12.0), palette.dim, worn_width, 1);
-        worn_line.paint(
-            ui,
-            pos2(rect.right() - 62.0 - worn_width, rect.center().y - 7.0),
-            palette.dim,
-        );
-        let edit_rect =
-            Rect::from_min_size(rect.right_center() + vec2(-54.0, -11.0), vec2(24.0, 22.0));
-        let delete_rect =
-            Rect::from_min_size(rect.right_center() + vec2(-28.0, -11.0), vec2(24.0, 22.0));
-        let edit = ui.interact(
-            edit_rect,
-            egui::Id::unique(("label-edit", &label.id)),
-            Sense::click(),
-        );
-        let rename = gettext(locale, "Rename or recolour");
-        edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, rename.as_ref()));
-        theme::paint_icon(
-            ui,
-            Icon::Pencil,
-            edit_rect,
-            14.0,
-            if edit.hovered() {
-                palette.text
-            } else {
-                palette.secondary
-            },
-        );
-        if edit.clicked() {
-            app.label_editing = Some((label.id.clone(), label.name.clone()));
-            ui.memory_mut(|memory| memory.request_focus(rename_field_id(&label.id)));
-        }
-        edit.on_hover_text(rename.as_ref());
-        let trash = ui.interact(
-            delete_rect,
-            egui::Id::unique(("label-delete", &label.id)),
-            Sense::click(),
-        );
-        let remove = gettext(locale, "Delete this label. Its chats keep their messages.");
-        trash.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, remove.as_ref()));
-        theme::paint_icon(
-            ui,
-            Icon::Trash,
-            delete_rect,
-            14.0,
-            if trash.hovered() {
-                palette.danger
-            } else {
-                palette.secondary
-            },
-        );
-        if trash.clicked() {
-            delete = Some(label.id.clone());
-        }
-        trash.on_hover_text(remove.as_ref());
-    }
-    if let Some((id, name, color_hex)) = save {
-        queue(
-            app,
-            Edit::Update {
-                id,
-                name,
-                color_hex,
-            },
-        );
-    }
-    if let Some(id) = delete {
-        queue(app, Edit::Delete(id));
-    }
-}
-
-/// Stable id for the field that renames one label.
-fn rename_field_id(id: &str) -> egui::Id {
-    egui::Id::unique(("label-rename", id))
-}
-
-/// Sends the label the create row describes.
-fn create(app: &mut App) {
-    let name = app.label_name.trim().to_owned();
-    if name.is_empty() {
-        return;
-    }
-    let color_hex = app.label_color.clone();
-    queue(app, Edit::Create { name, color_hex });
-}
-
-/// The next preset colour after this one, so a click always changes something.
-fn next_color(hex: &str) -> String {
-    match PRESET_COLORS
-        .iter()
-        .position(|preset| preset.eq_ignore_ascii_case(hex))
-    {
-        Some(at) => PRESET_COLORS[(at + 1) % PRESET_COLORS.len()].to_owned(),
-        // A colour that is not one of the presets steps onto the first one.
-        None => PRESET_COLORS[0].to_owned(),
-    }
-}
-
-fn swatches(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let locale = app.locale;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-        for hex in PRESET_COLORS {
-            let selected = app.label_color.eq_ignore_ascii_case(hex);
-            let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::Role::RadioButton,
-                    true,
-                    selected,
-                    color_name(locale, hex),
-                )
-            });
-            theme::reveal_focus(&response);
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(swatch_id(hex), rect));
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), color_of(palette, hex));
-            if selected || response.has_focus() {
-                ui.painter().rect_stroke(
-                    rect.expand(1.5),
-                    CornerRadius::same(5),
-                    Stroke::new(1.5, palette.text),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            if response.clicked() {
-                app.label_color = hex.to_owned();
-            }
-        }
-        if native::hosted(ui.ctx()) {
-            let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-            let custom = !PRESET_COLORS
-                .iter()
-                .any(|preset| preset.eq_ignore_ascii_case(&app.label_color));
-            let current = custom.then(|| app.label_color.clone());
-            if custom_swatch(ui, palette, locale, rect, current.as_deref(), NEW_LABEL).clicked() {
-                open_panel(palette, NEW_LABEL, &app.label_color);
-            }
-        }
-    });
-}
-
-/// Stable id for the swatch that opens the system colour panel.
-pub fn custom_swatch_id(target: &str) -> egui::Id {
-    egui::Id::unique(("label-custom-swatch", target))
-}
-
-/// The swatch that opens the system colour panel: four preset colours, or the
-/// custom colour once one is chosen.
-fn custom_swatch(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    locale: Locale,
-    rect: Rect,
-    chosen: Option<&str>,
-    target: &str,
-) -> egui::Response {
-    let response = ui.interact(rect, custom_swatch_id(target), Sense::click());
-    let name = gettext(locale, "Custom colour…");
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, true, chosen.is_some(), name.as_ref())
-    });
-    theme::reveal_focus(&response);
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(custom_swatch_id(target), rect));
-    match chosen {
-        Some(hex) => {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), color_of(palette, hex));
-        }
-        None => {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), palette.surface_active);
-            let quarter = rect.width() / 4.0;
-            for (at, hex) in [
-                (vec2(-1.0, -1.0), PRESET_COLORS[0]),
-                (vec2(1.0, -1.0), PRESET_COLORS[2]),
-                (vec2(-1.0, 1.0), PRESET_COLORS[3]),
-                (vec2(1.0, 1.0), PRESET_COLORS[4]),
-            ] {
-                ui.painter().circle_filled(
-                    rect.center() + at * quarter,
-                    quarter * 0.8,
-                    color_of(palette, hex),
-                );
-            }
-        }
-    }
-    if chosen.is_some() || response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(1.5),
-            CornerRadius::same(5),
-            Stroke::new(1.5, palette.text),
-            egui::StrokeKind::Outside,
-        );
-    }
-    response
-        .on_hover_text(name.as_ref())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Opens the system colour panel on `hex`, for `target`.
-fn open_panel(palette: &Palette, target: &str, hex: &str) {
-    let color = color_of(palette, hex);
-    native::open_color_panel(target, [color.r(), color.g(), color.b()]);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::App;
+    use crate::model::Label;
     use crate::paths::AppDirs;
     use crate::settings::Settings;
 
@@ -1039,7 +577,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_label_clicks_toggle_ignore_removed_labels_and_open_the_manager() {
         let directory = tempfile::tempdir().unwrap();
@@ -1178,8 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn the_manager_stays_in_egui_without_a_window_to_host_it() {
-        // Headless fixtures never raise the sheet, so the egui dialog is the one drawn.
+    fn the_manager_waits_for_a_window_to_host_it() {
         assert!(!crate::macos::label_manager::live());
     }
 
@@ -1193,16 +729,6 @@ mod tests {
         assert_eq!(color_of(&palette, "22c55e"), Color32::from_rgb(34, 197, 94));
         assert_eq!(color_of(&palette, "green"), palette.accent);
         assert_eq!(color_of(&palette, "#12345"), palette.accent);
-    }
-
-    #[test]
-    fn a_click_walks_the_preset_colours() {
-        assert_eq!(next_color(PRESET_COLORS[0]), PRESET_COLORS[1]);
-        assert_eq!(
-            next_color(PRESET_COLORS[PRESET_COLORS.len() - 1]),
-            PRESET_COLORS[0]
-        );
-        assert_eq!(next_color("#ffffff"), PRESET_COLORS[0]);
     }
 
     #[test]

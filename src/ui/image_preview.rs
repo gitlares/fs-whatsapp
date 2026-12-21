@@ -10,31 +10,20 @@ use crate::image_preview::PreviewState;
 use crate::model::{Action, MediaItem};
 use crate::theme::{self, Icon};
 
-#[cfg(any(not(feature = "swift"), test, feature = "demo"))]
-mod legacy;
-
 /// The viewer's `Modal`, the layer it is drawn on.
 pub(crate) fn modal_id() -> egui::Id {
     egui::Id::unique("image-preview")
 }
 
-/// Draws the open viewer for this frame: the header, the stage with the
-/// picture or clip, the album strip along the bottom, and the clicks that
-/// move between items or close it.
+/// Reserve the host's modal keyboard boundary on action frames. AppKit
+/// owns the window contents, navigation, hit testing and first responder.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    // Keep the existing modal focus boundary while AppKit owns the entire
-    // media viewer. Do not run the legacy image loader or build its controls.
-    #[cfg(feature = "swift")]
     if crate::macos::photo_viewer::reserve(app, ctx) {
         egui::Modal::new(modal_id())
             .frame(egui::Frame::NONE)
             .backdrop_color(egui::Color32::TRANSPARENT)
             .show(ctx, |_| {});
-        #[cfg(any(test, feature = "demo"))]
-        return;
     }
-    #[cfg(any(not(feature = "swift"), test, feature = "demo"))]
-    legacy::show(app, ctx);
 }
 
 fn viewer_title(chat_title: String, sender: Option<&str>, group: bool) -> String {

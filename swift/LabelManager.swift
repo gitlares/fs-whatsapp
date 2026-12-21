@@ -1,9 +1,5 @@
-// The label manager as a sheet over the main window, written in Swift against
-// the UniFFI contract in `src/swift_bridge.rs`. It is the same sheet as
-// `src/macos/label_manager.m` (the system's own Liquid Glass behind it, the
-// seven Finder colours plus the colour panel, Tab, Return, Escape, VoiceOver),
-// and it draws only what Rust sends: a flat snapshot in, flat events out.
-// Rust owns the labels and applies every change.
+// The native label sheet receives snapshots through UniFFI. It owns focus,
+// keyboard navigation, VoiceOver and the system colour panel. Rust applies edits.
 
 import AppKit
 
@@ -192,10 +188,12 @@ final class SwiftLabelManager: NSObject, LabelManagerHost, NSTextFieldDelegate, 
             rebuild()
             parent?.beginSheet(sheet, completionHandler: nil)
             restoreFocus()
+            #if FS_WHATS_DEMO
             if let path = ProcessInfo.processInfo.environment["FS_WHATS_SWIFT_LABELS_SHOT"] {
                 // For looking at the sheet in the demo: its own views, without the glass.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.shoot(path) }
             }
+            #endif
         } else {
             rebuild()
         }
@@ -577,6 +575,7 @@ final class SwiftLabelManager: NSObject, LabelManagerHost, NSTextFieldDelegate, 
         restoreFocus()
     }
 
+    #if FS_WHATS_DEMO
     private func shoot(_ path: String) {
         guard let view = panel?.contentView,
             let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds),
@@ -585,6 +584,8 @@ final class SwiftLabelManager: NSObject, LabelManagerHost, NSTextFieldDelegate, 
         view.cacheDisplay(in: view.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
+
+    #endif
 
     private func restoreFocus() {
         let want = focusTarget
@@ -606,9 +607,123 @@ final class SwiftLabelManager: NSObject, LabelManagerHost, NSTextFieldDelegate, 
 
 nonisolated(unsafe) private var manager: SwiftLabelManager?
 
+#if FS_WHATS_DEMO
+extension SwiftLabelManager {
+    private func probeButton(_ view: NSView, action: Selector, tag: Int) -> NSButton? {
+        if let button = view as? NSButton, button.action == action, button.tag == tag { return button }
+        for child in view.subviews {
+            if let button = probeButton(child, action: action, tag: tag) { return button }
+        }
+        return nil
+    }
+
+    fileprivate func probe(_ step: Int32) -> (Bool, String) {
+        guard let panel, let root else { return (false, "no sheet") }
+        switch step {
+        case 1:
+            guard let draftField, let createButton else { return (false, "no create button") }
+            panel.makeFirstResponder(draftField)
+            draftField.stringValue = "Probe label"
+            controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: draftField))
+            let enabled = createButton.isEnabled
+            createButton.performClick(nil)
+            return (true, "create enabled=\(enabled ? 1 : 0)")
+        case 2:
+            guard let swatch = probeButton(root, action: #selector(pick(_:)), tag: 4)
+            else { return (false, "no swatch") }
+            swatch.performClick(nil)
+            return (true, "picked blue, new=\(hex(newRGB))")
+        case 3:
+            guard let button = probeButton(root, action: #selector(startEdit(_:)), tag: 0)
+            else { return (false, "no edit button") }
+            button.performClick(nil)
+            guard let editField else { return (false, "no edit field") }
+            let focused = panel.firstResponder === panel.fieldEditor(false, for: editField)
+            editField.stringValue = "Renamed"
+            controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: editField))
+            fieldAction(editField)
+            return (true, "editing field focused=\(focused ? 1 : 0)")
+        case 4:
+            guard let button = probeButton(root, action: #selector(remove(_:)), tag: 0)
+            else { return (false, "no delete button") }
+            button.performClick(nil)
+            return (true, "delete pressed")
+        case 5:
+            cancel()
+            return (true, "escape sent")
+        default:
+            let frame = panel.frame
+            let size = String(format: "%.0fx%.0f", Double(frame.width), Double(frame.height))
+            let inside = parent?.frame.contains(frame) == true ? 1 : 0
+            let key = panel.isKeyWindow ? 1 : 0
+            let sheet = panel.sheetParent != nil ? 1 : 0
+            return (true, "sheet \(size) inside parent=\(inside) key=\(key) sheet=\(sheet) labels=\(labels.count) limit=\(limit)")
+        }
+    }
+
+    // Capture the sheet's view tree as premultiplied RGBA, without compositor glass.
+    fileprivate func snapshot() -> (UnsafeMutablePointer<UInt8>, Int32, Int32, Int32, Int32)? {
+        guard let panel, let parent, let view = panel.contentView,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let width = rep.pixelsWide
+        let height = rep.pixelsHigh
+        guard let out = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: width * 4, bitsPerPixel: 32),
+              let context = NSGraphicsContext(bitmapImageRep: out) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        rep.draw(in: NSRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        NSGraphicsContext.restoreGraphicsState()
+
+        let bytes = width * height * 4
+        guard let bitmap = out.bitmapData, let data = malloc(bytes) else { return nil }
+        memcpy(data, bitmap, bytes)
+        let scale = parent.backingScaleFactor
+        let x = Int32(((panel.frame.minX - parent.frame.minX) * scale).rounded())
+        let y = Int32(((parent.frame.maxY - panel.frame.maxY) * scale).rounded())
+        return (data.assumingMemoryBound(to: UInt8.self), Int32(width), Int32(height), x, y)
+    }
+}
+
+@_cdecl("fs_label_manager_probe")
+public func probeLabelManager(_ step: Int32, _ out: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Bool {
+    let (success, message) = manager?.probe(step) ?? (false, "no sheet")
+    if capacity > 0 {
+        var offset = 0
+        for byte in message.utf8.prefix(capacity - 1) {
+            out[offset] = byte
+            offset += 1
+        }
+        out[offset] = 0
+    }
+    return success
+}
+
+@_cdecl("fs_label_manager_snapshot")
+public func snapshotLabelManager(_ rgba: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+                                 _ width: UnsafeMutablePointer<Int32>, _ height: UnsafeMutablePointer<Int32>,
+                                 _ x: UnsafeMutablePointer<Int32>, _ y: UnsafeMutablePointer<Int32>) -> Bool {
+    guard let (pixels, imageWidth, imageHeight, imageX, imageY) = manager?.snapshot() else { return false }
+    rgba.pointee = pixels
+    width.pointee = imageWidth
+    height.pointee = imageHeight
+    x.pointee = imageX
+    y.pointee = imageY
+    return true
+}
+
+@_cdecl("fs_label_manager_free")
+public func freeLabelManagerSnapshot(_ rgba: UnsafeMutablePointer<UInt8>?) {
+    free(rgba)
+}
+#endif
+
 /// Install the native views once on the AppKit thread.
 @_cdecl("fs_swift_install")
 public func fsSwiftInstall() {
+    UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 150])
     if manager == nil { manager = SwiftLabelManager() }
     registerLabelManager(host: manager!)
     registerLabelMenu(host: SwiftLabelMenu())

@@ -7,10 +7,7 @@ fn main() {
         "FS Whats requires macOS on Apple Silicon"
     );
 
-    if std::env::var_os("CARGO_FEATURE_SWIFT").is_some() {
-        swift();
-    }
-
+    swift();
     println!("cargo:rerun-if-changed=src/macos/thumbnail.m");
     println!("cargo:rerun-if-changed=src/macos/preview.m");
     println!("cargo:rustc-link-lib=framework=Quartz");
@@ -22,21 +19,13 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/chat_list.h");
     println!("cargo:rerun-if-changed=src/macos/rail.m");
     println!("cargo:rerun-if-changed=src/macos/header.m");
-    println!("cargo:rerun-if-changed=src/macos/history.m");
     println!("cargo:rerun-if-changed=src/macos/call_controls.m");
-    println!("cargo:rerun-if-changed=src/macos/labels.m");
     println!("cargo:rerun-if-changed=src/macos/composer.m");
-    println!("cargo:rerun-if-changed=src/macos/label_manager.m");
     println!("cargo:rerun-if-changed=src/macos/settings.m");
     println!("cargo:rerun-if-changed=src/macos/sheet.m");
     println!("cargo:rerun-if-changed=src/macos/info_column.m");
     println!("cargo:rerun-if-changed=src/macos/emoji_panel.m");
     let mut native = cc::Build::new();
-    if std::env::var_os("CARGO_FEATURE_SWIFT").is_none()
-        || std::env::var_os("FS_WHATS_SKIP_SWIFT").is_some()
-    {
-        native.file("src/macos/history.m");
-    }
     native
         .file("src/macos/new_chat.m")
         .file("src/macos/chat_search.m")
@@ -44,9 +33,7 @@ fn main() {
         .file("src/macos/rail.m")
         .file("src/macos/header.m")
         .file("src/macos/call_controls.m")
-        .file("src/macos/labels.m")
         .file("src/macos/composer.m")
-        .file("src/macos/label_manager.m")
         .file("src/macos/settings.m")
         .file("src/macos/sheet.m")
         .file("src/macos/info_column.m")

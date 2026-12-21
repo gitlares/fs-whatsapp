@@ -611,7 +611,6 @@ struct Session {
     queue: VecDeque<(Duration, Picture)>,
     /// Every frame of the current decode has arrived.
     decoded: bool,
-    #[cfg(feature = "swift")]
     inline: Option<Inline>,
     texture: Option<TextureHandle>,
     imported: Option<native::Imported>,
@@ -714,7 +713,6 @@ impl Session {
     }
 
     fn show(&mut self, ctx: &egui::Context, frame: Picture) {
-        #[cfg(feature = "swift")]
         if let Some(inline) = &mut self.inline {
             inline.picture = Some(frame);
             inline.serial = inline.serial.wrapping_add(1);
@@ -751,20 +749,17 @@ impl Session {
 
 // The decoder and clock have a single owner. TextKit borrows the last due
 // frame directly, without also registering a texture in the egui renderer.
-#[cfg(feature = "swift")]
 #[derive(Default)]
 struct Inline {
     picture: Option<Picture>,
     serial: u64,
 }
 
-#[cfg(feature = "swift")]
 pub(crate) enum InlinePixels<'a> {
     Surface(*const std::ffi::c_void),
     Image(&'a RgbaImage),
 }
 
-#[cfg(feature = "swift")]
 impl Player {
     pub(crate) fn route_inline(&mut self, enabled: bool, ctx: &egui::Context) {
         let Some(s) = &mut self.session else { return };
@@ -1120,7 +1115,6 @@ impl Player {
             frames: Some(spawn_decoder(path, from, self.side, self.waker.clone())),
             queue: VecDeque::new(),
             decoded: false,
-            #[cfg(feature = "swift")]
             inline: None,
             texture: None,
             imported: None,
@@ -1715,7 +1709,6 @@ mod tests {
         assert!(playing.position >= paused.position);
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn inline_player_hands_a_paused_frame_back_without_a_second_texture() {
         let ctx = egui::Context::default();

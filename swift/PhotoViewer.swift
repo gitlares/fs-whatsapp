@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreText
 import ImageIO
 
 private var viewerAssociation: UInt8 = 0
@@ -69,6 +70,102 @@ private final class PhotoRequest {
 
 private class PhotoPlane: NSView {
     override var isFlipped: Bool { true }
+}
+
+final class PhotoHeading: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private var textWidth: CGFloat = 0
+    private var rightToLeft = false
+    private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        label.wantsLayer = true
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.setAccessibilityElement(false)
+        addSubview(label)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(motionPreferenceChanged(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit { NSWorkspace.shared.notificationCenter.removeObserver(self) }
+
+    func update(title: String, color: NSColor, frame: NSRect) {
+        let changed = title != label.stringValue
+        let resized = frame.size != self.frame.size
+        if self.frame != frame { self.frame = frame }
+        if label.textColor != color { label.textColor = color }
+        if changed {
+            label.stringValue = title
+            toolTip = title
+            textWidth = ceil(label.intrinsicContentSize.width)
+            rightToLeft = Self.beginsRightToLeft(title)
+        }
+        if changed || resized { layoutTitle() }
+    }
+
+    // The first strong letter determines the reading edge, even when a
+    // filename ends with an extension in a different script.
+    private static func beginsRightToLeft(_ title: String) -> Bool {
+        let firstLine = title.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        guard let index = firstLine.rangeOfCharacter(from: .letters)?.lowerBound else { return false }
+        let offset = index.utf16Offset(in: firstLine)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: firstLine) as CFAttributedString)
+        guard let runs = CTLineGetGlyphRuns(line) as? [CTRun] else { return false }
+        return runs.contains { run in
+            let range = CTRunGetStringRange(run)
+            return offset >= range.location && offset < range.location + range.length
+                && CTRunGetStatus(run).contains(.rightToLeft)
+        }
+    }
+
+    @objc private func motionPreferenceChanged(_ notification: Notification) {
+        useReducedMotion(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    func useReducedMotion(_ enabled: Bool) {
+        guard enabled != reduceMotion else { return }
+        reduceMotion = enabled
+        layoutTitle()
+    }
+
+    private func layoutTitle() {
+        let width = bounds.width
+        let overflow = textWidth - width
+        // Keep the text layer's backing store bounded for oversized titles.
+        let pixelWidth = textWidth * (window?.backingScaleFactor ?? 2)
+        let scrolling = !reduceMotion && width > 0 && overflow > 0 && pixelWidth <= 8192
+        let start = scrolling && rightToLeft ? -overflow : 0
+        let lineWidth = scrolling ? textWidth : width
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        label.layer?.removeAnimation(forKey: "titleScroll")
+        label.alignment = rightToLeft ? .right : .left
+        label.frame = NSRect(x: start, y: 0, width: lineWidth, height: bounds.height)
+        CATransaction.commit()
+        guard scrolling, let line = label.layer else { return }
+        let rest = 3.0
+        let travel = Double(overflow) / 40.0
+        let cycle = 2 * (rest + travel)
+        let distance = Double(rightToLeft ? overflow : -overflow)
+        let ease = CAMediaTimingFunction(controlPoints: 1.0/3.0, 0, 2.0/3.0, 1)
+        let linear = CAMediaTimingFunction(name: .linear)
+        let animation = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        animation.values = [0, 0, distance, distance, 0].map { NSNumber(value: $0) }
+        animation.keyTimes = [0, rest, rest + travel, 2 * rest + travel, cycle]
+            .map { NSNumber(value: $0 / cycle) }
+        animation.timingFunctions = [linear, ease, linear, ease]
+        animation.duration = cycle
+        animation.beginTime = line.convertTime(CACurrentMediaTime(), from: nil)
+        animation.repeatCount = .infinity
+        line.add(animation, forKey: "titleScroll")
+    }
 }
 
 private class PhotoButton: NSButton {
@@ -430,9 +527,10 @@ final class PhotoViewer: NSView {
     private var reported: CGFloat = 0
     private var pan = NSPoint.zero
     private var anchor: NSPoint?
+    private var centerOnAnchor = false
     private var drag: NSPoint?
     private var tracking: NSTrackingArea?
-    private let heading = NSTextField(labelWithString: "")
+    private let heading = PhotoHeading()
     private var tools = [NSButton]()
     private let strip = NSScrollView()
     private let row = PhotoPlane()
@@ -475,9 +573,6 @@ final class PhotoViewer: NSView {
         layer?.addSublayer(viewport)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        heading.font = .systemFont(ofSize: 14, weight: .semibold)
-        heading.lineBreakMode = .byTruncatingTail
-        heading.maximumNumberOfLines = 1
         addSubview(heading)
         for button in [motion, action] {
             button.target = self
@@ -589,11 +684,19 @@ final class PhotoViewer: NSView {
             let center = anchor ?? NSPoint(x: stage.midX, y: stage.midY)
             let old = imageRect
             let factor = zoom / scale
-            pan.x += (center.x-old.midX)*(1-factor)
-            pan.y += (center.y-old.midY)*(1-factor)
+            if centerOnAnchor {
+                pan.x = (old.midX-center.x)*factor
+                pan.y = (old.midY-center.y)*factor
+            } else {
+                pan.x += (center.x-old.midX)*(1-factor)
+                pan.y += (center.y-old.midY)*(1-factor)
+            }
             scale = zoom
         }
-        if zoom != nil { anchor = nil }
+        if zoom != nil {
+            anchor = nil
+            centerOnAnchor = false
+        }
         clampPan()
         let pixels = window?.backingScaleFactor ?? 2
         let side = source.width == 0 ? max(stage.width, stage.height) : max(source.width, source.height)*min(1,scale)
@@ -624,6 +727,7 @@ final class PhotoViewer: NSView {
             unreadable = f.unreadable != 0
             placeholder.image = nil
             anchor = nil
+            centerOnAnchor = false
             if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) {
                 window?.makeFirstResponder(self)
             }
@@ -700,9 +804,8 @@ final class PhotoViewer: NSView {
                 }
             }
         }
-        heading.stringValue = f.title.string
-        heading.textColor = historyColor(f.ink)
-        setAccessibilityLabel(heading.stringValue)
+        let title = f.title.string
+        if heading.toolTip != title { setAccessibilityLabel(title) }
         let left = 14 + CGFloat(f.lights)
         var x = width-14
         let secondary = historyColor(f.secondary)
@@ -744,7 +847,8 @@ final class PhotoViewer: NSView {
             x -= side
             button.frame = NSRect(x: x, y: 13, width: side, height: 30)
         }
-        heading.frame = NSRect(x: left, y: 18, width: max(0, x-left-8), height: 20)
+        heading.update(title: title, color: historyColor(f.ink),
+                       frame: NSRect(x: left, y: 18, width: max(0, x-left-8), height: 20))
         updateArrows()
         tray.isHidden = count < 2
         if count < 2 {
@@ -812,16 +916,19 @@ final class PhotoViewer: NSView {
         addTrackingArea(area)
     }
 
-    private func updateArrows() {
-        guard let window else { return }
-        let show = count > 1 && stage.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    private func updateArrows(at point: NSPoint? = nil) {
+        let location = point ?? window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }
+        let show = count > 1 && location.map { stage.contains($0) } == true
         tools[12].isHidden = !show
         tools[13].isHidden = !show
     }
 
-    override func mouseMoved(with event: NSEvent) { updateArrows() }
-    override func mouseEntered(with event: NSEvent) { updateArrows() }
-    override func mouseExited(with event: NSEvent) { updateArrows() }
+    override func mouseMoved(with event: NSEvent) { updateArrows(at: convert(event.locationInWindow, from: nil)) }
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) {
+        tools[12].isHidden = true
+        tools[13].isHidden = true
+    }
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         guard stage.contains(pt) else {
@@ -835,7 +942,11 @@ final class PhotoViewer: NSView {
         }
         guard canZoom else { return }
         guard imageRect.contains(pt) else { emit(0); return }
-        if event.clickCount == 2 { anchor = pt; emit(4) }
+        if event.clickCount == 2 {
+            anchor = pt
+            centerOnAnchor = true
+            emit(4)
+        }
         else { drag = pt }
     }
     override func mouseUp(with event: NSEvent) { drag = nil }
@@ -849,22 +960,34 @@ final class PhotoViewer: NSView {
         positionPicture()
     }
     override func scrollWheel(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
+        scroll(at: convert(event.locationInWindow, from: nil),
+               x: event.scrollingDeltaX, y: event.scrollingDeltaY,
+               notches: event.deltaY, precise: event.hasPreciseScrollingDeltas, modifiers: event.modifierFlags)
+    }
+
+    func scroll(at point: NSPoint, x: CGFloat, y: CGFloat, notches: CGFloat,
+                precise: Bool, modifiers: NSEvent.ModifierFlags) {
         guard canZoom, stage.contains(point) else { return }
-        if event.hasPreciseScrollingDeltas && event.modifierFlags.intersection([.control,.command]).isEmpty {
-            pan.x += event.scrollingDeltaX
-            pan.y += event.scrollingDeltaY
+        if !precise {
+            if notches != 0 { zoom(at: point, by: pow(1.25, notches)) }
+        } else if modifiers.intersection([.control, .command]).isEmpty {
+            pan.x += x
+            pan.y += y
             clampPan()
             positionPicture()
-        } else if event.scrollingDeltaY != 0 {
-            anchor = point
-            emit(15, 0, exp(max(-1.0,min(1.0,Double(event.scrollingDeltaY)*0.08))))
+        } else if y != 0 {
+            zoom(at: point, by: exp(max(-1, min(1, y*0.08))))
         }
     }
     override func magnify(with event: NSEvent) {
-        guard canZoom else { return }
-        anchor = convert(event.locationInWindow, from: nil)
-        emit(15, 0, max(0.1, 1+event.magnification))
+        zoom(at: convert(event.locationInWindow, from: nil), by: max(0.1, 1+event.magnification))
+    }
+
+    func zoom(at point: NSPoint, by factor: CGFloat) {
+        guard canZoom, stage.contains(point) else { return }
+        anchor = point
+        centerOnAnchor = false
+        emit(15, 0, factor)
     }
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {

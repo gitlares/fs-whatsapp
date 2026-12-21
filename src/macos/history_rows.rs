@@ -1,8 +1,7 @@
 //! What the native history draws, as plain rows built from a chat's real
 //! messages, and the decision whether it may draw a chat at all.
 //!
-//! Swift can also draw parsed spans. Keep the old text-only gate in builds
-//! with the Objective-C renderer. Swift also accepts individual attachments.
+//! Swift renders parsed spans, media and interactive rows in one transcript.
 use crate::model::{Content, Delivery, Message};
 use std::collections::HashSet;
 
@@ -29,7 +28,6 @@ pub enum Tick {
     Failed,
 }
 
-#[cfg(feature = "swift")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quote {
     pub name: String,
@@ -40,7 +38,6 @@ pub struct Quote {
 }
 
 /// Presentation only. Rust resolves action indices against the live message.
-#[cfg(feature = "swift")]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choice {
     pub label: String,
@@ -55,7 +52,6 @@ pub struct Choice {
 
 /// One child of a carousel. Negative event codes are local to the parent row.
 /// The first two address the picture (click and automatic download).
-#[cfg(feature = "swift")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slide {
     pub spans: Box<[crate::markup::Span]>,
@@ -64,7 +60,6 @@ pub struct Slide {
     pub picture_label: String,
 }
 
-#[cfg(feature = "swift")]
 fn slides(message: &Message, ctx: &Context<'_>) -> Box<[Slide]> {
     use crate::model::{InteractiveAction, MediaState};
     let Content::Interactive {
@@ -146,29 +141,18 @@ pub struct Row {
     /// The body, or the pill's words.
     pub text: String,
     /// Styled messages use these spans instead of a duplicate body string.
-    #[cfg(feature = "swift")]
     pub spans: Box<[crate::markup::Span]>,
     /// Revision only. No second copy of file contents or thumbnails.
-    #[cfg(feature = "swift")]
     pub media: Option<u64>,
     /// The sender's name above an incoming group message.
     pub name: Option<String>,
     pub name_hue: f32,
-    #[cfg(not(feature = "swift"))]
-    pub quote: Option<String>,
-    #[cfg(feature = "swift")]
     pub quote: Option<Box<Quote>>,
-    #[cfg(feature = "swift")]
     pub flags: u8,
-    #[cfg(feature = "swift")]
     pub choices: Box<[Choice]>,
-    #[cfg(feature = "swift")]
     pub slides: Box<[Slide]>,
-    #[cfg(feature = "swift")]
     pub album_len: u8,
-    #[cfg(feature = "swift")]
     pub revision: u64,
-    #[cfg(feature = "swift")]
     pub call_detail: Option<Box<str>>,
     /// "❤️ 2  😂 1".
     pub reactions: String,
@@ -185,12 +169,9 @@ pub struct Row {
 pub struct Context<'a> {
     pub group: bool,
     pub locale: crate::i18n::Locale,
-    #[cfg(feature = "swift")]
     pub mention_name: &'a dyn Fn(&str) -> String,
     pub name_of: &'a dyn Fn(&str, Option<&str>) -> String,
-    #[cfg(feature = "swift")]
     pub me: Option<&'a str>,
-    #[cfg(feature = "swift")]
     pub chat_name: &'a str,
     pub my_name: &'a str,
     pub starred: Option<&'a HashSet<String>>,
@@ -208,15 +189,6 @@ pub fn key_of(text: &str) -> u64 {
     hash | 1
 }
 
-/// Whether `text` is plain: nothing egui would draw as a link, a mention or
-/// formatting.
-#[cfg(not(feature = "swift"))]
-fn plain(text: &str) -> bool {
-    crate::markup::links(text).is_empty()
-        && !text.chars().any(|c| matches!(c, '*' | '_' | '~' | '`'))
-}
-
-#[cfg(feature = "swift")]
 pub(crate) fn media_revision(message: &Message) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let content = &message.content;
@@ -309,7 +281,6 @@ pub(crate) fn media_revision(message: &Message) -> Option<u64> {
     Some(hash.finish())
 }
 
-#[cfg(feature = "swift")]
 pub fn shared_card(content: &Content) -> bool {
     matches!(
         content,
@@ -322,31 +293,7 @@ pub fn shared_card(content: &Content) -> bool {
     )
 }
 
-// Only the old Objective-C experiment is text-only. Swift matches
-// Content exhaustively below and has no per-chat renderer switch.
-#[cfg(not(feature = "swift"))]
-fn plain_message(message: &Message) -> bool {
-    !message.forwarded
-        && message.mentions.is_empty()
-        && message.thumbnail.is_none()
-        && message.quoted.as_ref().is_none_or(|quoted| {
-            quoted.chat.is_none()
-                && quoted.labelled == Some(false)
-                && quoted.mentions.is_empty()
-                && plain(&quoted.summary)
-        })
-        && match &message.content {
-            Content::Text { text, preview } => preview.is_none() && plain(text),
-            Content::Revoked | Content::DisappearingTimer { .. } => true,
-            _ => false,
-        }
-}
-
 fn chat_supported(messages: &[Message]) -> bool {
-    #[cfg(not(feature = "swift"))]
-    if !messages.iter().all(plain_message) {
-        return false;
-    }
     !messages.is_empty()
 }
 
@@ -369,7 +316,6 @@ fn tick_of(message: &Message) -> Tick {
     }
 }
 
-#[cfg(feature = "swift")]
 pub fn interaction_revision(message: &Message) -> u64 {
     use std::hash::{Hash, Hasher};
     if message.quoted.is_none()
@@ -483,7 +429,6 @@ pub fn interaction_revision(message: &Message) -> u64 {
     h.finish()
 }
 
-#[cfg(feature = "swift")]
 fn reaction_line(message: &Message) -> String {
     if message.reactions.is_empty() {
         return String::new();
@@ -498,32 +443,6 @@ fn reaction_line(message: &Message) -> String {
     }
     label.push_str(&message.reactions.len().to_string());
     label
-}
-
-/// Reactions grouped by emoji, in the order they first appear.
-#[cfg(not(feature = "swift"))]
-fn reaction_line(message: &Message) -> String {
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    for reaction in &message.reactions {
-        match counts
-            .iter_mut()
-            .find(|(emoji, _)| *emoji == reaction.emoji)
-        {
-            Some((_, count)) => *count += 1,
-            None => counts.push((&reaction.emoji, 1)),
-        }
-    }
-    counts
-        .iter()
-        .map(|(emoji, count)| {
-            if *count > 1 {
-                format!("{emoji} {count}")
-            } else {
-                (*emoji).to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("  ")
 }
 
 /// One position in the transcript. Never retain a second copy of the
@@ -587,14 +506,12 @@ pub(crate) fn materialize(
         }
         rows.push(row(slot, message, messages, context));
     }
-    #[cfg(feature = "swift")]
     group_tiles(&mut rows, slots, messages);
     Some(rows)
 }
 
 // The grid owns presentation only. Every tile keeps its own row key and
 // revision. Never fold a separator, second caption, quote or reaction away.
-#[cfg(feature = "swift")]
 fn group_tiles(rows: &mut [Row], slots: &[Slot], messages: &[Message]) {
     let mut i = 0;
     while i < rows.len() {
@@ -630,7 +547,6 @@ fn group_tiles(rows: &mut [Row], slots: &[Slot], messages: &[Message]) {
     }
 }
 
-#[cfg(feature = "swift")]
 fn mentions(
     refs: &[crate::model::MentionRef],
     context: &Context<'_>,
@@ -643,7 +559,6 @@ fn mentions(
         .collect()
 }
 
-#[cfg(feature = "swift")]
 fn styled_body(
     text: &str,
     message: &Message,
@@ -673,24 +588,16 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             own: false,
             timestamp: message.timestamp,
             text: crate::util::day_label(context.locale, message.timestamp),
-            #[cfg(feature = "swift")]
             spans: Box::default(),
-            #[cfg(feature = "swift")]
             media: None,
             name: None,
             name_hue: 0.0,
             quote: None,
-            #[cfg(feature = "swift")]
             flags: 0,
-            #[cfg(feature = "swift")]
             choices: Box::default(),
-            #[cfg(feature = "swift")]
             slides: Box::default(),
-            #[cfg(feature = "swift")]
             album_len: 0,
-            #[cfg(feature = "swift")]
             revision: 0,
-            #[cfg(feature = "swift")]
             call_detail: None,
             reactions: String::new(),
             edited: false,
@@ -715,24 +622,16 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
                 count,
             )
             .replace("{}", &count.to_string()),
-            #[cfg(feature = "swift")]
             spans: Box::default(),
-            #[cfg(feature = "swift")]
             media: None,
             name: None,
             name_hue: 0.0,
             quote: None,
-            #[cfg(feature = "swift")]
             flags: 0,
-            #[cfg(feature = "swift")]
             choices: Box::default(),
-            #[cfg(feature = "swift")]
             slides: Box::default(),
-            #[cfg(feature = "swift")]
             album_len: 0,
-            #[cfg(feature = "swift")]
             revision: 0,
-            #[cfg(feature = "swift")]
             call_detail: None,
             reactions: String::new(),
             edited: false,
@@ -761,24 +660,16 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             own: false,
             timestamp: message.timestamp,
             text: crate::util::disappearing_change(context.locale, &name, *seconds),
-            #[cfg(feature = "swift")]
             spans: Box::default(),
-            #[cfg(feature = "swift")]
             media: None,
             name: None,
             name_hue: 0.0,
             quote: None,
-            #[cfg(feature = "swift")]
             flags: 0,
-            #[cfg(feature = "swift")]
             choices: Box::default(),
-            #[cfg(feature = "swift")]
             slides: Box::default(),
-            #[cfg(feature = "swift")]
             album_len: 0,
-            #[cfg(feature = "swift")]
             revision: 0,
-            #[cfg(feature = "swift")]
             call_detail: None,
             reactions: String::new(),
             edited: false,
@@ -788,9 +679,7 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             copy_header: String::new(),
         };
     }
-    #[cfg(feature = "swift")]
     let call = crate::ui::calls::Entry::of(message);
-    #[cfg(feature = "swift")]
     let (text, spans) = match &message.content {
         Content::Text { text, .. } | Content::Interactive { text, card: None } => {
             styled_body(text, message, context)
@@ -824,12 +713,6 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             Box::default(),
         ),
     };
-    #[cfg(not(feature = "swift"))]
-    let text = match &message.content {
-        Content::Text { text, .. } => text.clone(),
-        _ => crate::i18n::gettext(context.locale, "This message was deleted").into_owned(),
-    };
-    #[cfg(feature = "swift")]
     let quote = message.quoted.as_ref().map(|q| {
         use crate::ui::conversation::{loaded_quote_preview, preferred_quote_name};
         let direct = !context.group
@@ -860,16 +743,6 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
                 .into_boxed_slice(),
         })
     });
-    #[cfg(not(feature = "swift"))]
-    let quote = message.quoted.as_ref().map(|quoted| {
-        let name = quoted
-            .sender_name
-            .clone()
-            .unwrap_or_else(|| (context.name_of)(&quoted.sender, None));
-        let summary = &quoted.summary;
-        let summary: String = summary.chars().take(120).collect();
-        format!("{name}: {summary}")
-    });
     Row {
         key: slot.key,
         kind: Kind::Message,
@@ -877,20 +750,14 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
         own: message.from_me,
         timestamp: message.timestamp,
         text,
-        #[cfg(feature = "swift")]
         spans,
-        #[cfg(feature = "swift")]
         media: media_revision(message),
         name: (context.group && !message.from_me).then(|| who.clone()),
         name_hue: crate::util::hue(&message.sender),
         quote,
-        #[cfg(feature = "swift")]
         choices: Box::default(),
-        #[cfg(feature = "swift")]
         slides: slides(message, context),
-        #[cfg(feature = "swift")]
         album_len: 0,
-        #[cfg(feature = "swift")]
         flags: (u8::from(message.forwarded) << 2)
             | (u8::from(message.reactions.iter().any(|r| r.from_me)) << 3)
             | (u8::from(call.is_some()) << 4)
@@ -899,9 +766,7 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
             | (u8::from(
                 slot.source > 0 && !crate::ui::conversation::last_of_run(_loaded, slot.source - 1),
             ) << 7),
-        #[cfg(feature = "swift")]
         revision: interaction_revision(message),
-        #[cfg(feature = "swift")]
         call_detail: call
             .and_then(|entry| entry.detail(context.locale))
             .map(String::into_boxed_str),
@@ -954,7 +819,6 @@ pub fn diff(old: &[Row], new: &[Row]) -> Change {
         let added = new.len() - old.len();
         // A prepend sends only the new prefix over the ABI. An album that
         // absorbs a previously standalone tile needs the old rows too.
-        #[cfg(feature = "swift")]
         if new[..added]
             .iter()
             .enumerate()
@@ -1103,11 +967,8 @@ pub(super) mod tests {
             group: false,
             locale: crate::i18n::Locale::English,
             name_of,
-            #[cfg(feature = "swift")]
             mention_name: &|id| id.to_owned(),
-            #[cfg(feature = "swift")]
             me: Some("me"),
-            #[cfg(feature = "swift")]
             chat_name: "Ada",
             my_name: "Me",
             starred: None,
@@ -1138,26 +999,20 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_swift_accepts_rich_text_and_forwards() {
-        assert_eq!(
-            supported(&text("1", false, 1, "see https://example.com")),
-            cfg!(feature = "swift")
-        );
-        assert_eq!(
-            supported(&text("2", false, 1, "this is *bold*")),
-            cfg!(feature = "swift")
-        );
+    fn transcript_accepts_rich_text_and_forwards() {
+        assert!(supported(&text("1", false, 1, "see https://example.com")));
+        assert!(supported(&text("2", false, 1, "this is *bold*")));
         let mut forwarded = text("3", false, 1, "hi");
         forwarded.forwarded = true;
-        assert_eq!(supported(&forwarded), cfg!(feature = "swift"));
+        assert!(supported(&forwarded));
         let mut mentioned = text("4", false, 1, "hi @1234");
         mentioned.mentions.push(crate::model::MentionRef {
             user: "1234".into(),
             id: "1234@s.whatsapp.net".into(),
         });
-        assert_eq!(supported(&mentioned), cfg!(feature = "swift"));
+        assert!(supported(&mentioned));
         let other = message("5", false, 1, Content::Unsupported { what: "x".into() });
-        assert_eq!(supported(&other), cfg!(feature = "swift"));
+        assert!(supported(&other));
     }
 
     #[test]
@@ -1173,10 +1028,7 @@ pub(super) mod tests {
                 what: "media".into(),
             },
         ));
-        assert_eq!(
-            build(&rows, &context(&name, None)).is_some(),
-            cfg!(feature = "swift")
-        );
+        assert!(build(&rows, &context(&name, None)).is_some());
         assert!(!chat_supported(&[]), "an empty chat has nothing to draw");
     }
 
@@ -1194,9 +1046,9 @@ pub(super) mod tests {
         });
         assert!(supported(&quoted));
         quoted.quoted.as_mut().unwrap().labelled = Some(true);
-        assert_eq!(supported(&quoted), cfg!(feature = "swift"));
+        assert!(supported(&quoted));
         quoted.quoted.as_mut().unwrap().labelled = None;
-        assert_eq!(supported(&quoted), cfg!(feature = "swift"));
+        assert!(supported(&quoted));
     }
 
     #[test]
@@ -1240,14 +1092,7 @@ pub(super) mod tests {
             ]
         );
         assert_eq!(rows[2].text, "2 unread messages");
-        assert_eq!(
-            rows[3].reactions,
-            if cfg!(feature = "swift") {
-                "❤️ 😂 3"
-            } else {
-                "❤️ 2  😂"
-            }
-        );
+        assert_eq!(rows[3].reactions, "❤️ 😂 3");
         assert_eq!(rows[1].tick, Tick::Read);
         assert_eq!(rows[3].tick, Tick::None);
         assert!(
@@ -1290,7 +1135,6 @@ pub(super) mod tests {
         assert_eq!(diff(&old, &build_of(3..5)), Change::Reset);
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn continuing_a_run_does_not_reset_the_document() {
         let name = |id: &str, _: Option<&str>| id.to_owned();
@@ -1350,22 +1194,13 @@ pub(super) mod tests {
         messages.swap(0, 4999);
         assert!(materialize(tail, &messages, &ctx).is_none());
         messages[0].content = Content::text("https://example.org");
-        assert_eq!(
-            index(&messages, ctx.locale, None).is_some(),
-            cfg!(feature = "swift")
-        );
+        assert!(index(&messages, ctx.locale, None).is_some());
         messages[0].forwarded = true;
-        assert_eq!(
-            index(&messages, ctx.locale, None).is_some(),
-            cfg!(feature = "swift")
-        );
+        assert!(index(&messages, ctx.locale, None).is_some());
         messages[0].content = Content::Unsupported {
             what: "fixture".into(),
         };
-        assert_eq!(
-            index(&messages, ctx.locale, None).is_some(),
-            cfg!(feature = "swift")
-        );
+        assert!(index(&messages, ctx.locale, None).is_some());
     }
 
     #[test]

@@ -292,11 +292,12 @@ struct HistoryTests {
     }
 
     private static var expectedGalleryToken: UInt64 = 0
+    private static var galleryFactor = 0.0
 
     private static func gallery(_ host: NSView) {
         let view = Unmanaged.passUnretained(host).toOpaque()
         let path = Array(URL(fileURLWithPath: "packaging/macos/FS-Wink-Plano.png").path.utf8)
-        let labels = Array(repeating: FSHStr(), count: 28)
+        let photoLabel = Array("Photo".utf8)
         var frame = FSPhotoFrame()
         frame.token = 9
         frame.fit = 1
@@ -306,6 +307,7 @@ struct HistoryTests {
         frame.length = 3
         frame.selected = 1
         frame.lights = 78
+        var title = "Rust Berlin"
         func present(missing: Bool = false) {
             expectedGalleryToken = frame.token
             path.withUnsafeBufferPointer { p in
@@ -317,14 +319,22 @@ struct HistoryTests {
                     tile.path = frame.path
                     items.append(tile)
                 }
-                labels.withUnsafeBufferPointer { strings in
-                    frame.labels = strings.baseAddress
-                    items.withUnsafeBufferPointer { tiles in
-                        frame.tiles = tiles.baseAddress
-                        showNativePhoto(view, &frame, { token, kind, value, _ in
-                            HistoryTests.check(token == HistoryTests.expectedGalleryToken)
-                            HistoryTests.event = (kind, Int64(bitPattern: value))
-                        })
+                photoLabel.withUnsafeBufferPointer { photo in
+                    var labels = Array(repeating: FSHStr(), count: 28)
+                    labels[15] = FSHStr(ptr: photo.baseAddress, len: photo.count)
+                    Array(title.utf8).withUnsafeBufferPointer { heading in
+                        frame.title = FSHStr(ptr: heading.baseAddress, len: heading.count)
+                        labels.withUnsafeBufferPointer { strings in
+                            frame.labels = strings.baseAddress
+                            items.withUnsafeBufferPointer { tiles in
+                                frame.tiles = tiles.baseAddress
+                                showNativePhoto(view, &frame, { token, kind, value, factor in
+                                    HistoryTests.check(token == HistoryTests.expectedGalleryToken)
+                                    HistoryTests.event = (kind, Int64(bitPattern: value))
+                                    HistoryTests.galleryFactor = factor
+                                })
+                            }
+                        }
                     }
                 }
             }
@@ -347,25 +357,193 @@ struct HistoryTests {
         present()
         check(host.subviews.count == 1 && viewer.frame == host.bounds)
         check(!buttons[6].isHidden && buttons[11].frame.minX >= frame.lights)
-        func press(_ key: UInt16) {
-            let stroke = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-                timestamp: 0, windowNumber: host.window!.windowNumber, context: nil, characters: "",
-                charactersIgnoringModifiers: "", isARepeat: false, keyCode: key)!
+        func press(_ key: UInt16, _ characters: String = "", modifiers: NSEvent.ModifierFlags = []) {
+            let stroke = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: 0, windowNumber: host.window!.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: key)!
             host.window!.firstResponder!.keyDown(with: stroke)
         }
         press(48)
         check(host.window!.firstResponder === buttons[0])
+        press(36)
+        check(event?.0 == 0)
+        press(123)
+        check(event?.0 == 12)
         press(124)
         check(event?.0 == 13)
         press(53)
         check(event?.0 == 0)
-        // One AppKit viewer throughout photo, motion clip and pending download.
+        buttons[11].performClick(nil)
+        check(event?.0 == 11)
+        let zoomShortcuts: [(UInt16, String, Int32)] = [(24, "+", 3), (27, "-", 5), (29, "0", 18)]
+        for (key, character, kind) in zoomShortcuts {
+            press(key, character, modifiers: [.command, .shift])
+            check(event?.0 == kind && viewer.bounds.size == host.bounds.size)
+        }
+
+        let heading = viewer.subviews.compactMap { $0 as? PhotoHeading }.first!
+        let label = heading.subviews.first as! NSTextField
+        let names = [("holiday_photo_from_the_beach_with_everyone_at_sunset.jpg", false),
+                     ("תמונה_מהחופשה_בים_עם_כל_המשפחה_בשקיעה_הארוכה.jpg", true)]
+        for (name, rtl) in names {
+            title = name
+            present()
+            check(heading.frame.minX >= frame.lights && heading.frame.width > 0)
+            check(heading.frame.maxX < buttons[11].frame.minX)
+            check(heading.layer?.masksToBounds == true && heading.toolTip == name)
+            check(label.stringValue == name && viewer.accessibilityLabel() == name)
+            heading.useReducedMotion(false)
+            let overflow = label.frame.width - heading.bounds.width
+            check(overflow > 0)
+            check(rtl ? label.frame.maxX == heading.bounds.maxX : label.frame.minX == 0)
+            let scroll = label.layer!.animation(forKey: "titleScroll") as! CAKeyframeAnimation
+            let travel = Double(overflow) / 40
+            let cycle = 2 * (3 + travel)
+            check(abs(scroll.duration - cycle) < 0.001 && scroll.repeatCount == .infinity)
+            check(scroll.keyTimes?.map(\.doubleValue) == [0, 3, 3 + travel, 6 + travel, cycle].map { $0 / cycle })
+            let distance = Double(rtl ? overflow : -overflow)
+            check((scroll.values as? [NSNumber])?.map(\.doubleValue) == [0, 0, distance, distance, 0])
+            present()
+            check(label.layer!.animation(forKey: "titleScroll")?.beginTime == scroll.beginTime)
+            heading.useReducedMotion(true)
+            check(label.layer!.animation(forKey: "titleScroll") == nil)
+            check(label.frame == heading.bounds && label.lineBreakMode == .byTruncatingTail)
+        }
+        heading.useReducedMotion(false)
+        title = String(repeating: "Very long photo name ", count: 200)
+        present()
+        check(label.layer!.animation(forKey: "titleScroll") == nil)
+        check(label.frame == heading.bounds && heading.toolTip == title)
+        heading.useReducedMotion(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        title = "Photo"
+        host.window!.setContentSize(NSSize(width: 700, height: 460))
+        present()
+        check(label.layer!.animation(forKey: "titleScroll") == nil)
+        host.window!.setContentSize(NSSize(width: 510, height: 460))
+        present()
+
         func controls(_ parent: NSView) -> [NSButton] {
             parent.subviews.flatMap { child in
                 if let button = child as? NSButton { return [button] }
                 return controls(child)
             }
         }
+        func mouse(_ type: NSEvent.EventType, at point: NSPoint, clicks: Int = 1) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: viewer.convert(point, to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: host.window!.windowNumber,
+                context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)!
+        }
+        let tiles = controls(viewer).filter { $0.accessibilityLabel()?.hasPrefix("Photo ") == true }
+            .sorted { $0.frame.minX < $1.frame.minX }
+        check(tiles.count == 3)
+        let squares = tiles.map { $0.layer!.sublayers!.first! }
+        let initial = squares.map(\.frame)
+        check(initial[0].width < initial[1].width)
+        let hover = mouse(.mouseMoved, at: .zero)
+        tiles[0].mouseEntered(with: hover)
+        check(squares[0].frame.width > initial[1].width && squares[0].frame.midY < initial[0].midY)
+        tiles[0].mouseExited(with: hover)
+        check(squares[0].frame == initial[0])
+        tiles[0].performClick(nil)
+        check(event?.0 == 14 && event?.1 == 7)
+        frame.selected = 0
+        present()
+        check(squares[0].frame.width == initial[1].width && squares[1].frame.width == initial[0].width)
+        press(124)
+        check(event?.0 == 13)
+        frame.selected = 1
+        present()
+        check(squares.map(\.frame) == initial)
+
+        let viewport = viewer.layer!.sublayers!.first!
+        let photo = viewport.sublayers!.first!
+        let stage = viewport.frame
+        let center = NSPoint(x: stage.midX, y: stage.midY)
+        func picture() -> NSRect { photo.frame.offsetBy(dx: stage.minX, dy: stage.minY) }
+        func zoom(_ scale: CGFloat? = nil) {
+            frame.fit = scale == nil ? 1 : 0
+            frame.zoom = Float(scale ?? 1)
+            present()
+        }
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a-b) < 0.01 }
+        let fitted = picture()
+        let fitScale = fitted.width / 1024
+        check(fitScale > 0 && fitScale < 1)
+        viewer.mouseMoved(with: mouse(.mouseMoved, at: center))
+        check(!buttons[12].isHidden && !buttons[13].isHidden)
+        check(buttons[12].frame.minX == 12 && buttons[13].frame.maxX == stage.maxX - 12)
+        check(buttons[12].frame.midY == stage.midY && buttons[13].frame.midY == stage.midY)
+        buttons[13].performClick(nil)
+        check(event?.0 == 13)
+        buttons[12].performClick(nil)
+        check(event?.0 == 12)
+        viewer.mouseExited(with: hover)
+        check(buttons[12].isHidden && buttons[13].isHidden)
+
+        let wheelModifiers: [NSEvent.ModifierFlags] = [[], [.command], [.control]]
+        for modifiers in wheelModifiers {
+            for (notch, factor) in [(1.0, 1.25), (-1.0, 0.8)] {
+                event = nil
+                viewer.scroll(at: center, x: 0, y: 0, notches: notch, precise: false, modifiers: modifiers)
+                check(event?.0 == 15 && near(galleryFactor, factor))
+            }
+        }
+        // Feed the magnification factor through the same route as AppKit's pinch event.
+        viewer.zoom(at: center, by: 1.2)
+        check(event?.0 == 15 && near(galleryFactor, 1.2))
+        zoom(fitScale * galleryFactor)
+        check(near(picture().width, fitted.width * 1.2))
+
+        zoom(1)
+        let beforePan = picture()
+        event = nil
+        viewer.scroll(at: center, x: 0, y: -60, notches: 0, precise: true, modifiers: [])
+        check(event == nil && near(picture().minY, beforePan.minY - 60))
+        check(near(picture().width, beforePan.width))
+        let beforeDrag = picture()
+        viewer.mouseDown(with: mouse(.leftMouseDown, at: center))
+        let end = NSPoint(x: center.x + 65, y: center.y - 100)
+        viewer.mouseDragged(with: mouse(.leftMouseDragged, at: end))
+        viewer.mouseUp(with: mouse(.leftMouseUp, at: end))
+        check(event == nil && near(picture().minX, beforeDrag.minX + 65) && near(picture().minY, beforeDrag.minY - 100))
+
+        zoom()
+        zoom(1)
+        let spot = NSPoint(x: center.x - 120, y: center.y - 70)
+        let beforeWheel = picture()
+        let fraction = NSPoint(x: (spot.x-beforeWheel.minX)/beforeWheel.width,
+                               y: (spot.y-beforeWheel.minY)/beforeWheel.height)
+        viewer.scroll(at: spot, x: 0, y: 0, notches: 1, precise: false, modifiers: [])
+        zoom(galleryFactor)
+        let afterWheel = picture()
+        check(near(afterWheel.minX + fraction.x*afterWheel.width, spot.x))
+        check(near(afterWheel.minY + fraction.y*afterWheel.height, spot.y))
+
+        zoom()
+        let clicked = NSPoint(x: fitted.midX, y: fitted.minY + 0.4*fitted.height)
+        viewer.mouseDown(with: mouse(.leftMouseDown, at: clicked, clicks: 2))
+        check(event?.0 == 4)
+        zoom(1)
+        let actual = picture()
+        check(near(actual.width, 1024) && near(actual.midX, center.x))
+        check(near(actual.minY + 0.4*actual.height, center.y))
+        viewer.mouseDown(with: mouse(.leftMouseDown, at: center, clicks: 2))
+        check(event?.0 == 4)
+        zoom()
+        check(picture() == fitted)
+        for factor in [0.8, 0.512] {
+            zoom(fitScale * factor)
+            event = nil
+            viewer.mouseDown(with: mouse(.leftMouseDown, at: center))
+            viewer.mouseUp(with: mouse(.leftMouseUp, at: center))
+            check(event == nil)
+            let beside = NSPoint(x: picture().minX - 20, y: center.y)
+            viewer.mouseDown(with: mouse(.leftMouseDown, at: beside))
+            check(event?.0 == 0)
+        }
+        zoom()
+
+        // One AppKit viewer throughout photo, motion clip and pending download.
         frame.motion = 1
         present()
         let motion = controls(viewer).first { $0.tag == 24 }!

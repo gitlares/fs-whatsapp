@@ -16099,10 +16099,10 @@ mod tests {
         }
     }
 
-    /// The composer keeps its draft while the preview is open: Enter does not
-    /// send it, and Tab and Enter reach the preview's own controls instead.
+    /// Opening and closing the native viewer preserves the draft, even if
+    /// Enter arrives before the native window takes focus.
     #[test]
-    fn the_image_preview_owns_the_keyboard() {
+    fn opening_the_image_preview_preserves_the_draft() {
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
@@ -16118,114 +16118,18 @@ mod tests {
             chat: crate::demo::SAMPLES[0].id.to_owned(),
             message: "ada-photo".to_owned(),
         });
-        // Enter in the very frame the preview opens, before egui knows about
-        // the modal layer.
+        // Enter arrives before the platform view can take focus.
         frame_with(
             &mut app,
             &ctx,
             vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
         );
-        render(&mut app, &ctx);
         assert_eq!(app.composer, "draft", "Enter must not send the draft");
         assert!(app.image_preview.is_some());
-
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
-        );
+        app.actions.push(crate::model::Action::CloseImagePreview);
         render(&mut app, &ctx);
-        let focused = ctx
-            .memory(|memory| memory.focused())
-            .and_then(|id| ctx.read_response(id))
-            .expect("Tab focuses a preview control");
-        assert_eq!(focused.layer_id.id, egui::Id::unique("image-preview"));
-
-        // The first control is Close; Enter activates it.
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
-        );
-        render(&mut app, &ctx);
-        assert!(app.image_preview.is_none(), "Enter activates Close");
+        assert!(app.image_preview.is_none());
         assert_eq!(app.composer, "draft");
-    }
-
-    #[test]
-    fn album_selection_grows_in_place_on_click_and_arrow_navigation() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        apply_flags(&mut app, Some("preview"));
-        render(&mut app, &ctx);
-        let mut tiles = |events| {
-            frame_sized(&mut app, &ctx, 780.0, events)
-                .into_iter()
-                .filter_map(|shape| match shape.shape {
-                    egui::Shape::Rect(r)
-                        if r.rect.top() > 680.0
-                            && (r.rect.width() - r.rect.height()).abs() < 0.01
-                            && r.rect.width() >= 50.0
-                            && r.stroke.is_empty()
-                            && r.brush.is_none() =>
-                    {
-                        Some(r.rect)
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let initial = tiles(vec![]);
-        assert_eq!(initial.len(), 3);
-        let small = initial[0].width();
-        let large = initial[1].width();
-        assert!(large > small);
-        let pos = initial[0].center();
-        tiles(vec![egui::Event::PointerMoved(pos)]);
-        let mut moving = false;
-        for _ in 0..16 {
-            let tile = tiles(vec![])[0];
-            moving |= tile.width() > small && tile.width() < large && tile.center().y < pos.y;
-        }
-        assert!(moving);
-        let raised = tiles(vec![])[0];
-        assert!(raised.width() > large && raised.center().y < pos.y);
-        tiles(vec![egui::Event::PointerGone]);
-        for _ in 0..16 {
-            tiles(vec![]);
-        }
-        assert_eq!(tiles(vec![]), initial);
-        tiles(vec![egui::Event::PointerMoved(pos)]);
-        for pressed in [true, false] {
-            tiles(vec![egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            }]);
-        }
-        tiles(vec![egui::Event::PointerGone]);
-        for (from, to) in [(1, 0), (0, 1)] {
-            if to == 1 {
-                tiles(vec![key(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
-            }
-            let mut intermediate = false;
-            for _ in 0..16 {
-                let row = tiles(vec![]);
-                for index in [from, to] {
-                    assert!((row[index].center().x - initial[index].center().x).abs() < 0.01);
-                }
-                intermediate |= row[to].width() > small
-                    && row[to].width() < large
-                    && row[from].width() > small
-                    && row[from].width() < large;
-            }
-            assert!(intermediate, "selection jumped from {from} to {to}");
-            let settled = tiles(vec![]);
-            assert_eq!(settled[to].width(), large);
-            assert_eq!(settled[from].width(), small);
-        }
     }
 
     #[test]
@@ -16265,7 +16169,6 @@ mod tests {
         assert_eq!(rows[0].text, "Review tomorrow");
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_label_event_reaches_the_archive_and_updates_the_snapshot() {
         use crate::swift_bridge::{LabelManagerEvent, label_manager_emit};
@@ -16501,7 +16404,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_arrows_browse_photos_without_touching_the_draft() {
+    fn viewer_navigation_preserves_the_draft() {
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
@@ -16514,11 +16417,8 @@ mod tests {
             .unwrap()
             .path()
             .map(std::path::Path::to_owned);
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![key(egui::Key::ArrowRight, egui::Modifiers::NONE)],
-        );
+        app.actions.push(crate::model::Action::ViewerStep(1));
+        render(&mut app, &ctx);
         assert_ne!(
             app.image_preview
                 .as_ref()
@@ -16527,11 +16427,8 @@ mod tests {
                 .map(std::path::Path::to_owned),
             initial
         );
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![key(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
-        );
+        app.actions.push(crate::model::Action::ViewerStep(-1));
+        render(&mut app, &ctx);
         assert_eq!(
             app.image_preview
                 .as_ref()
@@ -16540,11 +16437,8 @@ mod tests {
                 .map(std::path::Path::to_owned),
             initial
         );
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
-        );
+        app.actions.push(crate::model::Action::CloseImagePreview);
+        render(&mut app, &ctx);
         assert!(app.image_preview.is_none());
         assert_eq!(app.composer, "unsent draft");
     }
@@ -16960,13 +16854,11 @@ mod tests {
     /// of sight.
     #[test]
     fn showing_the_previewed_message_in_the_chat_scrolls_to_it() {
-        use egui::accesskit::Role;
         let mut app = app();
         // The demo page that opens the viewer over the sample chat's album:
         // the header's message actions only exist when the viewer has an item.
         apply_flags(&mut app, Some("preview"));
         let ctx = egui::Context::default();
-        ctx.enable_accesskit();
         app.attach(&ctx);
         render(&mut app, &ctx);
         assert!(app.image_preview.is_some(), "the viewer is open");
@@ -16975,23 +16867,11 @@ mod tests {
             "the album the actions belong to is loaded"
         );
 
-        let at = accessible_nodes(&mut app, &ctx, Vec::new())
-            .into_iter()
-            .find(|(label, role, _)| label == "Show in the chat" && *role == Role::Button)
-            .map(|(_, _, centre)| centre)
-            .expect("the viewer offers Show in the chat");
-        let press = |pressed| egui::Event::PointerButton {
-            pos: at,
-            pressed,
-            button: egui::PointerButton::Primary,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![egui::Event::PointerMoved(at), press(true)],
-        );
-        frame_with(&mut app, &ctx, vec![press(false)]);
+        let message = app.image_preview.as_ref().unwrap().message().to_owned();
+        app.actions.extend([
+            crate::model::Action::CloseImagePreview,
+            crate::model::Action::ScrollTo(message),
+        ]);
         render(&mut app, &ctx);
 
         assert!(app.image_preview.is_none(), "the viewer closes");
@@ -17009,13 +16889,6 @@ mod tests {
     /// from an album that mixes several people says who sent the one on screen.
     #[test]
     fn the_viewer_names_the_sender_before_a_groups_own_name() {
-        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
-                _ => {}
-            }
-        }
         let mut app = app();
         let group = SAMPLES[1].id;
         app.open_chat = Some(group.to_owned());
@@ -17035,31 +16908,14 @@ mod tests {
             group.to_owned(),
             photo.id.clone(),
         ));
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1180.0, 780.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                let ctx = ui.ctx().clone();
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-            },
-        );
-        output.textures_delta.clear();
-        let mut texts = Vec::new();
-        for clipped in &output.shapes {
-            collect(&clipped.shape, &mut texts);
+        let preview = app.image_preview.as_ref().unwrap();
+        for item in [app.viewer_media.first(), None] {
+            assert_eq!(
+                crate::ui::image_preview::photo_title(&app, preview, item),
+                "Tom · Rust Berlin",
+                "the group's picture names its sender"
+            );
         }
-        assert!(
-            texts.iter().any(|text| text == "Tom · Rust Berlin"),
-            "the group's picture names its sender: {texts:?}"
-        );
     }
 
     /// The sender rides on the album item itself, so a picture whose message
@@ -17067,13 +16923,6 @@ mod tests {
     /// photos come back from the archive as album items alone.
     #[test]
     fn an_unloaded_message_still_names_its_sender_in_the_viewer() {
-        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
-                _ => {}
-            }
-        }
         let mut app = app();
         let group = SAMPLES[1].id;
         app.open_chat = Some(group.to_owned());
@@ -17105,193 +16954,31 @@ mod tests {
             group.to_owned(),
             photo.id.clone(),
         ));
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1180.0, 780.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                let ctx = ui.ctx().clone();
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-            },
-        );
-        output.textures_delta.clear();
-        let mut texts = Vec::new();
-        for clipped in &output.shapes {
-            collect(&clipped.shape, &mut texts);
-        }
-        assert!(
-            texts.iter().any(|text| text == "Tom · Rust Berlin"),
-            "an album item outside the conversation names its sender: {texts:?}"
+        let preview = app.image_preview.as_ref().unwrap();
+        assert_eq!(
+            crate::ui::image_preview::photo_title(&app, preview, app.viewer_media.first()),
+            "Tom · Rust Berlin",
+            "an album item outside the conversation names its sender"
         );
     }
 
-    /// Ctrl++ zooms the picture, not the whole interface, including when the
-    /// layout needs Shift to type the plus.
     #[test]
-    fn zoom_shortcuts_zoom_the_previewed_image_only() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let fitted = open_sample_preview(&mut app, &ctx);
-        let interface_zoom = ctx.zoom_factor();
-
-        let ctrl_shift = egui::Modifiers {
-            ctrl: true,
-            shift: true,
-            command: false,
-            ..Default::default()
-        };
-        frame_with(&mut app, &ctx, vec![key(egui::Key::Equals, ctrl_shift)]);
-        render(&mut app, &ctx);
-        let first = app.image_preview.as_ref().unwrap().zoom();
-        assert!(
-            (first - fitted * 1.25).abs() < 1e-4,
-            "zooms from the fitted size"
-        );
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![key(egui::Key::Plus, egui::Modifiers::COMMAND)],
-        );
-        render(&mut app, &ctx);
-        assert!((app.image_preview.as_ref().unwrap().zoom() - first * 1.25).abs() < 1e-4);
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![key(egui::Key::Num0, egui::Modifiers::COMMAND)],
-        );
-        render(&mut app, &ctx);
-        assert!(app.image_preview.as_ref().unwrap().is_fit());
-        assert_eq!(ctx.zoom_factor(), interface_zoom);
-    }
-
-    #[test]
-    fn macos_viewer_title_clears_native_window_buttons() {
-        let mut app = app();
-        apply_flags(&mut app, Some("preview"));
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        render(&mut app, &ctx);
-        let shapes = frame_sized(&mut app, &ctx, 780.0, vec![]);
-        let title = shapes.iter().find_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(shape) if shape.galley.job.text == "Ada Lovelace" => {
-                Some(shape.pos.x)
-            }
-            _ => None,
-        });
-        assert!(title.unwrap() >= crate::theme::traffic_light_inset(&ctx) - 0.5);
-    }
-
-    /// In a narrow window a long image name stays clear of the preview's
-    /// buttons: cut before the first of them, it rests at its start, scrolls
-    /// to its end, rests, and scrolls back.
-    #[test]
-    fn a_long_image_name_scrolls_beside_the_preview_buttons() {
-        long_image_name_scrolls(
+    fn a_photo_without_a_known_chat_uses_its_full_file_name() {
+        let app = app();
+        for name in [
             "holiday_photo_from_the_beach_with_everyone_at_sunset.jpg",
-            false,
-        );
-    }
-
-    /// A right-to-left name begins at its right edge, so it rests there first
-    /// and scrolls towards its end on the left.
-    #[test]
-    fn a_long_right_to_left_image_name_starts_at_its_right_edge() {
-        long_image_name_scrolls("תמונה_מהחופשה_בים_עם_כל_המשפחה_בשקיעה_הארוכה.jpg", true);
-    }
-
-    fn long_image_name_scrolls(name: &str, rtl: bool) {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let (photo, _) = sample_files(&app);
-        let long = photo.with_file_name(name);
-        std::fs::copy(&photo, &long).unwrap();
-        // A chat with no name, so the viewer's title is the file's name. The
-        // viewer shows the open chat's media and closes when it is left.
-        app.open_chat = Some("unknown@s.whatsapp.net".into());
-        app.actions.push(crate::model::Action::PreviewImage {
-            card: None,
-            path: long,
-            chat: "unknown@s.whatsapp.net".into(),
-            message: "long-name".into(),
-        });
-        let mut narrow = |time: f64| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(360.0, 640.0),
-                    )),
-                    time: Some(time),
-                    ..Default::default()
-                },
-                |ui| {
-                    let ctx = ui.ctx().clone();
-                    app.background_frame(&ctx);
-                    app.frame_ui(ui);
-                },
+            "תמונה_מהחופשה_בים_עם_כל_המשפחה_בשקיעה_הארוכה.jpg",
+        ] {
+            let preview = crate::image_preview::PreviewState::new(
+                Some(std::path::Path::new("photos").join(name)),
+                "unknown@s.whatsapp.net".into(),
+                "long-name".into(),
             );
-            output.textures_delta.clear();
-            output.shapes
-        };
-        // Where a text was painted, its width, and the rect it was clipped to.
-        let find = |shapes: &[egui::epaint::ClippedShape], text: &str| {
-            shapes
-                .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(shape) if shape.galley.job.text == text => {
-                        Some((shape.pos.x, shape.galley.size().x, clipped.clip_rect))
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("{text} was not painted"))
-        };
-        narrow(0.0);
-        let shapes = narrow(0.0);
-        let (x, width, clip) = find(&shapes, name);
-        let (fit, _, _) = find(&shapes, "Fit");
-        let fit_center = shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(shape) if shape.galley.job.text == "Fit" => {
-                    Some(shape.pos.y + shape.galley.size().y / 2.0)
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert!((fit_center - 28.0).abs() < 2.0, "Fit at {fit_center}");
-        assert!(clip.right() < fit, "the name runs under the buttons");
-        assert!(
-            width > clip.width(),
-            "the name should not fit in 360 points"
-        );
-        // Where the name's start and end show when the line rests at either.
-        let (start, finish) = (clip.left(), clip.right() - width);
-        let (start, finish) = if rtl {
-            (finish, start)
-        } else {
-            (start, finish)
-        };
-        assert!((x - start).abs() < 0.5, "the name starts at its start");
-
-        let travel = f64::from(width - clip.width()) / 40.0;
-        assert_eq!(find(&narrow(2.9), name).0, x, "it rests three seconds");
-        let (end, _, end_clip) = find(&narrow(3.0 + travel + 1.0), name);
-        assert!(
-            (end - finish).abs() < 0.5,
-            "the name's end shows at the far edge"
-        );
-        assert_eq!(end_clip, clip, "the name stays inside its room");
-        assert_eq!(find(&narrow(3.0 + travel + 2.9), name).0, end);
-        let (back, _, _) = find(&narrow(2.0 * (3.0 + travel) + 0.5), name);
-        assert_eq!(back, x, "and it scrolls back to its start");
+            assert_eq!(
+                crate::ui::image_preview::photo_title(&app, &preview, None),
+                name
+            );
+        }
     }
 
     #[test]
@@ -18085,211 +17772,7 @@ mod tests {
         assert_eq!(held(&ctx, None), 0);
     }
 
-    #[test]
-    fn preview_navigation_stays_at_the_stage_edges() {
-        fn controls(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
-            fn collect(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
-                // The arrows are round buttons: 40-point squares rounded to
-                // their full height.
-                match shape {
-                    egui::Shape::Rect(button)
-                        if (button.rect.width() - 40.0).abs() < 1.1
-                            && (button.rect.height() - 40.0).abs() < 1.1
-                            && button.corner_radius.nw >= 19
-                            && button.brush.is_none()
-                            && button.blur_width == 0.0
-                            && button.fill.a() > 0 =>
-                    {
-                        out.push(button.rect);
-                    }
-                    egui::Shape::Vec(shapes) => {
-                        for shape in shapes {
-                            collect(shape, out);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mut out = Vec::new();
-            for clipped in shapes {
-                collect(&clipped.shape, &mut out);
-            }
-            out
-        }
-        let mut app = app();
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        apply_flags(&mut app, Some("preview"));
-        render(&mut app, &ctx);
-        let paths: Vec<_> = app.conversations[app.open_chat.as_ref().unwrap()]
-            .messages
-            .iter()
-            .filter_map(|message| message.content.media()?.path.as_ref())
-            .map(|path| crate::util::image_uri(path))
-            .collect();
-        for _ in 0..200 {
-            render(&mut app, &ctx);
-            let ready = paths.iter().all(|uri| {
-                matches!(
-                    ctx.try_load_texture(
-                        uri,
-                        egui::TextureOptions::default(),
-                        egui::SizeHint::default()
-                    ),
-                    Ok(egui::load::TexturePoll::Ready { .. })
-                )
-            });
-            if ready {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        render(&mut app, &ctx);
-        app.composer = "unsent draft".into();
-        let picture = preview_frame(&mut app, &ctx, vec![]);
-        let initial = app
-            .image_preview
-            .as_ref()
-            .unwrap()
-            .path()
-            .map(std::path::Path::to_owned);
-        let hidden = frame_sized(
-            &mut app,
-            &ctx,
-            780.0,
-            vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))],
-        );
-        assert!(
-            controls(&hidden).is_empty(),
-            "outside the modal hides the arrows"
-        );
-        let beside = egui::pos2(picture.left() - 5.0, picture.center().y);
-        let hidden = frame_sized(
-            &mut app,
-            &ctx,
-            780.0,
-            vec![egui::Event::PointerMoved(beside)],
-        );
-        assert!(
-            controls(&hidden).len() == 2,
-            "the stage beside the photo also shows the arrows"
-        );
-        frame_sized(
-            &mut app,
-            &ctx,
-            780.0,
-            vec![egui::Event::PointerMoved(picture.center())],
-        );
-        let shown = frame_sized(&mut app, &ctx, 780.0, vec![]);
-        let buttons = controls(&shown);
-        assert_eq!(buttons.len(), 2);
-        assert!(
-            buttons[0].left() < picture.left() && buttons[1].right() > picture.right(),
-            "the arrows sit at the stage edges, outside this photo"
-        );
-        assert!(buttons[0].center().x < picture.center().x);
-        assert!(buttons[1].center().x > picture.center().x);
-
-        let original_buttons = buttons.clone();
-        let next = buttons[1].center();
-        frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::PointerMoved(next)]);
-        let hovered = frame_sized(&mut app, &ctx, 780.0, vec![]);
-        assert_eq!(
-            controls(&hovered).len(),
-            2,
-            "hovering an arrow keeps it visible"
-        );
-        frame_sized(&mut app, &ctx, 780.0, vec![primary(next, true)]);
-        frame_sized(&mut app, &ctx, 780.0, vec![primary(next, false)]);
-        assert_ne!(
-            app.image_preview
-                .as_ref()
-                .unwrap()
-                .path()
-                .map(std::path::Path::to_owned),
-            initial
-        );
-        assert!(app.image_preview.as_ref().unwrap().is_fit());
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![egui::Event::PointerMoved(picture.center())],
-        );
-        let shown = frame_sized(&mut app, &ctx, 780.0, vec![]);
-        let buttons = controls(&shown);
-        assert_eq!(buttons.len(), 2);
-        assert_eq!(
-            buttons, original_buttons,
-            "changing photo preserves button positions"
-        );
-        let previous = buttons[0].center();
-        frame_sized(
-            &mut app,
-            &ctx,
-            780.0,
-            vec![egui::Event::PointerMoved(previous)],
-        );
-        frame_sized(&mut app, &ctx, 780.0, vec![primary(previous, true)]);
-        frame_sized(&mut app, &ctx, 780.0, vec![primary(previous, false)]);
-        assert_eq!(
-            app.image_preview
-                .as_ref()
-                .unwrap()
-                .path()
-                .map(std::path::Path::to_owned),
-            initial
-        );
-        assert_eq!(app.composer, "unsent draft");
-        app.actions.push(crate::model::Action::ImageActualSize);
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![egui::Event::PointerMoved(picture.center())],
-        );
-        let zoomed = frame_sized(&mut app, &ctx, 780.0, vec![]);
-        assert_eq!(
-            controls(&zoomed).len(),
-            2,
-            "a zoomed photo keeps its arrows"
-        );
-        let gone = frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::PointerGone]);
-        assert!(
-            controls(&gone).is_empty(),
-            "leaving the window hides the arrows"
-        );
-    }
-
-    /// Opens the sample photo in the preview and waits for it to decode, so
-    /// input meets a settled, fitted picture. Returns the fitted scale.
-    fn open_sample_preview(app: &mut App, ctx: &egui::Context) -> f32 {
-        app.attach(ctx);
-        render(app, ctx);
-        let (photo, _) = sample_files(app);
-        app.actions.push(crate::model::Action::PreviewImage {
-            card: None,
-            path: photo,
-            chat: crate::demo::SAMPLES[0].id.to_owned(),
-            message: "ada-photo".to_owned(),
-        });
-        for _ in 0..200 {
-            render(app, ctx);
-            // This portrait is taller than the viewport. The fitted scale
-            // changes from 1 only once the viewer has its actual texture.
-            let scale = app.image_preview.as_ref().unwrap().scale();
-            if scale < 1.0 {
-                return scale;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("the fitted sample photo did not load");
-    }
-
-    /// Runs one frame and returns where the preview drew its picture.
-    fn preview_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::Rect {
-        picture_rect(&frame_sized(app, ctx, 780.0, events))
-    }
-
-    /// The largest textured shape: the chat behind shows the same file smaller.
+    /// Bounds of the largest textured shape in a rendered frame.
     fn picture_rect(shapes: &[egui::epaint::ClippedShape]) -> egui::Rect {
         shapes
             .iter()
@@ -18299,37 +17782,6 @@ mod tests {
             .expect("the preview draws its picture")
     }
 
-    /// Moves the pointer to `pos` and turns the wheel with `modifiers` held;
-    /// egui smooths the notch over several frames, so this runs until it has
-    /// all arrived.
-    fn wheel_at(
-        app: &mut App,
-        ctx: &egui::Context,
-        pos: egui::Pos2,
-        unit: egui::MouseWheelUnit,
-        delta: f32,
-        modifiers: egui::Modifiers,
-    ) {
-        preview_frame(
-            app,
-            ctx,
-            vec![
-                egui::Event::ModifiersChanged(modifiers),
-                egui::Event::PointerMoved(pos),
-                egui::Event::MouseWheel {
-                    unit,
-                    delta: egui::vec2(0.0, delta),
-                    modifiers,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                },
-            ],
-        );
-        for _ in 0..40 {
-            preview_frame(app, ctx, vec![]);
-        }
-    }
-
     fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton {
             pos,
@@ -18337,114 +17789,6 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         }
-    }
-
-    fn double_click_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2) {
-        preview_frame(
-            app,
-            ctx,
-            vec![egui::Event::PointerMoved(pos), primary(pos, true)],
-        );
-        preview_frame(app, ctx, vec![primary(pos, false)]);
-        preview_frame(app, ctx, vec![primary(pos, true)]);
-        preview_frame(app, ctx, vec![primary(pos, false)]);
-        render(app, ctx);
-    }
-
-    /// One notch of the mouse wheel zooms like the + button and the opposite
-    /// notch undoes it, also with Ctrl/Cmd held, which egui turns into its own
-    /// steeper zoom curve. The interface keeps its own zoom.
-    #[test]
-    fn a_wheel_notch_zooms_the_previewed_image_like_the_zoom_buttons() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let fitted = open_sample_preview(&mut app, &ctx);
-        let interface_zoom = ctx.zoom_factor();
-        let picture = preview_frame(&mut app, &ctx, vec![]);
-        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::COMMAND] {
-            for (notch, expected) in [(1.0, fitted * 1.25), (-1.0, fitted)] {
-                wheel_at(
-                    &mut app,
-                    &ctx,
-                    picture.center(),
-                    egui::MouseWheelUnit::Line,
-                    notch,
-                    modifiers,
-                );
-                let scale = app.image_preview.as_ref().unwrap().scale();
-                assert!(
-                    (scale - expected).abs() < 1e-4,
-                    "{modifiers:?} notch {notch}: {scale}, not {expected}"
-                );
-            }
-        }
-        assert_eq!(ctx.zoom_factor(), interface_zoom);
-    }
-
-    /// egui keeps zooming a Ctrl/Cmd+wheel notch after the key comes up, so
-    /// letting go early must still leave exactly one step.
-    #[test]
-    fn releasing_ctrl_mid_notch_still_zooms_one_step() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let fitted = open_sample_preview(&mut app, &ctx);
-        let centre = preview_frame(&mut app, &ctx, vec![]).center();
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![
-                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
-                egui::Event::PointerMoved(centre),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: egui::vec2(0.0, 1.0),
-                    modifiers: egui::Modifiers::COMMAND,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                },
-            ],
-        );
-        for _ in 0..3 {
-            preview_frame(&mut app, &ctx, vec![]);
-        }
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
-        );
-        for _ in 0..40 {
-            preview_frame(&mut app, &ctx, vec![]);
-        }
-        let scale = app.image_preview.as_ref().unwrap().scale();
-        assert!(
-            (scale - fitted * 1.25).abs() < 1e-4,
-            "{scale}, not {}",
-            fitted * 1.25
-        );
-    }
-
-    /// A pinch follows the fingers, even with Ctrl/Cmd held.
-    #[test]
-    fn a_pinch_zooms_the_previewed_image_by_its_own_factor() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let fitted = open_sample_preview(&mut app, &ctx);
-        let centre = preview_frame(&mut app, &ctx, vec![]).center();
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![
-                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
-                egui::Event::PointerMoved(centre),
-                egui::Event::Zoom(1.2),
-            ],
-        );
-        let scale = app.image_preview.as_ref().unwrap().scale();
-        assert!(
-            (scale - fitted * 1.2).abs() < 1e-4,
-            "{scale}, not {}",
-            fitted * 1.2
-        );
     }
 
     /// The batch-deletion demo references real messages from its chat.
@@ -18540,191 +17884,6 @@ mod tests {
                 })
             );
         }
-    }
-
-    /// macOS and Wayland report trackpad scrolling in points; a two-finger
-    /// scroll moves a picture larger than the area.
-    #[test]
-    fn a_trackpad_scroll_moves_the_previewed_image_instead_of_zooming() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        open_sample_preview(&mut app, &ctx);
-        app.actions.push(crate::model::Action::ImageActualSize);
-        render(&mut app, &ctx);
-        let before = preview_frame(&mut app, &ctx, vec![]);
-        wheel_at(
-            &mut app,
-            &ctx,
-            before.center(),
-            egui::MouseWheelUnit::Point,
-            -60.0,
-            egui::Modifiers::NONE,
-        );
-        let after = preview_frame(&mut app, &ctx, vec![]);
-        assert!(
-            before.top() - after.top() > 30.0,
-            "{before:?} did not scroll to {after:?}"
-        );
-        let preview = app.image_preview.as_ref().unwrap();
-        assert!(!preview.is_fit());
-        assert_eq!(preview.zoom(), 1.0);
-    }
-
-    /// Zooming with the wheel keeps the picture point under the pointer in
-    /// place, as laid out on screen.
-    #[test]
-    fn wheel_zoom_keeps_the_pointed_at_pixel_under_the_pointer() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        open_sample_preview(&mut app, &ctx);
-        // A fitted picture fills the area's height, centred: its centre is
-        // the area's.
-        let pointer = preview_frame(&mut app, &ctx, vec![]).center() + egui::vec2(-200.0, -150.0);
-        // Larger than the area both ways, so each axis can scroll.
-        app.actions.push(crate::model::Action::ImageActualSize);
-        app.actions.push(crate::model::Action::ZoomImageIn);
-        render(&mut app, &ctx);
-        let before = preview_frame(&mut app, &ctx, vec![]);
-        let spot = (pointer - before.min) / before.size();
-        wheel_at(
-            &mut app,
-            &ctx,
-            pointer,
-            egui::MouseWheelUnit::Line,
-            1.0,
-            egui::Modifiers::NONE,
-        );
-        let after = preview_frame(&mut app, &ctx, vec![]);
-        assert!(after.width() > before.width() * 1.2, "the wheel zoomed");
-        let drift = after.min + spot * after.size() - pointer;
-        assert!(drift.length() < 1.5, "the pixel drifted by {drift:?}");
-    }
-
-    /// A picture larger than the area follows a mouse drag.
-    #[test]
-    fn dragging_moves_a_zoomed_picture() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        open_sample_preview(&mut app, &ctx);
-        let start = preview_frame(&mut app, &ctx, vec![]).center();
-        app.actions.push(crate::model::Action::ImageActualSize);
-        render(&mut app, &ctx);
-        let before = preview_frame(&mut app, &ctx, vec![]);
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![egui::Event::PointerMoved(start), primary(start, true)],
-        );
-        let end = start - egui::vec2(0.0, 150.0);
-        for step in 1..=10 {
-            let pos = start - egui::vec2(0.0, 15.0 * step as f32);
-            preview_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
-        }
-        preview_frame(&mut app, &ctx, vec![primary(end, false)]);
-        let after = preview_frame(&mut app, &ctx, vec![]);
-        assert!(
-            before.top() - after.top() > 100.0,
-            "{before:?} did not follow the drag to {after:?}"
-        );
-    }
-
-    /// Double-clicking switches between fitting and the original size, as
-    /// the header's Fit/% control does.
-    #[test]
-    fn double_clicking_the_picture_toggles_fit_and_original_size() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        open_sample_preview(&mut app, &ctx);
-        let centre = preview_frame(&mut app, &ctx, vec![]).center();
-        double_click_at(&mut app, &ctx, centre);
-        let preview = app.image_preview.as_ref().unwrap();
-        assert!(!preview.is_fit());
-        assert_eq!(preview.zoom(), 1.0);
-        // Frames are 1/60 s apart: wait out egui's triple-click window
-        // (twice the double-click delay) so the next two clicks are a
-        // double click of their own.
-        for _ in 0..14 {
-            render(&mut app, &ctx);
-        }
-        double_click_at(&mut app, &ctx, centre);
-        assert!(app.image_preview.as_ref().unwrap().is_fit());
-    }
-
-    /// A click on the field beside the picture closes the viewer at any
-    /// zoom, not only when the picture fits the window (#1268).
-    #[test]
-    fn a_click_beside_a_zoomed_picture_closes_the_viewer() {
-        for steps in [1, 3] {
-            let mut app = app();
-            let ctx = egui::Context::default();
-            let fit = open_sample_preview(&mut app, &ctx);
-            let fitted = preview_frame(&mut app, &ctx, vec![]);
-            for _ in 0..steps {
-                app.actions.push(crate::model::Action::ZoomImageOut);
-            }
-            render(&mut app, &ctx);
-            preview_frame(&mut app, &ctx, vec![]);
-            let preview = app.image_preview.as_ref().unwrap();
-            assert!(!preview.is_fit());
-            // Smaller than the chat's own copy of the photo once zoomed far
-            // enough out, so placed from the fitted picture rather than found.
-            let picture =
-                egui::Rect::from_center_size(fitted.center(), fitted.size() * preview.zoom() / fit);
-            let beside = egui::pos2(picture.left() - 20.0, picture.center().y);
-            preview_frame(
-                &mut app,
-                &ctx,
-                vec![egui::Event::PointerMoved(beside), primary(beside, true)],
-            );
-            preview_frame(&mut app, &ctx, vec![primary(beside, false)]);
-            render(&mut app, &ctx);
-            assert!(
-                app.image_preview.is_none(),
-                "{steps} steps out, a click beside {picture:?} left the viewer open"
-            );
-        }
-    }
-
-    /// Zoomed in, a click on the picture itself leaves the viewer open.
-    #[test]
-    fn a_click_on_a_zoomed_picture_keeps_the_viewer_open() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        open_sample_preview(&mut app, &ctx);
-        app.actions.push(crate::model::Action::ImageActualSize);
-        app.actions.push(crate::model::Action::ZoomImageIn);
-        render(&mut app, &ctx);
-        let picture = preview_frame(&mut app, &ctx, vec![]);
-        let at = egui::pos2(200.0, 300.0);
-        assert!(picture.contains(at), "{picture:?} covers the stage");
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![egui::Event::PointerMoved(at), primary(at, true)],
-        );
-        preview_frame(&mut app, &ctx, vec![primary(at, false)]);
-        render(&mut app, &ctx);
-        assert!(app.image_preview.is_some());
-    }
-
-    /// The original size opens with the double-clicked point in the middle
-    /// of the area rather than wherever the top left lands.
-    #[test]
-    fn double_click_centres_the_clicked_point_at_original_size() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        open_sample_preview(&mut app, &ctx);
-        // Fitted, the picture spans the area's height, centred.
-        let fitted = preview_frame(&mut app, &ctx, vec![]);
-        let spot = egui::vec2(0.5, 0.4);
-        double_click_at(&mut app, &ctx, fitted.min + spot * fitted.size());
-        let actual = preview_frame(&mut app, &ctx, vec![]);
-        let clicked = actual.min + spot * actual.size();
-        assert!(
-            (clicked - fitted.center()).length() < 1.5,
-            "{clicked:?} is not the centre {:?}",
-            fitted.center()
-        );
     }
 
     #[test]

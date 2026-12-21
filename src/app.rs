@@ -12176,7 +12176,6 @@ impl App {
     /// PgDn move the message list's cursor by this many; 8 before the list
     /// has been measured.
     pub fn message_page_rows(&self, ctx: &egui::Context, chat: &str) -> usize {
-        #[cfg(feature = "swift")]
         if let Some(rows) = crate::macos::history::page_rows(self, chat) {
             return rows;
         }

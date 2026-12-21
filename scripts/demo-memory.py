@@ -40,7 +40,7 @@ def visible(pid, activate=False):
 
 def measure(binary, page, work):
     with tempfile.TemporaryDirectory(dir=work) as home:
-        env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, FS_WHATS_SWIFT_LABELS="1")
+        env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home)
         with subprocess.Popen(
             [binary, "--demo", "--demo-page", page, "--demo-size", "1096x781"],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

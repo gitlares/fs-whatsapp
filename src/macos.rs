@@ -15,10 +15,8 @@ pub mod info_column;
 pub mod label_manager;
 pub mod labels;
 pub(crate) mod markup;
-#[cfg(feature = "swift")]
 mod movie;
 pub mod new_chat;
-#[cfg(feature = "swift")]
 pub mod photo_viewer;
 pub mod rail;
 pub mod settings;

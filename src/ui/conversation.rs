@@ -3798,7 +3798,6 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
     };
     let mut reveal = std::mem::take(&mut app.reveal_cursor);
     if crate::macos::history::covering() {
-        #[cfg(feature = "swift")]
         {
             // Only a Tab stop in the window's focus order. AppKit owns the
             // cursor outline and the scroll position, including Page Up/Down.

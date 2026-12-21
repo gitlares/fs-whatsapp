@@ -757,18 +757,24 @@ fn the_sticker_pack_and_the_expanded_video_give_focus_back() {
         }
         trace.settle(overlay, 4);
         trace.assert_clean(from, overlay);
-        let layer = match overlay {
-            "video" => crate::ui::image_preview::modal_id(),
-            "sticker view" => crate::ui::image_preview::sticker_modal_id(),
-            _ => crate::ui::dialogs::modal_id(),
-        };
-        // Opened at the end of the first frame, entered in the next.
-        assert_eq!(
-            trace.frames[from + 1].layer,
-            Some(layer),
-            "{overlay}: focus is in it\n{}",
-            trace.dump(from)
-        );
+        if overlay == "video" {
+            // AppKit takes first responder. The host preserves the list's
+            // selection so it can restore that exact row on Escape.
+            assert!(trace.app.image_preview.is_some());
+            assert_eq!(trace.last().effective, row.effective);
+        } else {
+            let layer = if overlay == "sticker view" {
+                crate::ui::image_preview::sticker_modal_id()
+            } else {
+                crate::ui::dialogs::modal_id()
+            };
+            assert_eq!(
+                trace.frames[from + 1].layer,
+                Some(layer),
+                "{overlay}: focus is in it\n{}",
+                trace.dump(from)
+            );
+        }
         escape_back_to_the_list(&mut trace, &row, overlay);
     }
 }
@@ -847,11 +853,15 @@ fn the_keys_viewer_over_a_pointers_dialog_takes_focus() {
         render(&mut app, &ctx);
     }
     assert!(app.image_preview.is_some());
-    let layer = ctx
-        .memory(|memory| memory.focused())
-        .and_then(|id| ctx.read_response(id))
-        .map(|response| response.layer_id.id);
-    assert_eq!(layer, Some(crate::ui::image_preview::modal_id()));
+    // The native viewer owns keyboard focus. No host widget behind
+    // the viewer may take the keys. Its AppKit responder is tested in Swift.
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    assert!(app.dialog.is_none());
+    app.actions.push(Action::CloseImagePreview);
+    render(&mut app, &ctx);
+    render(&mut app, &ctx);
+    assert!(app.image_preview.is_none());
+    assert!(app.dialog.is_none());
 }
 
 /// Arrows Down in an open menu until the reader is on the item `label`.
@@ -905,23 +915,6 @@ fn pointer_click(trace: &mut Trace, step: &str, pos: egui::Pos2) {
     trace.settle(step, 4);
 }
 
-/// Where the first control on the layer `layer` was drawn last.
-fn first_control(trace: &Trace, layer: egui::Id) -> egui::Pos2 {
-    trace
-        .ctx
-        .viewport(|viewport| {
-            viewport
-                .prev_pass
-                .widgets
-                .layers()
-                .filter(|(layer_id, _)| layer_id.id == layer)
-                .flat_map(|(_, widgets)| widgets.iter())
-                .find(|widget| widget.enabled && widget.visible && widget.sense.is_focusable())
-                .map(|widget| widget.rect.center())
-        })
-        .expect("a control on the layer")
-}
-
 /// With a screen reader, or any other UIA client, attached, a mouse user
 /// opening and closing the preview with clicks gets upstream's
 /// behaviour: no focus pushed into the overlay, and the caret back in the
@@ -957,8 +950,9 @@ fn mouse_clicks_keep_upstream_overlay_focus_with_accesskit_on() {
     pointer_click(&mut trace, "click the photo", picture.center());
     assert!(trace.app.image_preview.is_some(), "the click opens it");
     assert_eq!(trace.last().egui, None, "focus let go, as upstream");
-    let close = first_control(&trace, crate::ui::image_preview::modal_id());
-    pointer_click(&mut trace, "click Close", close);
+    // The native close button sends this action to the host.
+    trace.app.actions.push(Action::CloseImagePreview);
+    trace.settle("close from AppKit", 4);
     assert!(trace.app.image_preview.is_none(), "the click closes it");
     assert_eq!(
         trace.last().egui,

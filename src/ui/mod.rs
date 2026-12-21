@@ -127,7 +127,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // AppKit covers the window. Skip the chat, its textures and its focus
     // targets while watching. On an action frame the opener must exist
     // again so closing the viewer can give it focus in overlay::settle.
-    #[cfg(feature = "swift")]
     if app.image_preview.is_some()
         && app.actions.is_empty()
         && app.camera.is_none()

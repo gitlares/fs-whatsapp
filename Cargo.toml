@@ -203,9 +203,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 raw-window-handle = "0.6"
 # Reads the locale's clock format.
 objc2-foundation.workspace = true
-# The Rust side of the Swift bridge (feature `swift`): flat records and
+# The Rust side of the Swift bridge: flat records and
 # callbacks, with the Swift bindings generated from proc-macros.
-uniffi = { version = "0.33", optional = true, default-features = false, features = ["macro-scaffolding"] }
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
 
 [dev-dependencies]
 whatsapp-rust.workspace = true
@@ -227,10 +227,8 @@ harness = false
 [features]
 # Sample data, layout tests, and screenshots. Not used in release builds.
 demo = ["fs-whats-core/demo"]
-# Swift views built with swiftc and linked in (`swift/`), reached through UniFFI.
-# Off by default while the bridge is a spike; `FS_WHATS_SWIFT_LABELS=1` then
-# picks the Swift label manager.
-swift = ["dep:uniffi"]
+# Compatibility for existing build commands. Swift is always linked.
+swift = []
 
 [profile.release]
 lto = "thin"

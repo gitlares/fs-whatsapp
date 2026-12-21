@@ -72,7 +72,6 @@ pub(crate) fn metal_bytes(ctx: &egui::Context) -> Option<usize> {
 }
 
 impl Surface {
-    #[cfg(feature = "swift")]
     pub(super) fn borrowed_pixel_buffer(&self) -> *const c_void {
         self.0.as_ptr()
     }

@@ -20,8 +20,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if super::native_dialogs::drawn_natively(app, ctx) {
         return;
     }
-    // The label manager is a native sheet once it is up.
-    if matches!(dialog, Dialog::Labels) && crate::macos::label_manager::live() {
+    // The Swift sheet owns the fields and focus from the first frame.
+    if matches!(dialog, Dialog::Labels) {
         return;
     }
     let palette = app.palette;
@@ -83,7 +83,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 | Dialog::MessageInfo { .. } => {
                     420.0_f32.min((ui.ctx().content_rect().width() - 64.0).max(180.0))
                 }
-                Dialog::Labels => 460.0,
+                Dialog::Labels => unreachable!(),
                 Dialog::AddGroupMembers(_) => 420.0,
                 Dialog::ConfirmResetInviteLink(_)
                 | Dialog::ConfirmRemoveMember { .. }
@@ -101,7 +101,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     message,
                     button,
                 } => interactive_list(app, ui, &chat, &message, button),
-                Dialog::Labels => super::labels::manager(app, ui, &palette),
+                Dialog::Labels => unreachable!(),
                 Dialog::Shortcuts => shortcuts(app, ui),
                 Dialog::About => about(app, ui),
                 Dialog::ConfirmLeaveGroup(id) => confirm_leave_group(app, ui, &id),

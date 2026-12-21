@@ -1,11 +1,10 @@
-//! One AppKit text view (`swift/History.swift` with the Swift feature,
-//! `history.m` otherwise). egui lays out the screen and reserves the
+//! One AppKit text view (`swift/History.swift`). egui lays out the screen and reserves the
 //! transcript's rectangle (the one
 //! `App::selection_view` tracks); AppKit draws the bubbles, scrolls anchored at
 //! the bottom, selects across rows and frosts the header and composer bands.
 //! The rows are plain data built from the open chat's real messages
 //! (`history_rows`). Swift keeps this document mounted under menus and sheets.
-//! Headless fixtures, calls, the lock and `FS_WHATS_EGUI_HISTORY=1` opt out.
+//! Headless fixtures, the call screen and the app lock opt out.
 
 /// Synthetic, deterministic chat content shared by the native spike and the
 /// egui baseline (`--demo-page history-spike`), so both draw the same text.
@@ -92,16 +91,13 @@ pub mod synthetic {
 }
 
 mod native {
-    #[cfg(feature = "swift")]
     mod carousel;
-    #[cfg(feature = "swift")]
     mod choices;
-    #[cfg(feature = "swift")]
     mod media;
     use crate::app::App;
     use crate::macos::chat_list::FfiStr;
     use crate::macos::history_rows::{self, Change, Held, Kind, Look, Row, Tick};
-    use crate::model::{AccountId, Page};
+    use crate::model::AccountId;
     use egui::{Color32, Context};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::collections::HashSet;
@@ -110,7 +106,6 @@ mod native {
 
     // Borrowed strings live in State::sent through the synchronous call.
     // The link token identifies a target within the current window, never a URL supplied by AppKit.
-    #[cfg(feature = "swift")]
     #[repr(C)]
     struct FfiSpan {
         text: FfiStr,
@@ -118,7 +113,6 @@ mod native {
         flags: u8,
     }
 
-    #[cfg(feature = "swift")]
     fn link_token(row: u64, span: &crate::markup::Span) -> u64 {
         use std::hash::{Hash, Hasher};
         let Some(url) = &span.link else {
@@ -129,7 +123,6 @@ mod native {
         hash.finish() | 1
     }
 
-    #[cfg(feature = "swift")]
     fn runs(row: &Row) -> impl Iterator<Item = FfiSpan> + '_ {
         row.spans
             .iter()
@@ -137,7 +130,6 @@ mod native {
             .map(|span| span_record(row.key, span))
     }
 
-    #[cfg(feature = "swift")]
     fn span_record(key: u64, span: &crate::markup::Span) -> FfiSpan {
         FfiSpan {
             text: FfiStr::of(&span.text),
@@ -166,33 +158,19 @@ mod native {
         footer: FfiStr,
         header: FfiStr,
         name_rgba: [u8; 4],
-        #[cfg(feature = "swift")]
         spans: *const FfiSpan,
-        #[cfg(feature = "swift")]
         span_count: usize,
-        #[cfg(feature = "swift")]
         media: *const media::FfiMedia,
-        #[cfg(feature = "swift")]
         quote_spans: *const FfiSpan,
-        #[cfg(feature = "swift")]
         quote_count: usize,
-        #[cfg(feature = "swift")]
         tint: [u8; 4],
-        #[cfg(feature = "swift")]
         forwarded: FfiStr,
-        #[cfg(feature = "swift")]
         call_detail: FfiStr,
-        #[cfg(feature = "swift")]
         album_len: u8,
-        #[cfg(feature = "swift")]
         selectable: u8,
-        #[cfg(feature = "swift")]
         choices: *const choices::FfiChoice,
-        #[cfg(feature = "swift")]
         choice_count: usize,
-        #[cfg(feature = "swift")]
         slides: *const carousel::FfiSlide,
-        #[cfg(feature = "swift")]
         slide_count: usize,
     }
 
@@ -226,45 +204,25 @@ mod native {
         dim: [u8; 4],
         pill: [u8; 4],
         pill_text: [u8; 4],
-        #[cfg(feature = "swift")]
         link: [u8; 4],
-        #[cfg(feature = "swift")]
         mention: [u8; 4],
-        #[cfg(feature = "swift")]
         audio_key: u64,
-        #[cfg(feature = "swift")]
         progress: f32,
-        #[cfg(feature = "swift")]
         speed: f32,
-        #[cfg(feature = "swift")]
         playing: u8,
-        #[cfg(feature = "swift")]
         movie: crate::macos::movie::Movie,
-        #[cfg(feature = "swift")]
         save_all: FfiStr,
-        #[cfg(feature = "swift")]
         download_all: FfiStr,
-        #[cfg(feature = "swift")]
         motion_key: u64,
-        #[cfg(feature = "swift")]
         elapsed: u32,
-        #[cfg(feature = "swift")]
         selected: *const u64,
-        #[cfg(feature = "swift")]
         selected_count: usize,
-        #[cfg(feature = "swift")]
         cutouts: *const f64,
-        #[cfg(feature = "swift")]
         cutout_count: usize,
-        #[cfg(feature = "swift")]
         selecting: u8,
-        #[cfg(feature = "swift")]
         blocked: u8,
-        #[cfg(feature = "swift")]
         shade: [u8; 4],
-        #[cfg(feature = "swift")]
         highlight: u64,
-        #[cfg(feature = "swift")]
         cursor: u64,
     }
 
@@ -321,16 +279,7 @@ mod native {
         exists: u8,
         top_key: u64,
         bottom_key: u64,
-        #[cfg(feature = "swift")]
         video_visible: u8,
-    }
-
-    #[cfg(not(feature = "swift"))]
-    #[repr(C)]
-    struct FfiMenuItem {
-        label: FfiStr,
-        separator: u8,
-        enabled: u8,
     }
 
     /// A menu's entries: the words (empty for a separator) and what choosing one does.
@@ -346,8 +295,6 @@ mod native {
             notify: Notify,
         ) -> bool;
         fn fs_history_remove(view: *mut c_void);
-        #[cfg(not(feature = "swift"))]
-        fn fs_history_menu(view: *mut c_void, items: *const FfiMenuItem, count: usize) -> i32;
         fn fs_history_window_shot_after(
             view: *mut c_void,
             path: *const std::ffi::c_char,
@@ -400,11 +347,8 @@ mod native {
                     group: chat.is_group(),
                     locale: app.locale,
                     name_of: &name_of,
-                    #[cfg(feature = "swift")]
                     mention_name: &|id| app.mention_name(id),
-                    #[cfg(feature = "swift")]
                     me: app.me.as_deref(),
-                    #[cfg(feature = "swift")]
                     chat_name: &chat.name,
                     my_name: app.me_name.as_deref().unwrap_or_default(),
                     starred: app.stars.get(&self.chat),
@@ -414,7 +358,6 @@ mod native {
                         .map(|(id, count)| (id.as_str(), *count)),
                 },
             )?;
-            #[cfg(feature = "swift")]
             let rows = {
                 let mut rows = rows;
                 for (row, slot) in rows.iter_mut().zip(slots) {
@@ -457,28 +400,18 @@ mod native {
         bottom: bool,
         key: u64,
         page: i8,
-        #[cfg(feature = "swift")]
         highlight: u64,
-        #[cfg(feature = "swift")]
         cursor: u64,
     }
 
     impl Requests {
         fn is_cursor_jump(&self) -> bool {
-            #[cfg(feature = "swift")]
-            {
-                self.cursor != 0 && self.key == self.cursor
-            }
-            #[cfg(not(feature = "swift"))]
-            {
-                false
-            }
+            self.cursor != 0 && self.key == self.cursor
         }
     }
 
     /// A focus ring persists, but only a keyboard move requests a reveal.
     /// Wheel scrolling must remain independent of the keyboard cursor.
-    #[cfg(feature = "swift")]
     pub fn keyboard_cursor(message: Option<&str>, reveal: bool) {
         REQUESTS.with_borrow_mut(|requests| {
             requests.cursor = message.map_or(0, history_rows::key_of);
@@ -490,7 +423,6 @@ mod native {
 
     /// Count the visible rows only on a page key. Skip date/unread pills
     /// and count each album once, just as TextKit lays them out.
-    #[cfg(feature = "swift")]
     pub fn page_rows(app: &App, chat: &str) -> Option<usize> {
         STATE.with_borrow(|state| {
             if !covering() || state.chat != chat || state.account.as_ref() != Some(&app.core.id) {
@@ -557,7 +489,6 @@ mod native {
             .is_some_and(|jump| jump.chat == chat)
             && app.scroll_anchor.is_none()
         {
-            #[cfg(feature = "swift")]
             if let Some(jump) = &app.jump_highlight {
                 REQUESTS.with_borrow_mut(|r| r.highlight = history_rows::key_of(&jump.message));
             }
@@ -599,7 +530,6 @@ mod native {
     }
 
     extern "C" fn notify(kind: i32, value: i64) {
-        #[cfg(feature = "swift")]
         if matches!(kind, 9 | 15 | 16 | 21 | 35) {
             crate::swift_bridge::history_menu_host().remember_click();
         }
@@ -661,7 +591,6 @@ mod native {
 
     /// Called after layout: hosts, moves or hides the history over the
     /// transcript's rectangle.
-    #[cfg(feature = "swift")]
     fn blocked(app: &App, ctx: &Context) -> bool {
         app.dialog.is_some()
             || app.reaction_target.is_some()
@@ -672,7 +601,6 @@ mod native {
 
     // Only cut through for floating surfaces painted in this pass. The previous
     // frame's area list also contains menus that were just dismissed.
-    #[cfg(feature = "swift")]
     fn foreground_rects(
         ctx: &Context,
         bounds: egui::Rect,
@@ -772,7 +700,6 @@ mod native {
             });
         }
         let pending = app.actions.len();
-        #[cfg(feature = "swift")]
         if blocked(app, ctx) {
             EVENTS.with_borrow_mut(Vec::clear);
             MENU.with_borrow_mut(Option::take);
@@ -830,7 +757,6 @@ mod native {
                     eprintln!("history: window {first}..{last} of {}, edges {edge_up} {edge_down}, top {:?}", plan.slots.len(), look.top.and_then(|key| plan.slots.iter().position(|row| row.key == key)));
                 }
                 let slice = plan.rows(app, first..last)?;
-                #[cfg(feature = "swift")]
                 let slice = if app.selection.is_some() {
                     let mut split = slice;
                     for row in &mut split {
@@ -874,13 +800,10 @@ mod native {
         let sent = STATE.with_borrow(|state| state.sent.clone());
         let rows = &sent[send_from..send_to];
         let palette = &app.palette;
-        #[cfg(feature = "swift")]
         let spans: Vec<_> = rows.iter().flat_map(runs).collect();
-        #[cfg(feature = "swift")]
         let mut remaining = spans.as_slice();
         // Resolve only the transmitted slice. Slot indices are valid for this
         // revision and never cross the ABI or outlive a prepend.
-        #[cfg(feature = "swift")]
         let cards: Vec<_> = rows
             .iter()
             .enumerate()
@@ -899,20 +822,14 @@ mod native {
                 Some((row.key, media::Card::new(message)?))
             })
             .collect();
-        #[cfg(feature = "swift")]
         let records: Vec<_> = cards.iter().map(|(k, c)| (*k, c.ffi())).collect();
-        #[cfg(feature = "swift")]
         let mut attachments = records.iter().peekable();
-        #[cfg(feature = "swift")]
         let forwarded = crate::i18n::gettext(app.locale, "Forwarded");
-        #[cfg(feature = "swift")]
         let choice_records: Vec<_> = rows
             .iter()
             .flat_map(|r| r.choices.iter().map(choices::ffi))
             .collect();
-        #[cfg(feature = "swift")]
         let mut remaining_choices = choice_records.as_slice();
-        #[cfg(feature = "swift")]
         let slide_spans: Vec<_> = rows
             .iter()
             .flat_map(|r| {
@@ -921,7 +838,6 @@ mod native {
                     .flat_map(move |s| s.spans.iter().map(move |span| span_record(r.key, span)))
             })
             .collect();
-        #[cfg(feature = "swift")]
         let slide_buttons: Vec<_> = rows
             .iter()
             .flat_map(|r| {
@@ -930,12 +846,10 @@ mod native {
                     .flat_map(|s| s.buttons.iter().map(choices::ffi))
             })
             .collect();
-        #[cfg(feature = "swift")]
         let (previous, next) = (
             crate::i18n::gettext(app.locale, "Previous card"),
             crate::i18n::gettext(app.locale, "Next card"),
         );
-        #[cfg(feature = "swift")]
         let slide_records = {
             let mut spans = slide_spans.as_slice();
             let mut buttons = slide_buttons.as_slice();
@@ -977,7 +891,6 @@ mod native {
             }
             records
         };
-        #[cfg(feature = "swift")]
         let mut remaining_slides = slide_records.as_slice();
         let items: Vec<FfiItem> = rows
             .iter()
@@ -985,16 +898,13 @@ mod native {
             .map(|(_index, row)| {
                 // One contiguous run buffer for the entire update. No allocation
                 // for plain messages, including the common no-change frame.
-                #[cfg(feature = "swift")]
                 let row_spans = remaining
                     .split_off(..row.spans.len())
                     .expect("one run per span");
-                #[cfg(feature = "swift")]
                 let quote_spans = remaining
                     .split_off(..row.quote.as_ref().map_or(0, |q| q.spans.len()))
                     .expect("one run per quote span");
                 let flags = u8::from(row.edited) | (u8::from(row.starred) << 1);
-                #[cfg(feature = "swift")]
                 let flags = flags | row.flags;
                 FfiItem {
                     key: row.key,
@@ -1016,40 +926,28 @@ mod native {
                     timestamp: row.timestamp,
                     text: FfiStr::of(&row.text),
                     name: row.name.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
-                    #[cfg(not(feature = "swift"))]
-                    quote: row.quote.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
-                    #[cfg(feature = "swift")]
                     quote: row
                         .quote
                         .as_ref()
                         .map_or(FfiStr::EMPTY, |q| FfiStr::of(&q.name)),
-                    #[cfg(feature = "swift")]
                     quote_spans: quote_spans.as_ptr(),
-                    #[cfg(feature = "swift")]
                     quote_count: quote_spans.len(),
-                    #[cfg(feature = "swift")]
                     forwarded: if row.flags & 4 != 0 {
                         FfiStr::of(&forwarded)
                     } else {
                         FfiStr::EMPTY
                     },
-                    #[cfg(feature = "swift")]
                     album_len: row.album_len,
-                    #[cfg(feature = "swift")]
                     choices: remaining_choices
                         .split_off(..row.choices.len())
                         .expect("one record per choice")
                         .as_ptr(),
-                    #[cfg(feature = "swift")]
                     choice_count: row.choices.len(),
-                    #[cfg(feature = "swift")]
                     slides: remaining_slides
                         .split_off(..row.slides.len())
                         .expect("one record per slide")
                         .as_ptr(),
-                    #[cfg(feature = "swift")]
                     slide_count: row.slides.len(),
-                    #[cfg(feature = "swift")]
                     selectable: u8::from(
                         row.kind == Kind::Message
                             && plan
@@ -1062,9 +960,7 @@ mod native {
                                     m.id == row.id && crate::app::can_select(&m.content)
                                 }),
                     ),
-                    #[cfg(feature = "swift")]
                     call_detail: row.call_detail.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
-                    #[cfg(feature = "swift")]
                     tint: rgba(if let Some(q) = &row.quote {
                         let bubble = if row.own {
                             palette.bubble_out
@@ -1083,11 +979,8 @@ mod native {
                     footer: FfiStr::of(&row.footer),
                     header: FfiStr::of(&row.copy_header),
                     name_rgba: rgba(palette.avatar(row.name_hue)),
-                    #[cfg(feature = "swift")]
                     spans: row_spans.as_ptr(),
-                    #[cfg(feature = "swift")]
                     span_count: row_spans.len(),
-                    #[cfg(feature = "swift")]
                     media: attachments
                         .next_if(|(k, _)| *k == row.key)
                         .map_or(std::ptr::null(), |(_, card)| card),
@@ -1209,18 +1102,13 @@ mod native {
         let bottom = FIELD_BOTTOM
             .get()
             .map_or(0.0, |end| (end - rect.max.y).max(0.0));
-        #[cfg(feature = "swift")]
         let (audio_key, progress, playing) = media::playback(app, ctx);
-        #[cfg(feature = "swift")]
         let save_all = crate::i18n::gettext(app.locale, "Save all…");
-        #[cfg(feature = "swift")]
         let download_all = crate::i18n::gettext(app.locale, "Download all");
-        #[cfg(feature = "swift")]
         let selection = app
             .selection
             .as_ref()
             .filter(|(chat, _)| Some(chat) == app.open_chat.as_ref());
-        #[cfg(feature = "swift")]
         let selected: Vec<u64> = selection.map_or_else(Vec::new, |(_, ids)| {
             let ids: HashSet<_> = ids.iter().collect();
             sent.iter()
@@ -1228,9 +1116,7 @@ mod native {
                 .map(|row| row.key)
                 .collect()
         });
-        #[cfg(feature = "swift")]
         let cutouts = foreground_rects(ctx, rect.expand2(egui::vec2(0., under.max(bottom))), rect4);
-        #[cfg(feature = "swift")]
         let modal = ctx.graphics(|g| {
             g.get(egui::LayerId::new(
                 egui::Order::Foreground,
@@ -1267,49 +1153,29 @@ mod native {
             dim: rgba(palette.secondary),
             pill: rgba(palette.surface),
             pill_text: rgba(palette.secondary),
-            #[cfg(feature = "swift")]
             link: rgba(palette.link),
-            #[cfg(feature = "swift")]
             mention: rgba(palette.accent),
-            #[cfg(feature = "swift")]
             audio_key,
-            #[cfg(feature = "swift")]
             progress,
-            #[cfg(feature = "swift")]
             speed: app.voice_speed_in(app.open_chat.as_deref()),
-            #[cfg(feature = "swift")]
             playing,
-            #[cfg(feature = "swift")]
             movie: crate::macos::movie::frame(app),
-            #[cfg(feature = "swift")]
             save_all: FfiStr::of(&save_all),
-            #[cfg(feature = "swift")]
             download_all: FfiStr::of(&download_all),
-            #[cfg(feature = "swift")]
             motion_key: app
                 .motion_playing
                 .as_ref()
                 .filter(|(chat, _)| app.open_chat.as_ref() == Some(chat))
                 .map_or(0, |(_, id)| history_rows::key_of(id)),
-            #[cfg(feature = "swift")]
             selected: selected.as_ptr(),
-            #[cfg(feature = "swift")]
             selected_count: selected.len(),
-            #[cfg(feature = "swift")]
             cutouts: cutouts.as_ptr().cast(),
-            #[cfg(feature = "swift")]
             cutout_count: cutouts.len(),
-            #[cfg(feature = "swift")]
             selecting: u8::from(selection.is_some()),
-            #[cfg(feature = "swift")]
             blocked: u8::from(blocked(app, ctx) || modal),
-            #[cfg(feature = "swift")]
             shade: if modal { rgba(palette.shadow) } else { [0; 4] },
-            #[cfg(feature = "swift")]
             highlight: requests.highlight,
-            #[cfg(feature = "swift")]
             cursor: requests.cursor,
-            #[cfg(feature = "swift")]
             elapsed: app
                 .video
                 .message()
@@ -1320,7 +1186,6 @@ mod native {
         // SAFETY: the pointers name locals that outlive the call, and the view
         // is the live window's content view.
         unsafe { fs_history(view, &raw const frame, &raw mut state, notify) };
-        #[cfg(feature = "swift")]
         if state.video_visible != 0
             && let Some(id) = app.video.message()
         {
@@ -1399,7 +1264,6 @@ mod native {
     /// can make egui draw the transcript is checked here.
     pub fn decide(app: &mut App, ctx: &Context) {
         plan_history(app, ctx);
-        #[cfg(feature = "swift")]
         {
             let native = (covering() && !app.media_overlay_up())
                 || crate::macos::photo_viewer::owns_video(app, ctx);
@@ -1410,26 +1274,14 @@ mod native {
     fn plan_history(app: &App, ctx: &Context) {
         COVERING.set(false);
         PLAN.with_borrow_mut(|plan| *plan = None);
-        if !wanted()
-            || objc2::MainThreadMarker::new().is_none()
+        if objc2::MainThreadMarker::new().is_none()
             || app.accounts.get(app.active).is_none()
             || !app.chat_view()
-            || (!cfg!(feature = "swift") && app.page != Page::Chats)
             || app.app_lock.is_locked()
             || app.call_screen_up()
             || app.dropping
             || app.media_overlay_up()
             || !crate::macos::composer::hosted(ctx)
-            || (!cfg!(feature = "swift")
-                && (!crate::macos::composer::usable(app, ctx)
-                    || app.selection.is_some()
-                    || app.focus_messages
-                    || app.messages_focused
-                    || app.reveal_cursor
-                    || app.list_focus_deferred.is_some()
-                    || app.open_message_menu.is_some()))
-            || (app.video.message().is_some()
-                && (!cfg!(feature = "swift") || app.media_overlay_up()))
         {
             return;
         }
@@ -1463,7 +1315,6 @@ mod native {
             ctx.request_repaint_after(delay);
         }
         // Split albums into selectable messages only when entering selection.
-        #[cfg(feature = "swift")]
         let key = choices::fingerprint(
             key ^ u64::from(app.selection.is_some()),
             app,
@@ -1518,12 +1369,8 @@ mod native {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         chat.hash(&mut hasher);
         crate::util::today().hash(&mut hasher);
-        #[cfg(feature = "swift")]
         let now = crate::util::now();
-        #[cfg(feature = "swift")]
         let mut expiry = None;
-        #[cfg(not(feature = "swift"))]
-        let expiry = None;
         messages.len().hash(&mut hasher);
         for message in messages {
             message.id.hash(&mut hasher);
@@ -1535,7 +1382,6 @@ mod native {
             message.from_me.hash(&mut hasher);
             message.forwarded.hash(&mut hasher);
             message.thumbnail.is_some().hash(&mut hasher);
-            #[cfg(feature = "swift")]
             history_rows::media_revision(message).hash(&mut hasher);
             hash_mentions(&message.mentions, &mut hasher);
             message.reactions.len().hash(&mut hasher);
@@ -1557,11 +1403,9 @@ mod native {
                     text.hash(&mut hasher);
                     preview.is_some().hash(&mut hasher);
                 }
-                #[cfg(feature = "swift")]
                 crate::model::Content::Poll { .. } | crate::model::Content::Interactive { .. } => {
                     history_rows::interaction_revision(message).hash(&mut hasher)
                 }
-                #[cfg(feature = "swift")]
                 content if history_rows::shared_card(content) => {
                     history_rows::interaction_revision(message).hash(&mut hasher);
                     if matches!(content, crate::model::Content::LiveLocation { .. }) {
@@ -1600,17 +1444,6 @@ mod native {
         (hasher.finish(), expiry)
     }
 
-    /// Swift owns the transcript. The text-only Objective-C build opts in.
-    /// Only offline comparisons allow forcing the old renderer in Swift.
-    fn wanted() -> bool {
-        #[cfg(any(not(feature = "swift"), test, feature = "demo"))]
-        if std::env::var_os("FS_WHATS_EGUI_HISTORY").is_some_and(|value| value == "1") {
-            return false;
-        }
-        cfg!(feature = "swift")
-            || std::env::var_os("FS_WHATS_NATIVE_HISTORY").is_some_and(|value| value == "1")
-    }
-
     /// Turns what the native controls reported into the same actions egui's
     /// widgets push.
     fn drain_events(app: &mut App) {
@@ -1638,17 +1471,13 @@ mod native {
                     .map(|row| row.id.clone())
             })
         };
-        #[cfg(feature = "swift")]
         let mut sweep_anchor = None;
-        #[cfg(feature = "swift")]
         let mut activated = HashSet::new();
         for (kind, value) in EVENTS.with_borrow_mut(std::mem::take) {
-            #[cfg(feature = "swift")]
             if app.selection.is_some() && !matches!(kind, 2..=5 | 11..=14 | 29..=35 | 42) {
                 continue;
             }
             match kind {
-                #[cfg(feature = "swift")]
                 ..=-1 => {
                     let sent = STATE.with_borrow(|s| s.sent.clone());
                     if let Some(row) = sent
@@ -1659,7 +1488,6 @@ mod native {
                         app.actions.push(action);
                     }
                 }
-                #[cfg(feature = "swift")]
                 42 if app.recording.is_none() && app.dialog.is_none() && app.picker.is_none() => {
                     use crate::model::ListStep;
                     if value == 0 {
@@ -1677,7 +1505,6 @@ mod native {
                         app.actions.push(Action::MessageCursor(step));
                     }
                 }
-                #[cfg(feature = "swift")]
                 36..=41 | 5000.. => {
                     let sent = STATE.with_borrow(|state| state.sent.clone());
                     if let Some(row) = sent
@@ -1689,7 +1516,6 @@ mod native {
                         app.actions.push(action);
                     }
                 }
-                #[cfg(feature = "swift")]
                 28..=30 | 32..=33 => {
                     let Some(id) = id_of(value) else { continue };
                     if !app
@@ -1719,11 +1545,8 @@ mod native {
                     };
                     app.actions.push(action);
                 }
-                #[cfg(feature = "swift")]
                 31 if app.selection.is_some() => app.actions.push(Action::CancelSelection),
-                #[cfg(feature = "swift")]
                 34 if app.selection.is_some() => app.actions.push(Action::EndSweep),
-                #[cfg(feature = "swift")]
                 35 => {
                     let Some((active, ids)) = &app.selection else {
                         continue;
@@ -1760,7 +1583,6 @@ mod native {
                 11 => app.scroll_to_bottom = false,
                 13 => EDGES.set((Some(value as u64), EDGES.get().1)),
                 14 => EDGES.set((EDGES.get().0, Some(value as u64))),
-                #[cfg(feature = "swift")]
                 20 | 21 => {
                     let sent = STATE.with_borrow(|s| s.sent.clone());
                     if let Some(row) = sent.iter().find(|row| row.key == value as u64)
@@ -1781,12 +1603,10 @@ mod native {
                         }
                     }
                 }
-                #[cfg(feature = "swift")]
                 22 | 23 => {
                     let sent = STATE.with_borrow(|s| s.sent.clone());
                     media::album_action(app, &chat, &sent, value as u64, kind);
                 }
-                #[cfg(feature = "swift")]
                 17..=19 | 24..=27 | 1000..=2000 | 3000..=4000 => {
                     let sent = STATE.with_borrow(|s| s.sent.clone());
                     if app.current_chat().is_some()
@@ -1795,7 +1615,6 @@ mod native {
                         media::handle(app, &chat, row, kind);
                     }
                 }
-                #[cfg(feature = "swift")]
                 15 | 16 => {
                     let sent = STATE.with_borrow(|state| state.sent.clone());
                     if let Some((row, span)) = clicked_span(&sent, value as u64)
@@ -1873,7 +1692,6 @@ mod native {
         }
     }
 
-    #[cfg(feature = "swift")]
     fn clicked_span(rows: &[Row], token: u64) -> Option<(&Row, &crate::markup::Span)> {
         if token == 0 {
             return None;
@@ -1887,7 +1705,6 @@ mod native {
         })
     }
 
-    #[cfg(feature = "swift")]
     fn phone_menu(locale: crate::i18n::Locale, phone: &str, label: &str) -> MenuEntries {
         use crate::{i18n::gettext, model::Action};
         vec![
@@ -1907,7 +1724,6 @@ mod native {
         ]
     }
 
-    #[cfg(feature = "swift")]
     fn reaction_menu(app: &App, message: &crate::model::Message) -> MenuEntries {
         use crate::ui::conversation::{own_reaction, reaction_choice, reaction_groups};
         let mine = own_reaction(message);
@@ -1986,7 +1802,6 @@ mod native {
         {
             entries.push((label("Copy text"), Some(copy)));
         }
-        #[cfg(feature = "swift")]
         media::menu(&mut entries, message, chat, locale);
         if !revoked {
             entries.push((
@@ -2055,7 +1870,6 @@ mod native {
         }
     }
 
-    #[cfg(feature = "swift")]
     fn choose_menu(_view: *mut c_void, entries: &MenuEntries) -> Option<usize> {
         let items = entries
             .iter()
@@ -2075,23 +1889,6 @@ mod native {
             .map(|index| index as usize)
     }
 
-    #[cfg(not(feature = "swift"))]
-    fn choose_menu(view: *mut c_void, entries: &MenuEntries) -> Option<usize> {
-        let items: Vec<FfiMenuItem> = entries
-            .iter()
-            .map(|(label, action)| FfiMenuItem {
-                label: FfiStr::of(label),
-                separator: u8::from(label.is_empty()),
-                enabled: u8::from(action.is_some() || label.is_empty()),
-            })
-            .collect();
-        // SAFETY: the pointers name locals that outlive the call; AppKit runs the menu
-        // to its end before returning.
-        let chosen = unsafe { fs_history_menu(view, items.as_ptr(), items.len()) };
-        usize::try_from(chosen).ok()
-    }
-
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_replies_routes_and_call_menus_are_bound_to_the_current_message() {
         use crate::model::Action;
@@ -2189,7 +1986,6 @@ mod native {
         close();
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_choices_validate_the_visible_ballot_and_card() {
         use crate::model::{Action, Content, Dialog};
@@ -2328,7 +2124,6 @@ mod native {
         close();
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_carousel_keeps_images_and_local_actions_on_their_own_card() {
         use crate::model::{Action, Content, MediaState};
@@ -2450,7 +2245,6 @@ mod native {
         close();
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_selection_validates_rows_and_current_chat() {
         use crate::model::Action;
@@ -2522,7 +2316,6 @@ mod native {
         close();
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn swift_clips_keep_distinct_controls_and_reject_changed_files() {
         use crate::model::Action;
@@ -2571,7 +2364,6 @@ mod native {
         close();
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn motion_album_routes_each_member_and_rejects_stale_downloads() {
         use crate::model::Action;
@@ -2632,7 +2424,6 @@ mod native {
         close();
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn attachment_actions_are_scoped_to_the_visible_revision() {
         use crate::model::Action;
@@ -2752,7 +2543,6 @@ mod native {
         close();
     }
 
-    #[cfg(feature = "swift")]
     #[test]
     fn rich_history_resolves_names_and_dispatches_only_current_links() {
         use crate::model::Action;
@@ -2900,7 +2690,6 @@ mod native {
         app.conversations.get_mut(&chat).unwrap().loading_older = false;
         render(&mut app);
         assert!(app.scroll_anchor.is_none());
-        #[cfg(feature = "swift")]
         {
             REQUESTS.with_borrow_mut(std::mem::take);
             app.focus_messages = true;
@@ -2999,7 +2788,6 @@ mod native {
 }
 
 pub use native::{band, chip, close, covering, decide, hint, reserve, sync, toasts};
-#[cfg(feature = "swift")]
 pub use native::{keyboard_cursor, page_rows};
 
 /// What the native title chip shows (plain data, egui points).

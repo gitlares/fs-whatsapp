@@ -264,7 +264,7 @@ coding agent access to anyone's chats or enable a live integration.
   egui draws the buttons and their glass as before. The demo's
   `FS_WHATS_EGUI_HEADER=1` keeps egui's buttons, to compare them.
 - The label chips under the filters are one AppKit view too
-  (`src/macos/labels.rs`, `swift/FilterRow.swift` or `labels.m`): `ui::labels::chip_row`
+  (`src/macos/labels.rs`, `swift/FilterRow.swift`): `ui::labels::chip_row`
   still lays the row out, scrolls it and keeps one invisible egui widget per chip for Tab
   order and Enter, and describes each chip (name, colour dot, unread count, selection) as
   plain data; the view draws them, answers the pointer, cursor, tooltip and VoiceOver, and
@@ -272,7 +272,7 @@ coding agent access to anyone's chats or enable a live integration.
   right edge is cut out of the chips (destination-out gradient), so it needs no colour and
   works over the window's material. The chat context menu's Labels row pops a native
   `NSMenu` at the pointer after the frame returns (a colour dot per label, a check on the
-  ones the chat wears, New label, Manage labels). With `swift` enabled,
+  ones the chat wears, New label, Manage labels).
   `swift/LabelMenu.swift` presents it after the frame. Keep account and chat
   IDs in Rust. Return a one-use request number and a choice or cancellation.
   Ignore stale responses, deleted labels and selections for another account.
@@ -284,10 +284,10 @@ coding agent access to anyone's chats or enable a live integration.
   and "Labels: A, B" for VoiceOver; the egui row draws the same dots. The manager's colour
   choice offers Finder's seven tag colours and a swatch that opens the system
   `NSColorPanel` (colours stay `#rrggbb`). A popup or dialog, or a headless window, keeps
-  egui's chips and submenu; the demo's `FS_WHATS_EGUI_LABELS=1` keeps them for comparison.
-- In builds with the `swift` feature, `swift/FilterRow.swift` draws the built-in
+  egui's chips and submenu.
+- `swift/FilterRow.swift` draws the built-in
   chat filters and custom labels in separate views with independent scroll
-  positions. Builds without Swift use `labels.m`. Both use `src/macos/labels.rs`.
+  positions. Both use `src/macos/labels.rs`.
   Each row takes one pass over the chats via `ChatFilter::unread_counts` or
   `labels::unread_rows`. Label chips only count visible chats with new messages.
   The manager counts all assignments. Rust lays out and scrolls each row, hands each
@@ -295,7 +295,7 @@ coding agent access to anyone's chats or enable a live integration.
   for the same `SetChatFilter` or `SelectLabel`; egui keeps an invisible widget
   per chip for Tab, Enter, Space and the Channels chip's right click menu.
   The fade over a hidden edge is cut out of the chips, only while content is
-  hidden. `FS_WHATS_EGUI_CHIPS=1` in the demo draws the filters with egui. Our
+  hidden. Our
   account avatar at the foot of the rail is one more item of the rail view
   (`macos::rail::Avatar`: circle with the picture decoded at the size drawn,
   placeholder, and the dot for unread chats elsewhere); its click sets
@@ -346,21 +346,17 @@ coding agent access to anyone's chats or enable a live integration.
   files still drop on the window. While a popup, a dialog, a viewer, the app
   lock or the recorder may draw over it, and in headless fixtures, the egui
   editor stays; `FS_WHATS_EGUI_COMPOSER=1` keeps it in the demo.
-- Swift builds use the AppKit transcript by default. The offline demo can
-  still compare against the reference renderer with `FS_WHATS_EGUI_HISTORY=1`.
-  Without Swift, `FS_WHATS_NATIVE_HISTORY=1` opts into the old Objective-C
-  experiment. `history::decide` indexes loaded messages before layout.
+- All builds use the AppKit transcript. `history::decide` indexes loaded messages before layout.
   After scroll requests, `history::sync` formats just the requested window
   (300 rows, up to 600 while appending). Keep the index free of message
   bodies and the window scoped to the originating account and chat.
-  With the `swift` feature, `swift/History.swift` owns the scroll view,
+  `swift/History.swift` owns the scroll view,
   `HistoryText.swift` draws and selects the rows, and `HistoryOverlay.swift`
   and `HistoryFrost.swift` place controls and blur the two edge strips.
   Keep `swift/HistoryABI.h` in sync with the repr(C) frame in `history.rs`.
-  All row and string pointers expire on return. Build `history.m` only for
-  the non-Swift path or the bindings generator. Test with `tests/HistoryTests.swift`
+  All row and string pointers expire on return. Test with `tests/HistoryTests.swift`
   as documented in `PLAN-SWIFT.md`.
-  With the `swift` feature, `swift/HistoryMenu.swift` shows the text message
+  `swift/HistoryMenu.swift` shows the text message
   menu using titles and availability. Rust resolves the selected index.
   Swift consumes parsed runs from the shared Rust markup parser for the
   active window. Keep destinations on the Rust side. Resolve clicks against
@@ -400,12 +396,12 @@ coding agent access to anyone's chats or enable a live integration.
   and actions in Rust. When `App::media_overlay_up()` is true, hide
   native chat controls before presenting the frame, including the opening
   frame of the gallery. Check that closing it restores the transcript.
-  With the Swift feature, `PhotoViewer.swift` handles the full-window
+  `PhotoViewer.swift` handles the full-window
   gallery including clips, motion photos, downloads and errors. Keep
   playback in Rust. Both the transcript and the viewer borrow frames
   through `macos/movie.rs`. Bind actions to the original preview in
   `macos/photo_viewer.rs`. Compare `preview`, `video-expanded` and
-  `motion-viewer` with `FS_WHATS_EGUI_VIEWER=1` in the offline demo.
+  `motion-viewer` in the offline demo.
   Use `FS_WHATS_NATIVE_HISTORY_TEST=viewer-motion` to pause the clip
   after the first few frames. The reference renderer builds only for
   demos, tests and configurations without Swift.
@@ -446,7 +442,7 @@ coding agent access to anyone's chats or enable a live integration.
   `FS_WHATS_WINDOW_SHOT_ONLY=<png>` writes the system's image of the window
   after nine seconds, for looking at either mode.
 - The label manager (`Dialog::Labels`) is a native sheet over the window
-  (`src/macos/label_manager.rs`, `label_manager.m`): an `NSPanel` shown with
+  (`src/macos/label_manager.rs`, `swift/LabelManager.swift`): an `NSPanel` shown with
   `beginSheet`, its backdrop the system's own glass (`NSGlassEffectView` on
   macOS 26, an `NSVisualEffectView` sheet material before it), so no alpha or
   tint is set. Rust sends a snapshot of the labels each frame (redrawn only when
@@ -455,10 +451,9 @@ coding agent access to anyone's chats or enable a live integration.
   character limits, Tab, Return (create or save), Escape (leave the row, then
   the sheet) and VoiceOver; what it does returns as `label_manager::Event`
   (create, update, delete, close) and `labels::apply_native` turns it into the
-  same `CreateLabel`, `UpdateLabel`, `DeleteLabel` and `CloseDialog`. While the
-  sheet is up (`label_manager::live`) `dialogs::show` skips the egui modal; the
-  first frame, headless fixtures and `FS_WHATS_EGUI_LABELS=1` keep the egui
-  dialog.
+  same `CreateLabel`, `UpdateLabel`, `DeleteLabel` and `CloseDialog`.
+  Swift owns the sheet from its first frame. Exercise its fields and colour
+  panel with the offline `labels-dialog` scene.
 - Settings sections whose every row has a native form are one AppKit card each
   (`src/macos/settings.rs`, `settings.m`): an inset grouped list of rows (title
   and description left, `NSSwitch`, `NSPopUpButton`, `NSTextField`,

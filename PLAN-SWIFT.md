@@ -22,8 +22,8 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 
 ## Hecho
 
-- Historial nativo activo por defecto con la característica `swift`. Se mantiene en AppKit al navegar con el teclado y junto a las listas de Llamadas y Comunidades.
-- Prueba de toolchain: Swift compilado desde `build.rs`, puente UniFFI y gestor de etiquetas en Swift (`FS_WHATS_SWIFT_LABELS=1`, feature `swift`). Coste: +0,74 MB de binario, sin librerías dinámicas nuevas.
+- El historial de AppKit se compila siempre. Se mantiene en AppKit al navegar con el teclado y junto a las listas de Llamadas y Comunidades.
+- Todas las compilaciones de la app enlazan Swift desde `build.rs`. El gestor de etiquetas se presenta desde el primer cuadro como una hoja de AppKit.
 - Paso 1: los tipos planos que usan `Action` y el worker viven en `model.rs`.
 - Paso 2: `RgbaImage` sustituye a `egui::ColorImage` en `Command`, `Event` y llamadas. `Color32` sale de `settings.rs`.
 - Paso 3. `AccountCore` reúne el estado de dominio por cuenta. `Account` conserva la selección, los filtros, las búsquedas y los formularios de la interfaz.
@@ -32,23 +32,36 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 - Paso 5. El paquete `fs-whats-core` compila por separado. En `core/src/` viven el modelo, el archivo, el backend, las llamadas, las rutas, las preferencias, los grupos y los decodificadores. El host conserva la geometría de ventana, la paleta, las texturas, los selectores de archivos y las pruebas de interfaz. `scripts/check` verifica el núcleo por separado y rechaza dependencias de egui, eframe, winit, wgpu, fastframe-shell y rfd.
 - El gestor de etiquetas en Swift usa una instantánea solo al abrir o al cambiar los datos. La demo procesa sus comandos en SQLite en memoria y descarta los cambios al salir.
 
-- El menú de etiquetas usa `NSMenu` en Swift con la característica `swift`. Rust conserva la cuenta y el chat de origen. Al aceptar, cancelar o reemplazar una solicitud se invalida su identificador.
+- El menú de etiquetas usa `NSMenu` en Swift. Rust conserva la cuenta y el chat de origen. Al aceptar, cancelar o reemplazar una solicitud se invalida su identificador.
 - `scripts/check` ejecuta `scripts/swift-bindings --check` para detectar cambios del contrato UniFFI sin regenerar archivos del repositorio.
 
 ## Pendiente, en orden
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Con la característica `swift`, las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial experimental usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. Con `swift` el historial de texto con formato, enlaces, menciones, citas, reacciones, reenvíos, adjuntos individuales, álbumes, stickers con y sin sonido, GIF, fotos con movimiento, notas de vídeo y vídeo dentro del chat también está en Swift. La ventana y la distribución general siguen en egui. El tipo de mensaje ya no cambia el motor de la conversación.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El historial de texto con formato, enlaces, menciones, citas, reacciones, reenvíos, adjuntos individuales, álbumes, stickers con y sin sonido, GIF, fotos con movimiento, notas de vídeo y vídeo dentro del chat también está en Swift. La ventana y la distribución general siguen en egui. El tipo de mensaje ya no cambia el motor de la conversación.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se retiran egui, eframe, winit y el renderizador de la ventana anterior.
 9. **Memoria y rendimiento.** Medir el cliente completamente nativo en uso y en reposo. Priorizar las optimizaciones según el coste observado y repetir las mediciones con el mismo contenido.
 
-Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas, reacciones y menús, GIF, stickers y selector de reacciones, diálogos y páginas, visores, vídeo de las llamadas, bloqueo, acceso y atajos.
+## Estado del host de macOS
 
-## Decisiones abiertas
+| Zona | Ya funciona con AppKit | Qué depende todavía de egui |
+| --- | --- | --- |
+| Conversación | Historial Swift, selección, teclado, menús, burbujas y medios | Reserva de espacio, acciones compartidas y dibujo alternativo en el host |
+| Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host y traducción de algunos atajos. El editor y la tarjeta de sticker son vistas aparte |
+| Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas. Las filas bajo menús y sin ventana conservan dibujo alternativo |
+| Lista y navegación | Tabla de chats, barra de navegación, campos de búsqueda y controles del encabezado | Tamaño y posición de los paneles, resultados, destacados, carpeta bloqueada y comunidades |
+| Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes | Disposición, selector de reacciones y controles pendientes |
+| Ventana | Material y servicios del sistema | Entrada por `eframe::run_native`, eventos, foco y composición del resto de vistas |
 
-- `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
-- Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
-- El historial debe completar las acciones de los menús y la accesibilidad. Falta conservar la posición en las transiciones que todavía usan egui.
+La verificación del núcleo y la del ejecutable son independientes. Eliminar una vista significa retirar su implementación antigua y comprobar sus interacciones en el reemplazo. Una línea que menciona egui puede corresponder a una prueba, una conversión de geometría o una vista entera.
+
+## Próximos pasos para retirar egui
+
+1. Retirar la segunda ruta de dibujo del historial en `src/ui/conversation.rs`. Separar primero las acciones, la selección, la accesibilidad y las pruebas sin ventana que aún consultan coordenadas de egui. Mantener el orden de los mensajes y los saltos desde búsqueda.
+2. Pasar a AppKit la distribución de la lista de chats, los paneles y sus atajos. Los controles nativos aún reciben geometría y foco de egui. La lista de chats permanece visible y redimensionable.
+3. Completar los selectores, los diálogos pendientes, la edición, las llamadas, el bloqueo y el acceso. Cambiar el punto de entrada y verificar el árbol de dependencias del ejecutable.
+
+Para comparar versiones, ejecutar dos binarios de revisiones distintas. Las variables de selección de historial, visor y etiquetas de los ensayos históricos ya no tienen efecto. La opción de Cargo `swift` se acepta por compatibilidad y no cambia el ejecutable.
 
 ## Criterios de retirada de egui
 
@@ -341,3 +354,18 @@ Medición del 21 de diciembre de 2026 en Apple Silicon, compilación de desarrol
 | Final | 149,80 | 150,52 | +0,72 | 359,14 / 359,77 |
 
 La diferencia cambió de signo entre pasadas. No se demostró una reducción de memoria. En la pasada final las tres lecturas de CPU en reposo dieron 0 % en la base y entre 0 % y 0,1 % con el cambio. El envío de teclas fue idéntico en ambas versiones. La prueba mide el flujo de entrada completo, incluido cómo recibe el atajo el editor de cada versión.
+
+### Paso 7. Retirada del visor y el formulario de etiquetas de egui
+
+Se borraron el visor de fotos y vídeos de egui, su efecto de galería, el formulario de etiquetas y los antiguos archivos Objective-C de historial, filas de etiquetas y gestor. La compilación normal y la demo enlazan las vistas Swift. El código de pruebas de AppKit verifica los controles, el foco, los títulos largos en ambas direcciones, el zoom y el desplazamiento. Rust conserva las pruebas de acciones y borradores.
+
+Comparación local del 21 de diciembre con `707be41` y el nuevo binario de desarrollo en Apple Silicon. Las dos versiones usan las vistas Swift en primer plano con datos ficticios y una ventana de 1096 × 781 puntos. En la pasada final se ejecutó primero la nueva versión de cada escena. Se comprobó la imagen de cada ventana a los nueve segundos. Se midió la mediana de las últimas 24 muestras de huella física a intervalos de 250 ms y la mediana de tres lecturas de CPU del proceso.
+
+| Escena | Huella anterior → nueva (MiB) | Cambio (MiB) | Pico anterior → nuevo (MiB) | CPU anterior → nueva |
+| --- | ---: | ---: | ---: | ---: |
+| Visor de fotos | 107,17 → 108,74 | +1,57 | 311,19 → 313,95 | 0,0 % → 0,3 % |
+| Chat con filtros y etiquetas | 152,70 → 138,10 | −14,60 | 403,33 → 376,97 | 0,0 % → 0,0 % |
+
+Una pasada comparable por escena. En un ensayo previo las capturas mostraban posiciones distintas del historial y el visor ya cerrado en una ventana. Se repitió la comparación con las capturas de la misma ejecución. Las cifras no permiten extrapolar el consumo de una cuenta real.
+
+En el binario de demo, `nm` pasó de 217 símbolos que contenían `image_preview6legacy` y 93 que contenían `ui6labels7manager` a cero en ambos casos. Esto comprueba la retirada de esas dos implementaciones. El host aún enlaza egui.

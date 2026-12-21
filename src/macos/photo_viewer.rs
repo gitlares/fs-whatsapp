@@ -322,10 +322,6 @@ pub(super) fn owns_video(app: &App, ctx: &Context) -> bool {
 }
 
 fn available(app: &App, ctx: &Context) -> bool {
-    #[cfg(feature = "demo")]
-    if std::env::var_os("FS_WHATS_EGUI_VIEWER").is_some_and(|v| v == "1") {
-        return false;
-    }
     identity(app).is_some() && STATE.with_borrow(|s| s.host != 0 && s.ctx.as_ref() == Some(ctx))
 }
 
