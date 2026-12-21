@@ -627,7 +627,8 @@ pub struct App {
     /// album reaches messages the transcript has not paged in, so their
     /// progress and their failure have nowhere else to live.
     pub viewer_media_state: HashMap<String, MediaState>,
-    /// Message bodies registered for transcript copy formatting.
+    /// Headless selection fixtures. AppKit owns live selection and copy.
+    #[cfg(test)]
     pub copy_rows: std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>,
     /// Previous message-list rect used by the selection hook.
     pub selection_view: std::sync::Arc<std::sync::Mutex<Option<egui::Rect>>>,
@@ -655,8 +656,8 @@ pub struct App {
     /// The account and chat the camera was opened for, the only ones its
     /// photo goes to: a chat id means something only in its own account.
     pub camera_chat: Option<(AccountId, ChatId)>,
-    /// The viewfinder's picture on the GPU.
-    pub camera_texture: Option<egui::TextureHandle>,
+    /// Position of the AppKit player for a voice note from another chat.
+    pub voice_bar: Option<[f32; 4]>,
     /// The staged picture being cropped, while the cropper is open.
     pub picture_edit: Option<crate::model::PictureEdit>,
     markup: Option<Box<crate::macos::markup::Session>>,
@@ -843,15 +844,15 @@ pub struct App {
     /// said anything about it yet.
     call_placed: Option<Instant>,
     /// The newest camera preview and peer picture of a video call.
-    pub call_local_frame: Option<std::sync::Arc<egui::ColorImage>>,
-    pub call_remote_frame: Option<std::sync::Arc<egui::ColorImage>>,
+    pub call_local_frame: Option<crate::ui::call::CallFrame>,
+    pub call_remote_frame: Option<crate::ui::call::CallFrame>,
     /// The textures those pictures are drawn through, updated in place rather
     /// than made afresh for every frame.
     pub call_local_texture: Option<CallTexture>,
     pub call_remote_texture: Option<CallTexture>,
     /// The newest picture of each group member whose video is arriving, by chat id, and the
     /// texture each is drawn through.
-    pub call_member_frames: HashMap<String, std::sync::Arc<egui::ColorImage>>,
+    pub call_member_frames: HashMap<String, crate::ui::call::CallFrame>,
     pub call_member_textures: HashMap<String, CallTexture>,
     /// Whether FS Whats starts at login, when this installation supports it.
     pub start_with_system: Option<bool>,
@@ -1011,7 +1012,7 @@ pub struct Staged {
     pub id: AttachmentId,
     pub item: Pending,
     /// Bounded pixels retained so a replacement window can upload them again.
-    pub preview: Option<std::sync::Arc<egui::ColorImage>>,
+    pub preview: Option<crate::model::RgbaImage>,
 }
 
 impl App {
@@ -1560,6 +1561,7 @@ impl App {
             viewer_media: Vec::new(),
             viewer_media_chat: None,
             viewer_media_state: HashMap::new(),
+            #[cfg(test)]
             copy_rows: Default::default(),
             selection_view: Default::default(),
             gif_query: String::new(),
@@ -1579,7 +1581,7 @@ impl App {
             sticker_draft: None,
             camera: None,
             camera_chat: None,
-            camera_texture: None,
+            voice_bar: None,
             picture_edit: None,
             markup: None,
             quick_look: None,
@@ -2127,7 +2129,7 @@ impl App {
     /// wallpaper preview alike.
     pub fn wallpaper(&self) -> crate::wallpaper::Look {
         crate::wallpaper::Look {
-            color: crate::ui::wallpaper_background(&self.settings, &self.palette),
+            color: crate::ui::wallpaper_background(&self.settings, &self.palette).to_array(),
             doodles: self.settings.show_wallpaper,
             image: self
                 .account()
@@ -2519,7 +2521,7 @@ impl App {
         self.call_local_texture = None;
         self.call_remote_texture = None;
         self.call_member_textures.clear();
-        self.camera_texture = None;
+        self.voice_bar = None;
         self.picture_texture = None;
         for staged in self.pending.iter_mut().chain(
             self.accounts
@@ -2541,23 +2543,14 @@ impl App {
         }
         // A window is here, so a hidden start's wait for a panel is over.
         self.wants_focus = true;
-        // Register transcript copy formatting once per egui context.
-        ctx.add_plugin(crate::transcript::CopyAnnotator {
-            rows: std::sync::Arc::clone(&self.copy_rows),
-        });
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                egui::Id::unique("copy-rows"),
-                std::sync::Arc::clone(&self.copy_rows),
-            );
-        });
         #[cfg(test)]
         ctx.add_plugin(crate::ui::conversation::SelectionLeash::new(
             std::sync::Arc::clone(&self.selection_view),
+            std::sync::Arc::clone(&self.copy_rows),
         ));
         // Colour emoji in labels, menus, tooltips and text fields; message
         // bodies paint their own over placeholders, which it leaves alone.
-        ctx.add_plugin(crate::emoji::plugin());
+        crate::markup::install_emoji(ctx);
         crate::theme::install_with_font(ctx, self.settings.font);
         // Zoom stays in the settings, so egui must not change it behind the
         // app's back: the shortcuts below go through `Action::ZoomBy`.
@@ -2570,11 +2563,6 @@ impl App {
         // bottom panel holding the composer only takes the new height in
         // the next: three passes keep it from showing a frame out of place.
         ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::new(3).unwrap());
-        // Load and index the color emoji font outside the frame loop.
-        std::thread::Builder::new()
-            .name("emoji-font".into())
-            .spawn(crate::emoji::warm_up)
-            .ok();
         self.applied_dark = None;
         self.theme_transition = fastframe_theme::Transition::default();
         self.zoom_applied = false;
@@ -2788,7 +2776,10 @@ impl App {
     /// These overlays own the whole content view. Native chat controls sit
     /// above the Metal surface, including during the frame that opens a viewer.
     pub fn media_overlay_up(&self) -> bool {
-        self.image_preview.is_some() || self.sticker_view.is_some() || self.picture_edit.is_some()
+        self.image_preview.is_some()
+            || self.sticker_view.is_some()
+            || self.picture_edit.is_some()
+            || self.camera.is_some()
     }
 
     pub fn current_chat(&self) -> Option<&Chat> {
@@ -3948,11 +3939,7 @@ impl App {
                 local,
                 remote,
                 from,
-            } => self.handle_call_video(
-                local.map(crate::ui::pixels::shared),
-                remote.map(crate::ui::pixels::shared),
-                from,
-            ),
+            } => self.handle_call_video(local, remote, from),
             Event::CallLog(entries) => {
                 self.call_log = entries;
                 self.call_log_loaded = true;
@@ -5100,11 +5087,7 @@ impl App {
                 if let Some(staged) = staged
                     && matches!(staged.item, Pending::Picture { .. })
                 {
-                    staged.preview = Some(std::sync::Arc::new(
-                        image
-                            .map(crate::ui::pixels::display)
-                            .unwrap_or_else(egui::ColorImage::example),
-                    ));
+                    staged.preview = image;
                 }
             }
 
@@ -7579,12 +7562,10 @@ impl App {
         }
     }
 
-    /// Remembers the window's size, position and maximized state in the
-    /// settings, in logical pixels, so a window saved while zoomed opens at
-    /// the same size; see [`crate::settings::Geometry`].
-    fn sync_window_state(&mut self, ctx: &egui::Context) {
+    /// Ignore a temporarily absent frame during minimization or full screen.
+    fn sync_window_state(&mut self, measured: Option<crate::settings::Geometry>) {
         let mut geometry = self.settings.window_geometry();
-        if geometry.remember(ctx) {
+        if measured.is_some_and(|frame| geometry.remember(frame)) {
             self.settings.set_window_geometry(geometry);
             self.mark_settings_dirty();
         }
@@ -7670,8 +7651,12 @@ impl App {
     /// What must happen in every pass of an open window, including the
     /// passes eframe runs without `ui` for a minimized or covered one. Call it
     /// from `eframe::App::logic`, after [`Self::background_frame`].
-    pub fn window_logic(&mut self, ctx: &egui::Context) {
-        self.sync_window_state(ctx);
+    pub fn window_logic(
+        &mut self,
+        ctx: &egui::Context,
+        measured: Option<crate::settings::Geometry>,
+    ) {
+        self.sync_window_state(measured);
         {
             let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
             let just_minimized = ctx.data_mut(|data| {
@@ -7681,7 +7666,7 @@ impl App {
                 minimized && !was_minimized
             });
             if crate::macos::take_memory_warning() || just_minimized {
-                crate::image_cache::trim(ctx, 0);
+                crate::bounded_image::trim(ctx, 0);
                 crate::markup::clear_cache(ctx);
                 if minimized {
                     crate::animation::release(ctx, egui::Id::unique("default"));
@@ -9148,9 +9133,7 @@ impl App {
                     // picture stands in, as it does in calls.
                     #[cfg(any(test, feature = "demo"))]
                     let camera = if self.backend.is_offline() {
-                        crate::camera::Viewfinder::showing(crate::ui::pixels::decoded(
-                            crate::demo::camera_frame(),
-                        ))
+                        crate::camera::Viewfinder::showing(crate::demo::camera_frame())
                     } else {
                         crate::camera::Viewfinder::open(self.waker.clone())
                     };
@@ -9439,9 +9422,6 @@ impl App {
                     self.picker = Some(tab);
                     self.picker_search.clear();
                     self.picker_focus = tab == PickerTab::Emoji;
-                    if tab == PickerTab::Emoji {
-                        host.prewarm_picker(&self.settings.recent_emoji);
-                    }
                     self.emoji_selected = 0;
                     self.emoji_jump = None;
                     if tab == PickerTab::Stickers {
@@ -9483,13 +9463,6 @@ impl App {
                 self.reaction_anchor = host.reaction_position(&chat, &message, beside_menu);
                 self.reaction_beside_menu = beside_menu;
                 self.reaction_target = Some((chat, message));
-                let frequent: Vec<String> = self
-                    .settings
-                    .reaction_emoji
-                    .iter()
-                    .map(|(emoji, _)| emoji.clone())
-                    .collect();
-                host.prewarm_picker(&frequent);
                 self.picker_search.clear();
                 self.picker_focus = true;
                 self.emoji_selected = 0;
@@ -11482,6 +11455,7 @@ impl App {
             self.search.clear();
             self.search_hits.clear();
         }
+        #[cfg(test)]
         self.copy_rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -11629,11 +11603,11 @@ impl App {
         }
         // A hidden window needs playback completion and recording errors,
         // but neither a smooth progress bar nor waveform updates.
-        let stepped = host.stepped_audio();
-        if let Some(recorder) = &self.recording {
-            recorder.set_stepped(stepped);
-        }
         if self.player.is_playing() || self.recording.is_some() {
+            let stepped = host.stepped_motion();
+            if let Some(recorder) = &self.recording {
+                recorder.set_stepped(stepped);
+            }
             host.wake_after(if stepped {
                 crate::motion::STEP
             } else {
@@ -12301,6 +12275,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.settle_pending_reply();
+        #[cfg(test)]
         self.copy_rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -12314,7 +12289,7 @@ impl App {
         if user_input {
             self.app_lock.note_input();
         }
-        let _cursor_style = crate::motion::idle_text_cursor(ui, user_input);
+        let _cursor_style = crate::ui::idle_text_cursor(ui, user_input);
         let locked = self.app_lock.is_locked();
         // Behind the lock screen nobody is reading; unlocking counts as
         // coming back to the window.
@@ -12333,11 +12308,7 @@ impl App {
         // while the window is away. Only with nothing focused does the
         // message field take it. Unlocking counts as coming back, and the
         // lock screen's field, gone now, is nothing to return to.
-        if regained_focus
-            && ctx
-                .memory(|memory| memory.focused())
-                .is_none_or(|id| id == egui::Id::unique(crate::ui::lock::PASSWORD_ID))
-        {
+        if regained_focus && ctx.memory(|memory| memory.focused()).is_none() {
             self.refocus_composer(ctx);
         }
         self.window_focused = focused;
@@ -12357,7 +12328,9 @@ impl App {
                 && paste.editing == self.editing
                 && self.chat_view()
             {
-                ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
+                ctx.memory_mut(|memory| {
+                    memory.request_focus(crate::ui::conversation::composer_id())
+                });
                 ctx.input_mut(|input| input.events.push(egui::Event::Paste(paste.text)));
                 self.focus_composer = true;
             }
@@ -12380,8 +12353,8 @@ impl App {
         // The old colours, if a change is being revealed, go over everything.
         self.theme_transition.paint(ctx);
         // Release the image caches of everything that scrolled away.
-        crate::image_cache::sweep(ctx);
-        crate::image_cache::report_memory(ctx, self);
+        crate::bounded_image::sweep(ctx);
+        crate::bounded_image::report_memory(ctx, self);
         // Only fading info toasts animate. Errors wait for the reader.
         if self
             .toasts
@@ -12507,7 +12480,7 @@ impl App {
     /// Keep the fixed editor id for focus/cursor handling, but discard undo
     /// snapshots before keyboard input reaches a different composer owner.
     pub(crate) fn prepare_composer_undo(&self, ctx: &egui::Context) {
-        let id = egui::Id::unique("composer-text");
+        let id = crate::ui::conversation::composer_id();
         let owner_id = id.with("undo-owner");
         let owner = (
             self.account().id.clone(),
@@ -12631,7 +12604,7 @@ impl App {
         }
         if !self.pending.is_empty() {
             self.focus_composer = true;
-            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
+            ctx.memory_mut(|memory| memory.request_focus(crate::ui::conversation::composer_id()));
         }
     }
 
@@ -12668,7 +12641,7 @@ impl App {
         // Other text fields still own their clipboard input.
         let editing_text = ctx.text_edit_focused();
         let composing = ctx.memory(|memory| {
-            memory.has_focus(egui::Id::unique("composer-text"))
+            memory.has_focus(crate::ui::conversation::composer_id())
                 || (!editing_text
                     && !memory.has_focus(egui::Id::unique("search"))
                     && !memory.has_focus(egui::Id::unique("chat-search")))
@@ -13187,6 +13160,218 @@ mod event_host;
 pub use calls::CallPerson;
 pub use event_host::EventHost;
 
+// The visible window owns the editor state, viewport and renderer resources.
+fn selection(start: usize, end: usize) -> egui::text::CCursorRange {
+    use egui::text::{CCursor, CCursorRange};
+    if start == end {
+        CCursorRange::one(CCursor::new(start))
+    } else {
+        CCursorRange::two(CCursor::new(start), CCursor::new(end))
+    }
+}
+
+impl EventHost for egui::Context {
+    fn window_unfocused(&self) -> bool {
+        self.input(|input| input.viewport().focused) == Some(false)
+    }
+
+    fn wake_after(&self, delay: Duration) {
+        self.request_repaint_after(delay);
+    }
+
+    fn call_fullscreen(&self, fullscreen: bool) {
+        self.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+    }
+
+    fn follow_interrupted(&self, frame: u64, focus: Option<u64>) -> bool {
+        let typed = self.cumulative_frame_nr() > frame
+            && self.input(|input| {
+                let events = &input.raw.events;
+                let held = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        }
+                    )
+                });
+                events.iter().any(|event| match event {
+                    egui::Event::Key {
+                        pressed: true,
+                        repeat,
+                        ..
+                    } => !repeat,
+                    egui::Event::Text(_) => !held,
+                    egui::Event::Paste(_) => true,
+                    _ => false,
+                })
+            });
+        typed || self.memory(|memory| memory.focused().map(|id| id.value())) != focus
+    }
+
+    fn copy(&self, text: String) {
+        self.copy_text(text);
+    }
+
+    fn clipboard(&self) -> Option<String> {
+        Some(if cfg!(test) {
+            self.data_mut(|data| {
+                data.remove_temp::<String>(egui::Id::unique("fixture-clipboard-text"))
+            })
+            .unwrap_or_default()
+        } else {
+            clipboard_text().unwrap_or_default()
+        })
+    }
+
+    fn cursor(&self) -> Option<usize> {
+        egui::TextEdit::load_state(self, crate::ui::conversation::composer_id())?
+            .cursor
+            .char_range()
+            .map(|range| range.primary.index.0)
+    }
+
+    fn select(&self, start: usize, end: usize) {
+        let id = crate::ui::conversation::composer_id();
+        let mut state = egui::TextEdit::load_state(self, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(selection(start, end)));
+        egui::TextEdit::store_state(self, id, state);
+    }
+
+    /// A cut or format is one undo step, even across multiple spans.
+    fn edit(
+        &self,
+        draft: &mut String,
+        original: (usize, usize),
+        selected: (usize, usize),
+        change: impl FnOnce(&mut String),
+    ) {
+        let id = crate::ui::conversation::composer_id();
+        let mut state = egui::TextEdit::load_state(self, id).unwrap_or_default();
+        let mut undo = state.undoer();
+        undo.add_undo(&(selection(original.0, original.1), draft.clone()));
+        change(draft);
+        let range = selection(selected.0, selected.1);
+        undo.feed_state(self.input(|input| input.time), &(range, draft.clone()));
+        state.set_undoer(undo);
+        state.cursor.set_char_range(Some(range));
+        egui::TextEdit::store_state(self, id, state);
+        self.focus_editor();
+    }
+
+    fn open_external(&self, url: String) {
+        self.open_url(egui::OpenUrl::new_tab(url));
+    }
+
+    fn stop_editing(&self) {
+        self.memory_mut(|m| m.stop_text_input());
+    }
+
+    fn show_focus_ring(&self) {
+        self.data_mut(|data| data.insert_temp(crate::theme::keyboard_focus_id(), true));
+    }
+
+    fn search_focused(&self) -> bool {
+        self.memory(|m| m.has_focus(egui::Id::unique("chat-search")))
+    }
+
+    fn prepare_overlay(&self) {
+        let composer = crate::ui::conversation::composer_id();
+        let followed = crate::ui::overlay::followed(self);
+        self.memory_mut(|memory| {
+            if let Some(focused) = memory.focused()
+                && (focused == composer || !followed)
+            {
+                memory.surrender_focus(focused);
+            }
+        });
+    }
+
+    fn focus_editor(&self) {
+        self.memory_mut(|m| m.request_focus(crate::ui::conversation::composer_id()));
+    }
+
+    fn dismiss_message_menu(&self, chat: &str, message: &str) {
+        egui::Popup::close_id(
+            self,
+            crate::ui::conversation::bubble_id(chat, message).with("popup"),
+        );
+    }
+
+    fn reaction_position(&self, chat: &str, message: &str, beside_menu: bool) -> Option<[f32; 4]> {
+        let id = crate::ui::conversation::bubble_id(chat, message);
+        let anchor = if beside_menu {
+            "menu-rect"
+        } else {
+            "react-rect"
+        };
+        self.data(|data| data.get_temp::<egui::Rect>(id.with(anchor)))
+            .map(|r| [r.min.x, r.min.y, r.max.x, r.max.y])
+    }
+
+    fn follow_origin(&self) -> (Option<u64>, u64) {
+        (
+            self.memory(|m| m.focused().map(|id| id.value())),
+            self.cumulative_frame_nr(),
+        )
+    }
+
+    fn visible_session(&self) -> bool {
+        true
+    }
+    fn overlay_followed(&self) -> Option<bool> {
+        Some(crate::ui::overlay::followed(self))
+    }
+    fn trim_history(&self) {
+        crate::markup::trim_inactive(self);
+    }
+    fn forget_image(&self, uri: &str) {
+        crate::bounded_image::forget(self, uri);
+    }
+    fn forget_animation(&self, path: &std::path::Path) {
+        crate::animation::forget(self, path);
+    }
+    fn restart_animation(&self, path: &std::path::Path) {
+        crate::animation::restart(self, path);
+    }
+    fn forget_wallpaper(&self) {
+        crate::ui::forget_wallpaper(self);
+    }
+    fn refresh_theme(&self, app: &mut App) {
+        app.apply_theme(self);
+    }
+    fn change_font(&self, font: crate::settings::FontChoice) {
+        crate::theme::set_font(self, font);
+        self.request_repaint();
+    }
+    fn stepped_motion(&self) -> bool {
+        fastframe_ui::motion::screen_reader_attached(self)
+    }
+    fn poll_video(
+        &self,
+        player: &mut crate::video::Player,
+        expanded: bool,
+    ) -> Option<crate::video::Notice> {
+        player.set_expanded(expanded);
+        player.poll(self)
+    }
+
+    fn minimized(&self) -> bool {
+        self.input(|i| i.viewport().minimized == Some(true))
+    }
+
+    fn close_window(&self) {
+        self.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn show_window(&self) {
+        self.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        self.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+}
+
 /// The composer characters in `start..end`, if the range is a real one.
 fn composer_char_range(text: &str, start: usize, end: usize) -> Option<String> {
     if start >= end {
@@ -13249,7 +13434,7 @@ mod tests {
         time: f64,
         events: Vec<egui::Event>,
     ) {
-        let id = egui::Id::unique("composer-text");
+        let id = crate::ui::conversation::composer_id();
         ctx.memory_mut(|memory| memory.request_focus(id));
         if time == 0.0 {
             app.attach(ctx);
@@ -13481,8 +13666,7 @@ mod tests {
         let (mut app, _events) = App::headless(AppDirs::under(root.path()), Settings::default());
         app.toast("Copied");
         app.toast_error("Could not send");
-        let ctx = egui::Context::default();
-        app.announcer.show(&ctx, true);
+        app.announcer.show(true);
         // Errors are read first.
         assert_eq!(app.announcer.spoken()[0], "Could not send. Copied");
 
@@ -13493,10 +13677,10 @@ mod tests {
             },
             true,
         );
-        app.announcer.show(&ctx, true);
+        app.announcer.show(true);
         assert!(app.announcer.spoken().contains(&"Connection lost"));
         app.handle_link(LinkStatus::Connected, true);
-        app.announcer.show(&ctx, true);
+        app.announcer.show(true);
         assert!(
             app.announcer
                 .spoken()
@@ -13509,7 +13693,6 @@ mod tests {
     fn connecting_is_announced_once_per_offline_episode() {
         let root = tempfile::tempdir().unwrap();
         let (mut app, _events) = App::headless(AppDirs::under(root.path()), Settings::default());
-        let ctx = egui::Context::default();
         let mut spoken = Vec::new();
         app.link = LinkStatus::Connected;
         for status in [
@@ -13525,11 +13708,11 @@ mod tests {
         ] {
             let before: Vec<String> = app.announcer.spoken().map(String::from).into();
             app.handle_link(status, true);
-            app.announcer.show(&ctx, true);
+            app.announcer.show(true);
             // A slot that changed this frame holds what was just spoken.
             for (old, new) in before.iter().zip(app.announcer.spoken()) {
                 if old != new {
-                    spoken.push(new.trim_end_matches('\u{200B}').to_string());
+                    spoken.push(new.to_string());
                 }
             }
         }
@@ -13544,7 +13727,7 @@ mod tests {
         let (mut app, _events) = App::headless(AppDirs::under(root.path()), Settings::default());
         app.handle_link(LinkStatus::Connecting, true);
         app.handle_link(LinkStatus::Connected, true);
-        app.announcer.show(&egui::Context::default(), true);
+        app.announcer.show(true);
         assert_eq!(app.announcer.spoken(), ["", ""]);
     }
 
@@ -13873,7 +14056,7 @@ mod tests {
             app.composer = text.into();
             let ctx = egui::Context::default();
             app.format_composer(&ctx, format, start, end);
-            let range = egui::TextEdit::load_state(&ctx, egui::Id::unique("composer-text"))
+            let range = egui::TextEdit::load_state(&ctx, crate::ui::conversation::composer_id())
                 .and_then(|state| state.cursor.char_range())
                 .map(|range| {
                     let sorted = range.as_sorted_char_range();
@@ -13924,7 +14107,7 @@ mod tests {
             let marker = format.marker();
             assert_eq!(app.composer, format!("Hi {marker}👋 café{marker}!"));
             let state =
-                egui::TextEdit::load_state(&ctx, egui::Id::unique("composer-text")).unwrap();
+                egui::TextEdit::load_state(&ctx, crate::ui::conversation::composer_id()).unwrap();
             let range = state.cursor.char_range().unwrap();
             assert_eq!(
                 range.as_sorted_char_range().start.0..range.as_sorted_char_range().end.0,
@@ -13940,17 +14123,17 @@ mod tests {
             assert_eq!(app.composer, unchanged);
             // A different format after Undo starts a new edit, not a redo branch.
             let mut state =
-                egui::TextEdit::load_state(&ctx, egui::Id::unique("composer-text")).unwrap();
+                egui::TextEdit::load_state(&ctx, crate::ui::conversation::composer_id()).unwrap();
             let range = state.cursor.char_range().unwrap();
             let mut undo = state.undoer();
             let before = undo.undo(&(range, app.composer.clone())).unwrap().clone();
             app.composer = before.1;
             state.cursor.set_char_range(Some(before.0));
             state.set_undoer(undo);
-            egui::TextEdit::store_state(&ctx, egui::Id::unique("composer-text"), state);
+            egui::TextEdit::store_state(&ctx, crate::ui::conversation::composer_id(), state);
             app.format_composer(&ctx, ComposerFormat::Italic, 3, 9);
             let state =
-                egui::TextEdit::load_state(&ctx, egui::Id::unique("composer-text")).unwrap();
+                egui::TextEdit::load_state(&ctx, crate::ui::conversation::composer_id()).unwrap();
             assert!(
                 !state
                     .undoer()
@@ -13967,7 +14150,7 @@ mod tests {
         let run = |reader: bool| {
             let directory = tempfile::tempdir().unwrap();
             let mut app = App::headless(AppDirs::under(directory.path()), Settings::default()).0;
-            let ctx = crate::motion::tests::reading(reader);
+            let ctx = crate::ui::idle_tests::reading(reader);
             let window = ctx.clone();
             app.waker
                 .attach(move |delay| window.request_repaint_after(delay));
@@ -14487,10 +14670,7 @@ mod tests {
             },
             true,
         );
-        assert_eq!(
-            app.pending[0].preview.as_ref().unwrap().resolution(),
-            [1024, 1]
-        );
+        assert_eq!(app.pending[0].preview.as_ref().unwrap().size, [1024, 1]);
         app.apply_backend_event(
             Event::PictureEdited {
                 target,
@@ -15952,7 +16132,7 @@ mod tests {
             );
             app.events_hidden = false;
             app.active = 0;
-            app.announcer.show(&egui::Context::default(), true);
+            app.announcer.show(true);
             let spoken = app.announcer.spoken().join(" ");
             let expected = if failed {
                 "Studio: Synthetic storage failure"
@@ -16219,7 +16399,7 @@ mod tests {
         app.apply_backend_event(Event::Link(LinkStatus::Connected), false);
         app.events_hidden = false;
         app.active = 0;
-        app.announcer.show(&egui::Context::default(), true);
+        app.announcer.show(true);
         let spoken = app.announcer.spoken().join(" ");
         assert!(spoken.contains("Studio: Contact saved"), "{spoken}");
         assert!(spoken.contains("Studio: Back online"), "{spoken}");
@@ -16239,14 +16419,13 @@ mod tests {
     fn announcements_go_stale_with_their_toasts_while_nothing_is_drawn() {
         let root = tempfile::tempdir().unwrap();
         let (mut app, _events) = App::headless(AppDirs::under(root.path()), Settings::default());
-        let ctx = egui::Context::default();
         app.window_hidden = true;
         app.toast("Copied");
         app.toast_error("Could not send");
         app.headless_frame();
         app.announcer.age(INFO_TOAST_LIFETIME);
         app.window_hidden = false;
-        app.announcer.show(&ctx, true);
+        app.announcer.show(true);
         assert_eq!(app.announcer.spoken()[0], "Could not send");
         assert!(
             app.announcer
@@ -16271,7 +16450,7 @@ mod tests {
         app.events_hidden = false;
         app.active = 0;
         // What ui::announce passes on a locked frame.
-        app.announcer.show(&egui::Context::default(), false);
+        app.announcer.show(false);
         let spoken = app.announcer.spoken().join(" ");
         assert!(!spoken.contains("Studio"), "{spoken}");
         assert!(!spoken.contains("Contact saved"), "{spoken}");
@@ -16308,8 +16487,7 @@ mod tests {
         assert_eq!(app.cursor_followed, None);
     }
 
-    /// A message spoken for one account is not left readable in the tree
-    /// once another account is on screen.
+    /// Pending private notices are discarded when the account changes.
     #[test]
     fn switching_accounts_empties_the_spoken_messages() {
         let directory = tempfile::tempdir().unwrap();
@@ -16317,10 +16495,12 @@ mod tests {
         let ctx = egui::Context::default();
         app.announcer
             .say(crate::announcer::Category::Message, "Ada: Hello");
-        app.announcer.show(&ctx, true);
+        app.announcer.show(true);
         assert!(app.announcer.spoken().contains(&"Ada: Hello"));
+        app.announcer
+            .say(crate::announcer::Category::Message, "Ada: Hello again");
         app.apply(Action::SwitchAccount(AccountId::parse("2").unwrap()), &ctx);
-        app.announcer.show(&ctx, true);
+        app.announcer.show(true);
         assert!(
             !app.announcer
                 .spoken()
@@ -17086,17 +17266,16 @@ mod tests {
     fn the_logic_pass_remembers_the_window_geometry() {
         let mut app = app();
         let ctx = egui::Context::default();
-        let run = |app: &mut App, rect: egui::Rect| {
-            let mut input = egui::RawInput::default();
-            let info = input.viewports.entry(egui::ViewportId::ROOT).or_default();
-            info.inner_rect = Some(rect);
-            info.outer_rect = Some(rect.expand(4.0));
-            info.maximized = Some(false);
-            let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx()));
+        let run = |app: &mut App, frame| {
+            let mut output = ctx.run_ui(Default::default(), |ui| app.window_logic(ui.ctx(), frame));
             output.textures_delta.clear();
         };
-        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1280.0, 800.0));
-        run(&mut app, rect);
+        let rect = crate::settings::Geometry {
+            size: Some([1280., 800.]),
+            position: Some([100., 50.]),
+            maximized: false,
+        };
+        run(&mut app, Some(rect));
         assert!(app.settings_dirty);
         assert_eq!(
             (app.settings.window_width, app.settings.window_height),
@@ -17104,8 +17283,14 @@ mod tests {
         );
 
         app.settings_dirty = false;
-        run(&mut app, rect);
+        run(&mut app, Some(rect));
         assert!(!app.settings_dirty, "nothing changed, nothing to save");
+        run(&mut app, None);
+        assert!(
+            !app.settings_dirty,
+            "transient full-screen and minimized frames are ignored"
+        );
+        assert_eq!(app.settings.window_geometry(), rect);
     }
 
     /// A short chat asks the phone by itself; only the reader scrolling to
@@ -17345,7 +17530,7 @@ mod tests {
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut app.composer)
-                        .id(egui::Id::unique("composer-text")),
+                        .id(crate::ui::conversation::composer_id()),
                 );
                 app.apply_actions(ui.ctx());
             },
@@ -17361,7 +17546,7 @@ mod tests {
             .push(Chat::new("fixture".into(), "Fixture".into()));
         app.composer = "caption".into();
         let ctx = egui::Context::default();
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
+        ctx.memory_mut(|memory| memory.request_focus(crate::ui::conversation::composer_id()));
         clipboard_frame(&mut app, &ctx, vec![], false);
         (app, ctx)
     }
@@ -17890,7 +18075,7 @@ mod tests {
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("fixture-message")));
         clipboard_frame(&mut app, &ctx, vec![paste_release()], true);
         assert_eq!(app.pending.len(), 1);
-        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique("composer-text"))));
+        assert!(ctx.memory(|memory| memory.has_focus(crate::ui::conversation::composer_id())));
     }
 
     #[test]
@@ -19397,7 +19582,7 @@ mod tests {
         let mut input = egui::RawInput::default();
         let info = input.viewports.entry(egui::ViewportId::ROOT).or_default();
         info.events.push(egui::ViewportEvent::Close);
-        let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx()));
+        let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx(), None));
         output.textures_delta.clear();
         assert_eq!(app.closed(), Closed::Hide);
 
@@ -19471,7 +19656,7 @@ mod tests {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .minimized = Some(true);
-        let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx()));
+        let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx(), None));
         output.textures_delta.clear();
         assert_eq!(app.composer, "draft");
         assert_eq!(app.conversations["open"].rows.len(), 1);
@@ -19489,7 +19674,7 @@ mod tests {
             let info = input.viewports.entry(egui::ViewportId::ROOT).or_default();
             info.minimized = Some(true);
             info.events.push(egui::ViewportEvent::Close);
-            let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx()));
+            let mut output = ctx.run_ui(input, |ui| app.window_logic(ui.ctx(), None));
             output.textures_delta.clear();
         };
 
@@ -19686,13 +19871,13 @@ mod tests {
         let mut app = app();
         let old_ctx = egui::Context::default();
         let image = std::sync::Arc::new(egui::ColorImage::example());
-        app.call_local_frame = Some(image.clone());
+        app.call_local_frame = Some(image.clone().into());
         app.call_local_texture = Some(CallTexture {
             texture: old_ctx.load_texture("old-call", image.clone(), egui::TextureOptions::LINEAR),
             frame: image.clone(),
         });
         app.call_member_frames
-            .insert("member".into(), image.clone());
+            .insert("member".into(), image.clone().into());
         app.call_member_textures.insert(
             "member".into(),
             CallTexture {
@@ -19708,11 +19893,11 @@ mod tests {
         assert!(app.call_local_texture.is_none());
         assert!(app.call_member_textures.is_empty());
         assert!(std::sync::Arc::ptr_eq(
-            app.call_local_frame.as_ref().unwrap(),
+            &app.call_local_frame.as_mut().unwrap().present(),
             &image
         ));
         assert!(std::sync::Arc::ptr_eq(
-            &app.call_member_frames["member"],
+            &app.call_member_frames.get_mut("member").unwrap().present(),
             &image
         ));
     }
@@ -24371,10 +24556,7 @@ mod tests {
         // Red on the left of the camera's frame, blue on the right.
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            crate::ui::pixels::decoded(egui::ColorImage::new(
-                [2, 1],
-                vec![egui::Color32::RED, egui::Color32::BLUE],
-            )),
+            crate::model::RgbaImage::from_premultiplied([2, 1], &[255, 0, 0, 255, 0, 0, 255, 255]),
         ));
         app.apply(Action::TakePhoto, &ctx);
         assert!(app.camera.is_none(), "the camera closes");
@@ -24400,7 +24582,7 @@ mod tests {
         app.open_chat = Some(first.into());
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            crate::ui::pixels::decoded(egui::ColorImage::filled([4, 2], egui::Color32::RED)),
+            crate::model::RgbaImage::filled([4, 2], [255, 0, 0, 255]),
         ));
         app.apply(Action::OpenChat(second.into()), &ctx);
         assert!(app.camera.is_none());
@@ -24420,7 +24602,7 @@ mod tests {
         app.open_chat = Some(chat.into());
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            crate::ui::pixels::decoded(egui::ColorImage::filled([4, 2], egui::Color32::RED)),
+            crate::model::RgbaImage::filled([4, 2], [255, 0, 0, 255]),
         ));
         app.apply(Action::CloseChat, &ctx);
         app.apply(Action::TakePhoto, &ctx);
@@ -24440,7 +24622,7 @@ mod tests {
         app.open_chat = Some(chat.into());
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            crate::ui::pixels::decoded(egui::ColorImage::filled([4, 2], egui::Color32::RED)),
+            crate::model::RgbaImage::filled([4, 2], [255, 0, 0, 255]),
         ));
         app.apply(Action::CloseCamera, &ctx);
         assert!(app.camera.is_none());
@@ -25623,7 +25805,7 @@ mod tests {
             .unwrap();
         app.handle_events();
         for id in ["old", "kept"] {
-            crate::image_cache::include(&ctx, &uri(id), b"picture");
+            crate::bounded_image::include(&ctx, &uri(id), b"picture");
         }
         events.send(Event::ChatSharedChanged(ada.into())).unwrap();
         app.handle_events();
@@ -25666,7 +25848,7 @@ mod tests {
         };
         picture(&events);
         app.background_frame(&ctx);
-        crate::image_cache::include(&ctx, &uri, b"old picture");
+        crate::bounded_image::include(&ctx, &uri, b"old picture");
         assert!(
             ctx.try_load_bytes(&uri).is_ok(),
             "the old picture is loaded"
@@ -25813,7 +25995,7 @@ mod tests {
             events.send(media_listing(request, ada, listed)).unwrap();
             app.handle_events();
         }
-        crate::image_cache::include(&ctx, &uri, b"picture");
+        crate::bounded_image::include(&ctx, &uri, b"picture");
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             crate::ui::info::release_thumbnails(&mut app, ui.ctx());
             crate::ui::info::show(&mut app, ui);
@@ -25841,7 +26023,7 @@ mod tests {
             .unwrap();
         app.handle_events();
         let uri = crate::ui::info::thumbnail_uri(ada, "photo");
-        crate::image_cache::include(&ctx, &uri, b"picture");
+        crate::bounded_image::include(&ctx, &uri, b"picture");
         app.apply(Action::CloseInfo, &ctx);
         app.link = crate::backend::LinkStatus::LoggedOut;
         assert!(!app.is_linked(), "the frame draws the login screen");
@@ -27845,13 +28027,13 @@ mod tests {
                 _ => 0,
             }
         }
-        assert!(
-            crate::emoji::available(),
-            "the bundled font is always there"
-        );
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
+        assert!(
+            fastframe_emoji::available(),
+            "the bundled font is always there"
+        );
         let count = |draw: &dyn Fn(&mut egui::Ui)| {
             let mut total = 0;
             // A new area is measured in its first frame and drawn after.

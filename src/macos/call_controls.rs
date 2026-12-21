@@ -1,16 +1,8 @@
-//! The call screens' round controls as the system's own Liquid Glass. egui
-//! still lays the screen out, keeps every control's Tab stop (an invisible
-//! widget of the same size), draws the video and the words, and applies the
-//! actions: `slot` allocates the control, describes it as plain data, and
-//! `sync` hands the list to AppKit, which draws one glass circle per control,
-//! answers the pointer, the tooltips and VoiceOver, opens the device menus as
-//! `NSMenu`s, and reports a click or a menu pick by the control's id. Hang up,
-//! accept, decline and an engaged toggle pass the palette's colour as the glass's
-//! tint (that colour is the control's meaning); no opacity is ever chosen here.
-//! Before macOS 26, in headless fixtures, and whenever a dialog or popup may draw over the screen, egui draws
-//! the controls as it always did.
-use crate::{app::App, macos::WindowHost, theme::Icon};
-use egui::{Color32, Context, Id, Rect, Response, Ui, Vec2};
+//! Native call controls and NSMenu device choices. Rust sends logical
+//! rectangles, colours, labels and SVGs. Only the AppKit button target
+//! enqueues clicks and menu choices, identified by control kind.
+use super::{WindowHost, pack, unpack};
+use crate::{app::App, theme::Icon};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -68,8 +60,8 @@ impl Look {
         diameter: f32,
         icon_size: f32,
         icon: Icon,
-        ink: Color32,
-        tint: Option<Color32>,
+        ink: [u8; 4],
+        tint: Option<[u8; 4]>,
         tooltip: &str,
         enabled: bool,
     ) -> Self {
@@ -78,8 +70,8 @@ impl Look {
             diameter: diameter.round() as u32,
             icon_size: (icon_size * 100.0).round() as u32,
             icon: icon.bytes(),
-            ink: ink.to_srgba_unmultiplied(),
-            tint: tint.map(|color| color.to_srgba_unmultiplied()),
+            ink,
+            tint,
             tooltip: tooltip.to_owned(),
             enabled,
             menu: None,
@@ -178,6 +170,9 @@ struct State {
     events: Vec<(u16, i32)>,
     host: usize,
     last: Option<u64>,
+    active: bool,
+    failed: bool,
+    controls: Vec<Spec>,
 }
 
 thread_local! {
@@ -186,25 +181,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-fn key() -> Id {
-    Id::unique("native-call-controls")
-}
-
-/// Hundredths of a point, so equal layouts hash equal.
-fn pack(rect: Rect) -> [u32; 4] {
-    let hundredths = |value: f32| (value * 100.0).round() as i32 as u32;
-    [
-        hundredths(rect.min.x),
-        hundredths(rect.min.y),
-        hundredths(rect.width()),
-        hundredths(rect.height()),
-    ]
-}
-
-fn unpack(rect: [u32; 4]) -> [f64; 4] {
-    rect.map(|value| f64::from(value as i32) / 100.0)
 }
 
 extern "C" fn notify(id: i32, sub: i32) {
@@ -216,150 +192,78 @@ extern "C" fn notify(id: i32, sub: i32) {
     });
 }
 
-/// The live window uses AppKit from its first frame. Headless tests draw
-/// egui's controls. The demo can keep them, to compare.
-pub fn begin(ctx: &Context) {
-    ctx.data_mut(|data| {
-        data.get_temp_mut_or_insert_with(key(), || true);
+pub fn begin() {
+    with(|state| {
+        state.controls.clear();
+        state.active = !state.failed;
     });
-    let events = with(|state| std::mem::take(&mut state.events));
-    if !events.is_empty() {
-        ctx.data_mut(|data| {
-            data.get_temp_mut_or_default::<Vec<(u16, i32)>>(key().with("events"))
-                .extend(events)
+}
+
+pub(crate) fn suspend() {
+    with(|state| state.active = false);
+}
+
+pub(crate) fn available() -> bool {
+    with(|state| state.active)
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct Input {
+    pub pressed: bool,
+    pub picked: Option<usize>,
+}
+
+/// Capture the placement and consume only this enabled control's events.
+/// A stale or invalid menu index must never select the system default.
+pub(crate) fn place(look: Look, rect: [f32; 4], focus: bool, ring: [u8; 4]) -> Input {
+    with(|state| {
+        let mut input = Input::default();
+        state.events.retain(|&(kind, sub)| {
+            if kind != look.kind as u16 {
+                return true;
+            }
+            if look.enabled {
+                match &look.menu {
+                    None if sub == -1 => input.pressed = true,
+                    Some(menu) if sub >= 0 && (sub as usize) < menu.items.len() => {
+                        input.picked = Some(sub as usize);
+                    }
+                    _ => (),
+                }
+            }
+            false
         });
-    }
-}
-
-fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(key()).unwrap_or(false))
-}
-
-/// Whether this frame's controls may be AppKit's: the window hosts them, and
-/// nothing of egui's draws over the screen. Asked once per frame by the call
-/// screen, which keeps the answer for its controls.
-pub(crate) fn usable(app: &App, ctx: &Context) -> bool {
-    // The demo holds a device menu open for a screenshot: egui's.
-    #[cfg(any(test, feature = "demo"))]
-    let held_open = app.open_call_device_menu.is_some();
-    #[cfg(not(any(test, feature = "demo")))]
-    let held_open = false;
-    let usable = hosted(ctx)
-        && app.dialog.is_none()
-        && !app.app_lock.is_locked()
-        && !egui::Popup::is_any_open(ctx)
-        && !held_open;
-    ctx.data_mut(|data| data.insert_temp(key().with("usable"), usable));
-    usable
-}
-
-fn usable_now(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(key().with("usable")).unwrap_or(false))
-}
-
-/// A control's slot: egui's response, whether AppKit draws it, and what
-/// AppKit's pointer did to it this frame.
-pub(crate) struct Slot {
-    pub response: Response,
-    pointer: bool,
-    pick: Option<usize>,
-}
-
-impl Slot {
-    /// A pointer click on the glass, or egui's own click or key press.
-    pub fn clicked(&self) -> bool {
-        self.pointer || self.response.clicked()
-    }
-
-    /// The menu entry AppKit's menu chose: 0 is the system default.
-    pub fn picked(&self) -> Option<usize> {
-        self.pick
-    }
-}
-
-/// Allocates `size` for a control. With AppKit hosting, the slot is named for
-/// Tab and VoiceOver and described to AppKit but not drawn, and `None` tells
-/// the caller egui draws it.
-pub(crate) fn slot(ui: &mut Ui, size: Vec2, look: &Look, ring: Color32) -> Option<Slot> {
-    let ctx = ui.ctx().clone();
-    if !usable_now(&ctx) {
-        return None;
-    }
-    let sense = if look.enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    crate::theme::reveal_focus(&response);
-    // The ring is AppKit's: egui's would sit under the glass.
-    crate::theme::focus_outline(ui, response.id, Rect::NOTHING, 0.0);
-    #[cfg(any(test, feature = "demo"))]
-    crate::ui::focus::name_button(&ctx, &look.tooltip, response.id);
-    let keyboard = ctx.data(|data| {
-        data.get_temp::<bool>(crate::theme::keyboard_focus_id())
-            .unwrap_or(false)
-    });
-    let (pointer, pick) = ctx.data(|data| {
-        let events = data
-            .get_temp::<Vec<(u16, i32)>>(key().with("events"))
-            .unwrap_or_default();
-        let mine = |sub: &(u16, i32)| sub.0 == look.kind as u16;
-        (
-            events.iter().any(|event| mine(event) && event.1 < 0),
-            events
-                .iter()
-                .find(|event| mine(event) && event.1 >= 0)
-                .map(|event| event.1 as usize),
-        )
-    });
-    let spec = Spec {
-        look: look.clone(),
-        rect: pack(rect),
-        focus: keyboard && look.enabled && ctx.memory(|m| m.has_focus(response.id)),
-        ring: ring.to_srgba_unmultiplied(),
-    };
-    ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Vec<Spec>>(key().with("specs"))
-            .push(spec)
-    });
-    Some(Slot {
-        response,
-        pointer,
-        pick,
+        state.controls.push(Spec {
+            focus: focus && look.enabled,
+            look,
+            rect: pack(rect),
+            ring,
+        });
+        input
     })
 }
 
-/// Called after layout: shows, moves or removes the glass to match this frame.
-pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
-    let Some(view) = host.view() else {
-        return;
-    };
-    with(|state| state.host = view as usize);
-    let (enabled, specs) = ctx.data_mut(|data| {
-        // The events were offered to this frame's controls.
-        data.remove_temp::<Vec<(u16, i32)>>(key().with("events"));
-        (
-            data.get_temp::<bool>(key()),
-            data.remove_temp::<Vec<Spec>>(key().with("specs"))
-                .unwrap_or_default(),
-        )
+/// Update AppKit only when the controls or the host changed. Calls repaint
+/// frequently as the video advances without moving any controls.
+pub fn sync(app: &App, ppp: f32, popup: bool, host: WindowHost<'_>) {
+    let mut specs = with(|state| {
+        state.active = false;
+        state.events.clear();
+        std::mem::take(&mut state.controls)
     });
-    if enabled.is_none() {
-        return;
+    let Some(view) = host.view() else { return };
+    with(|state| state.host = view as usize);
+    if app.dialog.is_some() || app.app_lock.is_locked() || !app.call_screen_up() || popup {
+        specs.clear();
     }
-    let ready = app.dialog.is_none()
-        && !app.app_lock.is_locked()
-        && app.call_screen_up()
-        && !egui::Popup::is_any_open(ctx);
-    let specs: Vec<Spec> = if ready { specs } else { Vec::new() };
     let mut hasher = DefaultHasher::new();
     specs.hash(&mut hasher);
-    ctx.pixels_per_point().to_bits().hash(&mut hasher);
+    ppp.to_bits().hash(&mut hasher);
+    view.hash(&mut hasher);
     let signature = hasher.finish();
-    // The call screen repaints for every video frame: AppKit hears only of a
-    // change.
     if with(|state| state.last) == Some(signature) {
+        specs.clear();
+        with(|state| state.controls = specs);
         #[cfg(feature = "demo")]
         probe();
         return;
@@ -370,7 +274,7 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
         true
     } else {
         let call = FfiFrame {
-            ppp: f64::from(ctx.pixels_per_point()),
+            ppp: f64::from(ppp),
             ring: specs[0].ring,
             ring_width: f64::from(crate::theme::FOCUS_STROKE_WIDTH),
         };
@@ -387,11 +291,18 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
         // every string and image during the call and keeps the static callback.
         unsafe { fs_call_controls(view, &raw const call, items.as_ptr(), items.len(), notify) }
     };
-    with(|state| state.last = ok.then_some(signature));
-    // A refusal (no glass here) keeps egui's controls for good.
-    if !ok && enabled == Some(true) {
-        ctx.data_mut(|data| data.insert_temp(key(), false));
-        ctx.request_repaint();
+    specs.clear();
+    with(|state| {
+        state.controls = specs;
+        state.last = ok.then_some(signature);
+        if !ok {
+            state.failed = true;
+        }
+    });
+    if !ok {
+        // SAFETY: a partially installed strip must not cover the fallback.
+        unsafe { fs_call_controls_remove(view) };
+        super::wake_process();
     }
 }
 
@@ -553,11 +464,10 @@ pub fn snapshot() -> Option<(image::RgbaImage, i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{self, Palette};
 
     #[test]
     fn rectangles_survive_the_hundredths_they_cross_in() {
-        let rect = Rect::from_min_size(egui::pos2(8.0, -3.25), egui::vec2(30.0, 30.5));
+        let rect = [8.0, -3.25, 30.0, 30.5];
         assert_eq!(unpack(pack(rect)), [8.0, -3.25, 30.0, 30.5]);
     }
 
@@ -585,7 +495,7 @@ mod tests {
             22.0,
             10.0,
             Icon::ChevronUp,
-            Color32::WHITE,
+            [255; 4],
             None,
             "Choose a microphone",
             true,
@@ -593,10 +503,7 @@ mod tests {
         .menu(menu);
         let spec = Spec {
             look,
-            rect: pack(Rect::from_min_size(
-                egui::pos2(1.0, 2.0),
-                egui::vec2(22.0, 22.0),
-            )),
+            rect: pack([1.0, 2.0, 22.0, 22.0]),
             focus: false,
             ring: [0; 4],
         };
@@ -610,35 +517,35 @@ mod tests {
     }
 
     #[test]
-    fn the_native_slot_is_the_size_egui_would_allocate() {
-        let ctx = Context::default();
-        let palette = Palette::messages_light();
-        theme::apply(&ctx, &palette);
-        for native in [false, true] {
-            ctx.data_mut(|data| data.insert_temp(key().with("usable"), native));
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let look = Look::new(
-                    Kind::Mute,
-                    56.0,
-                    25.0,
-                    Icon::Mic,
-                    palette.text,
-                    None,
-                    "Mute",
-                    true,
-                );
-                let slot = slot(ui, egui::Vec2::splat(56.0), &look, palette.accent);
-                assert_eq!(slot.is_some(), native);
-                if let Some(slot) = slot {
-                    assert_eq!(slot.response.rect.size(), egui::Vec2::splat(56.0));
-                    let specs = ui
-                        .ctx()
-                        .data(|data| data.get_temp::<Vec<Spec>>(key().with("specs")))
-                        .unwrap();
-                    assert_eq!(specs[0].look.tooltip, "Mute");
-                }
+    fn device_picks_are_one_shot_and_only_for_valid_enabled_entries() {
+        let pick = |enabled| {
+            let look = Look::new(
+                Kind::MicrophoneMenu,
+                22.0,
+                10.0,
+                Icon::ChevronUp,
+                [255; 4],
+                None,
+                "Microphone",
+                enabled,
+            )
+            .menu(Menu {
+                title: "Microphone".into(),
+                items: vec!["System default".into(), "USB mic".into()],
+                checked: Some(0),
             });
-            output.textures_delta.clear();
-        }
+            place(look, [0.; 4], false, [0; 4]).picked
+        };
+        close();
+        begin();
+        notify(Kind::MicrophoneMenu as i32, 1);
+        assert_eq!(pick(true), Some(1));
+        assert_eq!(pick(true), None);
+        notify(Kind::MicrophoneMenu as i32, 2);
+        assert_eq!(pick(true), None);
+        notify(Kind::MicrophoneMenu as i32, 0);
+        assert_eq!(pick(false), None);
+        assert_eq!(pick(true), None);
+        close();
     }
 }

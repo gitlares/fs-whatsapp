@@ -48,22 +48,26 @@ Ejecutar `scripts/egui-status --list` desde el repositorio. La base fija es `17c
 
 Dentro de `scripts/with-build`, después de compilar sin `demo`, usar `scripts/egui-status --dep-info "$CARGO_TARGET_DIR/debug/fs-whats.d"` para contrastar el conjunto de archivos con Cargo. Verificar las dependencias del ejecutable por separado.
 
+El 21 de diciembre, al comparar con `7e1167d` mediante `scripts/egui-status --base 7e1167d --list`, el host pasó de 66 de 108 archivos a 21 de 106. Se eliminaron dos módulos, el filtro gráfico de desenfoque y la conversión intermedia de imágenes. Parte del trabajo concentró adaptadores en la ventana y los controles compartidos. El informe también cuenta líneas con referencias para distinguir ese trabajo de la eliminación de código. Las referencias de demo y pruebas quedaron en 16 de 19 archivos frente a 10 de 13, incluidas seis referencias gráficas aisladas para comprobar la paridad.
+
 ## Estado del host de macOS
 
 | Zona | Ya funciona con AppKit | Qué depende todavía de egui |
 | --- | --- | --- |
 | Conversación | Historial, selección, teclado, menús, burbujas, medios, chat vacío y aviso de arrastre sobre los mensajes | Reserva de espacio, foco de teclado y coordinación con los demás paneles |
-| Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host y traducción de algunos atajos. El editor y la tarjeta de sticker son vistas aparte |
-| Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas. Las filas bajo menús y sin ventana conservan dibujo alternativo |
+| Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host, recorte de stickers y traducción de algunos atajos |
+| Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas |
 | Lista y navegación | Tabla de chats, menú contextual con submenús, barra de navegación, campos de búsqueda, controles del encabezado y divisor de la lista | Distribución interna de cada columna, resultados, destacados, carpeta bloqueada y comunidades |
 | Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes, divisor derecho de búsqueda e información | Animación y contenido de los paneles flotantes, disposición, selector de reacciones y controles pendientes |
+| Acceso y cuentas | Vinculación, QR, selector de cuenta y contraseña con `NSSecureTextField` | Coordinación del foco y bloqueo de acciones |
+| Medios y diálogos | Cámara, barra de voz, adjuntos, edición, notas, grupos, encuestas, ubicación y exportación | Reproductor en línea, selector de stickers y diálogos pendientes |
 | Ventana | Espera sin ventana, menú, material del sistema, semáforos, arrastre, nuevo chat y tres columnas de `NSSplitView` | Entrada por `eframe::run_native`, zonas de arrastre, foco y composición de las vistas restantes |
 
 La verificación del núcleo y la del ejecutable son independientes. Eliminar una vista significa retirar su implementación antigua y comprobar sus interacciones en el reemplazo. Una línea que menciona egui puede corresponder a una prueba, una conversión de geometría o una vista entera.
 
 ### Distribución nativa de la ventana
 
-`swift/Workspace.swift` mantiene una sola instancia de `NSSplitView` por ventana. Aloja la navegación y la lista, el encabezado y el historial, y la columna de información. La aplicación dejó de crear los dos paneles izquierdos, el panel central de conversación y el panel derecho de egui. El panel central de vinculación permanece. Rust sigue calculando los rectángulos interiores, el ancho visible durante la animación y la presentación flotante en ventanas estrechas.
+`swift/Workspace.swift` mantiene una sola instancia de `NSSplitView` por ventana. Aloja la navegación y la lista, el encabezado y el historial, y la columna de información. La aplicación dejó de crear los dos paneles izquierdos, el panel central de conversación y el panel derecho de egui. La tarjeta de vinculación la presenta AppKit. Rust sigue calculando los rectángulos interiores, el ancho visible durante la animación y la presentación flotante en ventanas estrechas.
 
 `swift/WindowChrome.swift` coloca los semáforos, atiende el arrastre y recupera una ventana que quedó en una pantalla desconectada. Se eliminó `fastframe-titlebar`. Las vistas reciben un `WindowHost` prestado. Solo los métodos `logic` y `ui` del adaptador en `src/main.rs` necesitan `eframe::Frame`.
 
@@ -82,9 +86,19 @@ Comparación del 21 de diciembre de 2026, anterior `c4da7dd` y compilación de d
 
 ## Próximos pasos para retirar egui
 
+Los 21 archivos pendientes se agrupan por el trabajo que debe asumir AppKit. El recuento incluye pruebas internas. Por ejemplo, `ui/menu.rs` ya no nombra tipos de egui pero todavía utiliza `fastframe-ui`. Hay que retirar también estas dependencias indirectas.
+
+| Bloque | Archivos de `src/` con referencias directas | Comprobación de salida |
+| --- | --- | --- |
+| Controles compartidos y texto (5) | `ui/widgets.rs`, `ui/look.rs`, `ui/keys.rs`, `theme.rs`, `markup.rs` | Foco, teclado, menús, estilos de texto y accesibilidad con controles nativos |
+| Imágenes y reproducción (3) | `animation.rs`, `bounded_image.rs`, `video.rs` | Reproducción y pausa sin registrar texturas en egui, incluida la transición a la galería |
+| Columnas y conversación (4) | `ui/chats.rs`, `ui/conversation.rs`, `ui/info.rs`, `ui/pane.rs` | Búsqueda, escritura, desplazamiento, redimensionado y apertura y cierre de paneles |
+| Vistas secundarias (6) | `ui/call.rs`, `ui/communities.rs`, `ui/dialogs.rs`, `ui/picker.rs`, `ui/settings.rs`, `ui/updates.rs` | Paridad de las acciones en la aplicación y la demo |
+| Ventana y eventos (3) | `app.rs`, `main.rs`, `ui/mod.rs` | Arranque, cierre y reapertura desde AppKit, sin eframe ni winit |
+
 1. Llevar a las pruebas AppKit los casos que aún usan coordenadas de egui para la selección, la accesibilidad, los menús y los saltos desde búsqueda. Borrar la referencia de pruebas `src/ui/conversation/headless.rs` y las estructuras de geometría que conserva `test-support` al cubrir esos casos.
 2. Pasar a AppKit la distribución interna de cada columna, sus atajos y el foco. Retirar la reserva de espacio en Rust cuando los controles dejen de recibir rectángulos de egui. La lista de chats permanece visible y redimensionable.
-3. Completar los selectores, los diálogos pendientes, la edición, las llamadas, el bloqueo y el acceso. Cambiar el punto de entrada y verificar el árbol de dependencias del ejecutable.
+3. Completar los selectores, los diálogos pendientes, el recorte de stickers, las llamadas y los ajustes. Cambiar el punto de entrada y verificar el árbol de dependencias del ejecutable.
 
 Para comparar versiones, ejecutar dos binarios de revisiones distintas. Las variables de selección de historial, visor y etiquetas de los ensayos históricos ya no tienen efecto. La opción de Cargo `swift` se acepta por compatibilidad y no cambia el ejecutable.
 

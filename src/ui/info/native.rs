@@ -8,7 +8,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use egui::Sense;
 use serde_json::{Value, json};
 
 use super::{
@@ -199,19 +198,13 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
     let mut actions = json!({"t": "actions", "buttons": buttons});
     actions["space"] = json!(4);
     items.push(actions);
-    if crate::blocking::eligible(id, app.me.as_deref(), app.me_lid.as_deref()) {
-        replies.insert(
-            "block".into(),
-            Reply::Actions(vec![super::super::blocking::confirm(
-                id,
-                !app.blocklist.contains(id),
-                false,
-            )]),
-        );
+    if let Some(control) = super::super::blocking::control(app, id) {
+        if control.enabled {
+            replies.insert("block".into(), Reply::Actions(vec![control.action]));
+        }
         items.push(json!({
             "t": "button", "id": "block", "symbol": symbol(Icon::Ban),
-            "title": super::super::blocking::label(app, id),
-            "enabled": app.is_connected() && app.blocklist.editable(),
+            "title": control.text, "enabled": control.enabled,
         }));
     }
     if let Some(description) = shown.description.as_deref() {
@@ -407,47 +400,34 @@ fn open_message(app: &App, message: &Message) -> Vec<Action> {
     }
 }
 
-/// Reserves the page's rectangle and hands it to the column, when the column
-/// draws this overview. Returns whether it did.
-pub(super) fn page(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) -> bool {
-    if !eligible(app, shown, overlay) {
-        return false;
-    }
+/// All geometry and presentation decisions belong to the containing pane.
+/// The column receives only point coordinates, controls and a scoped reply map.
+pub(super) fn submit(built: Built, rect: [f32; 4], clip: [f32; 4], hidden: bool, overlay: bool) {
     let Built {
         page,
         replies,
         images,
-    } = build(app, shown);
+    } = built;
     REPLIES.with_borrow_mut(|map| *map = replies);
-    // The strip along the pane's edge belongs to its resize handle.
-    let mut rect = ui.available_rect_before_wrap();
-    rect.min.x += 4.0;
-    ui.allocate_rect(rect, Sense::hover());
-    // A dialog or a popup of egui's would be under the column, so it steps aside.
-    let covered = app.dialog.is_some()
-        || app.media_overlay_up()
-        || app.reaction_target.is_some()
-        || (app.call.is_some() && !app.call_surface_hidden)
-        || app.app_lock.is_locked()
-        || app.dropping
-        || egui::Popup::is_any_open(ui.ctx());
-    if ui.is_rect_visible(rect) {
-        column::submit(column::Frame {
-            rect: crate::ui::bounds(rect),
-            clip: crate::ui::bounds(ui.clip_rect()),
-            hidden: covered,
-            json: page.to_string(),
-            key: shown.id.clone(),
-            images,
-        });
-    }
-    true
+    column::submit(column::Frame {
+        rect,
+        clip,
+        hidden,
+        overlay,
+        key: page["key"].as_str().unwrap_or_default().to_owned(),
+        json: page.to_string(),
+        images,
+    });
 }
 
 /// Applies what the column reported since the last frame, as the egui page's
 /// own clicks would have.
 pub(super) fn apply(app: &mut App) {
     for id in column::take_events() {
+        if let Some(event) = id.strip_prefix("notes:") {
+            super::notes::apply(app, event);
+            continue;
+        }
         let reply = REPLIES.with_borrow(|map| map.get(&id).cloned());
         match reply {
             Some(Reply::Actions(actions)) => app.actions.extend(actions),

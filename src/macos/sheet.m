@@ -50,6 +50,7 @@ static CGFloat const kRowHeight = 48;
 @property (nonatomic, strong) NSTextField *title;
 @property (nonatomic, strong) NSTextField *subtitle;
 @property (nonatomic, strong) NSImageView *mark;
+@property (nonatomic, strong) NSButton *actionButton;
 @end
 
 @implementation FSSRow
@@ -65,14 +66,22 @@ static CGFloat const kRowHeight = 48;
         _subtitle.lineBreakMode = NSLineBreakByTruncatingTail;
         _mark = [NSImageView new];
         _mark.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightRegular];
-        for (NSView *v in @[_avatar, _title, _subtitle, _mark]) [self addSubview:v];
+        _actionButton = [NSButton buttonWithTitle:@"" target:nil action:NULL];
+        _actionButton.hidden = YES;
+        for (NSView *v in @[_avatar, _title, _subtitle, _mark, _actionButton]) [self addSubview:v];
     }
     return self;
 }
 - (void)layout {
     [super layout];
     CGFloat w = self.bounds.size.width;
-    CGFloat textX = 50, textW = MAX(10, w - textX - 38);
+    CGFloat trailing = self.mark.hidden ? 8 : 38;
+    if (!self.actionButton.hidden) {
+        NSSize size = self.actionButton.fittingSize;
+        trailing = size.width + 12;
+        self.actionButton.frame = NSMakeRect(w - size.width - 6, (kRowHeight - size.height) / 2, size.width, size.height);
+    }
+    CGFloat textX = self.avatar.hidden ? 8 : 50, textW = MAX(10, w - textX - trailing);
     BOOL two = self.subtitle.stringValue.length > 0;
     self.title.frame = NSMakeRect(textX, two ? 25 : 16, textW, 17);
     self.subtitle.frame = NSMakeRect(textX, 7, textW, 15);
@@ -114,6 +123,10 @@ static CGFloat const kRowHeight = 48;
 @property (nonatomic, strong) NSScrollView *scroll;
 @property (nonatomic, strong) NSTextField *emptyLabel;
 @property (nonatomic, strong) NSArray<NSDictionary *> *rows;
+@property (nonatomic, copy) NSString *rowAction;
+@property (nonatomic, assign) BOOL clearOnPick;
+@property (nonatomic, strong) NSImage *originalIcon;
+@property (nonatomic, strong) NSLayoutConstraint *listHeight;
 @property (nonatomic, strong) NSCache<NSString *, NSImage *> *pictures;
 @property (nonatomic, strong) id monitor;
 @property (nonatomic, assign) BOOL closing;
@@ -144,6 +157,10 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
 
 - (void)pressed:(NSButton *)button {
     [self send:@{@"kind": @"button", @"index": @(button.tag)}];
+}
+
+- (void)removeField:(NSButton *)button {
+    [self send:@{@"kind": @"remove", @"row": button.identifier}];
 }
 
 - (void)checkChanged:(NSButton *)box {
@@ -179,6 +196,7 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
 - (void)build:(NSDictionary *)spec {
     NSAlert *alert = [NSAlert new];
     self.alert = alert;
+    self.originalIcon = alert.icon;
     alert.messageText = str(spec[@"title"]);
     NSArray *paragraphs = spec[@"paragraphs"];
     NSArray *fields = spec[@"fields"];
@@ -241,14 +259,18 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             [label.widthAnchor constraintEqualToConstant:width].active = YES;
         }
         if (picker) {
-            NSSearchField *search = [[NSSearchField alloc] initWithFrame:NSMakeRect(0, 0, width, 24)];
-            search.placeholderString = str(picker[@"placeholder"]);
-            search.stringValue = str(picker[@"search"]);
-            search.delegate = self;
-            search.sendsSearchStringImmediately = YES;
-            self.search = search;
-            [stack addArrangedSubview:search];
-            [search.widthAnchor constraintEqualToConstant:width].active = YES;
+            if (str(picker[@"placeholder"]).length) {
+                NSSearchField *search = [[NSSearchField alloc] initWithFrame:NSMakeRect(0, 0, width, 24)];
+                search.placeholderString = str(picker[@"placeholder"]);
+                search.stringValue = str(picker[@"search"]);
+                search.delegate = self;
+                search.sendsSearchStringImmediately = YES;
+                self.search = search;
+                [stack addArrangedSubview:search];
+                [search.widthAnchor constraintEqualToConstant:width].active = YES;
+            }
+            self.rowAction = str(picker[@"action"]);
+            self.clearOnPick = [picker[@"clear_on_pick"] boolValue];
             FSSTable *table = [[FSSTable alloc] initWithFrame:NSZeroRect];
             NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"row"];
             column.width = width - 4;
@@ -260,7 +282,7 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             table.dataSource = self;
             table.delegate = self;
             table.target = self;
-            table.action = @selector(rowClicked:);
+            if (self.search) table.action = @selector(rowClicked:);
             table.allowsEmptySelection = YES;
             table.style = NSTableViewStyleInset;
             __weak FSSController *weak = self;
@@ -275,11 +297,23 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             self.scroll = scroll;
             [stack addArrangedSubview:scroll];
             [scroll.widthAnchor constraintEqualToConstant:width].active = YES;
-            [scroll.heightAnchor constraintEqualToConstant:300].active = YES;
+            self.listHeight = [scroll.heightAnchor constraintEqualToConstant:300];
+            self.listHeight.active = YES;
             self.emptyLabel = [self wrapping:@"" font:[NSFont systemFontOfSize:13] colour:NSColor.secondaryLabelColor];
             self.emptyLabel.alignment = NSTextAlignmentCenter;
             [stack addArrangedSubview:self.emptyLabel];
             [self.emptyLabel.widthAnchor constraintEqualToConstant:width].active = YES;
+        }
+        // Keep a twelve-option poll usable on a short display. Scroll only
+        // the editable fields, leaving validation, Cancel and Send visible.
+        NSStackView *inputs = stack;
+        CGFloat fieldWidth = width;
+        if (fields.count > 4) {
+            inputs = [NSStackView stackViewWithViews:@[]];
+            inputs.orientation = NSUserInterfaceLayoutOrientationVertical;
+            inputs.alignment = NSLayoutAttributeLeading;
+            inputs.spacing = 8;
+            fieldWidth -= 18;
         }
         for (NSDictionary *f in fields) {
             BOOL secure = [f[@"secure"] boolValue];
@@ -294,18 +328,43 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             self.fields[str(f[@"id"])] = field;
             self.generations[str(f[@"id"])] = f[@"generation"] ?: @0;
             NSString *prefix = str(f[@"prefix"]);
-            if (prefix.length) {
+            if (str(f[@"remove"]).length) {
+                NSButton *remove = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"minus.circle"
+                    accessibilityDescription:str(f[@"remove"])] target:self action:@selector(removeField:)];
+                remove.bordered = NO;
+                remove.identifier = str(f[@"id"]);
+                remove.toolTip = str(f[@"remove"]);
+                remove.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", remove.toolTip, field.placeholderString];
+                [remove.widthAnchor constraintEqualToConstant:24].active = YES;
+                NSStackView *row = [NSStackView stackViewWithViews:@[field, remove]];
+                row.spacing = 4;
+                [inputs addArrangedSubview:row];
+                [field.widthAnchor constraintEqualToConstant:fieldWidth - 28].active = YES;
+            } else if (prefix.length) {
                 NSTextField *plus = [NSTextField labelWithString:prefix];
                 plus.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
                 plus.textColor = NSColor.secondaryLabelColor;
                 NSStackView *row = [NSStackView stackViewWithViews:@[plus, field]];
                 row.spacing = 4;
-                [stack addArrangedSubview:row];
-                [field.widthAnchor constraintEqualToConstant:width - 14].active = YES;
+                [inputs addArrangedSubview:row];
+                [field.widthAnchor constraintEqualToConstant:fieldWidth - 14].active = YES;
             } else {
-                [stack addArrangedSubview:field];
-                [field.widthAnchor constraintEqualToConstant:width].active = YES;
+                [inputs addArrangedSubview:field];
+                [field.widthAnchor constraintEqualToConstant:fieldWidth].active = YES;
             }
+        }
+        if (inputs != stack) {
+            NSSize size = inputs.fittingSize;
+            inputs.frame = NSMakeRect(0, 0, fieldWidth, size.height);
+            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+            scroll.drawsBackground = NO;
+            scroll.documentView = inputs;
+            scroll.hasVerticalScroller = YES;
+            scroll.translatesAutoresizingMaskIntoConstraints = NO;
+            [stack addArrangedSubview:scroll];
+            [scroll.widthAnchor constraintEqualToConstant:width].active = YES;
+            CGFloat limit = MIN(300, MAX(96, self.parent.contentView.bounds.size.height - 340));
+            [scroll.heightAnchor constraintEqualToConstant:MIN(limit, size.height)].active = YES;
         }
         // Fields that share a line (a first name and a surname) are not
         // needed: each takes its own, as in the egui dialog's narrow width.
@@ -368,6 +427,7 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
 // Applies what can change while the sheet is up: texts, which buttons work,
 // the status line and the list.
 - (void)update:(NSDictionary *)spec {
+    self.alert.icon = [self pictureAt:str(spec[@"icon"])] ?: self.originalIcon;
     NSArray *specs = spec[@"buttons"];
     for (NSUInteger i = 0; i < specs.count && i < self.buttons.count; i++) {
         NSDictionary *b = specs[i];
@@ -380,6 +440,13 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     // A field whose generation moved is emptied (or reset) by Rust.
     for (NSDictionary *f in spec[@"fields"]) {
         NSString *id = str(f[@"id"]);
+        NSTextField *field = self.fields[id];
+        field.enabled = ![f[@"disabled"] boolValue];
+        if (str(f[@"remove"]).length) {
+            for (NSView *sibling in field.superview.subviews) {
+                if ([sibling isKindOfClass:NSButton.class]) ((NSButton *)sibling).enabled = field.enabled;
+            }
+        }
         NSNumber *generation = f[@"generation"] ?: @0;
         if (self.fields[id] && ![self.generations[id] isEqual:generation]) {
             self.generations[id] = generation;
@@ -403,7 +470,12 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
         self.rows = rows;
         NSString *empty = str(picker[@"empty"]);
         self.emptyLabel.stringValue = rows.count ? @"" : empty;
-        self.emptyLabel.hidden = rows.count > 0;
+        self.emptyLabel.hidden = rows.count > 0 || !empty.length;
+        if (!self.search) {
+            CGFloat limit = MIN(300, MAX(96, self.parent.contentView.bounds.size.height - 345));
+            self.listHeight.constant = MIN(limit, rows.count * kRowHeight + 12);
+            self.scroll.hidden = !rows.count;
+        }
         [self.table reloadData];
     }
     if (self.accessory && self.alert.window.isVisible) {
@@ -436,10 +508,22 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     BOOL enabled = [d[@"enabled"] boolValue];
     row.mark.image = [NSImage imageWithSystemSymbolName:checked ? @"checkmark.circle.fill" : @"circle" accessibilityDescription:nil];
     row.mark.contentTintColor = checked ? NSColor.controlAccentColor : NSColor.tertiaryLabelColor;
-    row.alphaValue = enabled || checked ? 1 : 0.45;
-    [row setAccessibilityLabel:name];
-    row.accessibilityRole = NSAccessibilityCheckBoxRole;
-    row.accessibilityValue = @(checked);
+    row.mark.hidden = !self.search;
+    row.avatar.hidden = !seed.length;
+    row.actionButton.hidden = !self.rowAction.length;
+    if (self.rowAction.length) {
+        row.actionButton.title = self.rowAction;
+        row.actionButton.enabled = enabled;
+        row.actionButton.target = self;
+        row.actionButton.action = @selector(activateRow:);
+        row.actionButton.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", self.rowAction, name];
+    }
+    row.alphaValue = !self.search || enabled || checked ? 1 : 0.45;
+    row.toolTip = name;
+    row.accessibilityLabel = row.subtitle.stringValue.length
+        ? [NSString stringWithFormat:@"%@, %@", name, row.subtitle.stringValue] : name;
+    row.accessibilityRole = self.search ? NSAccessibilityCheckBoxRole : NSAccessibilityGroupRole;
+    row.accessibilityValue = self.search ? @(checked) : nil;
     [row setNeedsLayout:YES];
     return row;
 }
@@ -449,7 +533,13 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     NSDictionary *d = self.rows[index];
     if (![d[@"enabled"] boolValue] && ![d[@"checked"] boolValue]) return;
     [self send:@{@"kind": @"toggle", @"row": str(d[@"id"])}];
+    if (self.clearOnPick && ![d[@"checked"] boolValue]) {
+        self.search.stringValue = @"";
+        [self.alert.window makeFirstResponder:self.search];
+    }
 }
+
+- (void)activateRow:(NSButton *)button { [self toggleRow:[self.table rowForView:button]]; }
 
 - (void)rowClicked:(NSTableView *)table { [self toggleRow:table.clickedRow]; }
 
@@ -463,6 +553,12 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
         [alert.window orderOut:nil];
     }
     self.closing = NO;
+    self.rows = nil;
+    self.originalIcon = nil;
+    self.listHeight = nil;
+    self.scroll = nil;
+    self.emptyLabel = nil;
+    self.rowAction = nil;
     self.accessory = nil;
     self.table = nil;
     self.search = nil;

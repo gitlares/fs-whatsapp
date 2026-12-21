@@ -189,7 +189,7 @@ static NSBitmapImageRep *flatten(FSCanvas *canvas) {
 // successful presentation. A cancelled sheet yields no pixels.
 typedef void (*Finish)(void *, const uint8_t *, size_t, size_t);
 bool fs_start_markup(const char *path, const uint8_t *pixels, size_t width, size_t height,
-                     void *token, Finish finish) {
+                     bool premultiplied, void *token, Finish finish) {
     @autoreleasepool {
         if (!NSThread.isMainThread || activeMarkup) return false;
         NSWindow *parent = NSApp.keyWindow ?: NSApp.mainWindow;
@@ -287,7 +287,8 @@ bool fs_start_markup(const char *path, const uint8_t *pixels, size_t width, size
                 } else {
                     CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)raw);
                     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                    image = CGImageCreate(width,height,8,32,width*4,space,kCGImageAlphaLast | kCGBitmapByteOrder32Big,
+                    CGBitmapInfo alpha = (CGBitmapInfo)(premultiplied ? kCGImageAlphaPremultipliedLast : kCGImageAlphaLast);
+                    image = CGImageCreate(width,height,8,32,width*4,space,alpha | kCGBitmapByteOrder32Big,
                                           provider,NULL,false,kCGRenderingIntentDefault);
                     CGColorSpaceRelease(space);
                     CGDataProviderRelease(provider);

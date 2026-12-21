@@ -1,15 +1,25 @@
 //! Only one page and the current editor live in the window.
-use super::*;
-use crate::model::{NOTE_PAGE, Note, NoteOp};
+use super::native::Built;
+use crate::app::App;
+use crate::i18n::{Locale, gettext};
+use crate::model::{Action, InfoView, NOTE_PAGE, Note, NoteOp};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Scope native editing callbacks to one opening of the list or editor.
+/// Closing a panel, including on account changes, discards its generation.
+fn generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Default)]
 pub(crate) struct Panel {
     query: String,
-    requested: String,
+    generation: u64,
     offset: usize,
     rows: Vec<Note>,
     draft: Option<Note>,
-    focus: bool,
     confirm: Option<i64>,
     pending: bool,
     failed: bool,
@@ -18,17 +28,19 @@ pub(crate) struct Panel {
 impl Panel {
     pub(crate) fn edit(&mut self, note: Note) {
         self.draft = Some(note);
-        self.focus = true;
+        self.generation = generation();
         self.confirm = None;
     }
     pub(crate) fn start(&mut self, op: &NoteOp) {
         self.pending = true;
         self.failed = false;
         if let NoteOp::List(query, offset) = op {
-            self.requested.clone_from(query);
+            if self.generation == 0 {
+                self.generation = generation();
+            }
+            self.query.clone_from(query);
             self.offset = *offset;
         } else {
-            self.requested.clear();
             self.query.clear();
             self.offset = 0;
         }
@@ -40,240 +52,247 @@ impl Panel {
         self.failed = result.is_none();
         if let Some(rows) = result {
             self.rows = rows;
-            self.draft = None;
+            if self.draft.take().is_some() {
+                self.generation = generation();
+            }
         }
     }
 }
 
-pub(super) fn show(app: &mut App, ui: &mut egui::Ui, chat: &str) {
-    let locale = app.locale;
-    header(
-        app,
-        ui,
-        Icon::X,
-        &crate::i18n::gettext(locale, "Close"),
-        &crate::i18n::gettext(locale, "Private notes"),
-        Action::CloseInfo,
-        false,
-    );
-    let p = app.palette;
-    let mut panel = std::mem::take(&mut app.notes);
-    Frame::new()
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 9.0;
-            if panel.failed {
-                ui.label(crate::i18n::gettext(
-                    locale,
-                    "Could not load or save notes.",
-                ));
-            }
-            if let Some(note) = &mut panel.draft {
-                ui.strong(crate::i18n::gettext(locale, "Private note"));
-                let editor = ui.add_enabled(
-                    !panel.pending,
-                    egui::TextEdit::multiline(&mut note.text)
-                        .id(egui::Id::unique("private-note-editor").with((&app.id, chat, note.id)))
-                        .hint_text(crate::i18n::gettext(locale, "Write a note…"))
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(4),
-                );
-                if std::mem::take(&mut panel.focus) {
-                    editor.request_focus();
-                }
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!panel.pending && !note.text.trim().is_empty(), |ui| {
-                        if theme::pill_button(ui, &p, &crate::i18n::gettext(locale, "Save"), true)
-                            .clicked()
-                        {
-                            app.actions.push(Action::Notes(NoteOp::Save(note.clone())));
-                        }
-                    });
-                    if !panel.pending
-                        && theme::pill_button(
-                            ui,
-                            &p,
-                            &crate::i18n::gettext(locale, "Cancel"),
-                            false,
-                        )
-                        .clicked()
-                    {
-                        app.actions.push(Action::OpenNotes {
-                            chat: chat.into(),
-                            message: None,
-                        });
-                    }
-                });
-                ui.small(crate::i18n::gettext(
-                    locale,
-                    "Only on this Mac. The text stays even if the message is deleted.",
-                ));
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("note-source")
-                    .show(ui, |ui| source(ui, note, locale));
-                return;
-            }
-            widgets::search_field(
-                ui,
-                locale,
-                &p,
-                egui::Id::unique("notes-search").with(chat),
-                &mut panel.query,
-                &crate::i18n::gettext(locale, "Search notes and messages"),
-                ui.available_width(),
-            )
-            .tab_stop(Stop::InfoControl(1));
-            if panel.query != panel.requested {
-                app.actions
-                    .push(Action::Notes(NoteOp::List(panel.query.clone(), 0)));
-                return;
-            }
-            if panel.pending {
-                ui.vertical_centered(|ui| theme::spinner(ui, 22.0, p.secondary));
-                return;
-            }
-            if panel.failed {
-                if theme::pill_button(ui, &p, &crate::i18n::gettext(locale, "Try again"), false)
-                    .clicked()
-                {
-                    app.actions.push(Action::Notes(NoteOp::List(
-                        panel.query.clone(),
-                        panel.offset,
-                    )));
-                }
-                return;
-            }
-            if panel.rows.is_empty() {
-                widgets::empty_state(
-                    ui,
-                    &p,
-                    Icon::StickyNote,
-                    &crate::i18n::gettext(locale, "Private notes"),
-                    &if panel.query.is_empty() {
-                        crate::i18n::gettext(
-                            locale,
-                            "Right-click a message and choose Add private note.",
-                        )
-                    } else {
-                        crate::i18n::gettext(locale, "No results")
-                    },
-                );
-                return;
-            }
-            let mut edit = None;
-            egui::ScrollArea::vertical()
-                .id_salt(("notes", chat, panel.offset))
-                .show(ui, |ui| {
-                    for note in panel.rows.iter().take(NOTE_PAGE) {
-                        let Some(id) = note.id else { continue };
-                        ui.push_id(id, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(egui::RichText::new(&note.text).strong());
-                            Frame::new()
-                                .fill(p.tint(theme::TINT_FIELD))
-                                .corner_radius(10)
-                                .inner_margin(10)
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    source(ui, note, locale);
-                                });
-                            ui.horizontal(|ui| {
-                                if panel.confirm == Some(id) {
-                                    if theme::pill_button(
-                                        ui,
-                                        &p,
-                                        &crate::i18n::gettext(locale, "Delete note"),
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        app.actions.push(Action::Notes(NoteOp::Delete(id)));
-                                    }
-                                    if theme::pill_button(
-                                        ui,
-                                        &p,
-                                        &crate::i18n::gettext(locale, "Cancel"),
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        panel.confirm = None;
-                                    }
-                                } else {
-                                    if theme::icon_button(
-                                        ui,
-                                        Icon::Pencil,
-                                        16.0,
-                                        p.secondary,
-                                        p.text,
-                                        &crate::i18n::gettext(locale, "Edit"),
-                                    )
-                                    .clicked()
-                                    {
-                                        edit = Some(note.clone());
-                                    }
-                                    if theme::icon_button(
-                                        ui,
-                                        Icon::Trash,
-                                        16.0,
-                                        p.secondary,
-                                        p.text,
-                                        &crate::i18n::gettext(locale, "Delete"),
-                                    )
-                                    .clicked()
-                                    {
-                                        panel.confirm = Some(id);
-                                    }
-                                }
-                            });
-                            ui.separator();
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        if panel.offset > 0
-                            && theme::pill_button(
-                                ui,
-                                &p,
-                                &crate::i18n::gettext(locale, "Previous"),
-                                false,
-                            )
-                            .clicked()
-                        {
-                            app.actions.push(Action::Notes(NoteOp::List(
-                                panel.query.clone(),
-                                panel.offset.saturating_sub(NOTE_PAGE),
-                            )));
-                        }
-                        if panel.rows.len() > NOTE_PAGE
-                            && theme::pill_button(
-                                ui,
-                                &p,
-                                &crate::i18n::gettext(locale, "Next"),
-                                false,
-                            )
-                            .clicked()
-                        {
-                            app.actions.push(Action::Notes(NoteOp::List(
-                                panel.query.clone(),
-                                panel.offset + NOTE_PAGE,
-                            )));
-                        }
-                    });
-                });
-            if let Some(note) = edit {
-                panel.edit(note);
-            }
-        });
-    app.notes = panel;
+fn source(note: &Note, locale: Locale) -> Value {
+    json!({
+        "t": "source",
+        "sender": format!("{} · {}", note.sender, crate::util::moment_stamp(locale, note.sent)),
+        "text": note.snapshot,
+    })
 }
 
-fn source(ui: &mut egui::Ui, note: &Note, locale: crate::i18n::Locale) {
-    ui.small(format!(
-        "{} · {}",
-        note.sender,
-        crate::util::moment_stamp(locale, note.sent)
-    ));
-    ui.label(&note.snapshot);
+pub(super) fn build(panel: &Panel, locale: Locale) -> Built {
+    let mut items = Vec::new();
+    let key = format!("notes:{}:", panel.generation);
+    let button = |id: &str, title: &str| {
+        json!({
+            "id": format!("{key}{id}"), "title": title, "enabled": !panel.pending
+        })
+    };
+    if let Some(note) = &panel.draft {
+        items.push(json!({
+            "t": "editor", "id": format!("{key}text:"), "text": note.text,
+            "title": gettext(locale, "Private note"), "hint": gettext(locale, "Write a note…"),
+            "enabled": !panel.pending,
+        }));
+        let mut save = button("save", &gettext(locale, "Save"));
+        save["enabled"] = json!(!panel.pending && !note.text.trim().is_empty());
+        items.push(
+            json!({"t":"actions", "buttons":[save,button("cancel",&gettext(locale,"Cancel"))]}),
+        );
+    } else {
+        items.push(json!({
+            "t": "search", "id": format!("{key}query:"), "text": panel.query,
+            "hint": gettext(locale, "Search notes and messages"),
+        }));
+    }
+    if panel.failed {
+        items.push(json!({"t":"line", "text":gettext(locale,"Could not load or save notes.")}));
+    }
+    if let Some(note) = &panel.draft {
+        items.push(json!({"t":"line","size":12,"text":gettext(locale,"Only on this Mac. The text stays even if the message is deleted.")}));
+        items.push(source(note, locale));
+    } else if panel.pending {
+        items.push(json!({"t":"loading"}));
+    } else if panel.failed {
+        let mut retry = button("retry", &gettext(locale, "Try again"));
+        retry["t"] = json!("button");
+        items.push(retry);
+    } else if panel.rows.is_empty() {
+        let text = if panel.query.is_empty() {
+            gettext(locale, "Right-click a message and choose Add private note.")
+        } else {
+            gettext(locale, "No results")
+        };
+        items.push(json!({"t":"line", "text": text, "space":12}));
+    } else {
+        for note in panel.rows.iter().take(NOTE_PAGE) {
+            let Some(id) = note.id else { continue };
+            items.push(json!({"t":"annotation","text":note.text,"space":10}));
+            items.push(source(note, locale));
+            let buttons = if panel.confirm == Some(id) {
+                [
+                    button(&format!("delete:{id}"), &gettext(locale, "Delete note")),
+                    button("keep", &gettext(locale, "Cancel")),
+                ]
+            } else {
+                let mut edit = button(&format!("edit:{id}"), &gettext(locale, "Edit"));
+                let mut delete = button(&format!("confirm:{id}"), &gettext(locale, "Delete"));
+                edit["symbol"] = json!("pencil");
+                delete["symbol"] = json!("trash");
+                [edit, delete]
+            };
+            items.push(json!({"t":"actions","buttons":buttons}));
+        }
+        let mut buttons = Vec::new();
+        if panel.offset > 0 {
+            buttons.push(button("prev", &gettext(locale, "Previous")));
+        }
+        if panel.rows.len() > NOTE_PAGE {
+            buttons.push(button("next", &gettext(locale, "Next")));
+        }
+        if !buttons.is_empty() {
+            items.push(json!({"t":"actions","buttons":buttons}));
+        }
+    }
+    Built {
+        page: json!({"key":format!("{key}{}",panel.offset),"items":items,"title":gettext(locale,"Private notes")}),
+        replies: Default::default(),
+        images: Vec::new(),
+    }
+}
+
+pub(super) fn apply(app: &mut App, event: &str) {
+    let Some(info) = app.info.as_ref() else {
+        return;
+    };
+    if info.view != InfoView::Notes
+        || app.open_chat.as_ref() != Some(&info.chat)
+        || !app.info_visible()
+        || !app.info_media_allowed()
+        || app.app_lock.is_locked()
+    {
+        return;
+    }
+    if let Some(action) = app.notes.event(&info.chat, event) {
+        app.actions.push(action);
+    }
+}
+
+impl Panel {
+    fn event(&mut self, chat: &str, event: &str) -> Option<Action> {
+        let (revision, command) = event.split_once(':')?;
+        if self.generation == 0 || revision.parse::<u64>().ok()? != self.generation {
+            return None;
+        }
+        if let Some(draft) = self.draft.as_mut() {
+            if self.pending {
+                return None;
+            }
+            if let Some(text) = command.strip_prefix("text:") {
+                draft.text = text.to_owned();
+            } else if command == "save" && !draft.text.trim().is_empty() {
+                return Some(Action::Notes(NoteOp::Save(draft.clone())));
+            } else if command == "cancel" {
+                return Some(Action::OpenNotes {
+                    chat: chat.into(),
+                    message: None,
+                });
+            }
+            return None;
+        }
+        if let Some(query) = command.strip_prefix("query:") {
+            if query != self.query {
+                self.query = query.to_owned();
+                self.confirm = None;
+                return Some(Action::Notes(NoteOp::List(self.query.clone(), 0)));
+            }
+            return None;
+        }
+        if self.pending {
+            return None;
+        }
+        let offset = match command {
+            "prev" if self.offset > 0 => self.offset.saturating_sub(NOTE_PAGE),
+            "next" if self.rows.len() > NOTE_PAGE => self.offset + NOTE_PAGE,
+            "retry" if self.failed => self.offset,
+            "keep" => {
+                self.confirm = None;
+                return None;
+            }
+            _ => {
+                let (kind, id) = command.split_once(':')?;
+                let id = id.parse::<i64>().ok()?;
+                let note = self
+                    .rows
+                    .iter()
+                    .take(NOTE_PAGE)
+                    .find(|row| row.id == Some(id))?;
+                match kind {
+                    "edit" => self.edit(note.clone()),
+                    "confirm" => self.confirm = Some(id),
+                    "delete" if self.confirm == Some(id) => {
+                        self.confirm = None;
+                        return Some(Action::Notes(NoteOp::Delete(id)));
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+        };
+        Some(Action::Notes(NoteOp::List(self.query.clone(), offset)))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_model(app: &App) -> Value {
+    build(&app.notes, app.locale).page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note() -> Note {
+        Note {
+            id: Some(42),
+            sender: "Ada".into(),
+            sent: 1,
+            snapshot: "Synthetic snapshot".into(),
+            text: "Draft".into(),
+        }
+    }
+
+    #[test]
+    fn search_pages_and_deletions_stay_bound_to_the_visible_list() {
+        let mut panel = Panel::default();
+        panel.start(&NoteOp::List("".into(), 0));
+        let revision = panel.generation;
+        assert_eq!(
+            panel.event("a", &format!("{revision}:query:one:two")),
+            Some(Action::Notes(NoteOp::List("one:two".into(), 0)))
+        );
+        panel.receive(Some(vec![note(); NOTE_PAGE + 1]));
+        assert_eq!(
+            panel.event("a", &format!("{revision}:next")),
+            Some(Action::Notes(NoteOp::List("one:two".into(), NOTE_PAGE)))
+        );
+        assert!(panel.event("a", &format!("{revision}:delete:42")).is_none());
+        panel.event("a", &format!("{revision}:confirm:42"));
+        assert!(panel.event("a", &format!("{revision}:delete:99")).is_none());
+        assert_eq!(
+            panel.event("a", &format!("{revision}:delete:42")),
+            Some(Action::Notes(NoteOp::Delete(42)))
+        );
+        assert!(panel.event("a", &format!("{revision}:delete:42")).is_none());
+    }
+
+    #[test]
+    fn late_editor_events_cannot_save_another_notes_contents() {
+        let mut panel = Panel::default();
+        panel.edit(note());
+        let stale = panel.generation;
+        panel.edit(note());
+        panel.event("a", &format!("{stale}:text:wrong"));
+        assert!(panel.event("a", &format!("{stale}:save")).is_none());
+        assert_eq!(panel.draft.as_ref(), Some(&note()));
+        let current = panel.generation;
+        panel.event("a", &format!("{current}:text: \n "));
+        assert!(panel.event("a", &format!("{current}:save")).is_none());
+        panel.event("a", &format!("{current}:text:line 1\nline:2"));
+        let mut edited = note();
+        edited.text = "line 1\nline:2".into();
+        assert_eq!(
+            panel.event("a", &format!("{current}:save")),
+            Some(Action::Notes(NoteOp::Save(edited.clone())))
+        );
+        panel.start(&NoteOp::Save(edited));
+        assert!(panel.event("a", &format!("{current}:save")).is_none());
+    }
 }

@@ -605,7 +605,8 @@ fn unlocking_lands_in_the_message_field() {
     trace.settle("locked", 3);
     assert_eq!(
         trace.last().egui,
-        Some(egui::Id::unique(crate::ui::lock::PASSWORD_ID))
+        None,
+        "AppKit alone owns the secure editor"
     );
     trace.app.app_lock.unlocked(true);
     trace.settle("unlocked", 3);
@@ -764,7 +765,7 @@ fn the_sticker_pack_and_the_expanded_video_give_focus_back() {
             assert_eq!(trace.last().effective, row.effective);
         } else {
             let layer = if overlay == "sticker view" {
-                crate::ui::image_preview::sticker_modal_id()
+                crate::ui::widgets::sticker_modal_id()
             } else {
                 crate::ui::dialogs::modal_id()
             };
@@ -1022,7 +1023,7 @@ fn the_cropper_takes_focus_and_enter_presses_the_focused_button() {
     let mut trace = Trace::new(app);
     focus_stop(&mut trace, Stop::ReviewEdit);
     let row = trace.last().clone();
-    let editor = crate::ui::image_editor::area_id();
+    let editor = crate::ui::widgets::editor_id();
     let from = trace.mark();
     open_cropper(&mut trace, target, &photo);
     trace.assert_clean(from, "the cropper opened");

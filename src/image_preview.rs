@@ -2,8 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{Event, Key, Modifiers, Vec2, vec2};
-
 use crate::model::ChatId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,95 +42,18 @@ pub fn open_target(path: &Path, rendered: bool) -> OpenTarget {
     }
 }
 
-/// Keyboard command the preview handles while it owns the window.
-pub fn preview_action(key: Key, modifiers: Modifiers) -> Option<crate::model::Action> {
-    let command = modifiers.command || modifiers.ctrl;
-    match (command, key) {
-        (true, Key::Plus) | (true, Key::Equals) => Some(crate::model::Action::ZoomImageIn),
-        (true, Key::Minus) => Some(crate::model::Action::ZoomImageOut),
-        (true, Key::Num0) => Some(crate::model::Action::FitImage),
-        (false, Key::Plus) | (false, Key::Equals) if !modifiers.any() => {
-            Some(crate::model::Action::ZoomImageIn)
-        }
-        (false, Key::Minus) if !modifiers.any() => Some(crate::model::Action::ZoomImageOut),
-        (false, Key::Num0) if !modifiers.any() => Some(crate::model::Action::FitImage),
-        // A clip on the stage takes the arrows first, to jump five seconds;
-        // otherwise they step through the album.
-        (false, Key::ArrowLeft) if !modifiers.any() => Some(crate::model::Action::ViewerStep(-1)),
-        (false, Key::ArrowRight) if !modifiers.any() => Some(crate::model::Action::ViewerStep(1)),
-        _ => None,
-    }
-}
-
-/// The preview swallows keys that would type into or edit the chat behind
-/// it, while leaving navigation and activation keys (Tab, Enter, Space,
-/// Up/Down) for the preview modal's own controls.
-pub fn consumes_key(key: &Event) -> bool {
-    match key {
-        Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
-        Event::Key { key, .. } => !is_modal_navigation(*key),
-        _ => false,
-    }
-}
-
-/// Keys the preview modal needs for focus traversal, activation, and
-/// scrolling its own controls.
-fn is_modal_navigation(key: Key) -> bool {
-    matches!(
-        key,
-        Key::Tab
-            | Key::Enter
-            | Key::Space
-            | Key::ArrowUp
-            | Key::ArrowDown
-            | Key::Home
-            | Key::End
-            | Key::PageUp
-            | Key::PageDown
-    )
-}
-
-/// Fitted image size for a canvas, keeping the aspect ratio and never
-/// enlarging past the original pixels. `(0, 0)` original sizes get `(0, 0)`.
-pub fn fit_size(width: f32, height: f32, canvas_width: f32, canvas_height: f32) -> (f32, f32) {
-    if width <= 0.0 || height <= 0.0 {
-        return (0.0, 0.0);
-    }
-    let scale = (canvas_width / width).min(canvas_height / height).min(1.0);
-    (width * scale, height * scale)
-}
-
-/// Image size for the zoom level, relative to the original pixels.
-pub fn zoomed_size(width: f32, height: f32, zoom: f32) -> (f32, f32) {
-    (width * zoom, height * zoom)
-}
-
-/// Scroll offset that brings the picture point at `from` to `to` once the
-/// picture is resized from `old` to `new`, both points relative to the
-/// viewport's top left. With `from == to` the pixel under the pointer stays
-/// under it while zooming. The preview centres the picture in content of
-/// `viewport.max(size)`, so that is the layout inverted here; the result is
-/// clamped to the range the scroll area allows, which keeps a picture
-/// narrower or shorter than the viewport centred on that axis.
-pub fn anchored_offset(
-    viewport: Vec2,
-    old: Vec2,
-    new: Vec2,
-    offset: Vec2,
-    from: Vec2,
-    to: Vec2,
-) -> Vec2 {
-    let axis = |d: usize| {
-        let origin = |size: f32| (viewport[d].max(size) - size) / 2.0;
-        let fraction = if old[d] > 0.0 {
-            (offset[d] + from[d] - origin(old[d])) / old[d]
-        } else {
-            0.5
-        };
-        let limit = viewport[d].max(new[d]) - viewport[d];
-        (origin(new[d]) + fraction * new[d] - to[d]).clamp(0.0, limit)
-    };
-    vec2(axis(0), axis(1))
+/// Resolve a relative keyboard seek against the current clip. A newly
+/// opened clip may not have a known duration yet.
+pub(crate) fn seek(
+    message: &str,
+    position: std::time::Duration,
+    total: std::time::Duration,
+    seconds: f32,
+) -> Option<crate::model::Action> {
+    (!total.is_zero()).then(|| crate::model::Action::SeekVideo {
+        message: message.into(),
+        fraction: ((position.as_secs_f32() + seconds) / total.as_secs_f32()).clamp(0., 1.),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -527,28 +448,6 @@ mod tests {
     }
 
     #[test]
-    fn the_viewer_steps_with_the_arrow_keys() {
-        assert_eq!(
-            preview_action(Key::ArrowRight, Modifiers::NONE),
-            Some(crate::model::Action::ViewerStep(1))
-        );
-        assert_eq!(
-            preview_action(Key::ArrowLeft, Modifiers::NONE),
-            Some(crate::model::Action::ViewerStep(-1))
-        );
-        assert_eq!(preview_action(Key::ArrowRight, Modifiers::SHIFT), None);
-        assert_eq!(preview_action(Key::Period, Modifiers::NONE), None);
-        // The arrows reach the viewer rather than the modal's focus walk.
-        assert!(consumes_key(&Event::Key {
-            key: Key::ArrowLeft,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }));
-    }
-
-    #[test]
     fn a_sticker_preview_finds_its_favorite_copy_by_content() {
         let dir = tempfile::tempdir().expect("temp");
         let received = dir.path().join("msg-1.webp");
@@ -738,69 +637,69 @@ mod tests {
     }
 
     #[test]
-    fn preview_keys_map_to_zoom_commands_including_shifted_equals() {
-        use egui::{Key, Modifiers};
-
-        assert_eq!(
-            preview_action(Key::Equals, Modifiers::COMMAND),
-            Some(crate::model::Action::ZoomImageIn)
-        );
-        assert_eq!(
-            preview_action(
-                Key::Equals,
-                Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..Default::default()
-                },
-            ),
-            Some(crate::model::Action::ZoomImageIn)
-        );
-        assert_eq!(
-            preview_action(Key::Minus, Modifiers::NONE),
-            Some(crate::model::Action::ZoomImageOut)
-        );
-        assert_eq!(
-            preview_action(Key::Num0, Modifiers::COMMAND),
-            Some(crate::model::Action::FitImage)
-        );
-        assert_eq!(preview_action(Key::Escape, Modifiers::NONE), None);
-    }
-
-    #[test]
-    fn the_preview_swallows_chat_input_keys() {
-        use egui::{Event, Key, Modifiers};
-
-        assert!(consumes_key(&Event::Text("a".into())));
-        assert!(consumes_key(&Event::Copy));
-        assert!(consumes_key(&Event::Cut));
-        assert!(consumes_key(&Event::Paste("a".into())));
-        assert!(consumes_key(&Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }));
-        assert!(!consumes_key(&Event::PointerMoved(egui::pos2(1.0, 2.0))));
-        for key in [
-            Key::Tab,
-            Key::Enter,
-            Key::Space,
-            Key::ArrowDown,
-            Key::ArrowUp,
-        ] {
-            assert!(
-                !consumes_key(&Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }),
-                "modal navigation key {key:?} must reach the preview"
+    fn a_native_shortcut_seeks_only_inside_the_current_clip() {
+        use std::time::Duration;
+        let jump = |seconds| {
+            seek(
+                "clip",
+                Duration::from_secs(2),
+                Duration::from_secs(6),
+                seconds,
+            )
+        };
+        for (seconds, fraction) in [(-5., 0.), (1., 0.5), (5., 1.)] {
+            assert_eq!(
+                jump(seconds),
+                Some(crate::model::Action::SeekVideo {
+                    message: "clip".into(),
+                    fraction
+                })
             );
         }
+        assert_eq!(seek("clip", Duration::ZERO, Duration::ZERO, 5.), None);
+    }
+    // Reference geometry for the AppKit viewer. No host layout is needed.
+    /// Fitted image size for a canvas, keeping the aspect ratio and never
+    /// enlarging past the original pixels. `(0, 0)` original sizes get `(0, 0)`.
+    fn fit_size(width: f32, height: f32, canvas_width: f32, canvas_height: f32) -> (f32, f32) {
+        if width <= 0.0 || height <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let scale = (canvas_width / width).min(canvas_height / height).min(1.0);
+        (width * scale, height * scale)
+    }
+
+    /// Image size for the zoom level, relative to the original pixels.
+    fn zoomed_size(width: f32, height: f32, zoom: f32) -> (f32, f32) {
+        (width * zoom, height * zoom)
+    }
+
+    /// Scroll offset that brings the picture point at `from` to `to` once the
+    /// picture is resized from `old` to `new`, both points relative to the
+    /// viewport's top left. With `from == to` the pixel under the pointer stays
+    /// under it while zooming. The preview centres the picture in content of
+    /// `viewport.max(size)`, so that is the layout inverted here; the result is
+    /// clamped to the range the scroll area allows, which keeps a picture
+    /// narrower or shorter than the viewport centred on that axis.
+    fn anchored_offset(
+        viewport: [f32; 2],
+        old: [f32; 2],
+        new: [f32; 2],
+        offset: [f32; 2],
+        from: [f32; 2],
+        to: [f32; 2],
+    ) -> [f32; 2] {
+        let axis = |d: usize| {
+            let origin = |size: f32| (viewport[d].max(size) - size) / 2.0;
+            let fraction = if old[d] > 0.0 {
+                (offset[d] + from[d] - origin(old[d])) / old[d]
+            } else {
+                0.5
+            };
+            let limit = viewport[d].max(new[d]) - viewport[d];
+            (origin(new[d]) + fraction * new[d] - to[d]).clamp(0.0, limit)
+        };
+        [axis(0), axis(1)]
     }
 
     #[test]
@@ -857,13 +756,13 @@ mod tests {
     #[test]
     fn a_picture_smaller_than_the_viewport_stays_centred() {
         let offset = anchored_offset(
-            vec2(800.0, 600.0),
-            vec2(1600.0, 1200.0),
-            vec2(400.0, 300.0),
-            vec2(500.0, 400.0),
-            vec2(10.0, 20.0),
-            vec2(10.0, 20.0),
+            [800.0, 600.0],
+            [1600.0, 1200.0],
+            [400.0, 300.0],
+            [500.0, 400.0],
+            [10.0, 20.0],
+            [10.0, 20.0],
         );
-        assert_eq!(offset, Vec2::ZERO);
+        assert_eq!(offset, [0.0, 0.0]);
     }
 }

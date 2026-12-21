@@ -1,7 +1,6 @@
 //! Import display-sized AVFoundation buffers directly on the renderer's device.
 //! Downscaled clips and headless windows use the Accelerate conversion path.
 use super::{Duration, FRAME, Output, Path, Picture, RgbaImage, fitted};
-use eframe::egui_wgpu::RenderState;
 use objc2::rc::Retained;
 use std::{ffi::c_void, os::unix::ffi::OsStrExt, ptr::NonNull, sync::Arc};
 
@@ -37,40 +36,6 @@ impl Drop for Surface {
     }
 }
 
-pub(super) struct Imported {
-    state: std::sync::Weak<RenderState>,
-    pub(super) id: egui::TextureId,
-    pub(super) pixels: Arc<Surface>,
-}
-
-impl Drop for Imported {
-    fn drop(&mut self) {
-        if let Some(state) = self.state.upgrade() {
-            state.renderer.write().free_texture(&self.id);
-        }
-    }
-}
-
-fn key() -> egui::Id {
-    egui::Id::unique("video-metal")
-}
-
-pub fn install(ctx: &egui::Context, state: &RenderState) {
-    ctx.data_mut(|d| d.insert_temp(key(), Arc::new(state.clone())));
-}
-
-/// Includes buffers as well as textures on the renderer's own Metal device.
-pub(crate) fn metal_bytes(ctx: &egui::Context) -> Option<usize> {
-    use objc2_metal::MTLDevice;
-    let state = ctx.data(|d| d.get_temp::<Arc<RenderState>>(key()))?;
-    // SAFETY: the guard keeps the device alive for this read-only MTLDevice
-    // property, whose native type is NSUInteger.
-    unsafe {
-        let metal = state.device.as_hal::<wgpu::hal::api::Metal>()?;
-        Some(metal.raw_device().currentAllocatedSize())
-    }
-}
-
 impl Surface {
     pub(super) fn borrowed_pixel_buffer(&self) -> *const c_void {
         self.0.as_ptr()
@@ -97,9 +62,9 @@ impl Surface {
         .then_some(image)
     }
 
-    pub(super) fn import(self: &Arc<Self>, ctx: &egui::Context) -> Option<Imported> {
-        let state = ctx.data(|d| d.get_temp::<Arc<RenderState>>(key()))?;
-        let device = &state.device;
+    /// A view of the existing IOSurface, on the caller's device. The caller
+    /// decides how to present it and how long to keep it registered.
+    pub(super) fn texture(self: &Arc<Self>, device: &wgpu::Device) -> Option<wgpu::TextureView> {
         let [w, h] = self.size();
         let size = wgpu::Extent3d {
             width: w as u32,
@@ -111,7 +76,7 @@ impl Surface {
         // SAFETY: the native helper creates a retained, single-plane 2D BGRA
         // texture on this exact device. Both descriptors match the actual
         // pixel dimensions, usage and format. The drop guard protects the
-        // IOSurface through submission even after egui forgets the binding.
+        // IOSurface through submission even after the renderer drops the binding.
         let texture = unsafe {
             let metal = device.as_hal::<wgpu::hal::api::Metal>()?;
             let raw =
@@ -142,17 +107,7 @@ impl Surface {
                 wgpu::TextureUses::RESOURCE,
             )
         };
-        let view = texture.create_view(&Default::default());
-        let id =
-            state
-                .renderer
-                .write()
-                .register_native_texture(device, &view, wgpu::FilterMode::Linear);
-        Some(Imported {
-            state: Arc::downgrade(&state),
-            id,
-            pixels: self.clone(),
-        })
+        Some(texture.create_view(&Default::default()))
     }
 }
 

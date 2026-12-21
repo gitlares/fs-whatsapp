@@ -9,7 +9,7 @@ cargo fmt --all --check
 bash scripts/swift-bindings --check
 # Divider gestures are AppKit events. Headless egui input cannot exercise them.
 swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
-    swift/Workspace.swift swift/WindowChrome.swift swift/NewChat.swift tests/WorkspaceTests.swift -o "$FS_WHATS_WORK/workspace-tests"
+    swift/Workspace.swift swift/WindowChrome.swift swift/NewChat.swift swift/PlaybackControls.swift swift/SecureCard.swift tests/WorkspaceTests.swift -o "$FS_WHATS_WORK/workspace-tests"
 HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/workspace-tests"
 # The shell enables extra features. Also compile the core by itself to catch
 # dependencies masked by Cargo's workspace feature unification.

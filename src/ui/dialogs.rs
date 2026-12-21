@@ -91,10 +91,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             ui.spacing_mut().item_spacing.y = 8.0;
             match dialog {
-                Dialog::CreatePoll(chat) => super::polls::create(app, ui, &chat),
-                Dialog::SendLocation(chat) => super::locations::send(app, ui, &chat),
-                Dialog::PollResults { chat, message } => {
-                    super::polls::results(app, ui, &chat, &message)
+                Dialog::CreatePoll(_)
+                | Dialog::PollResults { .. }
+                | Dialog::SendLocation(_)
+                | Dialog::ExportChat { .. }
+                | Dialog::BlockedContacts
+                | Dialog::MessageInfo { .. } => {
+                    #[cfg(any(test, feature = "demo"))]
+                    sheet_fixture(app, ui, &dialog);
                 }
                 Dialog::InteractiveList {
                     chat,
@@ -110,11 +114,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::NewChat => new_chat(app, ui),
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
                 Dialog::ConfirmLockChat(id) => confirm_lock_chat(app, ui, &id),
-                Dialog::ExportChat {
-                    chat,
-                    include_media,
-                } => super::chat_export::show(app, ui, &chat, include_media),
-                Dialog::BlockedContacts => super::blocking::list(app, ui),
                 Dialog::Forward { messages, .. } => forward(app, ui, &messages),
                 Dialog::JoinGroup => join_group(app, ui),
                 Dialog::ConfirmUnlink
@@ -132,11 +131,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 | Dialog::ConfirmJoinCallLink { .. } => confirm_dialog(app, ui),
                 Dialog::StickerPack => sticker_pack(app, ui),
                 Dialog::StickerMaker => sticker_maker(app, ui),
-                Dialog::MessageInfo { chat, message } => {
-                    super::message_info::show(app, ui, &chat, &message)
-                }
                 Dialog::AddGroupMembers(_) => {
                     if app.new_group.is_some() {
+                        #[cfg(test)]
                         super::new_group::show(app, ui);
                     } else {
                         app.actions.push(Action::CloseDialog);
@@ -155,6 +152,138 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     if response.should_close() {
         app.actions.push(Action::CloseDialog);
+    }
+}
+
+/// Headless fixtures cannot present an NSAlert. Exercise the same spec, validation
+/// and answers as the AppKit sheet, including when driving the offline tour.
+#[cfg(any(test, feature = "demo"))]
+fn sheet_fixture(app: &mut App, ui: &mut egui::Ui, dialog: &Dialog) {
+    use crate::macos::sheet::{Event, Role};
+    let Some(spec) = super::native_dialogs::sheet_spec(app) else {
+        return;
+    };
+    let palette = app.palette;
+    theme::text(ui, &spec.title, theme::semibold(18.0), palette.text);
+    let mut event = Event::default();
+    for text in spec.paragraphs {
+        ui.label(text);
+    }
+    for field in spec.fields {
+        let mut value = field.initial;
+        ui.add_enabled_ui(!field.disabled, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(title) = field.remove
+                    && ui.button("−").on_hover_text(title).clicked()
+                {
+                    event.kind = "remove".into();
+                    event.row = field.id.clone();
+                }
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut value)
+                            .id_salt(&field.id)
+                            .hint_text(field.placeholder)
+                            .char_limit(2048)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    event.kind = "change".into();
+                }
+            })
+        });
+        event.fields.insert(field.id, value);
+    }
+    for check in spec.checks {
+        let mut checked = check.value;
+        if ui
+            .add_enabled(
+                check.enabled,
+                egui::Checkbox::new(&mut checked, check.title),
+            )
+            .changed()
+        {
+            event.kind = "change".into();
+        }
+        event.checks.insert(check.id, checked);
+    }
+    for text in [spec.busy, spec.error, spec.note].into_iter().flatten() {
+        theme::paragraph(ui, text, theme::regular(13.0), palette.secondary);
+    }
+    if let Some(picker) = spec.picker {
+        if picker.rows.is_empty() && !picker.empty.is_empty() {
+            theme::paragraph(ui, picker.empty, theme::regular(13.0), palette.secondary);
+        }
+        let height = super::widgets::dialog_scroll_height(ui);
+        let area = egui::ScrollArea::vertical()
+            .id_salt(&spec.key)
+            .max_height(height)
+            .min_scrolled_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for row in picker.rows {
+                    let frame = ui.horizontal(|ui| {
+                        if !picker.action.is_empty()
+                            && ui
+                                .add_enabled_ui(row.enabled, |ui| {
+                                    theme::pill_button(ui, &palette, &picker.action, false)
+                                })
+                                .inner
+                                .clicked()
+                        {
+                            event.kind = "toggle".into();
+                            event.row = row.id.clone();
+                        }
+                        ui.vertical(|ui| {
+                            theme::text(ui, row.title, theme::medium(14.0), palette.text);
+                            if !row.subtitle.is_empty() {
+                                theme::text(
+                                    ui,
+                                    row.subtitle,
+                                    theme::regular(12.0),
+                                    palette.secondary,
+                                );
+                            }
+                        });
+                    });
+                    if let Dialog::PollResults { chat, message } = dialog
+                        && let Ok(index) = row.id.parse::<usize>()
+                    {
+                        let id = super::conversation::bubble_id(chat, message)
+                            .with(("poll-result-option", index));
+                        ui.data_mut(|data| data.insert_temp(id, frame.response.rect));
+                    }
+                }
+            });
+        if let Dialog::PollResults { chat, message } = dialog {
+            let id = super::conversation::bubble_id(chat, message).with("poll-results-viewport");
+            ui.data_mut(|data| data.insert_temp(id, area.inner_rect));
+        }
+        if let Dialog::MessageInfo { chat, message } = dialog {
+            let bubble = super::conversation::bubble_id(chat, message);
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(bubble.with("message-info-viewport"), area.inner_rect);
+                data.insert_temp(bubble.with("message-info-content"), area.content_size);
+            });
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (index, button) in spec.buttons.iter().enumerate() {
+            if ui
+                .add_enabled_ui(button.enabled, |ui| {
+                    theme::pill_button(ui, &palette, &button.title, button.role == Role::Primary)
+                })
+                .inner
+                .clicked()
+            {
+                event.kind = "button".into();
+                event.index = index;
+            }
+        }
+    });
+    if !event.kind.is_empty() {
+        super::native_dialogs::answer(app, dialog, &event);
     }
 }
 
@@ -481,6 +610,7 @@ fn confirm_lock_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
 fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     // Making a group turns the same dialog into its steps.
     if app.new_group.is_some() {
+        #[cfg(test)]
         super::new_group::show(app, ui);
         return;
     }
@@ -1967,7 +2097,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
             let half = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0 - 24.0;
             let format = egui::TextFormat::simple(theme::regular(16.0), palette.text);
             let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
-                crate::bidi::layout_field(ui, text.as_str(), &format)
+                fastframe_ui::bidi::layout_field(ui, text.as_str(), &format)
             };
             let first_align = if crate::bidi::base_rtl(&app.new_contact_name) {
                 Align::RIGHT

@@ -23,8 +23,8 @@ pub type AttachmentId = u64;
 
 /// A picture as plain pixels: `size` is `[width, height]` in pixels and `pixels` runs row by
 /// row from the top. Each pixel is premultiplied RGBA8, the layout the interface uploads as a
-/// texture, so the conversion to the UI's image type moves the buffer without touching it
-/// (`ui::pixels`). The runtime builds and sends these without naming the UI toolkit.
+/// texture, so the conversion to the UI's image type moves the buffer without touching it.
+/// The runtime builds and sends these without naming the UI toolkit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbaImage {
     pub size: [usize; 2],

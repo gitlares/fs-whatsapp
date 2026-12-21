@@ -31,7 +31,7 @@ public func showNativePhoto(_ raw: UnsafeMutableRawPointer, _ frame: UnsafePoint
 
 // One job per visible picture. Cancellation also suppresses delivery after a
 // thumbnail has left the viewport or another photo has replaced the first.
-private final class PhotoRequest {
+final class PhotoRequest {
     private static let queue: OperationQueue = {
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 2
@@ -992,8 +992,11 @@ final class PhotoViewer: NSView {
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 53: emit(0)
-        case 123: emit(12)
-        case 124: emit(13)
+        case 123, 124:
+            guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return }
+            // Video seeks while it owns playback. Otherwise browse the album.
+            if player != nil { emit(event.keyCode == 123 ? 25 : 26) }
+            else { emit(event.keyCode == 123 ? 12 : 13) }
         case 48:
             var controls: [NSControl] = (tools + [motion, action]).filter { !$0.isHidden && $0.isEnabled }
             controls += player?.controls ?? []
@@ -1006,6 +1009,14 @@ final class PhotoViewer: NSView {
             if let button = window?.firstResponder as? NSButton { button.performClick(nil) }
             else if player != nil { emit(20) }
         default:
+            if player != nil, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+                switch event.charactersIgnoringModifiers?.lowercased() {
+                case "m": emit(21)
+                case "s": emit(22)
+                default: break
+                }
+                return
+            }
             guard canZoom else { return }
             switch event.charactersIgnoringModifiers {
             case "+","=": emit(3)
@@ -1018,7 +1029,7 @@ final class PhotoViewer: NSView {
     @objc func copy(_ sender: Any?) { if canZoom { emit(2) } }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if canZoom && event.modifierFlags.contains(.command) {
+        if canZoom && !event.modifierFlags.intersection([.command, .control]).isEmpty {
             switch event.charactersIgnoringModifiers {
             case "c": emit(2)
             case "+","=": emit(3)

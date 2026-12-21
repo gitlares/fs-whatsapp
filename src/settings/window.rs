@@ -1,55 +1,74 @@
-//! Window restoration for the current host. Only this adapter needs to
-//! know how the viewport reports the Mac's content coordinates.
+//! Window restoration in AppKit points. The content view fills the title
+//! bar. Neither the interface zoom nor the display's backing scale is part
+//! of the persisted frame.
 use super::Geometry;
-use egui::{Rect, ViewportBuilder, ViewportInfo};
+use crate::macos::WindowHost;
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSScreen;
+use objc2_app_kit::{NSScreen, NSView, NSWindowStyleMask};
 use objc2_foundation::NSRect;
 
 impl Geometry {
-    pub fn remember(&mut self, ctx: &egui::Context) -> bool {
-        let zoom = ctx.zoom_factor();
-        ctx.input(|input| self.observe(input.viewport(), input.raw.screen_rect, zoom))
+    /// Read only the shell's actual window, never a sheet or another key window.
+    pub fn capture(host: WindowHost<'_>) -> Option<Self> {
+        let main = MainThreadMarker::new()?;
+        let view = host.view()?;
+        // SAFETY: WindowHost borrows the live AppKit view on the main thread.
+        let window = unsafe { &*view.cast::<NSView>() }.window()?;
+        if window.isMiniaturized() || window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            return None;
+        }
+        let content = window.contentRectForFrameRect(window.frame());
+        // The menu-bar display, not the one occupied by the key window,
+        // defines the top left of the desktop. It can change while running.
+        let primary = NSScreen::screens(main)
+            .firstObject()
+            .map(|screen| screen.frame());
+        Some(Self::from_content(content, primary))
     }
 
-    fn observe(&mut self, window: &ViewportInfo, fallback: Option<Rect>, zoom: f32) -> bool {
-        if window.fullscreen == Some(true) || window.minimized == Some(true) {
-            return false;
+    fn from_content(content: NSRect, primary: Option<NSRect>) -> Self {
+        let size = [content.size.width as f32, content.size.height as f32];
+        let position = primary.map(|screen| {
+            [
+                (content.origin.x - screen.origin.x) as f32,
+                (screen.origin.y + screen.size.height - content.origin.y - content.size.height)
+                    as f32,
+            ]
+        });
+        Self {
+            size: Some(size).filter(valid_size),
+            position: position.filter(valid_origin),
+            ..Self::default()
         }
+    }
 
-        // On macOS the viewport's maximized flag is sampled at creation
-        // and may be stale. Preserve the saved flag and track the live frame.
+    /// Retain the last usable origin while displays are reconfiguring.
+    /// Native Zoom changes the live frame, not our existing maximize preference.
+    pub(crate) fn remember(&mut self, measured: Self) -> bool {
         let previous = *self;
-        if let Some(bounds) = window.inner_rect.or(fallback) {
-            let size = [bounds.width() * zoom, bounds.height() * zoom];
-            if valid_size(&size) && changed(self.size, size) {
-                self.size = Some(size);
-            }
+        if let Some(size) = measured.size.filter(valid_size)
+            && changed(self.size, size)
+        {
+            self.size = Some(size);
         }
-        // The local drawing area can supply a size but has no desktop origin.
-        if let Some(bounds) = window.inner_rect.or(window.outer_rect) {
-            let origin = [bounds.min.x * zoom, bounds.min.y * zoom];
-            if valid_origin(&origin) && changed(self.position, origin) {
-                self.position = Some(origin);
-            }
+        if let Some(origin) = measured.position.filter(valid_origin)
+            && changed(self.position, origin)
+        {
+            self.position = Some(origin);
         }
         previous != *self
     }
 
     #[must_use]
-    pub fn apply(self, mut viewport: ViewportBuilder) -> ViewportBuilder {
-        if let Some(size) = self.size.filter(valid_size) {
-            viewport = viewport.with_inner_size(size);
+    pub fn restorable(self) -> Self {
+        Self {
+            size: self.size.filter(valid_size),
+            position: self
+                .position
+                .filter(valid_origin)
+                .filter(|origin| reachable(*origin)),
+            maximized: self.maximized,
         }
-        if let Some(origin) = self.position.filter(valid_origin)
-            && reachable(origin)
-        {
-            viewport = viewport.with_position(origin);
-        }
-        if self.maximized {
-            viewport = viewport.with_maximized(true);
-        }
-        viewport
     }
 }
 
@@ -91,52 +110,34 @@ fn title_visible([x, y]: [f32; 2], top: f64, area: NSRect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, vec2};
     use objc2_foundation::{NSPoint, NSSize};
 
     #[test]
-    fn zoomed_content_keeps_its_mac_size_and_origin() {
-        let content = Rect::from_min_size(pos2(-680.0, 24.0), vec2(800.0, 480.0));
-        let mut info = ViewportInfo {
-            inner_rect: Some(content),
-            outer_rect: Some(content.expand(6.0)),
-            maximized: Some(true),
-            ..Default::default()
-        };
+    fn native_content_points_do_not_depend_on_ui_zoom_or_retina_scale() {
+        let primary = NSRect::new(NSPoint::new(0., 0.), NSSize::new(1440., 900.));
+        let content = NSRect::new(NSPoint::new(-850., 270.), NSSize::new(1000., 600.));
         let mut saved = Geometry::default();
-        assert!(saved.observe(&info, None, 1.25));
-        assert_eq!(saved.size, Some([1000.0, 600.0]));
-        assert_eq!(saved.position, Some([-850.0, 30.0]));
+        assert!(saved.remember(Geometry::from_content(content, Some(primary))));
+        assert_eq!(saved.size, Some([1000., 600.]));
+        assert_eq!(saved.position, Some([-850., 30.]));
         assert!(!saved.maximized);
-        info.inner_rect = Some(content.translate(vec2(0.25, -0.25)));
-        assert!(!saved.observe(&info, None, 1.25));
-        info.inner_rect = None;
-        info.outer_rect = None;
-        assert!(saved.observe(&info, Some(content), 1.0));
-        assert_eq!(saved.size, Some([800.0, 480.0]));
-        assert_eq!(saved.position, Some([-850.0, 30.0]));
+
+        let shifted = NSRect::new(NSPoint::new(-849.75, 270.25), content.size);
+        assert!(!saved.remember(Geometry::from_content(shifted, Some(primary))));
+        let smaller = NSRect::new(content.origin, NSSize::new(800., 480.));
+        assert!(saved.remember(Geometry::from_content(smaller, None)));
+        assert_eq!(saved.size, Some([800., 480.]));
+        assert_eq!(saved.position, Some([-850., 30.]));
     }
 
     #[test]
-    fn temporary_window_states_do_not_replace_the_saved_frame() {
-        let mut saved = Geometry {
-            size: Some([960.0, 560.0]),
-            maximized: true,
-            ..Default::default()
-        };
-        let frame = Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0));
-        for fullscreen in [true, false] {
-            let info = ViewportInfo {
-                fullscreen: Some(fullscreen),
-                minimized: Some(!fullscreen),
-                inner_rect: Some(frame),
-                ..Default::default()
-            };
-            assert!(!saved.observe(&info, None, 1.0));
-        }
-        let restored = saved.apply(ViewportBuilder::default());
-        assert_eq!(restored.inner_size, Some(vec2(960.0, 560.0)));
-        assert_eq!(restored.maximized, Some(true));
+    fn a_screen_above_the_menu_bar_has_a_negative_saved_y() {
+        let primary = NSRect::new(NSPoint::new(0., 0.), NSSize::new(1440., 900.));
+        let content = NSRect::new(NSPoint::new(100., 1000.), NSSize::new(960., 560.));
+        assert_eq!(
+            Geometry::from_content(content, Some(primary)).position,
+            Some([100., -660.])
+        );
     }
 
     #[test]
@@ -144,11 +145,12 @@ mod tests {
         let saved = Geometry {
             size: Some([0.0, 18_000.0]),
             position: Some([f32::NAN, -50_000.0]),
-            maximized: false,
+            maximized: true,
         };
-        let restored = saved.apply(ViewportBuilder::default().with_inner_size([900.0, 500.0]));
-        assert_eq!(restored.inner_size, Some(vec2(900.0, 500.0)));
+        let restored = saved.restorable();
+        assert_eq!(restored.size, None);
         assert_eq!(restored.position, None);
+        assert!(restored.maximized);
     }
 
     #[test]

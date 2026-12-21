@@ -1,169 +1,95 @@
-//! The camera over the whole window, to take a photo for the open chat. The
-//! photo is staged as a pasted picture is, and the cropper opens on it.
+//! Camera overlay. AppKit owns the shutter, focus and mirrored preview.
+//! The pixel allocation is handed directly to a CGDataProvider.
+use crate::{
+    app::App,
+    i18n::gettext,
+    macos::WindowHost,
+    model::{Action, RgbaImage},
+};
+use std::ffi::{CString, c_void};
 
-use egui::{Align, Align2, Color32, Layout, Rect, Sense, Vec2, pos2, vec2};
-
-use crate::app::App;
-use crate::model::Action;
-use crate::theme::{self, Icon};
-
-/// Room left around everything, in points, as the cropper leaves.
-pub(crate) const MARGIN: f32 = 28.0;
-/// The round button that takes the photo. The row above the picture, with
-/// the close button, is as tall, so the picture sits centred between them.
-pub(crate) const SHUTTER: f32 = 56.0;
-/// Between the picture and the rows above and below it.
-pub(crate) const GAP: f32 = 12.0;
-
-/// The viewfinder's layer.
-pub(crate) fn area_id() -> egui::Id {
-    egui::Id::unique("camera-viewfinder")
+unsafe extern "C" {
+    fn fs_viewfinder(
+        view: *mut c_void,
+        visible: bool,
+        failed: bool,
+        scale: f64,
+        owner: *mut c_void,
+        pixels: *const u32,
+        width: usize,
+        height: usize,
+        release: extern "C" fn(*mut c_void),
+        labels: *const *const std::ffi::c_char,
+        colors: *const u8,
+        wake: extern "C" fn(),
+    ) -> i32;
 }
 
-/// Where the viewfinder puts the picture of `size` in a window of `screen`:
-/// as large as fits between the two rows, centred.
-pub(crate) fn picture_rect(screen: Rect, size: Vec2) -> Rect {
-    let room = screen.shrink(MARGIN);
-    let inner = Rect::from_min_max(
-        pos2(room.min.x, room.min.y + SHUTTER + GAP),
-        pos2(room.max.x, room.max.y - SHUTTER - GAP),
-    );
-    super::call::fit_inside(inner, size)
+extern "C" fn release(owner: *mut c_void) {
+    // SAFETY: AppKit releases this exact box once when the last consumer
+    // lets go, or immediately if the provider could not be constructed.
+    unsafe { drop(Box::from_raw(owner.cast::<RgbaImage>())) }
 }
 
-/// Draws the camera over the whole window while it is open.
-pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(camera) = &app.camera else {
-        // The last frame's texture goes with the camera.
-        app.camera_texture = None;
-        return;
-    };
-    let error = camera.error();
-    let frame = camera.take_preview();
-    let palette = app.palette;
-    let locale = app.locale;
-    let screen = ctx.content_rect();
-    // It covers the window, so the pointer and Tab meet only the viewfinder.
-    ctx.memory_mut(|memory| {
-        memory.set_modal_layer(egui::LayerId::new(egui::Order::Foreground, area_id()));
+pub(super) fn sync(app: &mut App, scale: f32, host: WindowHost<'_>) {
+    let Some(view) = host.view() else { return };
+    let camera = app.camera.as_ref().filter(|_| !app.app_lock.is_locked());
+    let failed = camera.is_some_and(|c| c.error().is_some());
+    let mut width = 0;
+    let mut height = 0;
+    let mut owner = std::ptr::null_mut();
+    let mut pixels = std::ptr::null();
+    if let Some(frame) = camera.and_then(|c| c.take_preview())
+        && !failed
+        && !frame.words.is_empty()
+        && frame.size[0].checked_mul(frame.size[1]) == Some(frame.words.len())
+    {
+        [width, height] = frame.size;
+        pixels = frame.words.as_ptr();
+        owner = Box::into_raw(Box::new(frame)).cast();
+    }
+    let labels = camera.map(|_| {
+        [
+            "Close (Esc)",
+            "Take photo (Enter)",
+            if failed {
+                "The camera could not open"
+            } else {
+                "Opening the camera…"
+            },
+        ]
+        .map(|s| CString::new(gettext(app.locale, s).as_bytes()).unwrap_or_default())
     });
-    egui::Area::new(area_id())
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, palette.window);
-            let room = rect.shrink(MARGIN);
-            let top = Rect::from_min_size(room.min, vec2(room.width(), SHUTTER));
-            let bottom = Rect::from_min_size(
-                pos2(room.min.x, room.max.y - SHUTTER),
-                vec2(room.width(), SHUTTER),
-            );
-            let note = |ui: &egui::Ui, text: &str| {
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    text,
-                    theme::regular(15.0),
-                    palette.secondary,
-                );
-            };
-            if let Some(frame) = frame {
-                let image = crate::ui::pixels::display(frame);
-                match &mut app.camera_texture {
-                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                    None => {
-                        app.camera_texture = Some(ui.ctx().load_texture(
-                            "camera-viewfinder",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ))
-                    }
-                }
-            }
-            let texture = app
-                .camera_texture
-                .as_ref()
-                .map(|texture| (texture.id(), texture.resolution()));
-            match (&texture, &error) {
-                (_, Some(_)) => note(
-                    ui,
-                    &crate::i18n::gettext(locale, "The camera could not open"),
-                ),
-                (Some((texture, [width, height])), None) => {
-                    let picture = picture_rect(rect, vec2(*width as f32, *height as f32));
-                    ui.painter().image(
-                        *texture,
-                        picture,
-                        // Mirrored, as a mirror shows you, and the photo
-                        // is taken as shown.
-                        Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                (None, None) => note(ui, &crate::i18n::gettext(locale, "Opening the camera…")),
-            }
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(top)
-                    .layout(Layout::right_to_left(Align::Center)),
-                |ui| {
-                    if theme::icon_button(
-                        ui,
-                        Icon::X,
-                        18.0,
-                        palette.secondary,
-                        palette.text,
-                        &crate::i18n::gettext(locale, "Close (Esc)"),
-                    )
-                    .clicked()
-                    {
-                        app.actions.push(Action::CloseCamera);
-                    }
-                },
-            );
-            let ready = texture.is_some() && error.is_none();
-            let shutter = Rect::from_center_size(bottom.center(), Vec2::splat(SHUTTER));
-            let taken = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(shutter), |ui| {
-                    ui.add_enabled_ui(ready, |ui| {
-                        theme::circle_button(
-                            ui,
-                            Icon::Camera,
-                            SHUTTER,
-                            palette.accent,
-                            palette.accent_hover,
-                            palette.on_accent,
-                            &crate::i18n::gettext(locale, "Take photo (Enter)"),
-                        )
-                    })
-                    .inner
-                })
-                .inner;
-            if taken.clicked() {
-                app.actions.push(Action::TakePhoto);
-            }
-        });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The picture keeps the window's margin on its sides and sits as far
-    /// from the top as from the bottom.
-    #[test]
-    fn the_picture_is_centred_between_equal_margins() {
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 780.0));
-        let square = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 1200.0));
-        let wide = picture_rect(square, vec2(1920.0, 1080.0));
-        assert!((wide.min.x - MARGIN).abs() < 0.5);
-        assert!((square.max.x - wide.max.x - MARGIN).abs() < 0.5);
-        let tall = picture_rect(screen, vec2(1080.0, 1920.0));
-        let above = tall.min.y;
-        let below = screen.max.y - tall.max.y;
-        assert!((above - below).abs() < 0.5);
-        assert!((above - (MARGIN + SHUTTER + GAP)).abs() < 0.5);
-        assert!((tall.center().x - screen.center().x).abs() < 0.5);
+    let ptrs = labels
+        .as_ref()
+        .map(|l| l.each_ref().map(|s| s.as_ptr()))
+        .unwrap_or([std::ptr::null(); 3]);
+    let p = app.palette;
+    let colors = [p.window, p.accent, p.on_accent, p.secondary].map(|c| c.to_srgba_unmultiplied());
+    // SAFETY: the main-thread host is alive for the call. Only the owned
+    // image outlives it. The view copies strings and colors synchronously.
+    let event = unsafe {
+        fs_viewfinder(
+            view,
+            camera.is_some(),
+            failed,
+            scale.into(),
+            owner,
+            pixels,
+            width,
+            height,
+            release,
+            ptrs.as_ptr(),
+            colors.as_flattened().as_ptr(),
+            crate::macos::wake_process,
+        )
+    };
+    if camera.is_some() {
+        match event {
+            1 => app.actions.push(Action::CloseCamera),
+            2 if !failed => app.actions.push(Action::TakePhoto),
+            _ => return,
+        }
+        crate::macos::wake_process();
     }
 }

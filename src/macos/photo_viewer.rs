@@ -279,8 +279,20 @@ fn dispatch(app: &mut App, kind: i32, value: u64, factor: f64) {
                 },
             }
         }
-        12 => Action::ViewerStep(-1),
-        13 => Action::ViewerStep(1),
+        25 | 26 if playing_item(app, p) => {
+            let Some(status) = app.video.status(p.message()) else {
+                return;
+            };
+            let seconds = if kind == 25 { -5.0 } else { 5.0 };
+            let Some(action) =
+                crate::image_preview::seek(p.message(), status.position, status.total, seconds)
+            else {
+                return;
+            };
+            action
+        }
+        12 | 25 => Action::ViewerStep(-1),
+        13 | 26 => Action::ViewerStep(1),
         14 => {
             let Some(item) = app.viewer_media.iter().find(|m| key(m) == value) else {
                 return;
@@ -306,6 +318,7 @@ fn dispatch(app: &mut App, kind: i32, value: u64, factor: f64) {
 }
 
 pub fn begin(app: &mut App, host: WindowHost<'_>) {
+    crate::ui::attachment_preview::begin(app);
     let Some(view) = host.view() else { return };
     let owner = app.process_waker();
     let (replace, events) = STATE.with_borrow_mut(|s| {
@@ -333,7 +346,7 @@ fn handle_events(app: &mut App, events: Vec<(u64, i32, u64, f64)>) {
             _ => dispatch(app, kind, value, factor),
         }
         // Ignore any remaining clicks from the previous photo.
-        if matches!(kind, 0 | 7..=14 | 24) {
+        if matches!(kind, 0 | 7..=14 | 24..=26) {
             break;
         }
     }
@@ -364,6 +377,7 @@ fn hide(view: *mut c_void) {
 }
 
 pub fn close() {
+    crate::ui::attachment_preview::close();
     let s = STATE.with_borrow_mut(std::mem::take);
     if s.shown != 0 && objc2::MainThreadMarker::new().is_some() {
         hide(s.host as *mut c_void);
@@ -371,6 +385,7 @@ pub fn close() {
 }
 
 pub fn sync(app: &App, host: WindowHost<'_>) {
+    crate::ui::attachment_preview::sync(app, host);
     let Some(view) = host.view() else { return };
     let owner = app.process_waker();
     let Some(requested) = STATE

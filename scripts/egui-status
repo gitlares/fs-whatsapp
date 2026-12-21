@@ -36,13 +36,24 @@ def baseline(ref):
         cwd=ROOT, text=True, stderr=subprocess.DEVNULL,
     ).strip()
     result = subprocess.run(
-        ["git", "grep", "-lE", "(^|[^[:alnum:]_])(egui|eframe)::", rev, "--", "src/*.rs"],
+        ["git", "grep", "-cE", "(^|[^[:alnum:]_])(egui|eframe)::", rev, "--", "src/*.rs"],
         cwd=ROOT, text=True, capture_output=True,
     )
     if result.returncode not in (0, 1):
         result.check_returncode()
-    paths = {line.partition(":")[2] for line in result.stdout.splitlines()}
-    return {path for path in paths if not fixture(path)}
+    counts = {}
+    for line in result.stdout.splitlines():
+        path, count = line.partition(":")[2].rsplit(":", 1)
+        counts[path] = int(count)
+    paths = set(counts)
+    tree = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", rev, "--", "src"],
+        cwd=ROOT, text=True,
+    )
+    sources = {p for p in tree.splitlines() if p.endswith(".rs")}
+    host = {p for p in sources if not fixture(p)}
+    return (paths & host, len(host), len(paths - host), len(sources - host),
+            sum(counts[p] for p in paths & host))
 
 
 def main():
@@ -58,17 +69,22 @@ def main():
         compiled = {p for p in sources if str(ROOT / p).replace(" ", "\0") in deps}
         if compiled != host:
             cli.error("Revisar archivos de la compilación normal " + str(sorted(host ^ compiled)))
-    hits = {p for p in sources if REFERENCE.search((ROOT / p).read_bytes())}
+    counts = {
+        p: sum(bool(REFERENCE.search(line)) for line in (ROOT / p).read_bytes().splitlines())
+        for p in sources
+    }
+    hits = {p for p, count in counts.items() if count}
     current = hits & host
     print(f"Host Rust · {len(current)} de {len(host)} archivos con referencias directas"
           f" · {len(host - current)} sin ellas")
-    print(f"Demo y pruebas separadas · {len(hits - current)} de {len(sources - host)}")
     try:
-        before = baseline(args.base)
+        before, total, demo_hits, demo_total, old_lines = baseline(args.base)
     except subprocess.CalledProcessError:
         cli.error("Revisión base ausente. Usa --base con un commit disponible.")
-    print(f"Desde {args.base[:7]} · {len(before)} → {len(current)}"
+    print(f"Desde {args.base[:7]} · {len(before)}/{total} → {len(current)}/{len(host)}"
           f" · salidas {len(before - current)} · entradas {len(current - before)}")
+    print(f"Líneas del host con referencias directas · {old_lines} → {sum(counts[p] for p in current)}")
+    print(f"Demo y pruebas · {demo_hits}/{demo_total} → {len(hits - current)}/{len(sources - host)}")
     old = Counter(map(group, before))
     new = Counter(map(group, current))
     for label in sorted(old.keys() | new.keys()):

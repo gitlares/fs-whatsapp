@@ -1,40 +1,8 @@
-//! The media viewer: a full-window photo and video view with the chat's
-//! album along the bottom, in the shape WhatsApp's own viewer uses, and the
-//! card a sticker is shown on by itself.
-
-use egui::{CornerRadius, Frame, Margin, Rect, Stroke, Vec2};
-use std::path::Path;
-
+//! Native viewer titles and sticker playback.
 use crate::app::App;
 use crate::image_preview::PreviewState;
 use crate::model::{Action, MediaItem};
-use crate::theme::{self, Icon};
-
-/// The viewer's `Modal`, the layer it is drawn on.
-pub(crate) fn modal_id() -> egui::Id {
-    egui::Id::unique("image-preview")
-}
-
-pub(super) fn reserve(app: &App, ctx: &egui::Context) -> bool {
-    app.image_preview.is_some()
-        && crate::macos::photo_viewer::reserve(
-            app,
-            super::rail::lights_past(ctx, 0.0),
-            ctx.zoom_factor(),
-        )
-}
-
-/// Reserve the host's modal keyboard boundary on action frames. AppKit
-/// owns the window contents, navigation, hit testing and first responder.
-pub fn show(app: &mut App, ctx: &egui::Context) {
-    if reserve(app, ctx) {
-        egui::Modal::new(modal_id())
-            .frame(egui::Frame::NONE)
-            .backdrop_color(egui::Color32::TRANSPARENT)
-            .show(ctx, |_| {});
-    }
-}
-
+use std::path::Path;
 fn viewer_title(chat_title: String, sender: Option<&str>, group: bool) -> String {
     match sender.filter(|name| !name.is_empty()) {
         Some(name) if group => format!("{name} · {chat_title}"),
@@ -90,267 +58,102 @@ pub(crate) fn photo_title(app: &App, preview: &PreviewState, item: Option<&Media
     )
 }
 
-/// Height kept below a sticker for its favorite button and the card margins.
-const STICKER_BUTTON_ROOM: f32 = 110.0;
-/// Height kept for each line naming the sticker's pack or publisher, the gap
-/// after them included.
-const STICKER_LINE_ROOM: f32 = 26.0;
-/// The smallest side a sticker is shrunk to on a short window.
-const STICKER_MIN_SIDE: f32 = 64.0;
-/// Space between the pack's lines and the favorite button.
-const STICKER_LABEL_GAP: f32 = 12.0;
-/// A sticker's side in the viewer, as in WhatsApp's: a card, not the window.
-/// Animated frames are decoded at most 320 pixels wide, so this stays sharp.
-const STICKER_VIEW_SIDE: f32 = 300.0;
-
-/// Shows a sticker on a square card over the chat. A click on the sticker,
-/// the backdrop, or Escape closes it.
-pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
-    let Some(preview) = app.sticker_view.clone() else {
+pub(super) fn sticker_action(app: &mut App, kind: i32) {
+    let Some(p) = app.sticker_view.as_ref() else {
         return;
     };
-    let palette = app.palette;
-    let favorite = preview.favorite(&app.stickers_saved).cloned();
-    // The pack's name and publisher, as WhatsApp shows them under a sticker.
-    let mut labels: Vec<_> = [
-        preview
-            .pack_name()
-            .map(|text| (text, theme::medium(14.5), palette.text)),
-        preview
-            .publisher()
-            .map(|text| (text, theme::regular(13.0), palette.secondary)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let viewport = ctx.content_rect().size();
-    // The publisher goes first, then the name, before the button would leave
-    // a very short window.
-    labels.truncate(sticker_lines(viewport, labels.len()));
-    let side = sticker_side(viewport, labels.len());
-    let card = Frame::new()
-        .fill(palette.overlay)
-        .stroke(Stroke::new(1.0, palette.outline))
-        .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-        .inner_margin(Margin::same(20))
-        .shadow(palette.modal_shadow());
-    let response = egui::Modal::new(sticker_modal_id())
-        .frame(card)
-        .backdrop_color(palette.shadow)
-        .show(ctx, |ui| {
-            ui.set_width(side);
-            ui.vertical_centered(|ui| {
-                // A click on the sticker closes the card, as Escape does. It
-                // only takes clicks: focusable, it would be a nameless first
-                // stop, before the favorite button.
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::splat(side), egui::Sense::CLICK);
-                if let Some(message) = &preview.sound {
-                    super::conversation::sound_in_step(
-                        ui.ctx(),
-                        sticker_modal_id().with("sound-step"),
-                        preview.path(),
-                        app.player.status(message).state,
-                    );
-                }
-                paint_sticker(ui, &preview, rect, &palette);
-                if let Some(message) = &preview.sound {
-                    sticker_sound_badge(ui, app, message, rect);
-                }
-                if response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    app.actions.push(Action::CloseStickerPreview);
-                }
-                ui.add_space(16.0);
-                for (text, font, color) in &labels {
-                    let line = crate::ui::widgets::line(ui, text, font.clone(), *color, side, 1);
-                    let (_, rect) = ui.allocate_space(line.size());
-                    line.paint(ui, rect.min, *color);
-                }
-                if !labels.is_empty() {
-                    ui.add_space(STICKER_LABEL_GAP);
-                }
-                // Favorites sync still assumes WebP media. Never advertise
-                // it for native .was stickers until that protocol path exists.
-                if preview
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "was")
-                {
+    let action = match kind {
+        30 => Action::CloseStickerPreview,
+        31 if p.path().extension().is_none_or(|x| x != "was") => {
+            match p.favorite(&app.stickers_saved) {
+                Some(saved) => Action::ForgetSticker(saved.clone()),
+                None => Action::SaveSticker(p.path().to_owned()),
+            }
+        }
+        32 => {
+            let Some((chat, message)) = app.open_chat.as_deref().zip(p.sound.as_deref()) else {
+                return;
+            };
+            let Some(audio) = app
+                .conversations
+                .get(chat)
+                .and_then(|c| c.message(message))
+                .and_then(|m| m.content.sticker_audio())
+            else {
+                return;
+            };
+            super::conversation::sound_action(
+                chat,
+                message,
+                audio,
+                app.player.status(message).state,
+            )
+        }
+        _ => return,
+    };
+    app.actions.push(action);
+}
+
+use fs_whats_core::animation::Decoded;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// One open sticker only. Borrow the current frame across the synchronous
+/// call to AppKit and drop the entire sequence as soon as the card closes.
+pub(super) struct Playback {
+    frames: Arc<OnceLock<Option<Decoded>>>,
+    start: Instant,
+    playing: bool,
+}
+
+impl Playback {
+    pub(super) fn load(path: &Path, animated: bool, waker: crate::backend::Waker) -> Self {
+        let frames = Arc::new(OnceLock::new());
+        let result = frames.clone();
+        let path = path.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("preview-sticker".into())
+            .spawn(move || {
+                if Arc::strong_count(&result) == 1 {
                     return;
                 }
-                let (icon, label, action) = match favorite {
-                    Some(saved) => (
-                        Icon::StarOff,
-                        "Remove from favorites",
-                        Action::ForgetSticker(saved),
-                    ),
-                    None => (
-                        Icon::Star,
-                        "Add to favorites",
-                        Action::SaveSticker(preview.path().to_owned()),
-                    ),
-                };
-                let label = crate::i18n::gettext(app.locale, label);
-                let button = theme::soft_button(ui, &palette, Some(icon), &label, false);
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(sticker_favorite_id(), button.rect));
-                if button.clicked() {
-                    app.actions.push(action);
-                }
+                let _ = result.set(fs_whats_core::animation::decode(
+                    &path,
+                    if animated { 150 } else { 1 },
+                ));
+                waker.wake();
             });
-        });
-    if response.should_close() {
-        app.actions.push(Action::CloseStickerPreview);
+        Self {
+            frames,
+            start: Instant::now(),
+            playing: false,
+        }
     }
-}
-
-/// The speaker over an audio sticker's large view, as on its bubble.
-fn sticker_sound_badge(ui: &mut egui::Ui, app: &mut App, message: &str, rect: egui::Rect) {
-    let Some(chat) = app.open_chat.clone() else {
-        return;
-    };
-    let Some(audio) = app
-        .conversations
-        .get(&chat)
-        .and_then(|conversation| conversation.message(message))
-        .and_then(|row| row.content.sticker_audio())
-    else {
-        return;
-    };
-    let state = app.player.status(message).state;
-    let id = sticker_modal_id().with("sound");
-    let badge = super::conversation::sound_badge(ui, id, rect, state, audio, app.locale);
-    if badge.clicked() {
-        let action = super::conversation::sound_action(&chat, message, audio, state);
-        app.actions.push(action);
-    }
-}
-
-/// The sticker view's `Modal`, the layer it is drawn on.
-pub(crate) fn sticker_modal_id() -> egui::Id {
-    egui::Id::unique("sticker-preview")
-}
-
-/// Where the sticker preview's favorite button was drawn, for tests.
-pub fn sticker_favorite_id() -> egui::Id {
-    egui::Id::unique("sticker-preview-favorite")
-}
-
-/// Side of the square a sticker is shown in, shrunk only when the window
-/// cannot fit the card.
-fn sticker_side(viewport: Vec2, lines: usize) -> f32 {
-    let room = STICKER_BUTTON_ROOM + lines as f32 * STICKER_LINE_ROOM;
-    ((viewport.y - room).min(viewport.x - 48.0)).clamp(STICKER_MIN_SIDE, STICKER_VIEW_SIDE)
-}
-
-/// How many of `wanted` lines naming the pack fit above the favorite button
-/// while the sticker keeps its smallest side. A small window at a large
-/// interface zoom leaves too little height for all of them, and the card
-/// cannot scroll, so lines go rather than the button.
-fn sticker_lines(viewport: Vec2, wanted: usize) -> usize {
-    (0..=wanted)
-        .rev()
-        .find(|&lines| {
-            viewport.y >= STICKER_MIN_SIDE + STICKER_BUTTON_ROOM + lines as f32 * STICKER_LINE_ROOM
-        })
-        .unwrap_or(0)
-}
-
-fn paint_sticker(
-    ui: &mut egui::Ui,
-    preview: &crate::image_preview::StickerPreview,
-    rect: Rect,
-    palette: &crate::theme::Palette,
-) {
-    let full = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-    let loaded = if preview.animated() {
-        match crate::animation::frame(ui, preview.path(), rect, true) {
-            crate::animation::Frame::Ready(texture) => {
-                ui.painter().image(
-                    texture.id(),
-                    fit_within(texture.resolution_vec2(), rect),
-                    full,
-                    egui::Color32::WHITE,
+    pub(super) fn current(
+        &mut self,
+        playing: bool,
+        waker: &crate::backend::Waker,
+    ) -> Option<(&crate::model::RgbaImage, usize)> {
+        if playing && !self.playing {
+            self.start = Instant::now()
+        }
+        self.playing = playing;
+        let frames = &self.frames.get()?.as_ref()?.frames;
+        if frames.len() > 1 {
+            let total: Duration = frames.iter().map(|(_, duration)| *duration).sum();
+            if !total.is_zero() {
+                let mut time = Duration::from_nanos(
+                    (self.start.elapsed().as_nanos() % total.as_nanos()) as u64,
                 );
-                Some(true)
+                for (i, (image, duration)) in frames.iter().enumerate() {
+                    if time < *duration {
+                        waker.wake_after(*duration - time);
+                        return Some((image, i));
+                    }
+                    time -= *duration;
+                }
             }
-            crate::animation::Frame::Pending => None,
-            crate::animation::Frame::Unavailable => Some(false),
         }
-    } else {
-        let image = crate::ui::widgets::file_image(ui, preview.path());
-        match image.load_for_size(ui.ctx(), rect.size()) {
-            Ok(egui::load::TexturePoll::Ready { texture }) => {
-                image.paint_at(ui, fit_within(texture.size, rect));
-                Some(true)
-            }
-            Ok(egui::load::TexturePoll::Pending { .. }) => None,
-            Err(_) => Some(false),
-        }
-    };
-    match loaded {
-        Some(true) => {}
-        Some(false) => theme::paint_icon(ui, Icon::Sticker, rect, 64.0, palette.secondary),
-        None => theme::paint_spinner(ui, rect, 28.0, palette.accent),
-    }
-}
-
-/// Fit a poster or sticker into its available rectangle without changing its aspect ratio.
-fn fit_within(size: Vec2, rect: Rect) -> Rect {
-    if size.x <= 0.0 || size.y <= 0.0 {
-        return rect;
-    }
-    let scale = (rect.width() / size.x).min(rect.height() / size.y);
-    Rect::from_center_size(rect.center(), size * scale)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use egui::vec2;
-
-    #[test]
-    fn stickers_show_on_a_card_that_fits_small_windows() {
-        assert_eq!(sticker_side(vec2(1180.0, 780.0), 0), STICKER_VIEW_SIDE);
-        assert_eq!(sticker_side(vec2(1180.0, 780.0), 2), STICKER_VIEW_SIDE);
-        assert_eq!(
-            sticker_side(vec2(1180.0, 300.0), 0),
-            300.0 - STICKER_BUTTON_ROOM
-        );
-        // The pack's name and publisher take their room from the sticker.
-        assert_eq!(
-            sticker_side(vec2(1180.0, 300.0), 2),
-            300.0 - STICKER_BUTTON_ROOM - 2.0 * STICKER_LINE_ROOM
-        );
-        assert_eq!(sticker_side(vec2(10.0, 10.0), 2), 64.0);
-        // A window too short for every line (the smallest window at a large
-        // interface zoom) drops the publisher, then the name, so the card
-        // never grows past what fitted without them.
-        assert_eq!(sticker_lines(vec2(1180.0, 780.0), 2), 2);
-        assert_eq!(sticker_lines(vec2(1180.0, 226.0), 2), 2);
-        assert_eq!(sticker_lines(vec2(1180.0, 225.0), 2), 1);
-        assert_eq!(sticker_lines(vec2(1180.0, 200.0), 2), 1);
-        assert_eq!(sticker_lines(vec2(1180.0, 199.0), 2), 0);
-        assert_eq!(sticker_lines(vec2(1180.0, 174.0), 1), 0);
-        assert_eq!(sticker_lines(vec2(1180.0, 100.0), 2), 0);
-        for height in [150.0, 174.0, 180.0, 200.0, 226.0, 300.0] {
-            let viewport = vec2(1180.0, height);
-            let lines = sticker_lines(viewport, 2);
-            let card = sticker_side(viewport, lines)
-                + STICKER_BUTTON_ROOM
-                + lines as f32 * STICKER_LINE_ROOM;
-            let without = sticker_side(viewport, 0) + STICKER_BUTTON_ROOM;
-            assert!(card <= height.max(without), "{height}: {card}");
-        }
-        let square = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(600.0));
-        assert_eq!(fit_within(vec2(512.0, 512.0), square), square);
-        assert_eq!(
-            fit_within(vec2(512.0, 256.0), square),
-            Rect::from_min_max(egui::pos2(0.0, 150.0), egui::pos2(600.0, 450.0))
-        );
-        assert_eq!(fit_within(Vec2::ZERO, square), square);
+        frames.first().map(|(image, _)| (image, 0))
     }
 }

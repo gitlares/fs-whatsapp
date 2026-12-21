@@ -2,8 +2,6 @@
 //! remain pointer/accessibility targets; phone links join the primary cycle, and
 //! the message list as a whole is one stop.
 
-use egui::{Context, FocusDirection, Id, Response};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stop {
     Composer,
@@ -11,13 +9,20 @@ pub enum Stop {
     Send,
     Attach,
     Emoji,
-    /// Staged-file review: the file strip and its controls.
+    /// Headless reference controls and the scripted review target.
+    #[cfg(any(test, feature = "demo"))]
     ReviewFile(usize),
+    #[cfg(test)]
     ReviewRemove(usize),
+    #[cfg(test)]
     ReviewAdd,
+    #[cfg(test)]
     ReviewPreview,
+    #[cfg(test)]
     ReviewMarkup,
+    #[cfg(test)]
     ReviewEdit,
+    #[cfg(test)]
     ReviewClose,
     #[cfg(test)]
     PhoneLink(u32),
@@ -79,209 +84,160 @@ struct Move {
     steps: i32,
 }
 
-#[derive(Clone, Default)]
-struct Order {
+/// Each host retains this order per window. Targets may be native control
+/// identifiers or the legacy window's focus IDs, never view references.
+#[derive(Clone)]
+pub(crate) struct Order<T> {
     frame: Option<u64>,
-    controls: Vec<(Stop, Id)>,
+    controls: Vec<(Stop, T)>,
     movement: Option<Move>,
+    #[cfg(any(test, feature = "demo"))]
+    buttons: std::collections::HashMap<String, T>,
 }
 
-fn order_id() -> Id {
-    Id::unique("main-chat-tab-order")
-}
-
-/// Attach a semantic position to an enabled main-view control. Using the real
-/// response id keeps pointer clicks and keyboard activation on the same widget.
-pub trait TabStop: Sized {
-    fn tab_stop(self, stop: Stop) -> Self;
-}
-
-impl TabStop for Response {
-    fn tab_stop(self, stop: Stop) -> Self {
-        if self.enabled() {
-            // `reveal_focus` has queued the scroll while this control's
-            // scroll area is open. Re-layout so its ring is visible now.
-            if self.gained_focus() && self.interact_rect != self.rect {
-                self.ctx.request_discard("reveal primary Tab control");
-            }
-            self.ctx.data_mut(|data| {
-                let order = data.get_temp_mut_or_default::<Order>(order_id());
-                order.controls.retain(|(known, _)| *known != stop);
-                order.controls.push((stop, self.id));
-            });
+impl<T> Default for Order<T> {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            controls: Vec::new(),
+            movement: None,
+            #[cfg(any(test, feature = "demo"))]
+            buttons: Default::default(),
         }
-        self
     }
 }
 
-/// Register each phone link in draw order so Tab can reach every link,
-/// including multiple wrapped hit regions in a conversation.
-#[cfg(test)]
-pub(crate) fn phone_link(response: Response) -> Response {
-    let index = response.ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Order>(order_id())
-            .controls
-            .iter()
-            .filter_map(|(stop, _)| match stop {
-                Stop::PhoneLink(index) => Some(*index),
-                _ => None,
-            })
-            .max()
-            .map_or(0, |index| index.saturating_add(1))
-    });
-    response.tab_stop(Stop::PhoneLink(index))
-}
-
-/// The widget last registered for `stop`, such as an icon button without
-/// painted text, so a scripted demo can find it where it was drawn.
-#[cfg(any(test, feature = "demo"))]
-pub(crate) fn control(ctx: &Context, stop: Stop) -> Option<Id> {
-    ctx.data(|data| data.get_temp::<Order>(order_id()))?
-        .controls
-        .into_iter()
-        .find_map(|(known, id)| (known == stop).then_some(id))
-}
-
-/// Remembers an icon button by its tooltip, so a scripted demo can find a
-/// button that paints no text where it was last drawn.
-#[cfg(any(test, feature = "demo"))]
-pub(crate) fn name_button(ctx: &Context, tooltip: &str, id: Id) {
-    if tooltip.is_empty() {
-        return;
+impl<T: Copy + Eq> Order<T> {
+    /// A control may be laid out twice. Keep the most recent target in
+    /// reading order, regardless of the order in which views registered.
+    pub(crate) fn register(&mut self, stop: Stop, target: T) {
+        match self.index(stop) {
+            Ok(i) => self.controls[i].1 = target,
+            Err(i) => self.controls.insert(i, (stop, target)),
+        }
     }
-    ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<std::collections::HashMap<String, Id>>(buttons_id())
-            .insert(tooltip.to_owned(), id);
-    });
-}
 
-/// The icon button last drawn with `tooltip`, if any.
-#[cfg(any(test, feature = "demo"))]
-pub(crate) fn named_button(ctx: &Context, tooltip: &str) -> Option<Id> {
-    ctx.data(|data| {
-        data.get_temp::<std::collections::HashMap<String, Id>>(buttons_id())
-            .and_then(|buttons| buttons.get(tooltip).copied())
-    })
-}
-
-#[cfg(any(test, feature = "demo"))]
-fn buttons_id() -> Id {
-    Id::unique("demo-icon-buttons")
-}
-
-/// Intercept Tab before any widgets are registered. Merely consuming the key
-/// is insufficient: egui already chose a focus direction during begin_pass.
-pub fn begin(ctx: &Context, active: bool) {
-    let mut pressed = false;
-    let mut steps = 0;
-    if active {
-        ctx.input_mut(|input| {
-            input.events.retain(|event| {
-                if let egui::Event::Key {
-                    key: egui::Key::Tab,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                    && (!modifiers.any() || modifiers.shift_only())
-                {
-                    pressed = true;
-                    steps += if modifiers.shift { -1 } else { 1 };
-                    false
-                } else {
-                    true
-                }
-            });
-        });
+    fn index(&self, stop: Stop) -> Result<usize, usize> {
+        self.controls.binary_search_by_key(&stop, |entry| entry.0)
     }
-    let focused = ctx.memory(|memory| memory.focused());
-    let frame = ctx.cumulative_frame_nr();
-    let target = ctx.data_mut(|data| {
-        let order = data.get_temp_mut_or_default::<Order>(order_id());
-        // Re-layout passes replay the same key. Always navigate from the
-        // original source, not from the target chosen in the previous pass.
-        if order.frame != Some(frame) {
-            order.frame = Some(frame);
-            order.movement = (active && pressed && steps != 0).then(|| Move {
-                from: order
+
+    /// Resolve against the previous layout before registering this pass.
+    /// A repeated layout must start at the original stop, even if the host
+    /// already moved focus in response to the first pass.
+    fn begin(&mut self, frame: u64, focused: Option<T>, steps: i32) -> Option<T> {
+        if self.frame != Some(frame) {
+            self.frame = Some(frame);
+            self.movement = (steps != 0).then(|| Move {
+                from: self
                     .controls
                     .iter()
-                    .find(|(_, id)| Some(*id) == focused)
-                    .map(|(stop, _)| *stop),
+                    .find(|entry| Some(entry.1) == focused)
+                    .map(|entry| entry.0),
                 steps,
             });
         }
-        let target = active
-            .then(|| {
-                order
-                    .movement
-                    .and_then(|movement| next(&order.controls, movement))
-            })
-            .flatten();
-        order.controls.clear();
+        let target = self.target();
+        self.controls.clear();
         target
-    });
-    if active && (pressed || target.is_some()) {
-        ctx.memory_mut(|memory| {
-            memory.move_focus(FocusDirection::None);
-            if let Some(target) = target {
-                memory.request_focus(target);
-            }
-        });
+    }
+
+    /// A removed source leaves a gap. Its successor is the first forward
+    /// step, its predecessor the first reverse step.
+    fn target(&self) -> Option<T> {
+        let Move { from, steps } = self.movement?;
+        let len = self.controls.len();
+        if len == 0 {
+            return None;
+        }
+        let start = match from.map(|stop| self.index(stop)) {
+            Some(Ok(i)) => i as i64,
+            Some(Err(i)) => i as i64 - i64::from(steps > 0),
+            None if steps > 0 => -1,
+            None => len as i64,
+        };
+        let index = (start + i64::from(steps)).rem_euclid(len as i64);
+        Some(self.controls[index as usize].1)
     }
 }
 
-/// Reconcile against controls actually drawn this pass (a hidden sidebar or a
-/// read-only chat can remove stops). Menus and dialogs keep egui's own order.
-pub fn finish(ctx: &Context, active: bool) {
-    let target = ctx.data_mut(|data| {
-        let order = data.get_temp_mut_or_default::<Order>(order_id());
-        order.controls.sort_by_key(|(stop, _)| *stop);
-        order
-            .movement
-            .and_then(|movement| next(&order.controls, movement))
-    });
-    if active
-        && !egui::Popup::is_any_open(ctx)
-        && let Some(target) = target
-    {
-        ctx.memory_mut(|memory| {
-            memory.move_focus(FocusDirection::None);
-            memory.request_focus(target);
-        });
-    }
+/// The host consumes unmodified or Shift-Tab, owns actual keyboard focus
+/// and keeps popup navigation separate from the chat cycle.
+pub(crate) trait Host {
+    type Target: Copy + Eq;
+    fn with_order<R>(&self, apply: impl FnOnce(&mut Order<Self::Target>) -> R) -> R;
+    fn focus_frame(&self) -> u64;
+    fn focused_target(&self) -> Option<Self::Target>;
+    fn take_tab_steps(&self) -> Option<i32>;
+    fn apply_target(&self, target: Option<Self::Target>);
+    fn popup_open(&self) -> bool;
 }
 
-fn next(controls: &[(Stop, Id)], movement: Move) -> Option<Id> {
-    if controls.is_empty() {
-        return None;
-    }
-    let index = if let Some(index) = controls
-        .iter()
-        .position(|(stop, _)| Some(*stop) == movement.from)
-    {
-        index as i32 + movement.steps
-    } else if movement.steps < 0 {
-        let before = movement.from.map_or(controls.len(), |from| {
-            controls.partition_point(|(stop, _)| *stop < from)
-        });
-        before as i32 + movement.steps
-    } else {
-        let after = movement.from.map_or(0, |from| {
-            controls.partition_point(|(stop, _)| *stop <= from)
-        });
-        after as i32 + movement.steps.saturating_sub(1)
-    };
-    Some(controls[index.rem_euclid(controls.len() as i32) as usize].1)
+pub trait TabStop: Sized {
+    fn tab_stop(self, stop: Stop) -> Self;
+    #[cfg(test)]
+    fn next_phone_index(&self) -> u32;
 }
 
 #[cfg(test)]
-pub fn stops(ctx: &Context) -> Vec<(Stop, Id)> {
-    ctx.data(|data| {
-        data.get_temp::<Order>(order_id())
-            .unwrap_or_default()
-            .controls
-    })
+pub(crate) fn phone_link<R: TabStop>(response: R) -> R {
+    let index = response.next_phone_index();
+    response.tab_stop(Stop::PhoneLink(index))
+}
+
+#[cfg(test)]
+impl<T> Order<T> {
+    pub(crate) fn next_phone_index(&self) -> u32 {
+        self.controls
+            .iter()
+            .rev()
+            .find_map(|entry| match entry.0 {
+                Stop::PhoneLink(index) => Some(index.saturating_add(1)),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+}
+
+pub(crate) fn control<H: Host>(ctx: &H, stop: Stop) -> Option<H::Target> {
+    ctx.with_order(|order| order.index(stop).ok().map(|i| order.controls[i].1))
+}
+
+#[cfg(any(test, feature = "demo"))]
+pub(crate) fn name_button<H: Host>(ctx: &H, tooltip: &str, id: H::Target) {
+    if !tooltip.is_empty() {
+        ctx.with_order(|order| {
+            order.buttons.insert(tooltip.to_owned(), id);
+        });
+    }
+}
+
+#[cfg(any(test, feature = "demo"))]
+pub(crate) fn named_button<H: Host>(ctx: &H, tooltip: &str) -> Option<H::Target> {
+    ctx.with_order(|order| order.buttons.get(tooltip).copied())
+}
+
+pub(crate) fn begin(ctx: &impl Host, active: bool) {
+    let steps = if active { ctx.take_tab_steps() } else { None };
+    let frame = ctx.focus_frame();
+    let focused = ctx.focused_target();
+    let target = ctx.with_order(|order| order.begin(frame, focused, steps.unwrap_or(0)));
+    if active && (steps.is_some() || target.is_some()) {
+        ctx.apply_target(target);
+    }
+}
+
+pub(crate) fn finish(ctx: &impl Host, active: bool) {
+    if active
+        && !ctx.popup_open()
+        && let Some(target) = ctx.with_order(|order| order.target())
+    {
+        ctx.apply_target(Some(target));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stops<H: Host>(ctx: &H) -> Vec<(Stop, H::Target)> {
+    ctx.with_order(|order| order.controls.clone())
 }
 
 #[cfg(test)]
@@ -290,8 +246,12 @@ mod tests {
 
     #[test]
     fn navigation_wraps_and_skips_missing_controls_in_both_directions() {
-        let controls = [Stop::Composer, Stop::Send, Stop::Search]
-            .map(|stop| (stop, Id::unique(format!("{stop:?}"))));
+        let mut order = Order::default();
+        order.register(Stop::Search, 2);
+        order.register(Stop::Composer, 0);
+        order.register(Stop::Send, 3);
+        order.register(Stop::Send, 1);
+        assert_eq!(order.controls.len(), 3);
         for (from, steps, expected) in [
             (Some(Stop::Composer), 1, 1),
             (Some(Stop::Search), 1, 0),
@@ -304,59 +264,26 @@ mod tests {
             (Some(Stop::Composer), 5, 2),
             (Some(Stop::Composer), -5, 1),
         ] {
-            assert_eq!(
-                next(&controls, Move { from, steps }),
-                Some(controls[expected].1)
-            );
+            order.movement = Some(Move { from, steps });
+            assert_eq!(order.target(), Some(expected));
         }
-        assert_eq!(
-            next(
-                &[],
-                Move {
-                    from: None,
-                    steps: 1
-                }
-            ),
-            None
-        );
+        order.controls.clear();
+        assert_eq!(order.target(), None);
     }
 
     #[test]
-    fn a_relayout_does_not_advance_tab_twice() {
-        let ctx = Context::default();
-        let draw = |ui: &mut egui::Ui| {
-            begin(ui.ctx(), true);
-            for stop in [Stop::Composer, Stop::Send, Stop::Attach] {
-                ui.button(format!("{stop:?}")).tab_stop(stop);
-            }
-            finish(ui.ctx(), true);
-        };
-        let mut output = ctx.run_ui(egui::RawInput::default(), draw);
-        output.textures_delta.clear();
-        let controls = stops(&ctx);
-        ctx.memory_mut(|memory| memory.request_focus(controls[0].1));
-        let mut passes = 0;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: egui::Key::Tab,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                ..Default::default()
-            },
-            |ui| {
-                draw(ui);
-                passes += 1;
-                if passes == 1 {
-                    ui.ctx().request_discard("test re-layout");
-                }
-            },
-        );
-        output.textures_delta.clear();
-        assert_eq!(passes, 2);
-        assert_eq!(ctx.memory(|memory| memory.focused()), Some(controls[1].1));
+    fn removed_source_and_replayed_pass_use_the_original_position() {
+        let mut order = Order::default();
+        order.register(Stop::Composer, 10);
+        order.register(Stop::Send, 11);
+        order.register(Stop::Attach, 12);
+        assert_eq!(order.begin(1, Some(11), 1), Some(12));
+        order.register(Stop::Composer, 10);
+        order.register(Stop::Attach, 13);
+        assert_eq!(order.target(), Some(13));
+        assert_eq!(order.begin(1, Some(13), 1), Some(13));
+        order.register(Stop::Composer, 10);
+        assert_eq!(order.target(), Some(10));
+        assert_eq!(order.begin(2, Some(10), 0), None);
     }
 }

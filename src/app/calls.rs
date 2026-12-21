@@ -49,7 +49,7 @@ impl App {
 
     /// Whether the call screen is drawn over the window (ringing, live or just
     /// over): AppKit views of the chat behind it step aside, since a native
-    /// subview would show through egui's surface.
+    /// subview would show through the call surface.
     pub fn call_screen_up(&self) -> bool {
         self.call.is_some() && !self.call_surface_hidden
     }
@@ -246,23 +246,23 @@ impl App {
     }
 
     /// A video call's newest pictures, from the account the call is on.
-    pub(crate) fn handle_call_video(
+    pub(crate) fn handle_call_video<T: Into<crate::ui::call::CallFrame>>(
         &mut self,
-        local: Option<std::sync::Arc<egui::ColorImage>>,
-        remote: Option<std::sync::Arc<egui::ColorImage>>,
+        local: Option<T>,
+        remote: Option<T>,
         from: Option<String>,
     ) {
         if self.call_account.as_ref() != Some(&self.account().id) || !self.call_live() {
             return;
         }
         if let Some(image) = local {
-            self.call_local_frame = Some(image);
+            self.call_local_frame = Some(image.into());
         }
         match (remote, from) {
             (Some(image), Some(member)) => {
-                self.call_member_frames.insert(member, image);
+                self.call_member_frames.insert(member, image.into());
             }
-            (Some(image), None) => self.call_remote_frame = Some(image),
+            (Some(image), None) => self.call_remote_frame = Some(image.into()),
             (None, _) => {}
         }
     }
@@ -894,9 +894,9 @@ mod tests {
     fn a_call_that_ends_says_how_then_goes() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         app.handle_call_update(update(1, CallPhase::Active));
-        app.apply(Action::LeaveCallSurface, &ctx);
+        app.apply(Action::LeaveCallSurface, &host);
         app.handle_call_update(ended(1, CallOutcome::Answered));
         assert!(
             !app.call_surface_hidden,
@@ -905,7 +905,7 @@ mod tests {
         assert!(app.call.is_some(), "the farewell is on screen");
         assert!(!app.call_live_here(ADA), "but the header offers a new call");
         app.call_surface_until = Some(Instant::now() - Duration::from_secs(1));
-        app.tick_call(&ctx);
+        app.tick_call(&host);
         assert!(app.call.is_none(), "and then it goes");
         assert!(app.call_account.is_none());
     }
@@ -922,25 +922,25 @@ mod tests {
     fn stepping_away_and_full_screen_leave_the_call_alone() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         app.handle_call_update(update(1, CallPhase::Active));
-        app.apply(Action::LeaveCallSurface, &ctx);
+        app.apply(Action::LeaveCallSurface, &host);
         assert!(app.call_surface_hidden);
         assert!(!app.call_surface_open(), "the strip shows instead");
-        app.apply(Action::ReturnToCall, &ctx);
+        app.apply(Action::ReturnToCall, &host);
         assert!(app.call_surface_open());
-        app.apply(Action::ToggleCallFullscreen, &ctx);
+        app.apply(Action::ToggleCallFullscreen, &host);
         assert!(app.call_fullscreen);
-        app.apply(Action::ToggleCallFullscreen, &ctx);
+        app.apply(Action::ToggleCallFullscreen, &host);
         assert!(!app.call_fullscreen);
-        app.apply(Action::OpenChat(ADA.into()), &ctx);
+        app.apply(Action::OpenChat(ADA.into()), &host);
         assert!(
             !sent(&mut commands)
                 .iter()
                 .any(|command| matches!(command, Command::HangupCall)),
             "none of that hangs up"
         );
-        app.apply(Action::HangupCall, &ctx);
+        app.apply(Action::HangupCall, &host);
         assert!(
             sent(&mut commands)
                 .iter()
@@ -953,11 +953,11 @@ mod tests {
     fn a_call_that_ends_puts_the_window_back_out_of_full_screen() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         app.handle_call_update(update(1, CallPhase::Active));
-        app.apply(Action::ToggleCallFullscreen, &ctx);
+        app.apply(Action::ToggleCallFullscreen, &host);
         app.handle_call_update(ended(1, CallOutcome::Answered));
-        app.tick_call(&ctx);
+        app.tick_call(&host);
         assert!(!app.call_fullscreen);
     }
 
@@ -977,7 +977,7 @@ mod tests {
     fn a_locked_chat_says_nothing_on_a_call_until_its_folder_opens() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         app.chats[0].locked = true;
         app.settings.set_chat_lock_code(Some("test-code"));
         app.handle_call_update(update(1, CallPhase::Incoming));
@@ -992,12 +992,12 @@ mod tests {
             "a locked chat's call is as quiet as its messages"
         );
         // Returning asks for the code instead of lifting the lock.
-        app.apply(Action::ReturnToCall, &ctx);
+        app.apply(Action::ReturnToCall, &host);
         assert!(app.call_surface_hidden);
         assert_eq!(app.dialog, Some(Dialog::UnlockLockedChats));
-        app.apply(Action::UnlockLockedFolder("test-code".into()), &ctx);
+        app.apply(Action::UnlockLockedFolder("test-code".into()), &host);
         assert_eq!(app.call_name(), "Ada");
-        app.apply(Action::ReturnToCall, &ctx);
+        app.apply(Action::ReturnToCall, &host);
         assert!(!app.call_surface_hidden);
         // Closing the folder sends the call back behind the strip.
         app.close_locked_folder();
@@ -1026,7 +1026,7 @@ mod tests {
             update
         };
         app.handle_call_update(with(false));
-        let image = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::BLACK));
+        let image = Arc::new(crate::model::RgbaImage::filled([2, 2], [0, 0, 0, 255]));
         app.handle_call_video(None, Some(image), Some(ADA.to_owned()));
         app.handle_call_update(with(true));
         assert!(app.call_member_frames.contains_key(ADA));
@@ -1096,10 +1096,10 @@ mod tests {
         let _off = crate::calls::override_group_calls(false);
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         app.apply(
             Action::OpenUrl("https://call.whatsapp.com/video/AbCdEf1234567890".to_owned()),
-            &ctx,
+            &host,
         );
         assert!(sent(&mut commands).is_empty());
         assert!(app.call.is_none());
@@ -1115,12 +1115,12 @@ mod tests {
         let _on = crate::calls::override_group_calls(true);
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         // Clicking the link only asks: the microphone stays off until the
         // reader says to join.
         app.apply(
             Action::OpenUrl("https://call.whatsapp.com/video/AbCdEf1234567890".to_owned()),
-            &ctx,
+            &host,
         );
         assert!(self::sent(&mut commands).is_empty());
         assert!(app.call.is_none());
@@ -1136,7 +1136,7 @@ mod tests {
                 token: "AbCdEf1234567890".to_owned(),
                 video: true,
             },
-            &ctx,
+            &host,
         );
         assert!(app.dialog.is_none());
         let sent = sent(&mut commands);
@@ -1157,7 +1157,7 @@ mod tests {
                 token: "AbCdEf1234567890".to_owned(),
                 video: false,
             },
-            &ctx,
+            &host,
         );
         assert!(self::sent(&mut commands).is_empty());
     }
@@ -1183,7 +1183,7 @@ mod tests {
     fn accept_is_sent_once_per_call() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         let answers = |commands: Vec<Command>| {
             commands
                 .into_iter()
@@ -1192,19 +1192,19 @@ mod tests {
         };
         app.handle_call_update(update(1, CallPhase::Incoming));
         assert!(!app.call_being_answered());
-        app.apply(Action::AnswerCall, &ctx);
+        app.apply(Action::AnswerCall, &host);
         assert!(
             app.call_being_answered(),
             "Accept is disabled while answering"
         );
-        app.apply(Action::AnswerCall, &ctx);
+        app.apply(Action::AnswerCall, &host);
         assert_eq!(answers(sent(&mut commands)), 1);
         // The next call is answered afresh.
         app.handle_call_update(update(1, CallPhase::Ended));
         app.dismiss_call();
         app.handle_call_update(update(2, CallPhase::Incoming));
         assert!(!app.call_being_answered());
-        app.apply(Action::AnswerCall, &ctx);
+        app.apply(Action::AnswerCall, &host);
         assert_eq!(answers(sent(&mut commands)), 1);
     }
 
@@ -1213,7 +1213,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut first) = app(directory.path());
         let mut second = second_account(&mut app);
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         // The second account rings while the first is on screen.
         app.active = 1;
         app.handle_call_update(update(1, CallPhase::Incoming));
@@ -1224,9 +1224,9 @@ mod tests {
             !app.call_live_here(ADA),
             "the account on screen has no call"
         );
-        app.apply(Action::AnswerCall, &ctx);
-        app.apply(Action::SetCallMuted(true), &ctx);
-        app.apply(Action::SetCallSpeakerMuted(true), &ctx);
+        app.apply(Action::AnswerCall, &host);
+        app.apply(Action::SetCallMuted(true), &host);
+        app.apply(Action::SetCallSpeakerMuted(true), &host);
         let calls = |commands: Vec<Command>| -> Vec<Command> {
             commands
                 .into_iter()
@@ -1259,7 +1259,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut first) = app(directory.path());
         let mut second = second_account(&mut app);
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         app.handle_call_update(update(1, CallPhase::Active));
         app.active = 1;
         app.handle_call_update(update(2, CallPhase::Incoming));
@@ -1271,7 +1271,7 @@ mod tests {
         assert_eq!(app.call.as_ref().map(|call| call.generation), Some(1));
         assert_eq!(app.call_account, Some(AccountId::first()));
         // And no second call is started from the window either.
-        app.apply(Action::StartCall(ADA.into()), &ctx);
+        app.apply(Action::StartCall(ADA.into()), &host);
         assert!(sent(&mut first).is_empty());
     }
 
@@ -1301,13 +1301,13 @@ mod tests {
         commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
         video: bool,
     ) -> (u64, Arc<AtomicBool>) {
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         let action = if video {
             Action::StartVideoCall(ADA.into())
         } else {
             Action::StartCall(ADA.into())
         };
-        app.apply(action, &ctx);
+        app.apply(action, &host);
         let sent = sent(commands);
         let [
             Command::StartCall {
@@ -1332,9 +1332,9 @@ mod tests {
     fn a_groups_call_button_starts_a_group_call() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         let group = "120363000000000009@g.us";
-        app.apply(Action::StartVideoCall(group.into()), &ctx);
+        app.apply(Action::StartVideoCall(group.into()), &host);
         let sent = sent(&mut commands);
         assert!(
             matches!(
@@ -1365,7 +1365,7 @@ mod tests {
     fn a_call_shows_connecting_the_moment_its_button_is_pressed() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         let (generation, _) = press_call(&mut app, &mut commands, true);
         // In the same apply, before the worker has said anything.
         let call = app.call.clone().expect("the call is on screen at once");
@@ -1381,7 +1381,7 @@ mod tests {
         );
         assert_eq!(app.call_tone(), None, "nothing rings yet");
         // A second press while it is placing does not place a second call.
-        app.apply(Action::StartCall(ADA.into()), &ctx);
+        app.apply(Action::StartCall(ADA.into()), &host);
         assert!(sent(&mut commands).is_empty());
 
         // The protocol moves it on: offer out, the peer's phone rings, answered.
@@ -1390,7 +1390,7 @@ mod tests {
         assert_eq!(app.call_tone(), None, "no device has said it rings");
         app.handle_call_update(outgoing(generation, CallPhase::Ringing));
         assert_eq!(app.call_tone(), Some(Tone::Ringback));
-        app.tick_call(&ctx);
+        app.tick_call(&host);
         assert_eq!(app.call_tone(), Some(Tone::Ringback), "it keeps ringing");
         app.handle_call_update(outgoing(generation, CallPhase::Connecting));
         assert_eq!(app.call_tone(), None, "the answer stops the ringback");
@@ -1408,10 +1408,10 @@ mod tests {
             lingers >= CALL_FAREWELL && lingers < Duration::from_millis(1600),
             "{lingers:?}"
         );
-        app.tick_call(&ctx);
+        app.tick_call(&host);
         assert!(app.call.is_some(), "still saying how it ended");
         app.call_surface_until = Some(Instant::now() - Duration::from_millis(1));
-        app.tick_call(&ctx);
+        app.tick_call(&host);
         assert!(app.call.is_none(), "and then it goes");
     }
 
@@ -1437,9 +1437,9 @@ mod tests {
     fn hanging_up_while_connecting_never_rings_the_peer() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         let (generation, cancel) = press_call(&mut app, &mut commands, false);
-        app.apply(Action::HangupCall, &ctx);
+        app.apply(Action::HangupCall, &host);
         assert!(
             cancel.load(Ordering::Relaxed),
             "the worker is told not to offer it"
@@ -1468,10 +1468,10 @@ mod tests {
     fn hanging_up_a_ringing_call_ends_it_at_once() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         let (generation, _) = press_call(&mut app, &mut commands, false);
         app.handle_call_update(outgoing(generation, CallPhase::Ringing));
-        app.apply(Action::HangupCall, &ctx);
+        app.apply(Action::HangupCall, &host);
         assert!(app.call.is_none(), "no farewell for our own hang-up");
         assert_eq!(app.call_tone(), None, "the ringback stops");
         let mut ended = outgoing(generation, CallPhase::Ended);
@@ -1484,7 +1484,7 @@ mod tests {
     fn a_call_that_cannot_be_placed_says_so_and_goes() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         let (generation, _) = press_call(&mut app, &mut commands, false);
         app.handle_call_update(outgoing(generation, CallPhase::Placing).not_placed());
         let call = app.call.clone().unwrap();
@@ -1496,7 +1496,7 @@ mod tests {
         assert!(!app.call_live(), "nothing is left to hang up");
         assert!(app.call_surface_until.is_some());
         app.call_surface_until = Some(Instant::now() - Duration::from_millis(1));
-        app.tick_call(&ctx);
+        app.tick_call(&host);
         assert!(app.call.is_none());
     }
 
@@ -1504,10 +1504,10 @@ mod tests {
     fn a_call_the_worker_never_answers_for_does_not_stay_connecting() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         let (_, cancel) = press_call(&mut app, &mut commands, false);
         app.call_placed = Some(Instant::now() - PLACING_TIMEOUT);
-        app.tick_call(&ctx);
+        app.tick_call(&host);
         assert_eq!(app.call.as_ref().unwrap().phase, CallPhase::Failed);
         assert!(cancel.load(Ordering::Relaxed), "and it is not placed late");
     }
@@ -1545,9 +1545,9 @@ mod tests {
     fn declining_a_call_silences_it_and_takes_it_down_at_once() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
-        let ctx = egui::Context::default();
+        let host = crate::app::event_host::Background::default();
         app.handle_call_update(update(1, CallPhase::Incoming));
-        app.apply(Action::DeclineCall, &ctx);
+        app.apply(Action::DeclineCall, &host);
         assert!(
             sent(&mut commands)
                 .iter()

@@ -453,20 +453,17 @@ fn usable_recent(recent: &[String]) -> Vec<&'static str> {
 /// rows, with a row to spare.
 const FIRST_PAGE: usize = 90;
 
-/// What an emoji picker shows as it opens: its category tabs, the recent
-/// emoji, then the first group, up to a page. Their pictures are queued
-/// before the first frame asks for them.
-pub fn first_page(recent: &[String]) -> Vec<&'static str> {
+/// Reuse the exact rows the fallback grid will draw. Native panels
+/// never need to allocate these textures.
+fn first_page(rows: &[Row]) -> impl Iterator<Item = &'static str> + '_ {
+    let cells = rows.iter().flat_map(|row| match row {
+        Row::Header(_) => [].iter().copied(),
+        Row::Emoji { values, .. } => values.iter().copied(),
+    });
     CATEGORIES
         .iter()
         .map(|(_, icon, _)| *icon)
-        .chain(
-            usable_recent(recent)
-                .into_iter()
-                .chain(emoji::catalogue().map(|emoji| emoji.as_str()))
-                .take(FIRST_PAGE),
-        )
-        .collect()
+        .chain(cells.take(FIRST_PAGE))
 }
 
 /// An emoji's English search keywords from Unicode CLDR, lower case and
@@ -991,6 +988,9 @@ fn emoji_grid(
             .unwrap_or(&app.settings.recent_emoji)
     };
     let rows = rows_for(&app.picker_search, recent, columns, recent_label);
+    if newly_opened {
+        fastframe_emoji::prewarm(ui.ctx(), first_page(&rows));
+    }
     let emoji_count = rows
         .iter()
         .map(|row| match row {
@@ -1148,7 +1148,8 @@ mod emoji_tests {
     #[test]
     fn the_first_page_is_the_tabs_the_recent_emoji_then_the_first_group() {
         let recent = vec!["🎉".to_owned(), "not an emoji".to_owned()];
-        let page = first_page(&recent);
+        let rows = rows_for("", &recent, COLUMNS, "Recent");
+        let page: Vec<_> = first_page(&rows).collect();
         let tabs = CATEGORIES.len();
         let icons: Vec<&str> = CATEGORIES.iter().map(|(_, icon, _)| *icon).collect();
         assert_eq!(page[..tabs], icons[..]);

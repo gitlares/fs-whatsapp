@@ -24,7 +24,6 @@ typedef struct {
     double ppp, glass, icon;
     uint8_t ring[4];
     double ring_width;
-    uint64_t signature;
 } FSHFrame;
 
 typedef void (*FSHEvent)(int id);
@@ -70,7 +69,6 @@ static NSColor *hcol(const uint8_t *c) {
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSView *> *glass;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, FSHeaderButton *> *buttons;
 @property(nonatomic, strong) NSView *holder;
-@property(nonatomic) uint64_t signature;
 @end
 
 @implementation FSHeaderStrip

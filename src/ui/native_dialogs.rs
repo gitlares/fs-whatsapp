@@ -4,12 +4,9 @@
 //! rules), so the two cannot drift apart; the egui versions stay the reference
 //! in headless fixtures.
 //!
-//! In the sheet: every plain confirmation, Lock chat, Leave group, the locked
-//! chats' code, Link with a phone number, New contact and the Forward picker.
-//! Still in egui: the dialogs that are pages of their own (shortcuts, about,
-//! polls, locations, message info, stickers, export, blocked contacts, the
-//! group invite preview and the interactive list) and New chat's contact list,
-//! New group and Add members.
+//! The group steps share New chat's dialog. Their stage and the poll's
+//! answer count are part of the sheet identity, so stale rows cannot act
+//! on a newly laid out form.
 
 use super::dialogs::{self, Confirm};
 use crate::app::App;
@@ -37,6 +34,12 @@ pub(crate) fn native(dialog: &Dialog) -> bool {
             | Dialog::ConfirmLockChat(_)
             | Dialog::ConfirmLeaveGroup(_)
             | Dialog::UnlockLockedChats
+            | Dialog::CreatePoll(_)
+            | Dialog::PollResults { .. }
+            | Dialog::SendLocation(_)
+            | Dialog::BlockedContacts
+            | Dialog::MessageInfo { .. }
+            | Dialog::ExportChat { .. }
             | Dialog::PairWithPhone
             | Dialog::NewContact
             | Dialog::Forward { .. }
@@ -45,7 +48,11 @@ pub(crate) fn native(dialog: &Dialog) -> bool {
 
 /// Whether the egui dialog should leave `app.dialog` to the sheet this frame.
 pub fn drawn_natively(app: &App) -> bool {
-    app.window_attached && app.dialog.as_ref().is_some_and(native)
+    app.window_attached
+        && app
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| native(dialog) || super::new_group::active(app, dialog))
 }
 
 fn cancel(locale: crate::i18n::Locale) -> Button {
@@ -59,6 +66,22 @@ pub fn sheet_spec(app: &mut App) -> Option<Spec> {
         return None;
     }
     spec(app)
+}
+
+fn sheet_key(app: &App, dialog: &Dialog) -> String {
+    if super::new_group::active(app, dialog)
+        && let Some(draft) = app.new_group.as_ref()
+    {
+        return format!("{dialog:?}:{:?}", draft.stage);
+    }
+    if let Dialog::CreatePoll(chat) = dialog {
+        return format!("poll:{chat}:{}", app.poll_draft.options.len());
+    }
+    // Changing an export option must not replace the sheet or drop keyboard focus.
+    if let Dialog::ExportChat { chat, .. } = dialog {
+        return format!("export:{chat}");
+    }
+    format!("{dialog:?}")
 }
 
 fn spec(app: &mut App) -> Option<Spec> {
@@ -81,8 +104,17 @@ fn spec(app: &mut App) -> Option<Spec> {
             ..Spec::default()
         });
     }
-    let key = format!("{dialog:?}");
+    let key = sheet_key(app, &dialog);
+    if super::new_group::active(app, &dialog) {
+        return super::new_group::spec(app, key);
+    }
     Some(match dialog {
+        Dialog::CreatePoll(_) => super::polls::create(app, key),
+        Dialog::PollResults { chat, message } => super::polls::results(app, key, &chat, &message),
+        Dialog::SendLocation(_) => super::locations::spec(app, key),
+        Dialog::BlockedContacts => super::blocking::spec(app, key),
+        Dialog::MessageInfo {chat, message} => super::message_info::spec(app, key, &chat, &message),
+        Dialog::ExportChat {chat, include_media} => super::chat_export::spec(app, key, &chat, include_media),
         Dialog::ConfirmLockChat(_) => Spec {
             key,
             title: gettext(locale, "Lock this chat?").into_owned(),
@@ -396,6 +428,8 @@ fn forward_spec(app: &mut App, key: String, messages: &[String]) -> Spec {
             None => counted,
         }),
         picker: Some(Picker {
+            action: String::new(),
+            clear_on_pick: false,
             placeholder: gettext(locale, "Search chats").into_owned(),
             search: app.forward_search.clone(),
             rows,
@@ -433,9 +467,11 @@ pub fn apply(app: &mut App) {
         };
         // The picker's key changes while it reviews; any other sheet that is
         // gone sends nothing the current dialog should hear.
-        let current = format!("{dialog:?}");
+        let current = sheet_key(app, &dialog);
         let sent = event.key.as_str();
-        if !native(&dialog) || (sent != current && sent != format!("{current}review")) {
+        if !(native(&dialog) || super::new_group::active(app, &dialog))
+            || (sent != current && sent != format!("{current}review"))
+        {
             continue;
         }
         answer(app, &dialog, &event);
@@ -447,6 +483,11 @@ pub fn apply(app: &mut App) {
 fn mirror(app: &mut App, dialog: &Dialog, event: &Event) {
     let field = |id: &str| event.fields.get(id).cloned();
     match dialog {
+        Dialog::SendLocation(_) => {
+            if let Some(location) = field("location") {
+                app.location_draft = location.chars().take(2048).collect();
+            }
+        }
         Dialog::UnlockLockedChats => {
             if let Some(code) = field("code") {
                 app.chat_lock_entry = code;
@@ -479,13 +520,54 @@ fn mirror(app: &mut App, dialog: &Dialog, event: &Event) {
     }
 }
 
-fn answer(app: &mut App, dialog: &Dialog, event: &Event) {
+pub(super) fn answer(app: &mut App, dialog: &Dialog, event: &Event) {
+    if super::new_group::active(app, dialog) {
+        super::new_group::answer(app, event);
+        return;
+    }
+    if let Dialog::CreatePoll(chat) = dialog {
+        super::polls::answer(app, chat, event);
+        return;
+    }
+    if let Dialog::ExportChat {
+        chat,
+        include_media,
+    } = dialog
+    {
+        let selected = event.checks.get("media").copied().unwrap_or(*include_media);
+        match event.kind.as_str() {
+            "change" if selected != *include_media && app.chat_export.is_none() => {
+                app.actions.push(Action::ShowDialog(Dialog::ExportChat {
+                    chat: chat.clone(),
+                    include_media: selected,
+                }));
+            }
+            "button" if event.index == 0 => {
+                if app.chat_export.is_none() && app.chat(chat).is_some_and(|chat| !chat.locked) {
+                    app.actions.push(Action::ExportChat {
+                        chat: chat.clone(),
+                        include_media: selected,
+                    });
+                }
+            }
+            "cancel" | "close" | "button" => app.actions.push(Action::CloseDialog),
+            _ => {}
+        }
+        return;
+    }
     mirror(app, dialog, event);
     match event.kind.as_str() {
         // Escape, Command+. and a sheet closed from outside.
         "cancel" | "close" => app.actions.push(Action::CloseDialog),
         "toggle" => {
-            if matches!(dialog, Dialog::Forward { .. }) {
+            if matches!(dialog, Dialog::BlockedContacts)
+                && app.is_connected()
+                && app.blocklist.editable()
+                && app.blocklist.contains(&event.row)
+            {
+                app.actions
+                    .push(super::blocking::confirm(&event.row, false, true));
+            } else if matches!(dialog, Dialog::Forward { .. }) {
                 app.actions
                     .push(Action::ToggleForwardRecipient(event.row.clone()));
             }
@@ -502,6 +584,12 @@ fn press(app: &mut App, dialog: &Dialog, index: usize) {
         return;
     }
     match dialog {
+        Dialog::SendLocation(chat) => super::locations::press(app, chat, index),
+        Dialog::BlockedContacts if index == 1 => {
+            if app.blocklist.failed && app.is_connected() {
+                app.actions.push(Action::FetchBlocklist);
+            }
+        }
         Dialog::ConfirmLockChat(id) if index == 0 => {
             app.actions.push(Action::SetLocked(id.clone(), true));
             app.actions.push(Action::CloseDialog);
@@ -879,13 +967,104 @@ mod tests {
     }
 
     #[test]
+    fn location_preview_and_action_read_the_same_validated_coordinates() {
+        let (mut app, _dir) = app();
+        let dialog = Dialog::SendLocation("a".into());
+        app.dialog = Some(dialog.clone());
+        let mut open = event(&key(&dialog), "button");
+        open.index = 1;
+        open.fields.insert("location".into(), "100, 12".into());
+        sheet::inject(open.clone());
+        apply(&mut app);
+        assert!(app.actions.is_empty());
+        assert!(!spec(&mut app).unwrap().buttons[1].enabled);
+        open.fields.insert("location".into(), "20, -89".into());
+        sheet::inject(open);
+        apply(&mut app);
+        let spot = crate::geo::spot("20, -89").unwrap();
+        assert_eq!(spec(&mut app).unwrap().note, Some(spot.text()));
+        assert_eq!(
+            app.actions,
+            vec![Action::OpenUrl(crate::geo::map_url(spot))]
+        );
+    }
+
+    #[test]
+    fn poll_sheet_preserves_edits_and_ignores_obsolete_answer_rows() {
+        let (mut app, _dir) = app();
+        app.dialog = Some(Dialog::CreatePoll("group".into()));
+        let original = spec(&mut app).unwrap();
+        assert_eq!(original.fields.len(), 3);
+        let mut add = event(&original.key, "button");
+        add.index = 1;
+        add.fields.insert("question".into(), "Lunch?".into());
+        add.fields.insert("0".into(), "Pizza".into());
+        add.fields.insert("1".into(), "Pasta".into());
+        add.checks.insert("multiple".into(), false);
+        sheet::inject(add.clone());
+        sheet::inject(add);
+        apply(&mut app);
+        assert_eq!(app.poll_draft.options.len(), 3);
+        assert!(!app.poll_draft.multiple);
+        let mut remove = event(&spec(&mut app).unwrap().key, "remove");
+        remove.row = "2".into();
+        sheet::inject(remove);
+        apply(&mut app);
+        assert_eq!(app.poll_draft.options, ["Pizza", "Pasta"]);
+        assert!(app.actions.is_empty());
+    }
+
+    #[test]
+    fn a_missing_contact_cannot_be_unblocked_and_a_busy_export_cannot_restart() {
+        let (mut app, _dir) = app();
+        app.dialog = Some(Dialog::BlockedContacts);
+        app.blocklist.ids = Some(Default::default());
+        let mut stale = event(&spec(&mut app).unwrap().key, "toggle");
+        stale.row = "gone".into();
+        sheet::inject(stale);
+        apply(&mut app);
+        app.dialog = Some(Dialog::ExportChat {
+            chat: "a".into(),
+            include_media: false,
+        });
+        app.chat_export = Some((1, Default::default()));
+        let progress = spec(&mut app).unwrap();
+        assert!(!progress.checks[0].enabled && !progress.buttons[0].enabled);
+        sheet::inject(event(&progress.key, "button"));
+        apply(&mut app);
+        assert!(app.actions.is_empty());
+    }
+
+    #[test]
+    fn group_selection_and_naming_are_separate_native_steps() {
+        let (mut app, _dir) = app();
+        app.dialog = Some(Dialog::NewChat);
+        app.new_group = Some(Default::default());
+        let choosing = spec(&mut app).unwrap();
+        assert!(!choosing.buttons[0].enabled);
+        assert!(choosing.picker.unwrap().clear_on_pick);
+        let draft = app.new_group.as_mut().unwrap();
+        draft.members.push("a".into());
+        draft.advance();
+        let naming = spec(&mut app).unwrap();
+        assert_ne!(choosing.key, naming.key);
+        assert!(!naming.buttons[0].enabled);
+        sheet::inject(event(&choosing.key, "button"));
+        let mut create = event(&naming.key, "button");
+        create.fields.insert("subject".into(), "Book club".into());
+        sheet::inject(create);
+        apply(&mut app);
+        assert_eq!(app.actions, [Action::CreateGroup]);
+        assert_eq!(app.new_group.as_ref().unwrap().subject(), "Book club");
+    }
+
+    #[test]
     fn the_dialogs_that_stay_in_egui_have_no_sheet() {
         let (mut app, _dir) = app();
         for dialog in [
             Dialog::Shortcuts,
             Dialog::About,
             Dialog::NewChat,
-            Dialog::BlockedContacts,
             Dialog::StickerPack,
             Dialog::JoinGroup,
         ] {

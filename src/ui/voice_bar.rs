@@ -1,139 +1,91 @@
-//! The line under a chat's header while a voice message from another chat
-//! plays on, as its own bubble with the controls is not on screen: play or
-//! pause, how far it has got, and stop. Clicking the line opens the message.
+//! Playback controls for the voice message playing in a different chat.
+//! AppKit owns the controls. Only the chat layout reserves space for them.
+use crate::{app::App, audio::State, i18n::gettext, macos::WindowHost, model::Action};
+use std::ffi::{CString, c_char, c_void};
 
-use egui::{Rect, Sense, pos2, vec2};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::app::App;
-use crate::audio::State;
-use crate::model::Action;
-use crate::theme::{self, Icon};
-use crate::ui::widgets;
+pub(super) const HEIGHT: f32 = 44.;
+unsafe extern "C" {
+    fn fs_voice_bar(
+        view: *mut c_void,
+        layout: *const f64,
+        labels: *const *const c_char,
+        colors: *const u8,
+        playing: bool,
+        target: u64,
+        wake: extern "C" fn(),
+    ) -> i32;
+}
 
-const HEIGHT: f32 = 44.0;
-const INSET: f32 = 12.0;
-const BUTTON: f32 = 28.0;
-/// The line along the bottom that fills as the clip plays.
-const PROGRESS: f32 = 2.0;
-
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    let Some((chat, message)) = app.voice_elsewhere() else {
+pub(super) fn sync(app: &mut App, ppp: f32, host: WindowHost<'_>, popup: bool) {
+    let Some(view) = host.view() else { return };
+    let bar = app.voice_bar.take().zip(app.voice_elsewhere()).filter(|_| {
+        !popup
+            && !app.media_overlay_up()
+            && !app.call_screen_up()
+            && app.dialog.is_none()
+            && !app.app_lock.is_locked()
+    });
+    let Some(([x, y, w, h], (chat, message))) = bar else {
+        // SAFETY: an absent layout only removes the view.
+        unsafe {
+            fs_voice_bar(
+                view,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                false,
+                0,
+                crate::macos::wake_process,
+            );
+        }
         return;
     };
+    // A click may be waiting while playback advances or the user switches accounts.
+    let mut target = DefaultHasher::new();
+    (&app.account().id, &chat, &message).hash(&mut target);
     let status = app.player.status(&message);
-    let palette = app.palette;
-    let title = app.voice_chat_title(&chat);
-    let (bar, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().rect_filled(
-        bar,
-        0.0,
-        if response.hovered() {
-            palette.surface_hover
-        } else {
-            palette.panel
-        },
-    );
     let playing = status.state == State::Playing;
-    let (icon, tooltip) = if playing {
-        (Icon::Pause, crate::i18n::gettext(app.locale, "Pause"))
+    let title = app.voice_chat_title(&chat);
+    let description =
+        gettext(app.locale, "Voice message playing in {chat}").replace("{chat}", &title);
+    let labels = [
+        title,
+        crate::util::duration(status.position.as_secs() as u32),
+        gettext(app.locale, if playing { "Pause" } else { "Play" }).into_owned(),
+        gettext(app.locale, "Stop").into_owned(),
+        description,
+    ]
+    .map(|s| CString::new(s.replace('\0', "�")).unwrap_or_default());
+    let ptrs = labels.each_ref().map(|s| s.as_ptr());
+    let p = app.palette;
+    let colors = [p.panel, p.surface_hover, p.text, p.secondary, p.accent]
+        .map(|c| c.to_srgba_unmultiplied());
+    let fraction = if status.total.is_zero() {
+        0.
     } else {
-        (Icon::Play, crate::i18n::gettext(app.locale, "Play"))
+        (status.position.as_secs_f32() / status.total.as_secs_f32()).clamp(0., 1.)
     };
-    let button_at = |left: f32| {
-        Rect::from_center_size(
-            pos2(left + BUTTON / 2.0, bar.center().y),
-            egui::Vec2::splat(BUTTON),
+    let layout = [x, y, w, h, ppp, fraction].map(f64::from);
+    // SAFETY: the native view copies the stack data during this call.
+    let event = unsafe {
+        fs_voice_bar(
+            view,
+            layout.as_ptr(),
+            ptrs.as_ptr(),
+            colors.as_flattened().as_ptr(),
+            playing,
+            target.finish(),
+            crate::macos::wake_process,
         )
     };
-    let hover = palette.accent.gamma_multiply(0.22);
-    let mut toggled = false;
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(button_at(bar.left() + INSET)),
-        |ui| {
-            toggled = theme::circle_button(
-                ui,
-                icon,
-                BUTTON,
-                palette.accent.gamma_multiply(0.12),
-                hover,
-                palette.accent,
-                &tooltip,
-            )
-            .clicked();
-        },
-    );
-    let stop_left = bar.right() - INSET - BUTTON;
-    let stop_label = crate::i18n::gettext(app.locale, "Stop");
-    let mut stopped = false;
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(button_at(stop_left)),
-        |ui| {
-            stopped = theme::circle_button(
-                ui,
-                Icon::X,
-                BUTTON,
-                egui::Color32::TRANSPARENT,
-                palette.surface_hover,
-                palette.secondary,
-                &stop_label,
-            )
-            .clicked();
-        },
-    );
-    let clock = crate::util::duration(status.position.as_secs() as u32);
-    let clock = widgets::line(
-        ui,
-        &crate::markup::plain(&clock, &[]),
-        theme::regular(12.0),
-        palette.secondary,
-        60.0,
-        1,
-    );
-    let clock_left = stop_left - 8.0 - clock.size().x;
-    clock.paint(
-        ui,
-        pos2(clock_left, bar.center().y - clock.size().y / 2.0),
-        palette.secondary,
-    );
-    let text_left = bar.left() + INSET + BUTTON + 10.0;
-    let label = widgets::line(
-        ui,
-        &crate::markup::plain(&title, &[]),
-        theme::regular(13.0),
-        palette.text,
-        (clock_left - 8.0 - text_left).max(1.0),
-        1,
-    );
-    label.paint(
-        ui,
-        pos2(text_left, bar.center().y - label.size().y / 2.0),
-        palette.text,
-    );
-    let fraction = if status.total.is_zero() {
-        0.0
-    } else {
-        (status.position.as_secs_f32() / status.total.as_secs_f32()).clamp(0.0, 1.0)
+    let action = match event {
+        1 => Action::ToggleVoice,
+        2 => Action::StopVoice,
+        3 => Action::OpenMessage { chat, message },
+        _ => return,
     };
-    ui.painter().rect_filled(
-        Rect::from_min_max(
-            pos2(bar.left(), bar.bottom() - PROGRESS),
-            pos2(bar.left() + bar.width() * fraction, bar.bottom()),
-        ),
-        0.0,
-        palette.accent,
-    );
-    theme::reveal_focus(&response);
-    let described = crate::i18n::gettext(app.locale, "Voice message playing in {chat}")
-        .replace("{chat}", &title);
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &described));
-    if toggled {
-        app.actions.push(Action::ToggleVoice);
-    } else if stopped {
-        app.actions.push(Action::StopVoice);
-    } else if response.clicked() {
-        app.actions.push(Action::OpenMessage { chat, message });
-    }
+    app.actions.push(action);
+    crate::macos::wake_process();
 }

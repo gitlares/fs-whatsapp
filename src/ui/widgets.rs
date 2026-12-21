@@ -11,7 +11,6 @@ use fastframe_ui::MessageStatus;
 use fastframe_ui::paint::{self, fill_outline};
 
 use crate::bidi;
-use crate::emoji;
 use crate::model::Delivery;
 use crate::theme::{self, Icon, Palette};
 
@@ -38,7 +37,7 @@ impl Line {
             egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &self.accessible_text)
         });
         ui.painter().galley(pos, self.galley.clone(), fallback);
-        emoji::paint(ui, &self.galley, pos, &self.placements);
+        fastframe_emoji::paint(ui, &self.galley, pos, &self.placements);
     }
 
     /// Takes the text's room in `ui`, placed as `ui`'s layout places a
@@ -53,7 +52,7 @@ impl Line {
         if ui.is_rect_visible(rect) {
             let origin = rect.min - self.galley.rect.min.to_vec2();
             ui.painter().galley(origin, self.galley.clone(), fallback);
-            emoji::paint(ui, &self.galley, origin, &self.placements);
+            fastframe_emoji::paint(ui, &self.galley, origin, &self.placements);
         }
         response
     }
@@ -75,9 +74,9 @@ pub fn paragraph(
     job.halign = halign;
     let mut placements = Vec::new();
     let format = egui::TextFormat::simple(font, color);
-    emoji::append(ui, &mut job, &mut placements, text, &format);
+    crate::markup::append_emoji(ui, &mut job, &mut placements, text, &format);
     Line {
-        galley: bidi::layout_job(ui, job),
+        galley: fastframe_ui::bidi::layout_job(ui, job),
         placements,
         accessible_text: text.to_owned(),
     }
@@ -92,9 +91,39 @@ pub fn line(
     width: f32,
     max_rows: usize,
 ) -> Line {
+    layout_line(
+        ui,
+        text,
+        egui::TextFormat::simple(font, color),
+        width,
+        max_rows,
+        false,
+    )
+}
+
+/// Names that can be copied use the ordinary colour emoji renderer, so
+/// their selection already contains the original Unicode characters.
+fn layout_line(
+    ui: &Ui,
+    text: &str,
+    format: egui::TextFormat,
+    width: f32,
+    max_rows: usize,
+    selectable: bool,
+) -> Line {
+    let append = |job: &mut egui::text::LayoutJob, shown: &str| {
+        let mut placements = Vec::new();
+        if selectable {
+            job.append(shown, 0.0, format.clone());
+            theme::track_text(job, 0);
+        } else {
+            crate::markup::append_emoji(ui, job, &mut placements, shown, &format);
+        }
+        placements
+    };
     let single = text.lines().next().unwrap_or_default();
     if max_rows == 1 && single.chars().any(bidi::is_strong_rtl) {
-        return rtl_line(ui, text, single, font, color, width);
+        return rtl_line(ui, text, single, width, append);
     }
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
@@ -102,16 +131,8 @@ pub fn line(
     // Break anywhere for single-line ellipsis; wrap multi-line text at words.
     job.wrap.break_anywhere = max_rows == 1;
     job.wrap.overflow_character = Some('…');
-    let mut placements = Vec::new();
-    let format = egui::TextFormat::simple(font, color);
-    emoji::append(
-        ui,
-        &mut job,
-        &mut placements,
-        if max_rows == 1 { single } else { text },
-        &format,
-    );
-    let galley = bidi::layout_job(ui, job);
+    let placements = append(&mut job, if max_rows == 1 { single } else { text });
+    let galley = fastframe_ui::bidi::layout_job(ui, job);
     Line {
         galley,
         placements,
@@ -129,18 +150,15 @@ fn rtl_line(
     ui: &Ui,
     text: &str,
     single: &str,
-    font: egui::FontId,
-    color: Color32,
     width: f32,
+    append: impl Fn(&mut egui::text::LayoutJob, &str) -> Vec<String>,
 ) -> Line {
-    let format = egui::TextFormat::simple(font, color);
     let layout = |shown: &str| {
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
         job.wrap.max_rows = 1;
-        let mut placements = Vec::new();
-        emoji::append(ui, &mut job, &mut placements, shown, &format);
-        (bidi::layout_job(ui, job), placements)
+        let placements = append(&mut job, shown);
+        (fastframe_ui::bidi::layout_job(ui, job), placements)
     };
     let (mut galley, mut placements) = layout(single);
     if galley.size().x > width {
@@ -230,7 +248,15 @@ pub fn scrolling_text(
         Sense::hover(),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let overflow = line.size().x - rect.width();
+    if overflow <= 0.0 {
+        ui.painter().galley(rect.min, line.galley.clone(), color);
+        fastframe_emoji::paint(ui, &line.galley, rect.min, &line.placements);
+        return response;
+    }
     // The clock starts when this text shows here, and again whenever it was
     // missing from the previous pass (the view closed, or the text changed).
     let id = response.id.with(text);
@@ -255,14 +281,11 @@ pub fn scrolling_text(
         // Decorative: stepped while a screen reader is attached.
         crate::motion::request_frame_after(ui.ctx(), after);
     }
-    if !ui.is_rect_visible(rect) {
-        return response;
-    }
     let mut clipped = ui.new_child(UiBuilder::new().max_rect(rect));
     clipped.set_clip_rect(rect.intersect(ui.clip_rect()));
     let origin = pos2(rect.left() - offset, rect.top());
     clipped.painter().galley(origin, line.galley.clone(), color);
-    emoji::paint(&clipped, &line.galley, origin, &line.placements);
+    fastframe_emoji::paint(&clipped, &line.galley, origin, &line.placements);
     // Each edge fades in as the text starts to run past it.
     let fade = SCROLL_FADE.min(rect.width() / 3.0);
     let strength = |hidden: f32| (hidden / fade).clamp(0.0, 1.0);
@@ -304,24 +327,16 @@ pub fn selectable_rich_text(
     color: Color32,
 ) -> egui::Response {
     let width = ui.available_width().max(1.0);
-    let line = line(ui, text, font, color, width, 1);
+    let line = layout_line(
+        ui,
+        text,
+        egui::TextFormat::simple(font, color),
+        width,
+        1,
+        true,
+    );
     let (rect, response) = ui.allocate_exact_size(line.size(), Sense::CLICK | Sense::DRAG);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
-    // Register emoji placements so copied text restores the original sequences.
-    if let Some(rows) = ui.ctx().data(|data| {
-        data.get_temp::<std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>>(
-            egui::Id::unique("copy-rows"),
-        )
-    }) {
-        rows.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(crate::transcript::Row {
-                header: String::new(),
-                body: line.galley.text().to_owned(),
-                placements: line.placements.clone(),
-                ..Default::default()
-            });
-    }
     if ui.is_rect_visible(rect) {
         egui::text_selection::LabelSelectionState::label_text_selection(
             ui,
@@ -331,7 +346,6 @@ pub fn selectable_rich_text(
             color,
             egui::Stroke::NONE,
         );
-        crate::emoji::paint(ui, &line.galley, rect.min, &line.placements);
     }
     response
 }
@@ -340,14 +354,14 @@ pub fn selectable_rich_text(
 /// released once it leaves the screen.
 pub fn file_image(ui: &Ui, path: &Path) -> egui::Image<'static> {
     let uri = crate::util::image_uri(path);
-    crate::image_cache::touch(ui.ctx(), &uri);
+    crate::bounded_image::touch(ui.ctx(), &uri);
     egui::Image::new(uri)
 }
 
 /// A whole photo fitted inside a bounded view. Keep its intrinsic size for zoom.
 pub fn fitted_image(ui: &Ui, path: &Path, size: Vec2) -> egui::Image<'static> {
     let uri = crate::bounded_image::fitted_uri(path, size, ui.ctx().pixels_per_point());
-    crate::image_cache::touch(ui.ctx(), &uri);
+    crate::bounded_image::touch(ui.ctx(), &uri);
     egui::Image::new(uri)
 }
 
@@ -356,7 +370,7 @@ pub fn fitted_image(ui: &Ui, path: &Path, size: Vec2) -> egui::Image<'static> {
 /// registered like [`file_image`].
 pub fn scaled_image(ui: &Ui, path: &Path, size: Vec2) -> egui::Image<'static> {
     let uri = crate::bounded_image::scaled_uri(path, size, ui.ctx().pixels_per_point());
-    crate::image_cache::touch(ui.ctx(), &uri);
+    crate::bounded_image::touch(ui.ctx(), &uri);
     egui::Image::new(uri)
 }
 
@@ -389,27 +403,11 @@ pub fn clickable_avatar(
     picture: Option<&Path>,
     label: &str,
 ) -> egui::Response {
-    clickable_avatar_painting(ui, palette, name, id, size, picture, label, true)
-}
-
-/// [`clickable_avatar`] that leaves the circle to AppKit's view when `paints`
-/// is false: it keeps its room, focus ring and name for a screen reader.
-#[allow(clippy::too_many_arguments)]
-pub fn clickable_avatar_painting(
-    ui: &mut Ui,
-    palette: &Palette,
-    name: &str,
-    id: &str,
-    size: f32,
-    picture: Option<&Path>,
-    label: &str,
-    paints: bool,
-) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, size / 2.0);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    if paints && ui.is_rect_visible(rect) {
+    if ui.is_rect_visible(rect) {
         paint_avatar(ui, palette, rect, name, id, picture);
     }
     response
@@ -559,47 +557,10 @@ pub fn badge(ui: &Ui, palette: &Palette, at: egui::Pos2, count: u32, muted: bool
     width
 }
 
-/// Height of [`icon_badge`], without its ring.
+/// Height of the rail's count badge, without its ring.
 pub const ICON_BADGE_HEIGHT: f32 = 14.0;
-/// The ring around [`icon_badge`], in the colour behind it.
+/// The ring around the rail's count badge, in the colour behind it.
 pub const ICON_BADGE_RING: f32 = 1.5;
-
-/// A count on an icon's top-right corner, as a rail destination carries:
-/// smaller than a chat row's badge, so most of the icon shows, and ringed in
-/// `ring`, the colour behind it (no ring where that colour cannot be painted
-/// twice). A wide count ("99+") moves left rather than past `max_right`.
-/// Returns the badge's rectangle, room for the ring included.
-pub fn icon_badge(
-    ui: &Ui,
-    palette: &Palette,
-    icon: Rect,
-    count: u32,
-    ring: Option<Color32>,
-    max_right: f32,
-) -> Rect {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(badge_label(count), theme::semibold(9.0), palette.on_accent);
-    let size = vec2(
-        (galley.size().x + 8.0).max(ICON_BADGE_HEIGHT),
-        ICON_BADGE_HEIGHT,
-    );
-    let mut center = pos2(icon.right(), icon.top() - 1.0);
-    center.x = center.x.min(max_right - ICON_BADGE_RING - size.x / 2.0);
-    let rect = Rect::from_center_size(center, size);
-    let outer = rect.expand(ICON_BADGE_RING);
-    let painter = ui.painter();
-    if let Some(ring) = ring {
-        painter.rect_filled(outer, outer.height() / 2.0, ring);
-    }
-    painter.rect_filled(rect, rect.height() / 2.0, palette.accent);
-    painter.galley(
-        rect.center() - galley.size() / 2.0,
-        galley,
-        palette.on_accent,
-    );
-    outer
-}
 
 /// "@" in the round of a count badge: an unread message mentions us.
 pub fn mention_badge(ui: &Ui, palette: &Palette, at: egui::Pos2) -> f32 {
@@ -756,7 +717,7 @@ pub fn submenu<R>(
             break_anywhere: true,
             overflow_character: Some('\u{2026}'),
         };
-        let galley = crate::bidi::layout_job(ui, job);
+        let galley = fastframe_ui::bidi::layout_job(ui, job);
         ui.painter().galley(
             pos2(x, rect.center().y - galley.size().y / 2.0),
             galley,
@@ -873,7 +834,7 @@ pub fn menu_item_focusable(
             break_anywhere: true,
             overflow_character: Some('\u{2026}'),
         };
-        let galley = crate::bidi::layout_job(ui, job);
+        let galley = fastframe_ui::bidi::layout_job(ui, job);
         ui.painter().galley(
             pos2(x, rect.center().y - galley.size().y / 2.0),
             galley,
@@ -1223,7 +1184,7 @@ fn draw_search(
     // has more room above the capitals than below the descenders; centring
     // capitals and descenders together lifted a word without descenders, the
     // usual case, above it.
-    let probe = bidi::layout_field(ui, "H", &format);
+    let probe = fastframe_ui::bidi::layout_field(ui, "H", &format);
     let line_height = probe.size().y;
     let middle = paint::cap_middle(ui.ctx(), &probe);
     let top = (rect.center().y - middle).round_to_pixels(ui.ctx().pixels_per_point());
@@ -1247,7 +1208,7 @@ fn draw_search(
             .layout(Layout::left_to_right(Align::Min)),
     );
     let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, _: f32| {
-        bidi::layout_field(ui, buffer.as_str(), &format)
+        fastframe_ui::bidi::layout_field(ui, buffer.as_str(), &format)
     };
     let align = if bidi::base_rtl(text) {
         Align::RIGHT
@@ -1956,6 +1917,245 @@ pub(crate) fn unread_chats_label(locale: crate::i18n::Locale, label: &str, count
     format!("{label}, {unread}")
 }
 
+/// One keyboard target in the mixed window. AppKit owns the accessible
+/// transcript and its cursor. Only the windowless fixture adds list nodes.
+pub(super) fn messages_stop(ui: &mut Ui, id: egui::Id, rect: Rect) -> egui::Response {
+    use super::focus::{Stop, TabStop};
+    let response = ui
+        .interact(rect, id, Sense::focusable_noninteractive())
+        .tab_stop(Stop::Messages);
+    if response.has_focus() {
+        // The arrows move the cursor, not egui's focus. Tab and Escape keep
+        // their usual meaning.
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: false,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                },
+            );
+        });
+    }
+    response
+}
+
+// Adapter for the remaining window widgets. The per-window cycle and
+// reconciliation of controls across passes belong to focus::Order.
+impl super::focus::Host for egui::Context {
+    type Target = egui::Id;
+
+    fn with_order<R>(&self, apply: impl FnOnce(&mut super::focus::Order<egui::Id>) -> R) -> R {
+        self.data_mut(|data| {
+            apply(data.get_temp_mut_or_default(egui::Id::unique("main-chat-tab-order")))
+        })
+    }
+
+    fn focus_frame(&self) -> u64 {
+        self.cumulative_frame_nr()
+    }
+
+    fn focused_target(&self) -> Option<egui::Id> {
+        self.memory(|memory| memory.focused())
+    }
+
+    fn take_tab_steps(&self) -> Option<i32> {
+        let mut steps = None;
+        self.input_mut(|input| {
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                    && (!modifiers.any() || modifiers.shift_only())
+                {
+                    *steps.get_or_insert(0) += if modifiers.shift { -1 } else { 1 };
+                    return false;
+                }
+                true
+            });
+        });
+        steps
+    }
+
+    fn apply_target(&self, target: Option<egui::Id>) {
+        self.memory_mut(|memory| {
+            // begin_pass chose a direction before we consumed the event.
+            memory.move_focus(egui::FocusDirection::None);
+            if let Some(id) = target {
+                memory.request_focus(id);
+            }
+        });
+    }
+
+    fn popup_open(&self) -> bool {
+        egui::Popup::is_any_open(self)
+    }
+}
+
+// Only this adapter knows how a layer maps to the window's widget registry.
+pub(crate) fn editor_id() -> egui::Id {
+    egui::Id::unique("picture-editor")
+}
+pub(crate) fn sticker_modal_id() -> egui::Id {
+    egui::Id::unique("sticker-preview")
+}
+pub(crate) fn keep_note_id() -> egui::Id {
+    egui::Id::unique("picture-editor-keep")
+}
+
+pub(super) fn media_id(owner: super::overlay::Media) -> egui::Id {
+    use super::overlay::Media;
+    match owner {
+        Media::Camera => egui::Id::unique("camera-preview"),
+        Media::Editor => editor_id(),
+        Media::Sticker => sticker_modal_id(),
+        Media::Viewer => egui::Id::unique("image-preview"),
+    }
+}
+
+impl super::overlay::Host for egui::Context {
+    fn take_overlay(&self) -> super::overlay::State<egui::Id> {
+        // Leave the allocation in the window between passes. The host
+        // releases its data lock before inspecting controls or moving focus.
+        self.data_mut(|data| {
+            std::mem::take(data.get_temp_mut_or_default(egui::Id::unique("overlay-focus")))
+        })
+    }
+
+    fn store_overlay(&self, state: super::overlay::State<egui::Id>) {
+        if !state.is_empty() {
+            self.data_mut(|data| {
+                *data.get_temp_mut_or_default(egui::Id::unique("overlay-focus")) = state;
+            });
+        }
+    }
+
+    fn follows_input(&self) -> bool {
+        let keyboard = self.data(|data| {
+            data.get_temp::<bool>(theme::keyboard_focus_id())
+                .unwrap_or(false)
+        });
+        keyboard
+            || (!self.input(|i| i.pointer.any_pressed() || i.pointer.any_click())
+                && super::keys::keyboard_or_reader(self))
+    }
+
+    fn present(&self, target: egui::Id) -> bool {
+        self.viewport(|v| v.this_pass.widgets.contains(target))
+    }
+
+    fn entry(
+        &self,
+        layer: super::overlay::Layer,
+        focused: Option<egui::Id>,
+    ) -> super::overlay::Entry<egui::Id> {
+        use super::overlay::{Entry, Layer, Media};
+        let area = match layer {
+            Layer::Dialog => super::dialogs::modal_id(),
+            Layer::Media(owner) => media_id(owner),
+            Layer::Reactions => super::picker::reaction_area_id(),
+            Layer::Picker => super::picker::area_id(),
+        };
+        let preferred = if layer == Layer::Media(Media::Editor) {
+            self.data(|data| data.get_temp::<egui::Id>(keep_note_id()))
+        } else {
+            None
+        };
+        self.viewport(|v| {
+            let mut entry = Entry::default();
+            for (id, controls) in v.this_pass.widgets.layers() {
+                if id.id == area {
+                    for widget in controls.iter() {
+                        entry.observe(
+                            widget.id,
+                            widget.visible,
+                            widget.enabled && widget.sense.is_focusable(),
+                            Some(widget.id) == focused,
+                            Some(widget.id) == preferred,
+                        );
+                    }
+                }
+            }
+            entry
+        })
+    }
+
+    fn reveal_overlay(&self) {
+        if self.current_pass_index() == 0 {
+            self.request_discard("show a keyboard overlay before assigning focus");
+        }
+    }
+}
+
+impl super::focus::TabStop for egui::Response {
+    fn tab_stop(self, stop: super::focus::Stop) -> Self {
+        use super::focus::Host;
+        if self.enabled() {
+            if self.gained_focus() && self.interact_rect != self.rect {
+                self.ctx.request_discard("reveal primary Tab control");
+            }
+            self.ctx.with_order(|order| order.register(stop, self.id));
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn next_phone_index(&self) -> u32 {
+        use super::focus::Host;
+        self.ctx.with_order(|order| order.next_phone_index())
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use crate::ui::focus::{Stop, TabStop, begin, finish, stops};
+    use egui::Context;
+
+    #[test]
+    fn a_relayout_does_not_advance_tab_twice() {
+        let ctx = Context::default();
+        let draw = |ui: &mut egui::Ui| {
+            begin(ui.ctx(), true);
+            for stop in [Stop::Composer, Stop::Send, Stop::Attach] {
+                ui.button(format!("{stop:?}")).tab_stop(stop);
+            }
+            finish(ui.ctx(), true);
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), draw);
+        output.textures_delta.clear();
+        let controls = stops(&ctx);
+        ctx.memory_mut(|memory| memory.request_focus(controls[0].1));
+        let mut passes = 0;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                draw(ui);
+                passes += 1;
+                if passes == 1 {
+                    ui.ctx().request_discard("test re-layout");
+                }
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(passes, 2);
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(controls[1].1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2243,8 +2443,8 @@ mod tests {
         use std::time::Duration;
         // Wide text in a narrow room, drawn in the middle of its first
         // crossing (after the 3 s rest), when it asks for every frame.
-        let delay = |reader: bool| {
-            let ctx = crate::motion::tests::reading(reader);
+        let delay = |reader: bool, clipped: bool| {
+            let ctx = crate::ui::idle_tests::reading(reader);
             let draw = |ctx: &egui::Context, time: f64| {
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -2253,6 +2453,9 @@ mod tests {
                     },
                     |ui| {
                         ui.set_max_width(60.0);
+                        if clipped {
+                            ui.set_clip_rect(egui::Rect::NOTHING);
+                        }
                         scrolling_text(
                             ui,
                             "A picture with a very long name indeed.jpg",
@@ -2268,8 +2471,9 @@ mod tests {
             draw(&ctx, 0.0);
             draw(&ctx, 3.5)
         };
-        assert_eq!(delay(false), Duration::ZERO);
-        let stepped = delay(true);
+        assert!(delay(false, true) > Duration::from_secs(1));
+        assert_eq!(delay(false, false), Duration::ZERO);
+        let stepped = delay(true, false);
         assert!(
             stepped > Duration::from_millis(75) && stepped <= crate::motion::STEP,
             "{stepped:?}"

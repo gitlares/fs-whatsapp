@@ -140,56 +140,41 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     schedule_expiry(ui.ctx(), &app.statuses);
     let groups = grouped(&app.statuses);
-    if !groups.is_empty() && native_list(app, ui, &groups) {
+    if !groups.is_empty() {
+        native_list(app, ui, &groups);
         return;
     }
-    let mut actions = Vec::new();
-    // The rows start right under the header, as the chat header's line.
-    ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical()
-        .id_salt("status-list")
-        .auto_shrink([false, false])
+    let (title, body) = if app.statuses_loaded {
+        (
+            gettext(app.locale, "No updates"),
+            gettext(
+                app.locale,
+                "Status updates from your contacts, and the ones you post, appear here for 24 hours.",
+            ),
+        )
+    } else {
+        (
+            gettext(app.locale, "Loading…"),
+            gettext(app.locale, "Reading this account's status updates."),
+        )
+    };
+    Frame::new()
+        .inner_margin(Margin::symmetric(24, 0))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if groups.is_empty() {
-                let (title, body) = if app.statuses_loaded {
-                    (
-                        gettext(app.locale, "No updates"),
-                        gettext(
-                            app.locale,
-                            "Status updates from your contacts, and the ones you post, appear here for 24 hours.",
-                        ),
-                    )
-                } else {
-                    (
-                        gettext(app.locale, "Loading…"),
-                        gettext(app.locale, "Reading this account's status updates."),
-                    )
-                };
-                Frame::new()
-                    .inner_margin(Margin::symmetric(24, 0))
-                    .show(ui, |ui| {
-                        widgets::empty_state(
-                            ui,
-                            &palette,
-                            Icon::CircleDashed,
-                            title.as_ref(),
-                            body.as_ref(),
-                        );
-                    });
-                return;
-            }
-            for group in &groups {
-                row(app, ui, group, &mut actions);
-            }
+            widgets::empty_state(
+                ui,
+                &palette,
+                Icon::CircleDashed,
+                title.as_ref(),
+                body.as_ref(),
+            )
         });
-    app.actions.extend(actions);
 }
-
 /// One poster's row for AppKit: what `row` draws, as data.
 fn native_row(app: &mut App, group: &Group) -> crate::macos::chat_list::Row {
     use crate::macos::chat_list::{Run, extra, flag};
-    use crate::ui::native_pages::{avatar_row, rgba};
+    use crate::ui::native_pages::avatar_row;
+    let rgba = |color: Color32| color.to_srgba_unmultiplied();
     let palette = app.palette;
     let locale = app.locale;
     let unseen = group.unseen() > 0;
@@ -231,28 +216,29 @@ fn native_row(app: &mut App, group: &Group) -> crate::macos::chat_list::Row {
     row
 }
 
-/// The poster rows drawn by AppKit's table, when the window can host it.
-/// Returns whether it took the list: otherwise egui's rows draw it.
-fn native_list(app: &mut App, ui: &mut egui::Ui, groups: &[Group]) -> bool {
+fn native_list(app: &mut App, ui: &mut egui::Ui, groups: &[Group]) {
     use crate::macos::chat_list::ListEvent;
     use crate::ui::native_pages as pages;
-    let Some(host) = pages::begin(app, ui) else {
-        return false;
-    };
-    for event in &host.events {
-        if let ListEvent::Open(sender) = event
-            && groups.iter().any(|group| group.sender == *sender)
-        {
-            app.actions.push(Action::OpenStatusSender(sender.clone()));
-        }
-    }
     let rows: Vec<_> = groups.iter().map(|group| native_row(app, group)).collect();
     let selected = match &app.status_viewer {
         Some(sender) if !app.status_composing => sender.clone(),
         _ => String::new(),
     };
     let label = gettext(app.locale, "Updates").into_owned();
-    pages::finish(app, ui, &host, pages::UPDATES, rows, selected, label)
+
+    let mut page = pages::Page {
+        kind: pages::UPDATES,
+        rows,
+        selected,
+        label,
+    };
+    super::chats::present_page(app, ui, &mut page, |page, event, actions| {
+        if let ListEvent::Open(sender) = event
+            && page.rows.iter().any(|r| r.id == sender)
+        {
+            actions.push(Action::OpenStatusSender(sender));
+        }
+    });
 }
 
 /// What a poster's row says under their name: how many posts, and how many
@@ -272,114 +258,6 @@ fn row_summary(locale: Locale, group: &Group) -> String {
         ),
     }
 }
-
-/// One poster's row, laid out as a chat row is: their picture with a ring
-/// (the accent's while something is unseen), their name, what they posted,
-/// and when.
-fn row(app: &mut App, ui: &mut egui::Ui, group: &Group, actions: &mut Vec<Action>) {
-    use super::chats::row_layout as layout;
-    let palette = app.palette;
-    let locale = app.locale;
-    let selected =
-        app.status_viewer.as_deref() == Some(group.sender.as_str()) && !app.status_composing;
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, theme::ROW_HEIGHT), Sense::hover());
-    let response = ui
-        .interact(rect, row_id(&group.sender), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    theme::reveal_focus(&response);
-    let unseen = group.unseen() > 0;
-    let stamp = crate::util::chat_stamp(locale, group.latest());
-    let summary = row_summary(locale, group);
-    let name = group.title(locale);
-    let spoken = format!("{name}, {summary}, {stamp}");
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            ui.is_enabled(),
-            selected,
-            spoken.as_str(),
-        )
-    });
-    if response.clicked() {
-        actions.push(Action::OpenStatusSender(group.sender.clone()));
-    }
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    if selected {
-        widgets::row_highlight(ui, &palette, rect, palette.surface_active);
-    } else if response.hovered() {
-        widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
-    }
-    let avatar_rect = Rect::from_center_size(
-        pos2(rect.left() + layout::AVATAR_CENTER, rect.center().y),
-        Vec2::splat(layout::AVATAR),
-    );
-    let picture = app.avatar(&group.sender);
-    widgets::paint_avatar(
-        ui,
-        &palette,
-        avatar_rect,
-        &group.name,
-        &group.sender,
-        picture.as_deref(),
-    );
-    // The ring stands clear of the picture, inside the row's highlight.
-    ui.painter().circle_stroke(
-        avatar_rect.center(),
-        layout::AVATAR / 2.0 + RING_GAP + RING_WIDTH / 2.0,
-        (
-            RING_WIDTH,
-            if unseen {
-                palette.accent
-            } else {
-                palette.outline
-            },
-        ),
-    );
-    let left = rect.left() + layout::TEXT_LEFT;
-    let right = rect.right() - layout::RIGHT_INSET;
-    let (stamp_color, line_color) = if unseen {
-        (palette.accent, palette.secondary)
-    } else {
-        (palette.dim, palette.dim)
-    };
-    let stamp = ui
-        .painter()
-        .layout_no_wrap(stamp, theme::regular(layout::STAMP_SIZE), stamp_color);
-    let name_top = rect.top() + layout::NAME_TOP;
-    ui.painter().galley(
-        pos2(right - stamp.size().x, name_top + 1.0),
-        stamp.clone(),
-        stamp_color,
-    );
-    let name_font = if unseen {
-        theme::semibold(layout::NAME_SIZE)
-    } else {
-        theme::medium(layout::NAME_SIZE)
-    };
-    let name_width = (right - stamp.size().x - 8.0 - left).max(0.0);
-    widgets::line(ui, &name, name_font, palette.text, name_width, 1).paint(
-        ui,
-        pos2(left, name_top),
-        palette.text,
-    );
-    widgets::line(
-        ui,
-        &summary,
-        theme::regular(layout::LINE_SIZE),
-        line_color,
-        (right - left).max(0.0),
-        1,
-    )
-    .paint(ui, pos2(left, rect.top() + layout::LINE_TOP), line_color);
-}
-
-/// The ring around a poster's picture: its width, and its gap to the picture.
-const RING_WIDTH: f32 = 2.0;
-const RING_GAP: f32 = 2.0;
-
 /// The pane beside the list: the viewer, the composer, or what Updates is.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     schedule_expiry(ui.ctx(), &app.statuses);

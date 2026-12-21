@@ -1,21 +1,16 @@
-//! The pages in the list column (Calls, Updates, Communities, and the locked
-//! folder) drawn by the same AppKit table as the chat list. Each page builds
-//! plain rows exactly as its egui rows laid them out, hands them to
-//! `macos::chat_list`, and turns the clicks that come back into the actions the
-//! egui rows pushed. Headless fixtures never host the table, so the egui rows
-//! remain the reference.
+//! Shared AppKit list snapshots for Calls, Updates and Communities.
+//! The layout host supplies window points and focus. Rows and activation
+//! policy are independent of the layout engine, including in tests.
 use std::path::PathBuf;
 
-use egui::{Color32, Rect, Sense};
-
 use crate::app::App;
-use crate::macos::chat_list::{self as native, ListEvent, Row};
+use crate::macos::chat_list::{self as native, Row};
 use crate::theme::{Icon, Palette};
-use crate::ui::focus::{Stop, TabStop};
 use crate::ui::widgets;
 
 /// The table's lists, each with a scroll position of its own.
 pub(crate) const CALLS: u8 = 1;
+pub(crate) const NEW_CALL: u8 = 4;
 pub(crate) const UPDATES: u8 = 2;
 pub(crate) const COMMUNITIES: u8 = 3;
 
@@ -59,93 +54,46 @@ pub(crate) fn glyph_of(icon: Icon) -> u8 {
     }
 }
 
-pub(crate) fn rgba(color: Color32) -> [u8; 4] {
-    color.to_srgba_unmultiplied()
+pub(super) struct Page {
+    pub kind: u8,
+    pub rows: Vec<Row>,
+    pub selected: String,
+    pub label: String,
 }
 
-/// What a page asked of the table this frame: where it goes and what came back.
-pub(crate) struct Host {
-    rect: Rect,
-    pub events: Vec<ListEvent>,
-}
-
-/// Whether this frame can hand the page to the table, with the clicks that
-/// reached it since the last frame. `None` leaves the page to egui's rows.
-pub(crate) fn begin(app: &App, ui: &egui::Ui) -> Option<Host> {
-    let ctx = ui.ctx().clone();
-    if !app.window_attached {
-        return None;
-    }
-    let rect = ui.available_rect_before_wrap();
-    let usable = ui.is_enabled()
-        && rect.width() > 1.0
-        && rect.height() > 1.0
-        && ui.clip_rect().contains_rect(rect)
-        && app.dialog.is_none()
-        && !app.call_screen_up()
-        && !app.app_lock.is_locked();
-    if !usable {
-        return None;
-    }
-    let list_id = super::table_focus_id();
-    let mut events = Vec::new();
-    for event in native::take_events() {
-        match event {
-            ListEvent::Focus(true) => ctx.memory_mut(|memory| memory.request_focus(list_id)),
-            ListEvent::Focus(false) => ctx.memory_mut(|memory| {
-                if memory.has_focus(list_id) {
-                    memory.surrender_focus(list_id);
-                }
-            }),
-            event @ (ListEvent::Open(_) | ListEvent::Button(_)) => events.push(event),
-            // The pages have no menus, no arrow navigation and no typing.
-            _ => {}
+impl Page {
+    /// Submit an empty frame, hidden, on the first pass to create
+    /// the table. The host retains it for a fallback until AppKit is ready.
+    pub fn present(&mut self, app: &App, rect: [f32; 4], focus: bool) -> bool {
+        let live = native::ready();
+        let total = self.rows.len();
+        native::submit(native::Frame {
+            rect,
+            hidden: !live,
+            focus,
+            offset: None,
+            rows: if live {
+                std::mem::take(&mut self.rows)
+            } else {
+                Vec::new()
+            },
+            start: 0,
+            total: if live { total } else { 0 },
+            selected: if live {
+                std::mem::take(&mut self.selected)
+            } else {
+                String::new()
+            },
+            style: super::chats::native_style(&app.palette),
+            icons: icons(),
+            label: std::mem::take(&mut self.label),
+            page: self.kind,
+        });
+        if live {
+            native::mark_native();
         }
+        live
     }
-    Some(Host { rect, events })
-}
-
-/// Hands the table this page's rows. Returns whether the table took the page:
-/// when it is not up yet, or a popup must draw over it, egui draws this frame.
-pub(crate) fn finish(
-    app: &App,
-    ui: &mut egui::Ui,
-    host: &Host,
-    page: u8,
-    rows: Vec<Row>,
-    selected: String,
-    label: String,
-) -> bool {
-    let ctx = ui.ctx().clone();
-    if egui::Popup::is_any_open(&ctx) {
-        return false;
-    }
-    let live = native::ready();
-    let list_id = super::table_focus_id();
-    let focus = ctx.memory(|memory| memory.has_focus(list_id));
-    let total = rows.len();
-    native::submit(native::Frame {
-        rect: super::bounds(host.rect),
-        hidden: !live,
-        focus,
-        offset: None,
-        rows,
-        start: 0,
-        total,
-        selected,
-        style: super::chats::native_style(&app.palette),
-        icons: icons(),
-        label,
-        page,
-    });
-    if !live {
-        return false;
-    }
-    native::mark_native();
-    let response = ui.interact(host.rect, list_id, Sense::focusable_noninteractive());
-    ui.advance_cursor_after_rect(host.rect);
-    response.tab_stop(Stop::ChatList);
-    true
 }
 
 /// A row with the avatar of `chat` filled in as `paint_avatar` draws it: the
@@ -162,8 +110,10 @@ pub(crate) fn avatar_row(
         picture: picture
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        avatar_fill: rgba(palette.avatar(crate::util::hue(chat))),
-        name_rgba: rgba(palette.text),
+        avatar_fill: palette
+            .avatar(crate::util::hue(chat))
+            .to_srgba_unmultiplied(),
+        name_rgba: palette.text.to_srgba_unmultiplied(),
         title: title.to_owned(),
         ..Default::default()
     };

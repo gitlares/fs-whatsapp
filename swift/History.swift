@@ -105,7 +105,6 @@ final class HistoryController: NSObject {
         scroll.documentView = text
         scroll.contentView.postsBoundsChangedNotifications = true
         scroll.setAccessibilityElement(true)
-        scroll.setAccessibilityLabel("Mensajes")
         scroll.wantsLayer = true
         surface.wantsLayer = true
         surface.addSubview(scroll)
@@ -144,6 +143,7 @@ final class HistoryController: NSObject {
         watchKeys(false)
         text.focusMessage(0)
         scroll.isHidden = true
+        scroll.setAccessibilityLabel(nil)
         overlay.isHidden = true
         text.discardCards(all: true)
         text.hideHover()
@@ -265,6 +265,10 @@ final class HistoryController: NSObject {
         overlay.notify = notify
         let reopening = scroll.isHidden && f.hidden == 0
         scroll.isHidden = f.hidden != 0
+        let listLabel: String? = scroll.isHidden || f.list_label.len == 0 ? nil : f.list_label.string
+        if scroll.accessibilityLabel() != listLabel {
+            scroll.setAccessibilityLabel(listLabel)
+        }
         overlay.isHidden = scroll.isHidden
         if host.subviews.first !== surface {
             host.addSubview(surface, positioned: .below, relativeTo: nil)

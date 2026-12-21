@@ -356,8 +356,7 @@ pub(super) fn draw(
     if focus_list {
         ui.memory_mut(|memory| memory.request_focus(list_id));
     }
-    let list_response = super::super::list_nav::container(ui, list_id, list, list_label, total)
-        .tab_stop(Stop::Messages);
+    let list_response = accessibility::container(ui, list_id, list, list_label, total);
     let list_focused = list_response.has_focus();
     // Both below only after keyboard navigation, as for a focused bubble.
     // Arriving in the list shows where its current message is.
@@ -687,7 +686,7 @@ pub(super) fn draw(
                             && !current
                             && !row_is_anchor
                             && divider.as_ref().is_none_or(|(id, ..)| !row_contains(id));
-                        let builder = super::super::list_nav::row_builder(
+                        let builder = accessibility::row_builder(
                             ui,
                             message_row_id(&chat.id, &message.id),
                             list_id,
@@ -1211,14 +1210,13 @@ pub(super) fn draw(
                                     attachment: attachment.as_deref(),
                                 },
                             );
-                            super::super::list_nav::mark_row(
+                            accessibility::mark_row(
                                 ui.ctx(),
                                 row.inner,
                                 label,
                                 row_of(&starts, index),
                                 total,
                                 row.response.rect,
-                                None,
                             );
                         }
                         // Laid out this pass, so its node is in this pass's
@@ -1255,7 +1253,11 @@ pub(super) fn draw(
                         );
                         previous = Some(message);
                     }
-                    super::super::list_nav::set_active(ui.ctx(), list_id, active_row);
+                    if let Some(row) = active_row {
+                        ui.ctx().accesskit_node_builder(list_id, |node| {
+                            node.set_active_descendant(row.accesskit_id());
+                        });
+                    }
                     if let Some((anchor, to)) = &sweep
                         && let Some(row) = swept_to.or(first_row)
                         && row != to
@@ -2715,7 +2717,7 @@ fn bubble_frame(
             footer(ui, view, last, slot, starred, pinned, actions);
         }
         if matches!(message.content, Content::Poll { .. }) {
-            super::super::polls::results_button(
+            ballot_fixture::results_button(
                 ui,
                 &palette,
                 view.locale,
@@ -4708,7 +4710,7 @@ pub(super) fn content(
             None
         }
         Content::Poll { .. } => {
-            super::super::polls::ballot(
+            ballot_fixture::ballot(
                 ui,
                 &palette,
                 view.locale,
@@ -5195,7 +5197,7 @@ fn album_tile(
             .filter(|_| matches!(message.content, Content::Image { .. }))
             .map(|path| {
                 let uri = crate::bounded_image::scaled_uri(path, size, ui.ctx().pixels_per_point());
-                crate::image_cache::touch(ui.ctx(), &uri);
+                crate::bounded_image::touch(ui.ctx(), &uri);
                 uri
             })
             .or_else(|| {
@@ -5367,7 +5369,7 @@ fn carousel_picture(
             .as_ref()
             .map(|path| {
                 let uri = crate::bounded_image::scaled_uri(path, size, ui.ctx().pixels_per_point());
-                crate::image_cache::touch(ui.ctx(), &uri);
+                crate::bounded_image::touch(ui.ctx(), &uri);
                 uri
             })
             .or_else(|| {
@@ -5832,7 +5834,9 @@ fn rich_body(
             .skip(range.start)
             .take(range.len())
             .collect();
-        for (row, bounds) in crate::bidi::char_bounds_by_row(&laid.galley, range.start, range.end) {
+        for (row, bounds) in
+            fastframe_ui::bidi::char_bounds_by_row(&laid.galley, range.start, range.end)
+        {
             let link = ui
                 .interact(
                     bounds.translate(origin.to_vec2()).expand(2.0),
@@ -6046,7 +6050,7 @@ fn paint_cover(ui: &egui::Ui, uri: String, rect: Rect, radius: f32) {
         return;
     };
     image
-        .uv(wallpaper::cover_uv(texture.size, rect.size()))
+        .uv(crate::ui::cover_uv(texture.size, rect.size()))
         .fit_to_exact_size(rect.size())
         .corner_radius(radius)
         .paint_at(ui, rect);
@@ -7523,13 +7527,18 @@ fn top_of_history(
 /// view rectangle.
 pub struct SelectionLeash {
     pub view: std::sync::Arc<std::sync::Mutex<Option<Rect>>>,
+    rows: std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>,
     holding: bool,
 }
 
 impl SelectionLeash {
-    pub fn new(view: std::sync::Arc<std::sync::Mutex<Option<Rect>>>) -> Self {
+    pub fn new(
+        view: std::sync::Arc<std::sync::Mutex<Option<Rect>>>,
+        rows: std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>,
+    ) -> Self {
         Self {
             view,
+            rows,
             holding: false,
         }
     }
@@ -7538,6 +7547,18 @@ impl SelectionLeash {
 impl egui::plugin::Plugin for SelectionLeash {
     fn debug_name(&self) -> &'static str {
         "fs-whats-selection-leash"
+    }
+
+    // Only the test renderer represents selected emoji with placeholders.
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        for command in &mut output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                let rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(refined) = crate::transcript::refine(text, &rows) {
+                    *text = refined;
+                }
+            }
+        }
     }
 
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
@@ -7590,4 +7611,466 @@ fn clamp_into(pos: egui::Pos2, view: Rect) -> egui::Pos2 {
         pos.x.clamp(view.left() + 2.0, view.right() - 18.0),
         pos.y.clamp(view.top() + 2.0, view.bottom() - 2.0),
     )
+}
+
+/// The live ballot is HistoryChoices.swift. These controls exist exclusively
+/// for the windowless input tests alongside the rest of their transcript.
+mod ballot_fixture {
+    use crate::model::{Action, Content, Dialog, Message};
+    use crate::theme::{self, Icon, Palette};
+    use crate::ui::polls::{selection_after_click, vote_detail};
+    use crate::ui::widgets;
+    use egui::{Align, Layout, Sense, Stroke, pos2, vec2};
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ballot(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        locale: crate::i18n::Locale,
+        message: &Message,
+        width: f32,
+        enabled: bool,
+        pending: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let Content::Poll {
+            question,
+            options,
+            state,
+        } = &message.content
+        else {
+            return;
+        };
+        let response =
+            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                let question = widgets::line(
+                    ui,
+                    question,
+                    theme::semibold(14.0),
+                    palette.text,
+                    width,
+                    usize::MAX,
+                );
+                let (rect, _) = ui.allocate_exact_size(question.size(), Sense::hover());
+                if ui.is_rect_visible(rect) {
+                    question.paint(ui, rect.min, palette.text);
+                }
+                theme::text(
+                    ui,
+                    if state.selectable == 1 {
+                        crate::i18n::gettext(locale, "Select one answer")
+                    } else {
+                        crate::i18n::gettext(locale, "Select answers")
+                    },
+                    theme::regular(11.5),
+                    palette.secondary,
+                );
+                ui.add_space(4.0);
+                for (index, option) in options.iter().enumerate() {
+                    let selected = state.selected.contains(&index);
+                    let label = widgets::line(
+                        ui,
+                        option,
+                        theme::regular(13.5),
+                        palette.text,
+                        (width - 58.0).max(50.0),
+                        3,
+                    );
+                    let (rect, response) = ui.allocate_exact_size(
+                        vec2(width, label.size().y.max(18.0) + 34.0),
+                        if enabled && state.can_vote && !pending {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    let active = enabled && state.can_vote && !pending;
+                    if ui.is_rect_visible(rect) {
+                        if active && response.hovered() {
+                            ui.painter().rect_filled(rect, 5.0, palette.surface_hover);
+                        }
+                        let center = pos2(rect.left() + 10.0, rect.top() + 16.0);
+                        if selected {
+                            ui.painter().circle_filled(center, 8.0, palette.accent);
+                            theme::paint_icon(
+                                ui,
+                                Icon::Check,
+                                egui::Rect::from_center_size(center, vec2(12.0, 12.0)),
+                                12.0,
+                                palette.window,
+                            );
+                        } else {
+                            ui.painter().circle_stroke(
+                                center,
+                                8.0,
+                                Stroke::new(1.5, palette.secondary),
+                            );
+                        }
+                        label.paint(ui, pos2(rect.left() + 25.0, rect.top() + 6.0), palette.text);
+                        let count = state.counts.get(index).copied().unwrap_or_default();
+                        ui.painter().text(
+                            pos2(rect.right() - 5.0, center.y),
+                            egui::Align2::RIGHT_CENTER,
+                            count.to_string(),
+                            theme::regular(12.0),
+                            palette.secondary,
+                        );
+                        let track = egui::Rect::from_min_size(
+                            pos2(rect.left() + 25.0, rect.bottom() - 12.0),
+                            vec2((width - 30.0).max(0.0), 6.0),
+                        );
+                        ui.painter()
+                            .rect_filled(track, 3.0, palette.text.gamma_multiply(0.10));
+                        if state.voters > 0 && count > 0 {
+                            let fraction = (count as f32 / state.voters as f32).min(1.0);
+                            let bar = egui::Rect::from_min_size(
+                                track.min,
+                                vec2(track.width() * fraction, track.height()),
+                            );
+                            ui.painter().rect_filled(
+                                bar,
+                                3.0,
+                                if selected {
+                                    palette.accent
+                                } else {
+                                    palette.secondary
+                                },
+                            );
+                        }
+                    }
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(
+                            crate::ui::conversation::bubble_id(&message.chat, &message.id)
+                                .with(("poll-option", index)),
+                            rect,
+                        )
+                    });
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::CheckBox, active, selected, option)
+                    });
+                    if active
+                        && response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        && let Some(choices) = selection_after_click(state, index)
+                    {
+                        actions.push(Action::VotePoll {
+                            chat: message.chat.clone(),
+                            message: message.id.clone(),
+                            choices,
+                        });
+                    }
+                }
+                let detail = vote_detail(locale, state, pending);
+                let line = widgets::line(
+                    ui,
+                    &detail,
+                    theme::regular(11.0),
+                    palette.dim,
+                    width,
+                    usize::MAX,
+                );
+                let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
+                if ui.is_rect_visible(rect) {
+                    line.paint(ui, rect.min, palette.dim);
+                }
+                if !state.can_vote {
+                    widgets::rich_text(
+                        ui,
+                        &crate::i18n::gettext(locale, "Voting key unavailable · use your phone"),
+                        theme::regular(11.0),
+                        palette.dim,
+                    );
+                } else if !enabled {
+                    theme::text(
+                        ui,
+                        crate::i18n::gettext(locale, "Reconnect to vote"),
+                        theme::regular(11.0),
+                        palette.dim,
+                    );
+                }
+            });
+        if enabled
+            && state.refresh_needed
+            && !state.refreshing
+            && ui.is_rect_visible(response.response.rect)
+        {
+            actions.push(Action::RefreshPoll {
+                chat: message.chat.clone(),
+                message: message.id.clone(),
+            });
+        }
+    }
+
+    /// The message timestamp stays above this full-width action, like interactive cards.
+    pub(super) fn results_button(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        locale: crate::i18n::Locale,
+        message: &Message,
+        width: f32,
+        actions: &mut Vec<Action>,
+    ) {
+        let Content::Poll { state, .. } = &message.content else {
+            return;
+        };
+        let enabled = state.voters > 0;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 39.0), Sense::hover());
+        let rect = rect.expand2(vec2(10.0, 0.0));
+        let rect = egui::Rect::from_min_max(rect.min, rect.max + vec2(0.0, 5.0));
+        let response = ui.interact(
+            rect,
+            crate::ui::conversation::bubble_id(&message.chat, &message.id).with("poll-results"),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let show_votes = crate::i18n::gettext(locale, "Show votes");
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, show_votes.as_ref())
+        });
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                crate::ui::conversation::bubble_id(&message.chat, &message.id)
+                    .with("poll-results-rect"),
+                rect,
+            )
+        });
+        if enabled && (response.hovered() || response.has_focus()) {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius {
+                    sw: 10,
+                    se: 10,
+                    ..Default::default()
+                },
+                palette.text.gamma_multiply(0.04),
+            );
+        }
+        ui.painter().hline(
+            rect.x_range(),
+            rect.top(),
+            Stroke::new(1.0, palette.secondary.gamma_multiply(0.2)),
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            crate::i18n::gettext(locale, "Show votes"),
+            theme::medium(13.5),
+            if enabled {
+                palette.link
+            } else {
+                palette.secondary
+            },
+        );
+        theme::reveal_focus(&response);
+        if enabled
+            && response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        {
+            actions.push(Action::ShowDialog(Dialog::PollResults {
+                chat: message.chat.clone(),
+                message: message.id.clone(),
+            }));
+        }
+    }
+
+    #[test]
+    fn visible_polls_request_history_automatically_without_a_control() {
+        use crate::model::PollState;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut row = crate::archive::fixture_message("chat", "poll", 100, false);
+        row.content = Content::Poll {
+            question: "Lunch?".into(),
+            options: vec!["Pizza".into(), "Pasta".into()],
+            state: PollState {
+                selectable: 1,
+                can_vote: true,
+                refresh_needed: true,
+                ..Default::default()
+            },
+        };
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ballot(
+                ui,
+                &Palette::dark(),
+                crate::i18n::Locale::English,
+                &row,
+                320.0,
+                true,
+                false,
+                &mut actions,
+            )
+        });
+        output.textures_delta.clear();
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::RefreshPoll { .. }))
+        );
+        let Content::Poll { state, .. } = &mut row.content else {
+            panic!("poll")
+        };
+        state.refreshing = true;
+        actions.clear();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ballot(
+                ui,
+                &Palette::dark(),
+                crate::i18n::Locale::English,
+                &row,
+                320.0,
+                true,
+                false,
+                &mut actions,
+            )
+        });
+        output.textures_delta.clear();
+        assert!(
+            actions.is_empty(),
+            "rendering while waiting cannot submit more requests"
+        );
+    }
+}
+
+// A windowless test has no NSScrollView or NSTextView. Model their
+// accessible hierarchy for the same geometry and navigation assertions.
+mod accessibility {
+    use egui::accesskit::{Rect as AkRect, Role};
+
+    /// A rect in AccessKit's physical pixels.
+    fn bounds(rect: egui::Rect, ppp: f32) -> AkRect {
+        AkRect {
+            x0: f64::from(rect.min.x * ppp),
+            y0: f64::from(rect.min.y * ppp),
+            x1: f64::from(rect.max.x * ppp),
+            y1: f64::from(rect.max.y * ppp),
+        }
+    }
+
+    /// Only request a spoken label for a visible node attached to the tree.
+    pub(super) fn container(
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        rect: egui::Rect,
+        label: impl FnOnce() -> String,
+        len: usize,
+    ) -> egui::Response {
+        let response = crate::ui::widgets::messages_stop(ui, id, rect);
+        if ui.ctx().accesskit_node_builder(id, |_| ()).is_some() {
+            let label = label();
+            let ppp = ui.ctx().pixels_per_point();
+            ui.ctx().accesskit_node_builder(id, |node| {
+                node.set_role(Role::ListBox);
+                node.set_label(label);
+                node.set_size_of_set(len);
+                node.set_bounds(bounds(rect, ppp));
+            });
+        }
+        response
+    }
+
+    /// The builder of a row's `Ui` in the list `list`: the row's node is an item
+    /// of the list's node rather than of the containers in between, and the
+    /// row's ids come from `salt` alone, as with `id_salt`. Unlike `id_salt`,
+    /// which leaves the row's own node id counting the rows drawn before it, the
+    /// node id is fixed too: a list that lays out only the rows near the view
+    /// would otherwise rename its current row whenever that count changes, and
+    /// a screen reader would hear the same item again.
+    pub(super) fn row_builder(
+        ui: &egui::Ui,
+        salt: impl std::hash::Hash + std::fmt::Debug,
+        list: egui::Id,
+    ) -> egui::UiBuilder {
+        // `id_salt` hashes its salt into an `IdSalt` before combining it with
+        // the `Ui`'s id: the same here keeps the row's `Ui` id, and every id
+        // made from it, as it was. Automatic ids inside the row now come from
+        // the fixed id too, so they no longer shift either.
+        egui::UiBuilder::new()
+            .scope_id(ui.make_persistent_id(egui::IdSalt::new(salt)))
+            .accessibility_parent(list)
+    }
+
+    pub(super) fn mark_row(
+        ctx: &egui::Context,
+        row: egui::Id,
+        label: String,
+        index: usize,
+        len: usize,
+        rect: egui::Rect,
+    ) {
+        let ppp = ctx.pixels_per_point();
+        ctx.accesskit_node_builder(row, |node| {
+            node.set_role(Role::ListBoxOption);
+            node.set_label(label);
+            node.set_position_in_set(index);
+            node.set_size_of_set(len);
+            node.set_bounds(bounds(rect, ppp));
+        });
+    }
+
+    /// The list's node hangs from the node of the Ui around it, and its
+    /// label is worked out then; a hidden list has no node and no label.
+    #[test]
+    fn the_container_node_has_its_place_and_none_while_hidden() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let id = egui::Id::unique("list");
+        let list = id.accesskit_id();
+        let run = |hidden: bool| {
+            let mut asked = false;
+            let mut outer = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let builder = egui::UiBuilder::new().id_salt("outer");
+                let builder = if hidden { builder.invisible() } else { builder };
+                ui.scope_builder(builder, |ui| {
+                    // A node of its own, as the conversation around the
+                    // message list has.
+                    outer = Some(ui.unique_id().accesskit_id());
+                    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                        node.set_role(Role::GenericContainer);
+                    });
+                    let rect = ui.max_rect();
+                    container(
+                        ui,
+                        id,
+                        rect,
+                        || {
+                            asked = true;
+                            "Messages".to_owned()
+                        },
+                        3,
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            let tree = output
+                .platform_output
+                .accesskit_update
+                .expect("accessibility tree");
+            (tree, asked, outer.expect("drawn"))
+        };
+        let (tree, asked, outer) = run(false);
+        assert!(asked);
+        let parent = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.children().contains(&list))
+            .map(|(id, _)| *id);
+        assert_eq!(parent, Some(outer), "under the Ui around it");
+        let (_, node) = tree.nodes.iter().find(|(node, _)| *node == list).unwrap();
+        assert_eq!(node.role(), Role::ListBox);
+        assert_eq!(node.label(), Some("Messages"));
+        let (tree, asked, _) = run(true);
+        assert!(!asked, "no label for a hidden list");
+        assert!(
+            tree.nodes.iter().all(|(node, _)| *node != list),
+            "no node for a hidden list"
+        );
+    }
 }

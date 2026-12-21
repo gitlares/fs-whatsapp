@@ -33,7 +33,7 @@ typedef struct {
 
 typedef struct {
     double x, y, w, h, ppp;
-    uint8_t hidden;
+    uint8_t disabled;
     uint64_t signature;
     const FSRailItem *items;
     size_t count;
@@ -80,6 +80,7 @@ static NSString *rstr(FSRStr s) {
 @end
 
 @interface FSRailView : NSView
+@property(nonatomic) BOOL disabled;
 @property(nonatomic) FSRailEvent notify;
 @property(nonatomic, copy) NSArray<FSRailData *> *items;
 @property(nonatomic) FSRailStyle style;
@@ -109,7 +110,9 @@ static NSString *rstr(FSRStr s) {
 - (BOOL)isAccessibilitySelected {
     return self.index < (NSInteger)self.owner.items.count && self.owner.items[self.index].lit;
 }
+- (BOOL)isAccessibilityEnabled { return !self.owner.disabled && !self.owner.hidden; }
 - (BOOL)accessibilityPerformPress {
+    if (![self isAccessibilityEnabled]) return NO;
     [self.owner emit:self.index];
     return YES;
 }
@@ -133,16 +136,15 @@ static NSString *rstr(FSRStr s) {
     return -1;
 }
 
-// Only the plates take the pointer: the avatar below, which egui still
-// draws, and the window's drag strip above, stay reachable.
+// Keep the window drag strip reachable outside the plates.
 - (NSView *)hitTest:(NSPoint)point {
-    if (self.hidden) return nil;
+    if (self.hidden || self.disabled) return nil;
     NSPoint local = [self convertPoint:point fromView:self.superview];
     return [self indexAt:local] >= 0 ? self : nil;
 }
 
 - (void)emit:(NSInteger)index {
-    if (index >= 0 && index < (NSInteger)self.items.count && self.notify) self.notify(self.items[index].rid);
+    if (!self.hidden && !self.disabled && index >= 0 && index < (NSInteger)self.items.count && self.notify) self.notify(self.items[index].rid);
 }
 
 - (NSRect)screenRectAt:(NSInteger)index {
@@ -166,6 +168,7 @@ static NSString *rstr(FSRStr s) {
 - (BOOL)isAccessibilityElement { return NO; }
 
 - (void)resetCursorRects {
+    if (self.disabled) return;
     for (NSInteger i = 0; i < (NSInteger)self.items.count; i++)
         [self addCursorRect:[self plateAt:i] cursor:NSCursor.pointingHandCursor];
 }
@@ -188,7 +191,7 @@ static NSString *rstr(FSRStr s) {
 
 - (void)trackPointer {
     NSInteger now = -1;
-    if (self.window && !self.hidden) {
+    if (self.window && !self.hidden && !self.disabled) {
         NSPoint p = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
         now = [self indexAt:p];
     }
@@ -206,7 +209,7 @@ static NSString *rstr(FSRStr s) {
 // did. A touchpad's gesture passes on to the window, as it did there.
 - (void)scrollWheel:(NSEvent *)event {
     NSInteger index = [self indexAt:[self convertPoint:event.locationInWindow fromView:nil]];
-    if (index >= 0 && self.items[index].avatar && !event.hasPreciseScrollingDeltas && event.scrollingDeltaY != 0) {
+    if (!self.hidden && !self.disabled && index >= 0 && self.items[index].avatar && !event.hasPreciseScrollingDeltas && event.scrollingDeltaY != 0) {
         if (self.notify) self.notify(event.scrollingDeltaY < 0 ? kWheelNext : kWheelBack);
         return;
     }
@@ -365,6 +368,11 @@ static void fillPill(CGContextRef cg, CGRect rect, CGFloat radius, NSColor *colo
         CGRect plate = CGRectMake(d.plate.origin.x - self.origin.x, d.plate.origin.y - self.origin.y,
                                   d.plate.size.width, d.plate.size.height);
         if (d.avatar) {
+            if (d.focus) {
+                CGContextSetStrokeColorWithColor(cg, NSColor.keyboardFocusIndicatorColor.CGColor);
+                CGContextSetLineWidth(cg, 2.0);
+                CGContextStrokeEllipseInRect(cg, CGRectInset(plate, -2, -2));
+            }
             [self drawAvatar:d in:plate context:cg unit:unit];
             continue;
         }
@@ -497,7 +505,13 @@ bool fs_rail(void *hostView, const FSRailFrame *f, FSRailEvent notify) {
         [view setNeedsDisplay:YES];
         NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);
     }
-    view.hidden = f->hidden;
+    view.hidden = NO;
+    if (view.disabled != f->disabled) {
+        view.disabled = f->disabled;
+        view.alphaValue = view.disabled ? 0.45 : 1.0;
+        if (view.disabled) view.pressed = -1;
+        [window invalidateCursorRectsForView:view];
+    }
     [view trackPointer];
     return true;
 }

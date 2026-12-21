@@ -3,15 +3,13 @@
 //! Starred, Archived and Locked chats (while there are any), Settings and our
 //! own avatar (the account switcher) at the bottom.
 
-use egui::{Color32, Rect, Sense, Vec2, vec2};
-
 use crate::app::App;
 use crate::i18n::gettext;
 use crate::macos::rail as native;
 use crate::model::{Action, Page};
 use crate::theme::{self, Icon, Palette};
 
-use super::focus::{Stop, TabStop};
+use super::focus::Stop;
 use super::widgets;
 
 /// Width of the rail, on every platform.
@@ -25,52 +23,28 @@ const AVATAR: f32 = 32.0;
 /// Room around every plate: above the first, between each and the next, below
 /// the avatar, and beside each (the rail is a plate and twice this wide), so a
 /// plate sits as far from the window's top and bottom as from its side.
-const GAP: f32 = 8.0;
+pub(super) const GAP: f32 = 8.0;
 /// The least room between a destination's count and the rail's right edge.
 const BADGE_MARGIN: f32 = 2.0;
 /// The left margin of the chat list's and the conversation's headers.
 const HEADER_MARGIN: f32 = 14.0;
 
-/// Where the rail was laid out, for layout tests.
-pub(crate) fn rect_id() -> egui::Id {
-    egui::Id::unique("nav-rail")
-}
-
-/// Stable id of a destination's button, for tests and the demo.
-pub fn destination_id(destination: Destination) -> egui::Id {
-    egui::Id::unique(("nav-rail-destination", destination as u8))
-}
+#[cfg(test)]
+pub(crate) use super::{badge_rect_id, destination_id, rect_id};
 
 /// How far the macOS traffic lights reach past the rail: what a header
 /// beside the rail leaves free at its left. Zero elsewhere and in full
 /// screen.
-pub fn lights_overhang(ctx: &egui::Context) -> f32 {
-    lights_past(ctx, WIDTH)
+pub fn lights_overhang(inset: f32) -> f32 {
+    lights_past(inset, WIDTH)
 }
 
 /// How far the macOS traffic lights reach into a header that starts `left`
 /// points from the window's edge, past the header's own margin. Their
 /// footprint already ends AppKit's gap after the zoom button, so the margin
 /// is not added to it.
-pub(crate) fn lights_past(ctx: &egui::Context, left: f32) -> f32 {
-    (theme::traffic_light_inset(ctx) - left - HEADER_MARGIN).max(0.0)
-}
-
-/// Where a destination's count was drawn, for layout tests.
-pub(crate) fn badge_rect_id(destination: Destination) -> egui::Id {
-    egui::Id::unique(("nav-rail-badge", destination as u8))
-}
-
-/// The height of the window buttons' row over the rail's top. The first
-/// plate starts [`GAP`] under it, as far as every plate sits from the rail's
-/// side. Beside the list the row is the title bar the buttons share with the
-/// headers.
-fn buttons_row(ctx: &egui::Context) -> f32 {
-    if theme::traffic_light_inset(ctx) <= 0.0 {
-        0.0
-    } else {
-        theme::TOP_BAR_HEIGHT
-    }
+pub(crate) fn lights_past(inset: f32, left: f32) -> f32 {
+    (inset - left - HEADER_MARGIN).max(0.0)
 }
 
 /// A place the rail leads to.
@@ -214,21 +188,35 @@ impl Destination {
     }
 }
 
-/// Navigation stays beside the resizable chat list.
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
+/// Only the window owns the shared focus order. The native item snapshot
+/// determines layout, pointer hit targets, and the keyboard slots.
+pub(super) fn minimum(app: &App) -> f32 {
+    let count = Destination::BOTTOM
+        .into_iter()
+        .filter(|d| d.offered(app))
+        .count();
+    minimum_height(Destination::TOP.len(), count)
+}
+
+fn enabled(popup: bool, dialog: bool) -> bool {
+    !popup && !dialog
+}
+
+pub(super) fn show(
+    app: &mut App,
+    content: [f32; 4],
+    clip: [f32; 4],
+    popup: bool,
+    mut slot: impl FnMut(&mut App, [f32; 4], Stop, &native::Item) -> (bool, bool),
+) {
     let palette = app.palette;
-    // The traffic lights share the header background with the chat list.
-    let title_bar = buttons_row(ui.ctx()) > 0.0;
-    let rect = ui.max_rect();
-    if !title_bar {
-        ui.painter().rect_filled(rect, 0.0, palette.rail());
-    }
-    // A click AppKit's view took last frame, applied as an egui click is.
-    for id in native::take_clicks() {
+    let active = enabled(popup, app.dialog.is_some() || app.call_screen_up());
+    for id in native::take_clicks().into_iter().filter(|_| active) {
         match id {
-            // Our avatar opens the switcher, as the egui click does.
             native::AVATAR_ID => app.account_menu = true,
-            native::WHEEL_NEXT | native::WHEEL_BACK if app.has_several_accounts() => {
+            native::WHEEL_NEXT | native::WHEEL_BACK
+                if app.has_several_accounts() && !app.scroll_route.busy() =>
+            {
                 let step = if id == native::WHEEL_NEXT { 1 } else { -1 };
                 app.actions.push(Action::CycleAccount(step));
             }
@@ -239,120 +227,100 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.actions.extend(actions);
         }
     }
-    let hosted = app.window_attached;
-    // The view draws the plates once it exists, and while nothing covers
-    // them: egui's popups and dialogs would show beneath it.
-    let live = native_live(
-        hosted,
-        native::ready(),
-        egui::Popup::is_any_open(ui.ctx()),
-        app.dialog.is_some() || app.call_screen_up(),
-    );
-    let mut items: Vec<native::Item> = Vec::new();
-    let mut native_rect = Rect::NOTHING;
-    if title_bar {
-        // Side by side, never one over the other: a translucent palette
-        // would show both.
-        let rect = ui.max_rect();
-        let (bar, rest) = rect.split_top_bottom_at_y(rect.top() + theme::TOP_BAR_HEIGHT);
-        ui.painter().rect_filled(bar, 0.0, palette.sidebar());
-        ui.painter().rect_filled(rest, 0.0, palette.rail());
-    }
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let width = ui.available_width();
-    let above = buttons_row(ui.ctx());
-    if above > 0.0 {
-        // Match the side gap below the window buttons.
-        let (top, _) = ui.allocate_exact_size(vec2(width, above + GAP), Sense::hover());
-        super::titlebar_drag(ui, top);
-    } else {
-        ui.add_space(GAP);
-    }
     let bottom: Vec<Destination> = Destination::BOTTOM
         .into_iter()
         .filter(|destination| destination.offered(app))
         .collect();
-    let foot = foot_height(bottom.len());
-    let top = Destination::TOP;
-    let minimum = minimum_height(top.len(), bottom.len());
-    // Only a window too short for the rail scrolls it. One that fits
-    // holds it still, so a touchpad over it cannot nudge the top plate
-    // under the edge.
-    let fits = ui.available_height() >= minimum;
-    let height = ui.available_height().max(minimum);
-    let mut area = egui::ScrollArea::vertical()
-        .id_salt("navigation-rail")
-        .auto_shrink([false, false])
-        .min_scrolled_height(0.0)
-        .vscroll(!fits);
-    if fits {
-        area = area.vertical_scroll_offset(0.0);
+    let [x, top, width, height] = content;
+    let mut items = Vec::with_capacity(Destination::TOP.len() + bottom.len() + 1);
+    let mut y = top;
+    for destination in Destination::TOP.into_iter().chain(bottom.iter().copied()) {
+        if bottom.first() == Some(&destination) {
+            y = top + height - foot_height(bottom.len()) + GAP;
+        }
+        let plate = [x + (width - PLATE) / 2.0, y, PLATE, PLATE];
+        y += PLATE + GAP;
+        let (mut item, stop) = destination_item(app, destination, plate, x + width - BADGE_MARGIN);
+        let (focus, clicked) = slot(app, plate, stop, &item);
+        item.focus = focus;
+        items.push(item);
+        if active && clicked {
+            let actions = destination.actions(app);
+            app.actions.extend(actions);
+        }
     }
-    let mut paint = Paint {
-        hosted,
-        live,
-        items: &mut items,
-    };
-    area.show(ui, |ui| {
-        // Keep the usual spacing in a tall window. In a short one
-        // the content keeps its minimum height and scrolls instead
-        // of leaving the bottom buttons beyond the window.
-        ui.set_height(height);
-        for (index, destination) in top.into_iter().enumerate() {
-            if index > 0 {
-                ui.add_space(GAP);
-            }
-            destination_button(app, ui, &palette, destination, &mut paint);
-        }
-        let rest = (ui.available_height() - foot).max(0.0);
-        ui.add_space(rest);
-        for destination in bottom {
-            ui.add_space(GAP);
-            destination_button(app, ui, &palette, destination, &mut paint);
-        }
-        ui.add_space(GAP);
-        ui.vertical_centered(|ui| {
-            let (button, avatar, tooltip, access) =
-                super::accounts::avatar_button_painting(app, ui, AVATAR, !live);
-            let button = button.tab_stop(Stop::Profile);
-            if hosted {
-                paint.items.push(native::Item {
-                    id: native::AVATAR_ID,
-                    lit: false,
-                    focus: false,
-                    plate: crate::macos::pack(crate::ui::bounds(button.rect)),
-                    badge: None,
-                    tooltip,
-                    access,
-                    icon: super::accounts::avatar_glyph(app),
-                    avatar: Some(avatar),
-                });
-            }
-        });
-        native_rect = ui.clip_rect();
-    });
-    if hosted {
+    let plate = [
+        x + (width - AVATAR) / 2.0,
+        top + height - GAP - AVATAR,
+        AVATAR,
+        AVATAR,
+    ];
+    let mut profile = avatar_item(app, plate);
+    let (focus, clicked) = slot(app, plate, Stop::Profile, &profile);
+    profile.focus = focus;
+    items.push(profile);
+    if app.window_attached {
+        super::accounts::update(app, plate, active && clicked);
         native::submit(native::Frame {
-            rect: super::bounds(native_rect),
-            hidden: !live,
+            rect: clip,
+            disabled: !active,
             items,
             style: native_style(&palette),
         });
     }
-    ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
 }
 
-/// One destination: its icon on a rounded plate, lit as the selected chat
-/// row is while the window shows it, with its name and shortcut in the
-/// tooltip, in a cell `height` points tall.
-fn destination_button(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    palette: &Palette,
+fn avatar_item(app: &mut App, plate: [f32; 4]) -> native::Item {
+    let palette = app.palette;
+    let me = app.me.clone().unwrap_or_default();
+    let name = app
+        .me_name
+        .clone()
+        .unwrap_or_else(|| gettext(app.locale, "You").into_owned());
+    let picture = app.avatar(&me);
+    let label = gettext(app.locale, "Switch account");
+    let elsewhere = app.unread_chat_count_elsewhere();
+    let tooltip = match (&app.me_about, app.has_several_accounts()) {
+        (_, true) => app.account().display_label(app.locale),
+        (Some(about), false) => format!("{name}\n{about}"),
+        (None, false) => name.clone(),
+    };
+    let (initials, glyph): (String, &'static [u8]) = match widgets::placeholder(&name, &me) {
+        widgets::Placeholder::Initials(initials) => (initials, &[]),
+        widgets::Placeholder::Icon(icon) => (String::new(), icon.bytes()),
+    };
+    let facts = native::Avatar {
+        picture: picture
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .map(str::to_owned),
+        initials,
+        fill: palette
+            .avatar(crate::util::hue(&me))
+            .to_srgba_unmultiplied(),
+        ring: palette.panel.to_srgba_unmultiplied(),
+        dot: elsewhere > 0,
+    };
+    native::Item {
+        id: native::AVATAR_ID,
+        lit: false,
+        focus: false,
+        plate: crate::macos::pack(plate),
+        badge: None,
+        tooltip,
+        access: label.into_owned(),
+        icon: glyph,
+        avatar: Some(facts),
+    }
+}
+
+fn destination_item(
+    app: &App,
     destination: Destination,
-    paint: &mut Paint,
-) {
-    let height = PLATE;
+    plate: [f32; 4],
+    edge: f32,
+) -> (native::Item, Stop) {
+    let palette = app.palette;
     let lit = destination.lit(app);
     let mut badge = 0;
     let (icon, stop, label) = match destination {
@@ -437,128 +405,40 @@ fn destination_button(
             (Icon::Settings, Stop::Settings, super::keys::label(&text))
         }
     };
-    let (cell, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let plate = Rect::from_center_size(cell.center(), Vec2::splat(PLATE));
-    // While AppKit's view draws and answers the pointer, egui keeps only the
-    // keyboard: the tab stop, the focus and Enter or Space.
-    let egui_paints = !paint.live;
-    let mut response = ui.interact(plate, destination_id(destination), Sense::click());
-    if egui_paints {
-        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
-    theme::reveal_focus(&response);
-    let spoken = spoken(&label, badge);
-    if egui_paints {
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, spoken.as_str())
-        });
-    }
-    if paint.hosted {
-        let badge_info = (badge > 0).then(|| {
-            let text = badge_text(badge);
-            let width = ui
-                .painter()
-                .layout_no_wrap(text.clone(), theme::semibold(9.0), palette.on_accent)
-                .size()
-                .x;
-            let (pill, outer) = badge_geometry(
-                width,
-                Rect::from_center_size(plate.center(), Vec2::splat(ICON)),
-                cell.right() - BADGE_MARGIN,
-            );
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(badge_rect_id(destination), outer));
-            native::Badge {
-                text,
-                pill: crate::macos::pack(crate::ui::bounds(pill)),
-                outer: crate::macos::pack(crate::ui::bounds(outer)),
-                ring_rest: ring(palette.rail(), false),
-                ring_hover: ring(palette.surface_hover, palette.vibrant()),
-                ring_lit: ring(palette.surface_active, palette.vibrant()),
-            }
-        });
-        paint.items.push(native::Item {
+    let access = spoken(&label, badge);
+    let badge = (badge > 0).then(|| {
+        let text = badge_text(badge);
+        // Reserve one tabular digit per character, including the plus in 99+.
+        let (pill, outer) = badge_geometry(6.0 * text.len() as f32, plate, edge);
+        native::Badge {
+            text,
+            pill: crate::macos::pack(pill),
+            outer: crate::macos::pack(outer),
+            ring_rest: ring(palette.rail().to_srgba_unmultiplied(), false),
+            ring_hover: ring(
+                palette.surface_hover.to_srgba_unmultiplied(),
+                palette.vibrant(),
+            ),
+            ring_lit: ring(
+                palette.surface_active.to_srgba_unmultiplied(),
+                palette.vibrant(),
+            ),
+        }
+    });
+    (
+        native::Item {
             id: destination.id(),
             lit,
-            focus: response.has_focus(),
-            plate: crate::macos::pack(crate::ui::bounds(plate)),
-            badge: badge_info,
-            tooltip: label.clone(),
-            access: spoken.clone(),
+            focus: false,
+            plate: crate::macos::pack(plate),
+            badge,
+            tooltip: label,
+            access,
             icon: icon.bytes(),
             avatar: None,
-        });
-    }
-    if egui_paints && ui.is_rect_visible(plate) {
-        let hovered = response.hovered() || response.has_focus();
-        if lit {
-            widgets::highlight_card(ui, palette, plate, palette.surface_active);
-        } else if hovered {
-            widgets::highlight_card(ui, palette, plate, palette.surface_hover);
-        }
-        let tint = if lit || hovered {
-            palette.text
-        } else {
-            palette.secondary
-        };
-        let scale = if response.is_pointer_button_down_on() {
-            0.92
-        } else {
-            1.0
-        };
-        theme::paint_icon(ui, icon, plate, ICON * scale, tint);
-        if badge > 0 {
-            // Ringed in what lies behind it, mostly the plate when it is
-            // lit. A vibrant window's tint, or a translucent rail, would
-            // paint that colour a second time, so the badge has no ring there.
-            let behind = if lit {
-                palette.surface_active
-            } else if hovered {
-                palette.surface_hover
-            } else {
-                palette.rail()
-            };
-            let ring =
-                (behind.is_opaque() && !(palette.vibrant() && (lit || hovered))).then_some(behind);
-            // Inside the rail however wide the count.
-            let drawn = widgets::icon_badge(
-                ui,
-                palette,
-                Rect::from_center_size(plate.center(), Vec2::splat(ICON)),
-                badge,
-                ring,
-                cell.right() - BADGE_MARGIN,
-            );
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(badge_rect_id(destination), drawn));
-        }
-    }
-    let response = if egui_paints {
-        response.on_hover_text(label)
-    } else {
-        response
-    };
-    let response = response.tab_stop(stop);
-    if response.clicked() {
-        let actions = destination.actions(app);
-        app.actions.extend(actions);
-    }
-}
-
-/// How a frame draws the destinations: egui itself, or AppKit's view, which
-/// is handed each destination as plain data.
-struct Paint<'a> {
-    /// The window can host the view.
-    hosted: bool,
-    /// The view draws the plates now, not egui.
-    live: bool,
-    items: &'a mut Vec<native::Item>,
-}
-
-/// Whether AppKit's view draws the plates this frame: it exists, and no
-/// popup or dialog of egui's would be covered by it.
-fn native_live(hosted: bool, ready: bool, popup: bool, dialog: bool) -> bool {
-    hosted && ready && !popup && !dialog
+        },
+        stop,
+    )
 }
 
 /// What a screen reader says: the name, then the count when there is one.
@@ -589,27 +469,30 @@ fn minimum_height(top: usize, bottom: usize) -> f32 {
     top as f32 * PLATE + (top.max(1) - 1) as f32 * GAP + foot_height(bottom)
 }
 
-/// A count's pill and the ring around it, on an icon's top-right corner, as
-/// `widgets::icon_badge` lays them out: `text_width` is the count's width. A
-/// wide count moves left rather than past `max_right`.
-fn badge_geometry(text_width: f32, icon: Rect, max_right: f32) -> (Rect, Rect) {
-    let size = vec2(
-        (text_width + 8.0).max(widgets::ICON_BADGE_HEIGHT),
-        widgets::ICON_BADGE_HEIGHT,
-    );
-    let mut center = egui::pos2(icon.right(), icon.top() - 1.0);
-    center.x = center
-        .x
-        .min(max_right - widgets::ICON_BADGE_RING - size.x / 2.0);
-    let pill = Rect::from_center_size(center, size);
-    (pill, pill.expand(widgets::ICON_BADGE_RING))
+/// Anchor the count over the icon's corner and keep the outer ring in the rail.
+fn badge_geometry(text_width: f32, plate: [f32; 4], max_right: f32) -> ([f32; 4], [f32; 4]) {
+    let [x, y, w, h] = plate;
+    let height = widgets::ICON_BADGE_HEIGHT;
+    let ring = widgets::ICON_BADGE_RING;
+    let width = (text_width + 8.0).max(height);
+    let left = (x + (w + ICON - width) / 2.0).min(max_right - ring - width);
+    let top = y + (h - ICON - height) / 2.0 - 1.0;
+    (
+        [left, top, width, height],
+        [
+            left - ring,
+            top - ring,
+            width + 2.0 * ring,
+            height + 2.0 * ring,
+        ],
+    )
 }
 
 /// The ring colour over `behind`, none (zero alpha) where that colour cannot
 /// be painted twice: a translucent one, or a plate tint over vibrancy.
-fn ring(behind: Color32, vibrant_plate: bool) -> [u8; 4] {
-    if behind.is_opaque() && !vibrant_plate {
-        behind.to_srgba_unmultiplied()
+fn ring(behind: [u8; 4], vibrant_plate: bool) -> [u8; 4] {
+    if behind[3] == 255 && !vibrant_plate {
+        behind
     } else {
         [0; 4]
     }
@@ -618,7 +501,6 @@ fn ring(behind: Color32, vibrant_plate: bool) -> [u8; 4] {
 /// The colours AppKit's view paints with: what `highlight_card` and the
 /// icons use.
 fn native_style(palette: &Palette) -> native::Style {
-    let rgba = |color: Color32| color.to_srgba_unmultiplied();
     let (selected, hover) = if palette.vibrant() {
         (
             palette.tint(theme::TINT_SELECTED),
@@ -628,15 +510,23 @@ fn native_style(palette: &Palette) -> native::Style {
         (palette.surface_active, palette.surface_hover)
     };
     native::Style {
-        text: rgba(palette.text),
-        secondary: rgba(palette.secondary),
-        accent: rgba(palette.accent),
-        on_accent: rgba(palette.on_accent),
-        selected_fill: rgba(selected),
-        hover_fill: rgba(hover),
-        selected_edge: rgba(palette.raised_edge(palette.surface_active)),
-        hover_edge: rgba(palette.raised_edge(palette.surface_hover)),
-        shadow: rgba(palette.bubble_shadow().color.gamma_multiply(0.6)),
+        text: palette.text.to_srgba_unmultiplied(),
+        secondary: palette.secondary.to_srgba_unmultiplied(),
+        accent: palette.accent.to_srgba_unmultiplied(),
+        on_accent: palette.on_accent.to_srgba_unmultiplied(),
+        selected_fill: selected.to_srgba_unmultiplied(),
+        hover_fill: hover.to_srgba_unmultiplied(),
+        selected_edge: palette
+            .raised_edge(palette.surface_active)
+            .to_srgba_unmultiplied(),
+        hover_edge: palette
+            .raised_edge(palette.surface_hover)
+            .to_srgba_unmultiplied(),
+        shadow: palette
+            .bubble_shadow()
+            .color
+            .gamma_multiply(0.6)
+            .to_srgba_unmultiplied(),
         vibrant: u8::from(palette.vibrant()),
     }
 }
@@ -818,12 +708,10 @@ mod tests {
     }
 
     #[test]
-    fn appkit_draws_only_when_it_exists_and_nothing_covers_it() {
-        assert!(native_live(true, true, false, false));
-        assert!(!native_live(false, true, false, false), "headless");
-        assert!(!native_live(true, false, false, false), "not created yet");
-        assert!(!native_live(true, true, true, false), "a popup is open");
-        assert!(!native_live(true, true, false, true), "a dialog is open");
+    fn panels_disable_the_native_rail() {
+        assert!(enabled(false, false));
+        assert!(!enabled(true, false));
+        assert!(!enabled(false, true));
     }
 
     #[test]
@@ -851,29 +739,25 @@ mod tests {
 
     #[test]
     fn a_wide_count_moves_left_and_stays_inside_the_rail() {
-        let icon = Rect::from_center_size(egui::pos2(26.0, 26.0), Vec2::splat(ICON));
+        let plate = [8.0, 8.0, PLATE, PLATE];
         let max_right = WIDTH - BADGE_MARGIN;
-        let (pill, outer) = badge_geometry(5.0, icon, max_right);
-        assert_eq!(pill.height(), widgets::ICON_BADGE_HEIGHT);
-        assert!(pill.width() >= pill.height());
-        assert_eq!(outer, pill.expand(widgets::ICON_BADGE_RING));
-        assert!(outer.right() <= max_right);
-        let (wide, outer) = badge_geometry(16.0, icon, max_right);
-        assert!(wide.width() > pill.width());
-        assert!(outer.right() <= max_right, "inside the rail however wide");
-        // A narrow count sits on the icon's corner.
-        assert_eq!(pill.center().y, icon.top() - 1.0);
+        let (pill, outer) = badge_geometry(5.0, plate, max_right);
+        assert_eq!(pill[3], widgets::ICON_BADGE_HEIGHT);
+        assert!(pill[2] >= pill[3]);
+        assert_eq!(outer[2], pill[2] + 2.0 * widgets::ICON_BADGE_RING);
+        assert!(outer[0] + outer[2] <= max_right);
+        let (wide, outer) = badge_geometry(16.0, plate, max_right);
+        assert!(wide[2] > pill[2]);
+        assert!(outer[0] + outer[2] <= max_right);
+        assert_eq!(pill[1] + pill[3] / 2.0, 26.0 - ICON / 2.0 - 1.0);
     }
 
     #[test]
     fn a_ring_is_only_painted_where_it_is_opaque_and_not_doubled() {
-        let solid = Color32::from_rgb(10, 20, 30);
+        let solid = [10, 20, 30, 255];
         assert_eq!(ring(solid, false), [10, 20, 30, 255]);
         assert_eq!(ring(solid, true), [0; 4]);
-        assert_eq!(
-            ring(Color32::from_rgba_unmultiplied(10, 20, 30, 90), false)[3],
-            0
-        );
+        assert_eq!(ring([10, 20, 30, 90], false)[3], 0);
     }
 
     #[test]

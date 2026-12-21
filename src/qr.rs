@@ -1,6 +1,4 @@
-//! Vector-painted pairing QR code for sharp output at any zoom.
-
-use egui::{Color32, Rect, Ui, pos2, vec2};
+//! Pairing code encoded as a monochrome bitmap for native drawing.
 
 /// QR quiet-zone width in modules.
 const QUIET: usize = 4;
@@ -22,36 +20,20 @@ impl Qr {
         Some(Self { width, dark })
     }
 
-    /// Paints the largest centered code that fits `rect`, including a white quiet zone.
-    pub fn paint(&self, ui: &Ui, rect: Rect, dark: Color32, light: Color32) {
-        let total = self.width + 2 * QUIET;
-        // Use whole device pixels per module to avoid seams.
-        let ppp = ui.ctx().pixels_per_point();
-        let module = ((rect.width().min(rect.height()) / total as f32) * ppp).floor() / ppp;
-        if module <= 0.0 {
-            return;
-        }
-        let side = module * total as f32;
-        let origin = rect.center() - vec2(side, side) / 2.0;
-        let painter = ui.painter();
-        painter.rect_filled(Rect::from_min_size(origin, vec2(side, side)), 4.0, light);
-        let content = origin + vec2(module, module) * QUIET as f32;
-        for y in 0..self.width {
-            let mut x = 0;
-            while x < self.width {
-                if !self.dark[y * self.width + x] {
-                    x += 1;
-                    continue;
+    /// One byte per module including the quiet zone. AppKit draws these
+    /// at an integral multiple of the window backing pixel.
+    pub(crate) fn grayscale(&self) -> Vec<u8> {
+        let side = self.width + 2 * QUIET;
+        let mut pixels = vec![255; side * side];
+        for (y, row) in self.dark.chunks(self.width).enumerate() {
+            let start = (y + QUIET) * side + QUIET;
+            for (p, dark) in pixels[start..start + self.width].iter_mut().zip(row) {
+                if *dark {
+                    *p = 0;
                 }
-                let start = x;
-                while x < self.width && self.dark[y * self.width + x] {
-                    x += 1;
-                }
-                let min = content + vec2(start as f32 * module, y as f32 * module);
-                let max = pos2(min.x + (x - start) as f32 * module, min.y + module);
-                painter.rect_filled(Rect::from_min_max(min, max), 0.0, dark);
             }
         }
+        pixels
     }
 }
 
@@ -67,5 +49,16 @@ mod tests {
         assert_eq!(qr.dark.len(), qr.width * qr.width);
         // The finder-pattern corner is always dark.
         assert!(qr.dark[0]);
+        let pixels = qr.grayscale();
+        let side = qr.width + 2 * QUIET;
+        assert_eq!(pixels.len(), side * side);
+        assert_eq!(pixels[QUIET * side + QUIET], 0);
+        for (i, &pixel) in pixels.iter().enumerate() {
+            if !(QUIET..side - QUIET).contains(&(i / side))
+                || !(QUIET..side - QUIET).contains(&(i % side))
+            {
+                assert_eq!(pixel, 255);
+            }
+        }
     }
 }

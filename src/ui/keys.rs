@@ -149,11 +149,11 @@ pub(super) fn take_quit(input: &mut egui::InputState) -> bool {
 /// The camera covers the window: Escape closes it, and Enter takes the
 /// photo unless a button has the focus, which Enter presses instead.
 fn camera_keys(app: &mut App, ctx: &egui::Context) {
-    let on_button = on_overlay_button(ctx, super::viewfinder::area_id());
+    // Native buttons consume their own key events before they reach the host.
     ctx.input_mut(|input| {
         if input.consume_key(Modifiers::NONE, Key::Escape) {
             app.actions.push(Action::CloseCamera);
-        } else if !on_button && input.consume_key(Modifiers::NONE, Key::Enter) {
+        } else if input.consume_key(Modifiers::NONE, Key::Enter) {
             app.actions.push(Action::TakePhoto);
         }
     });
@@ -166,21 +166,17 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     if ctx.input_mut(take_quit) {
         app.actions.push(Action::Quit);
     }
-    if app.camera.is_some() {
-        camera_keys(app, ctx);
-        return;
-    }
-    if app.picture_edit.is_some() {
-        editor_keys(app, ctx);
-        return;
-    }
-    if app.image_preview.is_some() {
-        video_keys(app, ctx);
-        preview_keys(app, ctx);
-        return;
-    }
-    if app.sticker_view.is_some() {
-        sticker_view_keys(app, ctx);
+    if let Some(owner) = super::overlay::media(app) {
+        use super::overlay::Media;
+        match owner {
+            Media::Camera => camera_keys(app, ctx),
+            Media::Editor => editor_keys(app, ctx),
+            Media::Viewer => {
+                video_keys(app, ctx);
+                preview_keys(app, ctx);
+            }
+            Media::Sticker => sticker_view_keys(app, ctx),
+        }
         return;
     }
     let editing_text = ctx.text_edit_focused();
@@ -337,8 +333,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         && !menu_open
         && let Some(chat) = app.open_chat.clone()
         && ctx.memory(|memory| memory.has_focus(crate::ui::conversation::messages_list_id(&chat)))
-        && let Some(step) =
-            crate::ui::list_nav::take_step(ctx, || app.message_page_rows(ctx, &chat))
+        && let Some(step) = take_message_step(ctx, || app.message_page_rows(ctx, &chat))
     {
         actions.push(Action::MessageCursor(step));
     }
@@ -797,6 +792,29 @@ fn take_destination(input: &mut egui::InputState) -> Option<u8> {
     destination
 }
 
+/// Consume the same unmodified keys as the native transcript. Read the
+/// viewport outside the input lock, and only for Page Up or Page Down.
+fn take_message_step(
+    ctx: &egui::Context,
+    page: impl FnOnce() -> usize,
+) -> Option<crate::model::ListStep> {
+    use super::list_nav::Direction;
+    let direction = ctx.input_mut(|input| {
+        [
+            (Key::ArrowUp, Direction::Previous),
+            (Key::ArrowDown, Direction::Next),
+            (Key::Home, Direction::First),
+            (Key::End, Direction::Last),
+            (Key::PageUp, Direction::PageUp),
+            (Key::PageDown, Direction::PageDown),
+        ]
+        .into_iter()
+        .find_map(|(key, direction)| take_plain(input, key).then_some(direction))
+    })?;
+    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    Some(direction.resolve(page))
+}
+
 /// Removes this frame's first plain (unmodified) press of `key`, if any, and
 /// reports whether one was found. `consume_key` is unsuitable here: it also
 /// matches the key with Shift or Alt held, and a plain binding must leave
@@ -863,6 +881,44 @@ fn take_space_or_enter(input: &mut egui::InputState) -> bool {
     take_plain(input, Key::Space) || take_plain(input, Key::Enter)
 }
 
+/// Keyboard and menu events delivered to the host before AppKit takes
+/// first responder. The native viewer handles subsequent events itself.
+fn preview_action(key: Key, modifiers: Modifiers) -> Option<Action> {
+    let plain = !modifiers.any();
+    if !(plain || modifiers.command || modifiers.ctrl) {
+        return None;
+    }
+    match key {
+        Key::Plus | Key::Equals => Some(Action::ZoomImageIn),
+        Key::Minus => Some(Action::ZoomImageOut),
+        Key::Num0 => Some(Action::FitImage),
+        Key::ArrowLeft if plain => Some(Action::ViewerStep(-1)),
+        Key::ArrowRight if plain => Some(Action::ViewerStep(1)),
+        _ => None,
+    }
+}
+
+fn preview_consumes(event: &egui::Event) -> bool {
+    use egui::Event;
+    match event {
+        Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
+        // Leave the preview's own focus, activation and scroll keys alone.
+        Event::Key { key, .. } => !matches!(
+            key,
+            Key::Tab
+                | Key::Enter
+                | Key::Space
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+        ),
+        _ => false,
+    }
+}
+
 /// Handles keys while the image preview is open. No chat shortcut runs, and
 /// typing and clipboard input are swallowed; Left/Right browse photos, while
 /// Tab, Enter, Space and Up/Down stay for the preview's own controls.
@@ -893,7 +949,7 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
                 ..
             } = event
             {
-                event_actions.extend(crate::image_preview::preview_action(*key, *modifiers));
+                event_actions.extend(preview_action(*key, *modifiers));
             }
         }
         // A clip has no zoom, as its header has no zoom controls.
@@ -913,9 +969,7 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
             });
         }
         actions.extend(event_actions);
-        input
-            .events
-            .retain(|event| !crate::image_preview::consumes_key(event));
+        input.events.retain(|event| !preview_consumes(event));
     });
     app.actions.extend(actions);
 }
@@ -1034,7 +1088,7 @@ fn drop_shortcut_text(ctx: &egui::Context) {
 /// the crop, also in the cropper's first frame, before egui knows it covers
 /// that control.
 fn editor_keys(app: &mut App, ctx: &egui::Context) {
-    let on_button = on_overlay_button(ctx, super::image_editor::area_id());
+    let on_button = on_overlay_button(ctx, super::widgets::editor_id());
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
         if input.consume_key(Modifiers::NONE, Key::Escape) {
@@ -1099,11 +1153,7 @@ fn video_keys(app: &mut App, ctx: &egui::Context) {
     let status = app.video.status(&message);
     let jump = |seconds: f32| {
         let status = status.as_ref()?;
-        let total = status.total.as_secs_f32();
-        (total > 0.0).then(|| Action::SeekVideo {
-            message: message.clone(),
-            fraction: ((status.position.as_secs_f32() + seconds) / total).clamp(0.0, 1.0),
-        })
+        crate::image_preview::seek(&message, status.position, status.total, seconds)
     };
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
@@ -1134,9 +1184,7 @@ fn video_keys(app: &mut App, ctx: &egui::Context) {
 fn sticker_view_keys(app: &mut App, ctx: &egui::Context) {
     let close = ctx.input_mut(|input| {
         let close = input.consume_key(Modifiers::NONE, Key::Escape);
-        input
-            .events
-            .retain(|event| !crate::image_preview::consumes_key(event));
+        input.events.retain(|event| !preview_consumes(event));
         close
     });
     if close {
@@ -1394,6 +1442,130 @@ pub fn label(keys: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The page size is worked out only for a page key.
+    #[test]
+    fn only_a_page_key_asks_for_the_page_size() {
+        use crate::model::ListStep as Step;
+        let ctx = egui::Context::default();
+        let press = |key| {
+            let mut asked = 0;
+            let mut step = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    step = take_message_step(ui.ctx(), || {
+                        asked += 1;
+                        7
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            (step, asked)
+        };
+        assert_eq!(press(egui::Key::ArrowDown), (Some(Step::Next), 0));
+        assert_eq!(press(egui::Key::End), (Some(Step::Last), 0));
+        assert_eq!(press(egui::Key::PageDown), (Some(Step::PageDown(7)), 1));
+        assert_eq!(press(egui::Key::PageUp), (Some(Step::PageUp(7)), 1));
+        assert_eq!(press(egui::Key::A), (None, 0));
+    }
+
+    #[test]
+    fn the_viewer_steps_with_the_arrow_keys() {
+        use egui::Event;
+        assert_eq!(
+            preview_action(Key::ArrowRight, Modifiers::NONE),
+            Some(crate::model::Action::ViewerStep(1))
+        );
+        assert_eq!(
+            preview_action(Key::ArrowLeft, Modifiers::NONE),
+            Some(crate::model::Action::ViewerStep(-1))
+        );
+        assert_eq!(preview_action(Key::ArrowRight, Modifiers::SHIFT), None);
+        assert_eq!(preview_action(Key::Period, Modifiers::NONE), None);
+        // The arrows reach the viewer rather than the modal's focus walk.
+        assert!(preview_consumes(&Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }));
+    }
+
+    #[test]
+    fn preview_keys_map_to_zoom_commands_including_shifted_equals() {
+        assert_eq!(
+            preview_action(Key::Equals, Modifiers::COMMAND),
+            Some(crate::model::Action::ZoomImageIn)
+        );
+        assert_eq!(
+            preview_action(
+                Key::Equals,
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            Some(crate::model::Action::ZoomImageIn)
+        );
+        assert_eq!(
+            preview_action(Key::Minus, Modifiers::NONE),
+            Some(crate::model::Action::ZoomImageOut)
+        );
+        assert_eq!(
+            preview_action(Key::Num0, Modifiers::COMMAND),
+            Some(crate::model::Action::FitImage)
+        );
+        assert_eq!(preview_action(Key::Escape, Modifiers::NONE), None);
+    }
+
+    #[test]
+    fn the_preview_swallows_chat_input_keys() {
+        use egui::Event;
+
+        assert!(preview_consumes(&Event::Text("a".into())));
+        assert!(preview_consumes(&Event::Copy));
+        assert!(preview_consumes(&Event::Cut));
+        assert!(preview_consumes(&Event::Paste("a".into())));
+        assert!(preview_consumes(&Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }));
+        assert!(!preview_consumes(&Event::PointerMoved(egui::pos2(
+            1.0, 2.0
+        ))));
+        for key in [
+            Key::Tab,
+            Key::Enter,
+            Key::Space,
+            Key::ArrowDown,
+            Key::ArrowUp,
+        ] {
+            assert!(
+                !preview_consumes(&Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }),
+                "modal navigation key {key:?} must reach the preview"
+            );
+        }
+    }
 
     /// Every description the shortcuts dialog shows is asked for by its own
     /// literal, so a catalog can translate it, and a language without the
@@ -1608,7 +1780,7 @@ mod tests {
             },
             |ui| {
                 handle(app, ui.ctx());
-                app.announcer.show(ui.ctx(), true);
+                app.announcer.show(true);
             },
         );
         output.textures_delta.clear();
@@ -2008,8 +2180,7 @@ mod tests {
         )
         .0;
         let ctx = egui::Context::default();
-        let cropper =
-            egui::LayerId::new(egui::Order::Foreground, crate::ui::image_editor::area_id());
+        let cropper = egui::LayerId::new(egui::Order::Foreground, crate::ui::widgets::editor_id());
         let above = egui::Id::unique("fixture-window-button");
         let under = egui::Id::unique("fixture-field-under");
         let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(40.0, 40.0));
@@ -3091,6 +3262,81 @@ mod tests {
             app.actions.clear();
             assert!(press(&mut app, &ctx, key, Modifiers::NONE));
             assert!(app.actions.is_empty());
+        }
+    }
+}
+
+/// Only quitting and closing the window work while locked; every other
+/// shortcut would reach what the lock hides.
+pub(super) fn locked(app: &mut App, ctx: &egui::Context) {
+    let confirming = app.app_lock.forgetting == crate::app_lock::Forgetting::Confirming;
+    ctx.input_mut(|input| {
+        if take_quit(input) {
+            app.actions.push(Action::Quit);
+        }
+        if input.consume_key(Modifiers::COMMAND, Key::W) {
+            app.actions.push(Action::CloseWindow);
+        }
+        if confirming && input.consume_key(Modifiers::NONE, Key::Escape) {
+            app.actions.push(Action::ForgotAppPassword(false));
+        }
+    });
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// Runs the lock screen's keys on one Q press.
+    fn press_q(modifiers: Modifiers) -> (Vec<Action>, bool) {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        let ctx = egui::Context::default();
+        let mut survived = false;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Q,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                locked(&mut app, ui.ctx());
+                survived = ui.ctx().input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Key { key: Key::Q, .. }))
+                });
+            },
+        );
+        output.textures_delta.clear();
+        (std::mem::take(&mut app.actions), survived)
+    }
+
+    /// Ctrl+Q quits the locked app, but Ctrl+Alt+Q / AltGr+Q stays for the
+    /// password field.
+    #[test]
+    fn alt_q_types_in_the_password_but_ctrl_q_quits() {
+        for command in [
+            Modifiers::COMMAND,
+            Modifiers::CTRL | Modifiers::COMMAND,
+            Modifiers::MAC_CMD | Modifiers::COMMAND,
+        ] {
+            let (actions, survived) = press_q(command);
+            assert!(actions.iter().any(|a| matches!(a, Action::Quit)));
+            assert!(!survived);
+            let (actions, survived) = press_q(command | Modifiers::ALT);
+            assert!(!actions.iter().any(|a| matches!(a, Action::Quit)));
+            assert!(survived);
         }
     }
 }

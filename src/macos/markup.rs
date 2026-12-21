@@ -15,6 +15,7 @@ unsafe extern "C" {
         pixels: *const u8,
         width: usize,
         height: usize,
+        premultiplied: bool,
         token: *mut c_void,
         finish: extern "C" fn(*mut c_void, *const u8, usize, usize),
     ) -> bool;
@@ -75,21 +76,11 @@ impl Session {
                     if (*width > 1600 || *height > 1600)
                         && let Some(preview) = &staged.preview
                     {
-                        raw = Some((
-                            preview.resolution(),
-                            std::borrow::Cow::Owned(
-                                preview
-                                    .pixels()
-                                    .iter()
-                                    .flat_map(|p| p.to_srgba_unmultiplied())
-                                    .collect::<Vec<_>>(),
-                            ),
-                        ));
+                        // CoreGraphics can consume the bounded premultiplied
+                        // buffer directly, avoiding an extra copy and rounding.
+                        raw = Some((preview.size, preview.pixels().as_flattened(), true));
                     } else {
-                        raw = Some((
-                            [*width, *height],
-                            std::borrow::Cow::Borrowed(rgba.as_slice()),
-                        ));
+                        raw = Some(([*width, *height], rgba.as_slice(), false));
                     }
                     None
                 }
@@ -108,13 +99,13 @@ impl Session {
             .map(|p| CString::new(p.as_os_str().as_bytes()))
             .transpose()
             .ok()?;
-        let (ptr, w, h) = if let Some(([w, h], bytes)) = &raw {
-            if !(1..=1600).contains(w) || !(1..=1600).contains(h) || bytes.len() != w * h * 4 {
+        let (ptr, w, h, premultiplied) = if let Some(([w, h], bytes, premultiplied)) = raw {
+            if !(1..=1600).contains(&w) || !(1..=1600).contains(&h) || bytes.len() != w * h * 4 {
                 return None;
             }
-            (bytes.as_ptr(), *w, *h)
+            (bytes.as_ptr(), w, h, premultiplied)
         } else {
-            (std::ptr::null(), 0, 0)
+            (std::ptr::null(), 0, 0, false)
         };
         let (tx, result) = mpsc::channel();
         let token = Box::into_raw(Box::new((tx, waker.clone())));
@@ -126,6 +117,7 @@ impl Session {
                 ptr,
                 w,
                 h,
+                premultiplied,
                 token.cast(),
                 finished,
             )

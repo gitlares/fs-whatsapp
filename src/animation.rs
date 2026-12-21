@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "demo"))]
 use crate::model::RgbaImage;
 use decode::{Decoded, decode};
 #[cfg(test)]
@@ -20,7 +20,7 @@ use decode::{
 };
 pub(crate) use decode::{avcc_to_annex_b, edit_shift, push_annex_b};
 pub use decode::{can_play_video, webp_moves};
-#[cfg(any(test, feature = "demo"))]
+#[cfg(test)]
 use egui::ColorImage;
 use egui::{TextureHandle, TextureOptions};
 use fs_whats_core::animation as decode;
@@ -194,7 +194,7 @@ fn frame_inner(
                         (
                             ctx.load_texture(
                                 name,
-                                crate::ui::pixels::display(image),
+                                crate::bounded_image::texture_image(image),
                                 TextureOptions::LINEAR,
                             ),
                             delay,
@@ -290,7 +290,7 @@ fn frame_inner(
                     match start_decode(ctx, &inbox, path, true) {
                         Start::Started => playing.upgrading = true,
                         Start::Busy => {
-                            ctx.request_repaint_after(Duration::from_millis(150));
+                            crate::motion::request_frame_after(ctx, Duration::from_millis(150));
                         }
                         Start::Failed => playing.complete = true,
                     }
@@ -332,7 +332,7 @@ fn frame_inner(
             }
             Start::Busy => {
                 // Retry shortly when all decoder slots are busy.
-                ctx.request_repaint_after(Duration::from_millis(150));
+                crate::motion::request_frame_after(ctx, Duration::from_millis(150));
                 Frame::Pending
             }
             Start::Failed => {
@@ -432,11 +432,11 @@ fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> S
 
 /// Frame `index` of a video (or its last, if shorter), for demo posters.
 #[cfg(any(test, feature = "demo"))]
-pub(crate) fn video_frame(path: &Path, index: usize) -> Option<ColorImage> {
+pub(crate) fn video_frame(path: &Path, index: usize) -> Option<RgbaImage> {
     decode::decode_video(path, index + 1)?
         .frames
         .pop()
-        .map(|(image, _)| crate::ui::pixels::display(image))
+        .map(|(image, _)| image)
 }
 
 /// Trims animations until the resident frames fit the budget, sparing the

@@ -1,430 +1,489 @@
-//! Review staged files before sending them, without leaving the chat's composer.
-
-use egui::{Align, Frame, Layout, Margin, Rect, Sense, Stroke, Vec2, vec2};
-
+//! One native review surface, scoped to the active window, account and chat.
+//! Swift borrows only bounded previews and returns the staged ID on each click.
+use super::image_preview::Playback;
 use crate::app::{App, Pending, Staged};
-use crate::model::Action;
-use crate::theme::{self, Icon};
+use crate::backend::Waker;
+use crate::macos::WindowHost;
+use crate::model::{Action, MediaState, PictureSource};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    hash::{Hash, Hasher},
+};
 
-use super::focus::{Stop, TabStop};
-use super::widgets;
-
-const TILE: f32 = 56.0;
-
-/// Keep each chat and account's file selection independent.
-fn selection_key(app: &App) -> egui::Id {
-    egui::Id::unique(("attachment-review", &app.account().id, &app.open_chat))
+#[repr(C)]
+#[derive(Default)]
+struct Text {
+    ptr: *const u8,
+    len: usize,
 }
-
-/// Resolve the selected attachment by identity after additions and removals.
-fn selected(app: &App, ctx: &egui::Context) -> usize {
-    let id = ctx.data(|data| data.get_temp::<u64>(selection_key(app)));
-    app.pending
-        .iter()
-        .position(|item| Some(item.id) == id)
-        .unwrap_or(0)
-}
-
-/// Name a file without exposing its directory.
-fn file_name(item: &Pending) -> String {
-    match item {
-        Pending::Picture { .. } => String::new(),
-        Pending::File(path) | Pending::Document(path) => path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+fn text(s: &str) -> Text {
+    Text {
+        ptr: s.as_ptr(),
+        len: s.len(),
     }
 }
 
-/// Only photos sent as photos may enter the cropper.
+#[repr(C)]
+#[derive(Default)]
+struct Item {
+    id: u64,
+    path: Text,
+    pixels: *const u8,
+    width: usize,
+    height: usize,
+    kind: u8,
+    straight: u8,
+}
+impl Item {
+    fn rgba(&mut self, size: [usize; 2], bytes: &[u8], straight: bool) {
+        if size.iter().all(|n| (1..=1024).contains(n)) && bytes.len() == 4 * size[0] * size[1] {
+            self.pixels = bytes.as_ptr();
+            [self.width, self.height] = size;
+            self.straight = straight.into();
+        }
+    }
+    fn staged(s: &Staged) -> Self {
+        let mut item = Self {
+            id: s.id,
+            ..Default::default()
+        };
+        match &s.item {
+            Pending::File(path) | Pending::Document(path) => {
+                item.path = text(path.to_str().unwrap_or_default());
+                if editable(&s.item) {
+                    item.kind = 1
+                }
+            }
+            Pending::Picture {
+                rgba,
+                width,
+                height,
+                ..
+            } => {
+                item.kind = 2;
+                if let Some(p) = &s.preview {
+                    item.rgba(p.size, p.pixels().as_flattened(), false)
+                } else {
+                    item.rgba([*width, *height], rgba, true)
+                }
+            }
+        }
+        item
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Frame {
+    token: u64,
+    selected: u64,
+    items: *const Item,
+    count: usize,
+    labels: *const Text,
+    stage: [f32; 4],
+    strip: [f32; 4],
+    scale: f32,
+    width: u32,
+    height: u32,
+    crop: [u32; 4],
+    mode: u8,
+    turns: u8,
+    sound: u8,
+    favorite: u8,
+    background: [u8; 4],
+    accent: [u8; 4],
+    ink: [u8; 4],
+    dim: [u8; 4],
+    shadow: [u8; 4],
+}
+unsafe extern "C" {
+    fn fs_media_review(
+        view: *mut c_void,
+        frame: *const Frame,
+        notify: extern "C" fn(u64, i32, u64, f64, f64),
+    );
+}
+
+#[derive(Default)]
+struct State {
+    owner: Option<Waker>,
+    host: usize,
+    token: u64,
+    events: Vec<(i32, u64, f64, f64)>,
+    send: bool,
+    selected: std::collections::HashMap<u64, u64>,
+    stage: Option<([f32; 4], u64)>,
+    strip: [f32; 4],
+    scale: f32,
+    sticker: Option<Playback>,
+    original: Option<std::sync::Arc<std::sync::OnceLock<Option<crate::model::RgbaImage>>>>,
+}
+thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
+fn hash(value: impl Hash) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish() | 1
+}
+fn scope(app: &App) -> u64 {
+    hash((&app.core.id, &app.open_chat))
+}
+fn identity(app: &App) -> u64 {
+    if app.accounts.get(app.active).is_none()
+        || !app.is_linked()
+        || app.app_lock.is_locked()
+        || app.call_screen_up()
+        || app.dialog.is_some()
+        || app.camera.is_some()
+        || app.image_preview.is_some()
+    {
+        return 0;
+    }
+    if app.picture_edit.is_none() && app.sticker_view.is_none() && app.pending.is_empty() {
+        return 0;
+    }
+    let scope = scope(app);
+    if let Some(edit) = &app.picture_edit {
+        return hash((scope, 1, edit.target));
+    }
+    if let Some(p) = &app.sticker_view {
+        return hash((scope, 2, p.path(), &p.sound));
+    }
+    if app.pending.is_empty()
+        || !app.chat_view()
+        || app.picker.is_some()
+        || app.emoji_start.is_some()
+        || app.mention_start.is_some()
+        || app.reaction_target.is_some()
+        || app.selection.is_some()
+        || app.editing.is_some()
+        || app.recording.is_some()
+        || !app.current_chat().is_some_and(|c| c.can_send())
+    {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (scope, 0, app.pending.len()).hash(&mut h);
+    for staged in &app.pending {
+        staged.id.hash(&mut h);
+        std::mem::discriminant(&staged.item).hash(&mut h);
+        match &staged.item {
+            Pending::File(path) | Pending::Document(path) => path.hash(&mut h),
+            Pending::Picture { rgba, .. } => std::sync::Arc::as_ptr(rgba).hash(&mut h),
+        }
+    }
+    h.finish() | 1
+}
 fn editable(item: &Pending) -> bool {
     match item {
         Pending::Picture { .. } => true,
-        Pending::File(path) => Pending::is_picture_file(path),
+        Pending::File(p) => Pending::is_picture_file(p),
         Pending::Document(_) => false,
     }
 }
+extern "C" fn notify(token: u64, kind: i32, id: u64, dx: f64, dy: f64) {
+    let owner = STATE.with_borrow_mut(|s| {
+        if token == 0 || token != s.token {
+            return None;
+        }
+        s.events.push((kind, id, dx, dy));
+        s.owner.clone()
+    });
+    if let Some(w) = owner {
+        w.wake()
+    }
+}
 
-/// Reuses one bounded preview texture for a pasted picture, in its tile and on the stage.
-fn image(ui: &egui::Ui, staged: &mut Staged, size: Vec2) -> Option<egui::Image<'static>> {
-    match &mut staged.item {
-        Pending::Picture {
-            width,
-            height,
-            rgba,
-            texture,
-        } => {
-            if texture.is_none()
-                && let Some(image) = &staged.preview
-            {
-                *texture = Some(ui.ctx().load_texture(
-                    format!("pending-picture-{}", staged.id),
-                    std::sync::Arc::clone(image),
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-            if texture.is_none() {
-                // Larger buffers are resized by the backend before the UI sees them.
-                if *width > crate::backend::picture_edit::PREVIEW_SIDE
-                    || *height > crate::backend::picture_edit::PREVIEW_SIDE
-                {
-                    return None;
+pub(crate) fn begin(app: &mut App) {
+    STATE.with_borrow_mut(|s| {
+        let owner = app.process_waker();
+        if !s.owner.as_ref().is_some_and(|old| old.same_target(&owner)) {
+            *s = State {
+                owner: Some(owner),
+                ..Default::default()
+            };
+        }
+        s.send = false;
+        s.stage = None;
+        let events = std::mem::take(&mut s.events);
+        if events.is_empty() || s.token == 0 || s.token != identity(app) {
+            return;
+        }
+        for (kind, id, dx, dy) in events {
+            if app.picture_edit.is_some() {
+                super::image_editor::command(app, kind, dx, dy);
+                if matches!(kind, 10 | 11) {
+                    break;
                 }
-                *texture = Some(ui.ctx().load_texture(
-                    format!("pending-picture-{}", staged.id),
-                    egui::ColorImage::from_rgba_unmultiplied([*width, *height], rgba),
-                    egui::TextureOptions::LINEAR,
-                ));
+                continue;
             }
-            let handle = texture.as_ref().expect("prepared above");
-            Some(egui::Image::from_texture(handle))
+            if app.sticker_view.is_some() {
+                super::image_preview::sticker_action(app, kind);
+                break;
+            }
+            let Some(i) = app.staged_at(id) else { continue };
+            let item = &app.pending[i].item;
+            let action = match kind {
+                0 => {
+                    if s.selected.len() >= 128 {
+                        s.selected.clear()
+                    }
+                    s.selected.insert(scope(app), id);
+                    continue;
+                }
+                1 => Action::RemovePending(i),
+                2 => Action::Attach { documents: false },
+                3 => {
+                    s.send = true;
+                    break;
+                }
+                4 => Action::ClearPending,
+                5 if !matches!(item, Pending::Picture { .. }) => Action::PreviewAttachment(id),
+                6 if editable(item) => Action::MarkupPicture(Some(id)),
+                7 if editable(item) => Action::EditPicture(id),
+                _ => continue,
+            };
+            app.actions.push(action);
+            break;
         }
-        Pending::File(path) if Pending::is_picture_file(path) => {
-            Some(widgets::fitted_image(ui, path, size))
-        }
-        _ => None,
+    })
+}
+pub(super) fn bar(app: &App, rect: [f32; 4], scale: f32) -> bool {
+    STATE.with_borrow_mut(|s| {
+        s.strip = rect;
+        s.scale = scale;
+        std::mem::take(&mut s.send) && s.token == identity(app)
+    })
+}
+pub(super) fn stage(rect: [f32; 4], app: &App) {
+    STATE.with_borrow_mut(|s| s.stage = Some((rect, identity(app))))
+}
+
+pub(crate) fn close() {
+    let old = STATE.with_borrow_mut(std::mem::take);
+    if old.host != 0 && old.token != 0 && objc2::MainThreadMarker::new().is_some() {
+        // SAFETY: called before the host leaves the main thread.
+        unsafe { fs_media_review(old.host as *mut c_void, std::ptr::null(), notify) }
     }
 }
 
-/// Bottom file strip and Send. The composer consumes the click through its normal send path.
-pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
-    let palette = app.palette;
-    let selection_key = selection_key(app);
-    let selected = selected(app, ui.ctx());
-    let locale = app.locale;
-    let mut send = false;
-    let mut remove = None;
-    let mut add = false;
-    egui::Panel::bottom("attachment-review-strip")
-        .show_separator_line(false)
-        .resizable(false)
-        .exact_size(TILE + 12.0)
-        .frame(
-            Frame::new()
-                // In line with the caption field above it.
-                .inner_margin(Margin {
-                    left: 8,
-                    right: 8,
-                    top: 2,
-                    bottom: 10,
-                }),
-        )
-        .show(ui, |ui| {
-            // Rows as tall as a tile: a shorter centred row pushes tiles down
-            // and off the bottom of the panel.
-            let row = vec2(ui.available_width(), TILE);
-            ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-                let width = (ui.available_width() - 60.0).max(0.0);
-                ui.allocate_ui_with_layout(
-                    vec2(width, TILE),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("pending-files")
-                            .max_height(TILE)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                                    for (index, item) in app.pending.iter_mut().enumerate() {
-                                        let (clicked, removed) = tile(
-                                            ui,
-                                            &palette,
-                                            item,
-                                            index,
-                                            index == selected,
-                                            locale,
-                                        );
-                                        if removed {
-                                            remove = Some(index);
-                                        } else if clicked {
-                                            ui.ctx().data_mut(|data| {
-                                                data.insert_temp(selection_key, item.id)
-                                            });
-                                        }
-                                    }
-                                    let button = add_tile(ui, &palette);
-                                    button.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::Role::Button,
-                                            true,
-                                            crate::i18n::gettext(locale, "Add attachments"),
-                                        )
-                                    });
-                                    add = button
-                                        .on_hover_text(crate::i18n::gettext(
-                                            locale,
-                                            "Add attachments",
-                                        ))
-                                        .clicked();
-                                });
-                            });
-                    },
-                );
-                send = theme::circle_button(
-                    ui,
-                    Icon::Send,
-                    44.0,
-                    palette.accent,
-                    palette.accent_hover,
-                    palette.on_accent,
-                    crate::i18n::gettext(app.locale, "Send").as_ref(),
-                )
-                .tab_stop(Stop::Send)
-                .clicked();
-            });
-        });
-    if let Some(index) = remove {
-        app.actions.push(Action::RemovePending(index));
-    }
-    if add {
-        app.actions.push(Action::Attach { documents: false });
-    }
-    send
-}
-
-/// The tile after the files, the same size, that adds another.
-fn add_tile(ui: &mut egui::Ui, palette: &theme::Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::click());
-    let response = response.tab_stop(Stop::ReviewAdd);
-    theme::reveal_focus(&response);
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered() || response.has_focus();
-        let disc = Rect::from_center_size(rect.center(), Vec2::splat(40.0));
-        ui.painter().rect(
-            disc,
-            20.0,
-            if hovered {
-                palette.surface_hover
-            } else {
-                palette.overlay.gamma_multiply(0.78)
-            },
-            Stroke::new(1.0, palette.text.gamma_multiply(0.10)),
-            egui::StrokeKind::Inside,
-        );
-        theme::paint_icon(
-            ui,
-            Icon::Plus,
-            Rect::from_center_size(rect.center(), Vec2::splat(22.0)),
-            22.0,
-            if hovered {
-                palette.text
-            } else {
-                palette.secondary
-            },
-        );
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// A visible tile selects its file; its corner button removes only that file.
-fn tile(
-    ui: &mut egui::Ui,
-    palette: &theme::Palette,
-    item: &mut Staged,
-    index: usize,
-    selected: bool,
-    locale: crate::i18n::Locale,
-) -> (bool, bool) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::click());
-    let response = response.tab_stop(Stop::ReviewFile(index));
-    theme::reveal_focus(&response);
-    let name = file_name(&item.item);
-    let label = if name.is_empty() {
-        crate::i18n::gettext(locale, "Photo {}").replace("{}", &(index + 1).to_string())
-    } else {
-        format!(
-            "{}: {name}",
-            crate::i18n::gettext(locale, "Attachment {}").replace("{}", &(index + 1).to_string())
-        )
-    };
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
-    if !ui.is_rect_visible(rect) {
-        return (false, false);
-    }
-    ui.painter().rect_filled(rect, 12.0, palette.surface_hover);
-    if let Some(image) = image(ui, item, rect.size()) {
-        image
-            .fit_to_exact_size(rect.size() - Vec2::splat(8.0))
-            .corner_radius(8.0)
-            .paint_at(ui, rect.shrink(4.0));
-    } else {
-        theme::paint_icon(ui, Icon::FileText, rect, 24.0, palette.secondary);
-    }
-    if selected {
-        ui.painter().rect_stroke(
-            rect,
-            12.0,
-            Stroke::new(2.0, palette.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let mut removed = false;
-    if response.hovered() || response.has_focus() || selected {
-        let close = Rect::from_min_size(rect.right_top() + vec2(-20.0, 0.0), Vec2::splat(20.0));
-        let close_response = ui
-            .interact(
-                close,
-                ui.scope_id().with(("unstage", item.id)),
-                Sense::click(),
-            )
-            .tab_stop(Stop::ReviewRemove(index));
-        close_response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                true,
-                crate::i18n::gettext(locale, "Remove attachment"),
-            )
-        });
-        ui.painter()
-            .circle_filled(close.center(), 10.0, palette.overlay);
-        theme::paint_icon(ui, Icon::X, close, 12.0, palette.text);
-        removed = close_response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked();
-    }
-    let clicked = response.clicked();
-    response
-        .on_hover_text(label)
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    (clicked, removed)
-}
-
-/// Large selected file, below the chat header and above its existing caption field.
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let selected = selected(app, ui.ctx());
-    let Some(item) = app.pending.get_mut(selected) else {
+pub(crate) fn sync(app: &App, host: WindowHost<'_>) {
+    let Some(view) = host.view() else { return };
+    let mut token = identity(app);
+    if token == 0 && STATE.with_borrow(|s| s.token == 0) {
         return;
-    };
-    let target = item.id;
-    let can_edit = editable(&item.item);
-    let name = file_name(&item.item);
-    let mut preview = false;
-    let mut markup = false;
-    let mut edit = false;
-    let mut close = false;
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(8.0);
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let mut button = |icon, label: &str, stop| {
-                let plate = ui.painter().add(egui::Shape::Noop);
-                let response =
-                    theme::icon_button(ui, icon, 20.0, palette.secondary, palette.text, label)
-                        .tab_stop(stop);
-                ui.painter().set(
-                    plate,
-                    super::conversation::glass_button(&palette, response.rect),
-                );
-                response.clicked()
-            };
-            close = button(
-                Icon::X,
-                &crate::i18n::gettext(app.locale, "Discard attachments"),
-                Stop::ReviewClose,
-            );
-            if !matches!(item.item, Pending::Picture { .. }) {
-                preview = button(Icon::Eye, "Quick Look", Stop::ReviewPreview);
-            }
-            if can_edit {
-                markup = button(Icon::Pencil, "Markup", Stop::ReviewMarkup);
-            }
-            if can_edit {
-                edit = button(
-                    Icon::Crop,
-                    &crate::i18n::gettext(app.locale, "Edit picture"),
-                    Stop::ReviewEdit,
-                );
-            }
-        });
-    });
-    let rect = ui.available_rect_before_wrap().shrink(20.0);
-    if rect.is_positive() {
-        if let Some(image) = image(ui, item, rect.size()) {
-            if let Ok(egui::load::TexturePoll::Ready { texture }) =
-                image.load_for_size(ui.ctx(), rect.size())
-            {
-                let scale = (rect.width() / texture.size.x).min(rect.height() / texture.size.y);
-                let photo = Rect::from_center_size(rect.center(), texture.size * scale);
-                let radius = egui::CornerRadius::same(12);
-                ui.painter()
-                    .add(palette.float_shadow().as_shape(photo, radius));
-                image.corner_radius(radius).paint_at(ui, photo);
-                ui.painter().rect_stroke(
-                    photo,
-                    radius,
-                    Stroke::new(1.0, palette.text.gamma_multiply(0.08)),
-                    egui::StrokeKind::Inside,
-                );
-            } else {
-                image.max_size(rect.size()).paint_at(ui, rect);
-            }
-        } else if matches!(item.item, Pending::Picture { .. }) {
-            theme::paint_spinner(ui, rect, 24.0, palette.secondary);
-        } else {
-            let mut body = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(rect)
-                    .layout(Layout::top_down(Align::Center)),
-            );
-            body.add_space((rect.height() / 2.0 - 65.0).max(0.0));
-            let (icon, _) = body.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-            theme::paint_icon(&body, Icon::FileText, icon, 54.0, palette.secondary);
-            body.add(egui::Label::new(egui::RichText::new(name).color(palette.text)).wrap());
-            let size = match &item.item {
-                Pending::Picture { .. } => None,
-                Pending::File(path) | Pending::Document(path) => file_size(ui.ctx(), path),
-            };
-            if let Some(size) = size {
-                body.label(egui::RichText::new(crate::util::bytes(size)).color(palette.secondary));
-            }
+    }
+    let mut state = STATE.with_borrow_mut(std::mem::take);
+    if app.picture_edit.is_none()
+        && app.sticker_view.is_none()
+        && state.stage.is_none_or(|(_, key)| key != token)
+    {
+        token = 0
+    }
+    if state.token != token {
+        state.sticker = None;
+        state.original = None;
+        if token == 0 {
+            // SAFETY: the host is alive on the main thread.
+            unsafe { fs_media_review(view, std::ptr::null(), notify) }
         }
     }
-    if markup {
-        app.actions.push(Action::MarkupPicture(Some(target)));
+    state.token = token;
+    state.host = view as usize;
+    if token != 0 {
+        present(app, view, &mut state)
     }
-    if preview {
-        app.actions.push(Action::PreviewAttachment(target));
-    }
-    if edit {
-        app.actions.push(Action::EditPicture(target));
-    }
-    if close {
-        app.actions.push(Action::ClearPending);
-    }
+    STATE.with_borrow_mut(|s| *s = state)
 }
 
-/// File inspection happens off the UI thread; only the selected file's answer is retained.
-#[derive(Clone)]
-struct FileSize {
-    path: std::path::PathBuf,
-    size: std::sync::Arc<std::sync::OnceLock<Option<u64>>>,
-}
-
-fn file_size(ctx: &egui::Context, path: &std::path::Path) -> Option<u64> {
-    let key = egui::Id::unique("attachment-review-file-size");
-    let current = ctx.data(|data| data.get_temp::<FileSize>(key));
-    if let Some(current) = current.filter(|current| current.path == path) {
-        return current.size.get().copied().flatten();
-    }
-    let size = std::sync::Arc::new(std::sync::OnceLock::new());
-    ctx.data_mut(|data| {
-        data.insert_temp(
-            key,
-            FileSize {
-                path: path.to_owned(),
-                size: size.clone(),
-            },
-        )
-    });
-    let path = path.to_owned();
-    let ctx = ctx.clone();
-    let _ = std::thread::Builder::new()
-        .name("attachment-info".into())
-        .spawn(move || {
-            let _ = size.set(std::fs::metadata(path).ok().map(|info| info.len()));
-            ctx.request_repaint();
+fn present(app: &App, view: *mut c_void, s: &mut State) {
+    let p = app.palette;
+    let mut f = Frame {
+        token: s.token,
+        scale: s.scale,
+        strip: s.strip,
+        stage: s.stage.map_or([0.; 4], |v| v.0),
+        background: p.window.to_srgba_unmultiplied(),
+        accent: p.accent.to_srgba_unmultiplied(),
+        ink: p.text.to_srgba_unmultiplied(),
+        dim: p.secondary.to_srgba_unmultiplied(),
+        shadow: p.shadow.to_srgba_unmultiplied(),
+        ..Default::default()
+    };
+    let mut labels = [
+        "Add attachments",
+        "Remove attachment",
+        "Send",
+        "Discard attachments",
+        "Quick Look",
+        "Markup",
+        "Edit picture",
+        "Cancel (Esc)",
+        "Keep this crop",
+        "Turn left",
+        "Turn right",
+        "Reset",
+        "Photo {}",
+        "Attachment {}",
+        "Add to favorites",
+        "Play the sticker's sound",
+        "",
+        "",
+    ]
+    .map(|key| crate::i18n::gettext(app.locale, key).into_owned());
+    let mut items = Vec::new();
+    if let Some(edit) = &app.picture_edit {
+        f.mode = 1;
+        f.turns = edit.turns;
+        (f.width, f.height) = edit.displayed_size();
+        let c = edit.crop;
+        f.crop = [c.x, c.y, c.width, c.height];
+        let mut item = Item {
+            id: edit.target,
+            ..Default::default()
+        };
+        let staged = app.pending.iter().find(|s| s.id == edit.target);
+        match (&edit.source, staged) {
+            (PictureSource::File(path), _) => {
+                item.path = text(path.to_str().unwrap_or_default());
+                item.kind = 1
+            }
+            (PictureSource::Pasted(rgba), Some(staged)) if matches!(&staged.item,Pending::Picture{rgba:source,..} if std::sync::Arc::ptr_eq(source,rgba)) =>
+            {
+                // The first crop can reuse the draft's bounded preview. A
+                // second crop after the file replaced it needs its original.
+                item = Item::staged(staged);
+            }
+            (PictureSource::Pasted(rgba), _) => {
+                item.kind = 2;
+                let result = s.original.get_or_insert_with(|| {
+                    let result = std::sync::Arc::new(std::sync::OnceLock::new());
+                    let out = result.clone();
+                    let owner = app.process_waker();
+                    let rgba = rgba.clone();
+                    let (w, h) = (edit.width as usize, edit.height as usize);
+                    let _ = std::thread::Builder::new()
+                        .name("crop-preview".into())
+                        .spawn(move || {
+                            let _ = out.set(crate::backend::picture_edit::preview(w, h, &rgba));
+                            owner.wake();
+                        });
+                    result
+                });
+                if let Some(Some(image)) = result.get() {
+                    item.rgba(image.size, image.pixels().as_flattened(), false)
+                }
+            }
+        }
+        items.push(item);
+    } else if let Some(preview) = &app.sticker_view {
+        f.mode = 2;
+        labels[16] = preview.pack_name().unwrap_or_default().to_owned();
+        labels[17] = preview.publisher().unwrap_or_default().to_owned();
+        if preview.path().extension().is_none_or(|ext| ext != "was") {
+            f.favorite = 1;
+            if preview.favorite(&app.stickers_saved).is_some() {
+                f.favorite = 2;
+                labels[14] = crate::i18n::gettext(app.locale, "Remove from favorites").into_owned();
+            }
+        }
+        if let Some(message) = &preview.sound
+            && let Some(audio) = app
+                .open_chat
+                .as_ref()
+                .and_then(|chat| app.conversations.get(chat))
+                .and_then(|c| c.message(message))
+                .and_then(|m| m.content.sticker_audio())
+        {
+            f.sound = match (app.player.status(message).state, &audio.state) {
+                (crate::audio::State::Loading, _) | (_, MediaState::Downloading) => 3,
+                (crate::audio::State::Playing, _) => {
+                    labels[15] =
+                        crate::i18n::gettext(app.locale, "Stop the sticker's sound").into_owned();
+                    2
+                }
+                (_, MediaState::Failed(e)) => {
+                    labels[15] = e.clone();
+                    4
+                }
+                _ => 1,
+            };
+        }
+        let owner = app.process_waker();
+        let play = s.sticker.get_or_insert_with(|| {
+            Playback::load(preview.path(), preview.animated(), owner.clone())
         });
-    None
+        let mut item = Item {
+            kind: 2,
+            ..Default::default()
+        };
+        if let Some((image, i)) = play.current(f.sound == 2, &owner) {
+            item.id = i as u64 + 1;
+            item.rgba(image.size, image.pixels().as_flattened(), false);
+        }
+        items.push(item);
+    } else {
+        f.selected = s
+            .selected
+            .get(&scope(app))
+            .copied()
+            .filter(|id| app.staged_at(*id).is_some())
+            .unwrap_or(app.pending[0].id);
+        items.extend(app.pending.iter().map(Item::staged));
+    }
+    let strings = labels.each_ref().map(|s| text(s));
+    f.labels = strings.as_ptr();
+    f.items = items.as_ptr();
+    f.count = items.len();
+    // SAFETY: the synchronous call borrows the strings, tiles and current
+    // pixels. Swift copies any bytes it uses after this call.
+    unsafe { fs_media_review(view, &f, notify) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_events_require_the_same_draft_and_recheck_editability() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        crate::demo::populate(&mut app);
+        let id = app.stage(Pending::Document("picture.png".into()));
+        begin(&mut app);
+        let token = identity(&app);
+        assert_ne!(token, 0);
+        STATE.with_borrow_mut(|s| s.token = token);
+        app.actions.clear();
+        notify(token, 7, id, 0., 0.);
+        begin(&mut app);
+        assert!(app.actions.is_empty(), "a document is never cropped");
+        notify(token, 5, id, 0., 0.);
+        begin(&mut app);
+        assert_eq!(app.actions, vec![Action::PreviewAttachment(id)]);
+        notify(token, 3, id, 0., 0.);
+        begin(&mut app);
+        app.stage(Pending::Document("another.pdf".into()));
+        assert!(
+            !bar(&app, [0.; 4], 1.),
+            "a stale send must not include new files"
+        );
+        close();
+    }
+
+    #[test]
+    fn native_view_only_borrows_bounded_valid_paste_data() {
+        let mut item = Item::default();
+        let pixel = [12, 14, 16, 255];
+        item.rgba([1025, 1], &pixel, true);
+        assert!(item.pixels.is_null());
+        item.rgba([1, 1], &pixel[..3], true);
+        assert!(item.pixels.is_null());
+        item.rgba([1, 1], &pixel, true);
+        assert_eq!(item.pixels, pixel.as_ptr());
+        assert_eq!(item.straight, 1);
+    }
 }

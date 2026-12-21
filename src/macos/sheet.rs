@@ -46,6 +46,9 @@ impl Button {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Field {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
+    pub disabled: bool,
     pub id: String,
     pub placeholder: String,
     pub initial: String,
@@ -82,6 +85,10 @@ pub struct Row {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Picker {
+    pub clear_on_pick: bool,
+    /// A row action like Unblock. A list without search or an action is read only.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub action: String,
     pub placeholder: String,
     /// The search text the field starts with.
     pub search: String,
@@ -94,6 +101,8 @@ pub struct Picker {
 /// replaces it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Spec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub key: String,
     pub title: String,
     pub paragraphs: Vec<String>,

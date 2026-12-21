@@ -26,8 +26,57 @@ use fs_whats_core::video::{Planes, convert};
 pub use fs_whats_core::video::{orientation_turns, rgb_image};
 
 mod native;
-pub use native::install;
-pub(crate) use native::metal_bytes;
+use eframe::egui_wgpu::RenderState;
+
+// Only legacy surfaces such as a status card need a renderer registration.
+// AppKit's video layer takes the CVPixelBuffer directly.
+struct Imported {
+    renderer: std::sync::Weak<RenderState>,
+    id: egui::TextureId,
+    pixels: Arc<native::Surface>,
+}
+
+impl Imported {
+    fn register(ctx: &egui::Context, pixels: &Arc<native::Surface>) -> Option<Self> {
+        let state = renderer(ctx)?;
+        let view = pixels.texture(&state.device)?;
+        let id = state.renderer.write().register_native_texture(
+            &state.device,
+            &view,
+            wgpu::FilterMode::Linear,
+        );
+        Some(Self {
+            renderer: Arc::downgrade(&state),
+            id,
+            pixels: Arc::clone(pixels),
+        })
+    }
+}
+impl Drop for Imported {
+    fn drop(&mut self) {
+        if let Some(state) = self.renderer.upgrade() {
+            state.renderer.write().free_texture(&self.id)
+        }
+    }
+}
+fn renderer_id() -> egui::Id {
+    egui::Id::unique("video-metal")
+}
+pub fn install(ctx: &egui::Context, state: &RenderState) {
+    ctx.data_mut(|d| d.insert_temp(renderer_id(), Arc::new(state.clone())));
+}
+fn renderer(ctx: &egui::Context) -> Option<Arc<RenderState>> {
+    ctx.data(|d| d.get_temp(renderer_id()))
+}
+pub(crate) fn metal_bytes(ctx: &egui::Context) -> Option<usize> {
+    use objc2_metal::MTLDevice;
+    let state = renderer(ctx)?;
+    // SAFETY: the device guard covers the read of currentAllocatedSize.
+    unsafe {
+        let metal = state.device.as_hal::<wgpu::hal::api::Metal>()?;
+        Some(metal.raw_device().currentAllocatedSize())
+    }
+}
 
 enum Picture {
     Cpu(RgbaImage),
@@ -613,7 +662,7 @@ struct Session {
     decoded: bool,
     inline: Option<Inline>,
     texture: Option<TextureHandle>,
-    imported: Option<native::Imported>,
+    imported: Option<Imported>,
     /// The last frame can be uploaded again if the window is replaced.
     last_frame: Option<Arc<ColorImage>>,
     clock: Clock,
@@ -714,12 +763,13 @@ impl Session {
 
     fn show(&mut self, ctx: &egui::Context, frame: Picture) {
         if let Some(inline) = &mut self.inline {
+            self.last_frame = None;
             inline.picture = Some(frame);
             inline.serial = inline.serial.wrapping_add(1);
             return;
         }
         if let Picture::Native(pixels) = &frame
-            && let Some(imported) = pixels.import(ctx)
+            && let Some(imported) = Imported::register(ctx, pixels)
         {
             self.imported = Some(imported);
             self.texture = None;
@@ -729,10 +779,11 @@ impl Session {
         let Some(image) = frame.image() else {
             return;
         };
-        {
-            self.imported = None;
-        }
-        let image = Arc::new(crate::ui::pixels::display(image));
+        self.upload(ctx, Arc::new(crate::bounded_image::texture_image(image)));
+    }
+
+    fn upload(&mut self, ctx: &egui::Context, image: Arc<ColorImage>) {
+        self.imported = None;
         match &mut self.texture {
             Some(texture) => texture.set(Arc::clone(&image), TextureOptions::LINEAR),
             None => {
@@ -757,7 +808,7 @@ struct Inline {
 
 pub(crate) enum InlinePixels<'a> {
     Surface(*const std::ffi::c_void),
-    Image(&'a RgbaImage),
+    Image { size: [usize; 2], rgba: &'a [u8] },
 }
 
 impl Player {
@@ -767,31 +818,40 @@ impl Player {
             let picture = s
                 .imported
                 .take()
-                .map(|frame| Picture::Native(frame.pixels.clone()))
-                .or_else(|| {
-                    s.last_frame.take().map(|image| {
-                        Picture::Cpu(crate::ui::pixels::decoded(Arc::unwrap_or_clone(image)))
-                    })
-                });
+                .map(|frame| Picture::Native(frame.pixels.clone()));
+            // A paused CPU frame may still be shared by the renderer. Borrow
+            // its pixels in place until a new decoder frame supersedes it.
             s.texture = None;
             s.inline = Some(Inline { picture, serial: 1 });
-        } else if !enabled
-            && let Some(inline) = s.inline.take()
-            && let Some(picture) = inline.picture
-        {
-            s.show(ctx, picture);
+        } else if !enabled && let Some(inline) = s.inline.take() {
+            if let Some(picture) = inline.picture {
+                s.show(ctx, picture);
+            } else if let Some(image) = s.last_frame.take() {
+                s.upload(ctx, image);
+            }
         }
     }
 
     pub(crate) fn inline_pixels(&self) -> Option<(u64, InlinePixels<'_>)> {
-        let inline = self.session.as_ref()?.inline.as_ref()?;
-        Some((
-            inline.serial,
-            match inline.picture.as_ref()? {
-                Picture::Native(surface) => InlinePixels::Surface(surface.borrowed_pixel_buffer()),
-                Picture::Cpu(image) => InlinePixels::Image(image),
+        let session = self.session.as_ref()?;
+        let inline = session.inline.as_ref()?;
+        let pixels = match inline.picture.as_ref() {
+            Some(Picture::Native(surface)) => {
+                InlinePixels::Surface(surface.borrowed_pixel_buffer())
+            }
+            Some(Picture::Cpu(image)) => InlinePixels::Image {
+                size: image.size,
+                rgba: image.pixels().as_flattened(),
             },
-        ))
+            None => {
+                let image = session.last_frame.as_ref()?;
+                InlinePixels::Image {
+                    size: image.resolution(),
+                    rgba: image.as_raw(),
+                }
+            }
+        };
+        Some((inline.serial, pixels))
     }
 }
 
@@ -816,13 +876,17 @@ impl Player {
     /// Re-upload the current frame when the player moves to a new window.
     pub fn attach(&mut self, ctx: &egui::Context) {
         if let Some(session) = &mut self.session {
+            if session.inline.is_some() {
+                return;
+            }
             if let Some(frame) = session.imported.take() {
                 session.show(ctx, Picture::Native(frame.pixels.clone()));
                 return;
             }
-            session.texture = session.last_frame.as_ref().map(|image| {
-                ctx.load_texture("video-frame", Arc::clone(image), TextureOptions::LINEAR)
-            });
+            session.texture = None;
+            if let Some(image) = session.last_frame.take() {
+                session.upload(ctx, image)
+            }
         }
     }
     pub fn new(waker: Waker) -> Self {
@@ -1302,7 +1366,7 @@ impl Iterator for Frames {
             match self.receiver.recv().ok()? {
                 Delivery::Length(length) => self.length = Some(length),
                 Delivery::Frame(at, image) => {
-                    return Some((at, crate::ui::pixels::display(image.image()?)));
+                    return Some((at, crate::bounded_image::texture_image(image.image()?)));
                 }
                 Delivery::End => return None,
                 Delivery::Unsupported(reason) => {
@@ -1608,7 +1672,7 @@ mod tests {
 
     /// The conversion as the interface draws it, for the assertions below.
     fn colors(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
-        crate::ui::pixels::display(convert(planes, out, turns))
+        crate::bounded_image::texture_image(convert(planes, out, turns))
     }
 
     const SAMPLE: &str = concat!(
@@ -1724,19 +1788,40 @@ mod tests {
             .show(&ctx, Picture::Cpu(pixels.clone()));
         player.pause();
         assert!(player.status("clip").unwrap().frame.is_none());
-        let (_, InlinePixels::Image(frame)) = player.inline_pixels().unwrap() else {
+        let (_, InlinePixels::Image { size, rgba }) = player.inline_pixels().unwrap() else {
             panic!()
         };
-        assert_eq!(frame.words, pixels.words);
+        assert_eq!(size, pixels.size);
+        assert_eq!(rgba, pixels.pixels().as_flattened());
         player.route_inline(false, &ctx);
         assert!(player.inline_pixels().is_none());
         assert_eq!(
             player.status("clip").unwrap().frame.unwrap().resolution(),
             [4, 3]
         );
+        let retained = player.session.as_ref().unwrap().last_frame.clone().unwrap();
         player.route_inline(true, &ctx);
+        player.attach(&ctx);
         assert!(player.session.as_ref().unwrap().texture.is_none());
-        assert!(player.inline_pixels().is_some());
+        let (_, InlinePixels::Image { rgba, .. }) = player.inline_pixels().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            rgba.as_ptr(),
+            retained.as_raw().as_ptr(),
+            "no copy on native handoff"
+        );
+        player.route_inline(false, &ctx);
+        assert!(Arc::ptr_eq(
+            &retained,
+            player
+                .session
+                .as_ref()
+                .unwrap()
+                .last_frame
+                .as_ref()
+                .unwrap()
+        ));
     }
 
     #[test]
@@ -1746,7 +1831,7 @@ mod tests {
         player.silence();
         player.toggle("clip", Path::new(SAMPLE));
         let pixels = RgbaImage::filled([4, 3], [32, 64, 96, 255]);
-        let image = crate::ui::pixels::display(pixels.clone());
+        let image = crate::bounded_image::texture_image(pixels.clone());
         player
             .session
             .as_mut()
@@ -2440,7 +2525,7 @@ fn native_reader_scales_and_seeks_without_software_fallback() {
     };
     assert_eq!(time, from);
     assert_eq!(surface.size(), [320, 180]);
-    assert!(surface.import(&egui::Context::default()).is_none());
+    assert!(Imported::register(&egui::Context::default(), &surface).is_none());
     let image = surface.image(surface.size()).unwrap();
     assert!(image.pixels().iter().all(|p| p[3] == 255));
 }

@@ -39,10 +39,10 @@ pub(super) fn frame(app: &App) -> Movie {
         movie.serial = serial;
         match pixels {
             InlinePixels::Surface(p) => movie.surface = p,
-            InlinePixels::Image(image) => {
-                movie.rgba = image.words.as_ptr().cast();
-                movie.width = image.size[0] as u32;
-                movie.height = image.size[1] as u32;
+            InlinePixels::Image { size, rgba } => {
+                movie.rgba = rgba.as_ptr();
+                movie.width = size[0] as u32;
+                movie.height = size[1] as u32;
             }
         }
     }

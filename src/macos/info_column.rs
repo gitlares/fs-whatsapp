@@ -51,6 +51,7 @@ pub struct Frame {
     pub rect: [f32; 4],
     pub clip: [f32; 4],
     pub hidden: bool,
+    pub overlay: bool,
     pub json: String,
     /// Identifies the page's subject, so a new one starts at the top.
     pub key: String,
@@ -103,7 +104,13 @@ pub(crate) fn submit(frame: Frame) {
 }
 
 /// Called after layout: shows, moves or removes the column to match this frame.
-pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
+pub fn sync(ppp: f32, inspector: WindowHost<'_>, window: WindowHost<'_>, covered: bool) {
+    // A narrow chat has no inspector canvas. Its overlay is in window coordinates.
+    let host = if with(|state| state.pending.as_ref().is_some_and(|frame| frame.overlay)) {
+        window
+    } else {
+        inspector
+    };
     let Some(view) = host.view() else {
         return;
     };

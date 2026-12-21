@@ -116,7 +116,7 @@ fn unpack(rect: [u32; 4]) -> [f64; 4] {
     rect.map(|v| f64::from(v as i32) / 100.0)
 }
 
-fn wake_process() {
+pub(crate) extern "C" fn wake_process() {
     if let Some(worker) = PROCESS.get() {
         worker.wake();
     }

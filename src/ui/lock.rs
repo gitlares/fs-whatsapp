@@ -1,205 +1,112 @@
-//! The lock screen: everything the app lock hides is left undrawn, and the
-//! window shows only this card.
+//! The password never passes through a general text editor, UI snapshot,
+//! clipboard or a serialized view model. AppKit submits it to the lock only.
+use crate::{app::App, app_lock::Forgetting, i18n::gettext, macos::WindowHost, model::Action};
+use std::ffi::{CString, c_char, c_void};
 
-use egui::{Align, Key, Layout, Modifiers};
-
-use crate::app::App;
-use crate::app_lock::Forgetting;
-use crate::i18n::gettext;
-use crate::model::Action;
-use crate::theme;
-
-/// The password field, which takes the keyboard as the screen appears.
-pub const PASSWORD_ID: &str = "app-lock-password";
-
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    keys(app, ui.ctx());
-    let tagline = gettext(app.locale, "FS Whats is locked");
-    super::login::card(app, ui, "lock", &tagline, |app, ui| {
-        match app.app_lock.forgetting {
-            Forgetting::No => password(app, ui),
-            Forgetting::Confirming => confirm_unlink(app, ui),
-            Forgetting::Unlinking => {
-                let label = gettext(app.locale, "Unlinking this computer…");
-                super::login::busy(ui, app.palette.accent, &label);
-            }
-        }
-    });
+unsafe extern "C" {
+    fn fs_secure_card(
+        view: *mut c_void,
+        mode: i32,
+        enabled: bool,
+        ppp: f64,
+        labels: *const *const c_char,
+        colors: *const u8,
+        wake: extern "C" fn(),
+        target: *mut c_void,
+        submit: extern "C" fn(*mut c_void, *const u8, usize),
+    ) -> i32;
 }
 
-/// Only quitting and closing the window work while locked; every other
-/// shortcut would reach what the lock hides.
-fn keys(app: &mut App, ctx: &egui::Context) {
-    let confirming = app.app_lock.forgetting == Forgetting::Confirming;
-    ctx.input_mut(|input| {
-        if super::keys::take_quit(input) {
-            app.actions.push(Action::Quit);
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::W) {
-            app.actions.push(Action::CloseWindow);
-        }
-        if confirming && input.consume_key(Modifiers::NONE, Key::Escape) {
-            app.actions.push(Action::ForgotAppPassword(false));
-        }
-    });
-}
-
-fn password(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let locale = app.locale;
-    theme::paragraph(
-        ui,
-        gettext(locale, "Enter your password to unlock."),
-        theme::regular(13.5),
-        palette.secondary,
-    );
-    let id = egui::Id::unique(PASSWORD_ID);
-    // TextEdit surrenders focus on Enter; take the key before drawing it.
-    let mut submit = ui.memory(|memory| memory.has_focus(id))
-        && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
-    let checking = app.app_lock.checking();
-    let field = ui.add_enabled(
-        !checking,
-        egui::TextEdit::singleline(&mut app.app_lock.entry)
-            .id(id)
-            .password(true)
-            .hint_text(gettext(locale, "Password"))
-            .desired_width(f32::INFINITY),
-    );
-    if ui.memory(|memory| memory.focused().is_none()) && !checking {
-        field.request_focus();
-    }
-    if let Some(wait) = app.app_lock.wait_left() {
-        let seconds = wait.as_secs_f32().ceil().max(1.0) as u64;
-        let text = gettext(
-            locale,
-            "Too many wrong passwords. Try again in {seconds} s.",
-        )
-        .replace("{seconds}", &seconds.to_string());
-        theme::paragraph(ui, text, theme::regular(13.0), palette.danger);
-        ui.ctx()
-            .request_repaint_after(wait.min(std::time::Duration::from_millis(250)));
+pub(crate) fn labels(app: &App) -> [String; 9] {
+    let l = app.locale;
+    let mut result=["FS Whats is locked","Enter your password to unlock.","Password","Unlock",
+        "Forgot password? Unlink this computer","Unlink this computer?",
+        "Without the password, the only way back in is to unlink. This removes the device from WhatsApp, deletes the chats stored here, and turns the app lock off. You can link again with a new code.",
+        "Cancel","Unlink"].map(|s|gettext(l,s).into_owned());
+    if app.app_lock.forgetting == Forgetting::Unlinking {
+        result[1] = gettext(l, "Unlinking this computer…").into_owned();
+    } else if let Some(wait) = app.app_lock.wait_left() {
+        result[1] = gettext(l, "Too many wrong passwords. Try again in {seconds} s.")
+            .replace("{seconds}", &wait.as_secs_f32().ceil().max(1.).to_string());
     } else if app.app_lock.wrong {
-        theme::paragraph(
-            ui,
-            gettext(locale, "Wrong password. Try again."),
-            theme::regular(13.0),
-            palette.danger,
-        );
+        result[1] = gettext(l, "Wrong password. Try again.").into_owned();
     }
-    ui.add_space(4.0);
-    let ready = app.app_lock.can_try();
-    if checking {
-        theme::spinner(ui, 20.0, palette.accent);
-    } else {
-        submit |= ui
-            .add_enabled_ui(ready, |ui| {
-                theme::pill_button(ui, &palette, &gettext(locale, "Unlock"), true)
-            })
-            .inner
-            .clicked();
+    result
+}
+
+extern "C" fn submit(target: *mut c_void, bytes: *const u8, len: usize) {
+    if bytes.is_null() || len == 0 {
+        return;
     }
-    if submit && ready {
-        app.actions.push(Action::UnlockApp);
-    }
-    ui.add_space(10.0);
-    if theme::link(
-        ui,
-        gettext(locale, "Forgot password? Unlink this computer"),
-        theme::regular(13.0),
-        palette.accent,
-    )
-    .clicked()
+    // SAFETY: Swift calls once, synchronously, before returning from
+    // fs_secure_card. Neither the pointer nor the UTF-8 slice escapes.
+    let app = unsafe { &mut *target.cast::<App>() };
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+    if app.app_lock.is_locked()
+        && app.app_lock.forgetting == Forgetting::No
+        && !app.app_lock.checking()
+        && app.app_lock.wait_left().is_none()
+        && let Ok(password) = std::str::from_utf8(bytes)
     {
-        app.actions.push(Action::ForgotAppPassword(true));
+        app.app_lock.entry = password.to_owned();
+        app.actions.push(Action::UnlockApp);
+        crate::macos::wake_process();
     }
 }
 
-fn confirm_unlink(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let locale = app.locale;
-    theme::text(
-        ui,
-        gettext(locale, "Unlink this computer?"),
-        theme::semibold(16.0),
-        palette.text,
-    );
-    theme::paragraph(
-        ui,
-        gettext(
-            locale,
-            "Without the password, the only way back in is to unlink. This removes the device from WhatsApp, deletes the chats stored here, and turns the app lock off. You can link again with a new code.",
-        ),
-        theme::regular(13.5),
-        palette.text,
-    );
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if super::dialogs::danger_button(ui, app, &gettext(locale, "Unlink")).clicked() {
-                app.actions.push(Action::UnlinkLockedApp);
-            }
-            if theme::pill_button(ui, &palette, &gettext(locale, "Cancel"), false).clicked() {
-                app.actions.push(Action::ForgotAppPassword(false));
-            }
-        });
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Runs the lock screen's keys on one Q press.
-    fn press_q(modifiers: Modifiers) -> (Vec<Action>, bool) {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            crate::settings::Settings::default(),
-        )
-        .0;
-        let ctx = egui::Context::default();
-        let mut survived = false;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: Key::Q,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
-                ..Default::default()
-            },
-            |ui| {
-                keys(&mut app, ui.ctx());
-                survived = ui.ctx().input(|input| {
-                    input
-                        .events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::Key { key: Key::Q, .. }))
-                });
-            },
-        );
-        output.textures_delta.clear();
-        (std::mem::take(&mut app.actions), survived)
-    }
-
-    /// Ctrl+Q quits the locked app, but Ctrl+Alt+Q / AltGr+Q stays for the
-    /// password field.
-    #[test]
-    fn alt_q_types_in_the_password_but_ctrl_q_quits() {
-        for command in [
-            Modifiers::COMMAND,
-            Modifiers::CTRL | Modifiers::COMMAND,
-            Modifiers::MAC_CMD | Modifiers::COMMAND,
-        ] {
-            let (actions, survived) = press_q(command);
-            assert!(actions.iter().any(|a| matches!(a, Action::Quit)));
-            assert!(!survived);
-            let (actions, survived) = press_q(command | Modifiers::ALT);
-            assert!(!actions.iter().any(|a| matches!(a, Action::Quit)));
-            assert!(survived);
+pub fn sync(app: &mut App, host: WindowHost<'_>, ppp: f32) {
+    let Some(view) = host.view() else { return };
+    let mode = if !app.app_lock.is_locked() {
+        0
+    } else {
+        match app.app_lock.forgetting {
+            Forgetting::Confirming => 2,
+            Forgetting::Unlinking => 3,
+            Forgetting::No if app.app_lock.checking() => 4,
+            Forgetting::No => 1,
         }
-    }
+    };
+    let labels = (mode != 0).then(|| labels(app).map(|s| CString::new(s).unwrap_or_default()));
+    let ptrs = labels
+        .as_ref()
+        .map(|l| l.each_ref().map(|s| s.as_ptr()))
+        .unwrap_or([std::ptr::null(); 9]);
+    let p = app.palette;
+    let colors = [
+        p.window,
+        p.panel,
+        p.text,
+        if app.app_lock.wrong || app.app_lock.wait_left().is_some() {
+            p.danger
+        } else {
+            p.secondary
+        },
+        p.accent,
+        p.danger,
+        p.outline,
+    ]
+    .map(|c| c.to_srgba_unmultiplied());
+    // SAFETY: all borrowed arguments remain live until return. Only the
+    // no-argument static wake function is retained by the native view.
+    let event = unsafe {
+        fs_secure_card(
+            view,
+            mode,
+            app.app_lock.wait_left().is_none(),
+            ppp.into(),
+            ptrs.as_ptr(),
+            colors.as_flattened().as_ptr(),
+            crate::macos::wake_process,
+            std::ptr::from_mut(app).cast(),
+            submit,
+        )
+    };
+    let action = match (mode, event) {
+        (1, 2) => Action::ForgotAppPassword(true),
+        (2, 3) => Action::ForgotAppPassword(false),
+        (2, 4) => Action::UnlinkLockedApp,
+        _ => return,
+    };
+    app.actions.push(action);
+    crate::macos::wake_process();
 }

@@ -46,10 +46,111 @@ use egui::ColorImage;
 use egui::load::{Bytes, BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
 use image::ImageFormat;
 mod decode;
+use crate::image_cache::{BUDGET, Registry};
 use decode::{Bound, PHOTO, Resize, THUMBNAIL};
 
-fn display_image(decoded: decode::Raster) -> ColorImage {
-    crate::ui::pixels::display(decoded.image).with_source_size(egui::Vec2::from(decoded.source))
+fn registry(ctx: &egui::Context) -> Registry {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Registry>(egui::Id::unique("image-cache"))
+            .clone()
+    })
+}
+
+/// Submit encoded bytes only on a new registration. Never call a renderer
+/// while holding the residency lock.
+pub fn include(ctx: &egui::Context, uri: &str, bytes: &[u8]) {
+    if registry(ctx).include(uri, ctx.cumulative_frame_nr()) {
+        ctx.include_bytes(uri.to_owned(), bytes.to_vec());
+    }
+}
+
+pub fn touch(ctx: &egui::Context, uri: &str) {
+    registry(ctx).touch(uri, ctx.cumulative_frame_nr());
+}
+
+/// Replacing a file invalidates both its scaled and its fitted variants.
+pub fn forget(ctx: &egui::Context, uri: &str) {
+    let variants = registry(ctx).forget(uri, |key| file_of(key) == uri);
+    ctx.forget_image(uri);
+    for key in variants {
+        ctx.forget_image(&key);
+    }
+}
+
+pub fn sweep(ctx: &egui::Context) {
+    trim(ctx, BUDGET);
+}
+
+pub(crate) fn trim(ctx: &egui::Context, budget: usize) {
+    for uri in registry(ctx).trim(ctx.cumulative_frame_nr(), budget) {
+        ctx.forget_image(&uri);
+    }
+}
+
+/// Local diagnostics only. Never schedule a repaint or print a URI. The
+/// counters overlap on unified memory and must not be added together.
+pub(crate) fn report_memory(ctx: &egui::Context, app: &crate::app::App) {
+    use std::time::{Duration, Instant};
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FS_WHATS_MEMORY").is_some_and(|v| v == "1"));
+    if !*ENABLED {
+        return;
+    }
+    thread_local! {
+        static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = Instant::now();
+    if LAST
+        .get()
+        .is_some_and(|last| now.duration_since(last) < Duration::from_secs(5))
+    {
+        return;
+    }
+    LAST.set(Some(now));
+    let (visible, idle) = registry(ctx).usage(ctx.cumulative_frame_nr());
+    let (count, bytes, atlas) = {
+        let manager = ctx.tex_manager();
+        let textures = manager.read();
+        (
+            textures.num_allocated(),
+            textures
+                .allocated()
+                .map(|(_, meta)| meta.bytes_used())
+                .sum::<usize>(),
+            textures
+                .meta(egui::TextureId::default())
+                .map_or(0, |meta| meta.bytes_used()),
+        )
+    };
+    unsafe extern "C" {
+        fn fs_physical_footprint() -> u64;
+    }
+    // SAFETY: reads only the current task's counters, taking no pointers.
+    let footprint = unsafe { fs_physical_footprint() };
+    let metal = crate::video::metal_bytes(ctx).unwrap_or_default();
+    let mut rows = 0;
+    let mut row_bytes = 0;
+    for chat in app.accounts.iter().flat_map(|a| a.conversations.values()) {
+        rows += chat.messages.len();
+        row_bytes += chat.messages.capacity() * size_of::<crate::model::Message>();
+    }
+    let markup = crate::markup::cached_bytes(ctx);
+    eprintln!(
+        "FS_WHATS_MEMORY footprint_bytes={footprint} metal_bytes={metal} textures={count} texture_bytes={bytes} visible_est_bytes={visible} idle_est_bytes={idle} display_frames={} atlas_bytes={atlas} message_rows={rows} row_capacity_bytes={row_bytes} markup_est_bytes={markup}",
+        app.video.queued_frames()
+    );
+}
+
+/// Only a texture upload needs renderer pixels. Both layouts are aligned,
+/// premultiplied RGBA8, so consuming the raster reuses its allocation.
+pub(crate) fn texture_image(image: crate::model::RgbaImage) -> ColorImage {
+    ColorImage::new(image.size, bytemuck::allocation::cast_vec(image.words))
+}
+
+impl From<decode::Raster> for ColorImage {
+    fn from(decoded: decode::Raster) -> Self {
+        texture_image(decoded.image).with_source_size(egui::Vec2::from(decoded.source))
+    }
 }
 
 fn decode_into(
@@ -59,11 +160,11 @@ fn decode_into(
     side: u32,
     scratch: &mut Vec<u8>,
 ) -> Result<ColorImage, String> {
-    decode::decode_into(bytes, bound, resize, side, scratch).map(display_image)
+    decode::decode_into(bytes, bound, resize, side, scratch).map(ColorImage::from)
 }
 
 fn fit(image: &ColorImage, side: u32) -> ColorImage {
-    crate::ui::pixels::display(decode::fit(image.resolution(), image.as_raw(), side))
+    texture_image(decode::fit(image.resolution(), image.as_raw(), side))
         .with_source_size(image.source_size())
 }
 
@@ -136,6 +237,7 @@ impl Work {
             },
         );
         Request {
+            residency: registry(ctx),
             ctx: ctx.clone(),
             cache: Arc::clone(&self.cache),
             uri: uri.to_owned(),
@@ -180,6 +282,7 @@ impl Work {
 /// A request [`Work::begin`] took a place for, to be finished on whichever
 /// thread does the work.
 struct Request {
+    residency: Registry,
     ctx: egui::Context,
     cache: Cache,
     uri: String,
@@ -209,11 +312,13 @@ impl Request {
             if slot.request != self.request {
                 return;
             }
+            // Charge only this request. Keeping the slot lock until the cost
+            // lands prevents an old worker from weighting a replacement. The
+            // registry does not call into the renderer or acquire loader locks.
+            if let Some(bytes) = cost {
+                self.residency.sized(&self.uri, bytes);
+            }
             slot.answer = Poll::Ready(result.map(Arc::new));
-        }
-        // Never take the egui context lock inside the loader lock.
-        if let Some(bytes) = cost {
-            crate::image_cache::sized(&self.ctx, &self.uri, bytes);
         }
         self.ctx.request_repaint();
     }
@@ -676,6 +781,44 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    use crate::model::RgbaImage;
+    use egui::Color32;
+
+    #[test]
+    fn premultiplying_matches_the_interface_colour_type() {
+        for alpha in 0..=255u8 {
+            for channel in (0..=255u8).step_by(7) {
+                let rgba = [channel, 255 - channel, channel / 2 + 1, alpha];
+                let expected = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], alpha);
+                assert_eq!(
+                    RgbaImage::premultiply(rgba),
+                    expected.to_array(),
+                    "{rgba:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conversion_keeps_size_and_premultiplied_pixels() {
+        let image = RgbaImage {
+            size: [2, 1],
+            words: vec![u32::from_ne_bytes([10, 20, 30, 255]), 0],
+        };
+        let buffer = image.pixels().as_ptr().cast::<u8>();
+        let color = texture_image(image);
+        assert_eq!(
+            color.as_raw().as_ptr(),
+            buffer,
+            "upload reuses the pixel allocation"
+        );
+        assert_eq!(color.resolution(), [2, 1]);
+        assert_eq!(
+            color.pixels(),
+            [Color32::from_rgb(10, 20, 30), Color32::TRANSPARENT]
+        );
+    }
+
     /// The side a desktop GPU reports; no picture here comes near it.
     const LARGE: u32 = 16_384;
 
@@ -891,7 +1034,7 @@ mod tests {
         // The report's own path: a picture picked to send is previewed from
         // its file.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("panorama.png");
+        let path = dir.path().join("猫 panorama 100% #1.png");
         std::fs::write(&path, wide).unwrap();
         match resolve(&loader, &ctx, &crate::util::image_uri(&path)) {
             Ok(ImagePoll::Ready { image }) => assert_eq!(image.resolution(), FITTED),
@@ -1043,11 +1186,12 @@ mod tests {
         let ctx = egui::Context::default();
         let loader = FittedImageLoader::default();
         let (release, wait) = std::sync::mpsc::channel::<()>();
+        touch(&ctx, "bytes://same.png");
         let slow = loader
             .work
             .start(&ctx, "bytes://same.png", "slow".to_owned(), move || {
                 wait.recv().expect("the test lets the worker finish");
-                Ok(ColorImage::new([1, 1], vec![egui::Color32::RED]))
+                Ok(ColorImage::new([2, 1], vec![egui::Color32::RED; 2]))
             });
         // Asked for again meanwhile, and that request is done at once.
         ImageLoader::forget(&loader, "bytes://same.png");
@@ -1061,6 +1205,7 @@ mod tests {
         release.send(()).expect("the slow worker is waiting");
         slow.join().expect("the slow worker ends");
 
+        assert_eq!(registry(&ctx).usage(ctx.cumulative_frame_nr()), (4, 0));
         match loader.work.answer("bytes://same.png") {
             Some(Ok(ImagePoll::Ready { image })) => assert_eq!(
                 image.pixels(),
@@ -1300,7 +1445,7 @@ mod tests {
                 [reference.width() as usize, reference.height() as usize],
                 reference.as_bytes(),
             );
-            let actual = display_image(decode::scaled(
+            let actual = ColorImage::from(decode::scaled(
                 source.as_raw(),
                 [3, 2],
                 4,
@@ -1327,7 +1472,7 @@ mod tests {
         .flatten()
         .copied()
         .collect();
-        let image = display_image(decode::scaled(
+        let image = ColorImage::from(decode::scaled(
             &pixels,
             [4, 2],
             4,
@@ -1342,7 +1487,7 @@ mod tests {
         );
         assert_eq!(image.pixels()[1], egui::Color32::from_gray(150));
 
-        let turned = display_image(decode::scaled(
+        let turned = ColorImage::from(decode::scaled(
             &vec![9; 400 * 200 * 3],
             [400, 200],
             3,
@@ -1469,5 +1614,158 @@ mod tests {
             matches!(result, Err(LoadError::Loading(_))),
             "the bounded loader answers for the bomb"
         );
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+    use crate::image_cache::UNSIZED;
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        ctx
+    }
+
+    fn registered(ctx: &egui::Context, uri: &str) -> bool {
+        ctx.try_load_bytes(uri).is_ok()
+    }
+
+    fn uri(index: usize) -> String {
+        format!("bytes://test-{index:04}")
+    }
+
+    /// How many images of unknown size the budget holds.
+    const UNSIZED_RESIDENT: usize = BUDGET / UNSIZED;
+
+    /// Answers in the same frame, so a test can watch a texture being
+    /// allocated without waiting on a decoding thread.
+    struct ReadyLoader;
+
+    impl egui::load::ImageLoader for ReadyLoader {
+        fn id(&self) -> &str {
+            "fs_whats::bounded_image::residency_tests::ReadyLoader"
+        }
+
+        fn load(
+            &self,
+            _ctx: &egui::Context,
+            _uri: &str,
+            _size_hint: egui::load::SizeHint,
+        ) -> egui::load::ImageLoadResult {
+            Ok(egui::load::ImagePoll::Ready {
+                image: std::sync::Arc::new(egui::ColorImage::example()),
+            })
+        }
+
+        fn forget(&self, _uri: &str) {}
+
+        fn forget_all(&self) {}
+
+        fn byte_size(&self) -> usize {
+            0
+        }
+    }
+
+    /// Draws `shown` and then sweeps, the way a frame of the app does.
+    fn draw(ctx: &egui::Context, shown: &[String]) -> egui::FullOutput {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for uri in shown {
+                ui.add(egui::Image::from_uri(uri.clone()));
+            }
+            sweep(ui.ctx());
+        })
+    }
+
+    fn allocated(ctx: &egui::Context) -> usize {
+        let manager = ctx.tex_manager();
+        manager.read().num_allocated()
+    }
+
+    #[test]
+    fn a_forgotten_image_is_released_and_registers_again_when_drawn() {
+        let ctx = context();
+        include(&ctx, &uri(1), b"image bytes");
+        assert!(registered(&ctx, &uri(1)));
+        include(&ctx, &uri(1), b"new image");
+        assert!(
+            matches!(ctx.try_load_bytes(&uri(1)), Ok(BytesPoll::Ready { bytes, .. }) if bytes.as_ref() == b"image bytes")
+        );
+        forget(&ctx, &uri(1));
+        assert!(
+            !registered(&ctx, &uri(1)),
+            "forgotten at once, not swept later"
+        );
+        include(&ctx, &uri(1), b"image bytes");
+        assert!(registered(&ctx, &uri(1)), "a later draw registers it again");
+    }
+
+    #[test]
+    fn forgetting_a_file_forgets_its_scaled_copies() {
+        let ctx = context();
+        let path = std::path::Path::new("/media/photo.jpg");
+        let file = crate::util::image_uri(path);
+        let scaled = crate::bounded_image::scaled_uri(path, egui::vec2(100.0, 100.0), 1.0);
+        let other = crate::bounded_image::scaled_uri(
+            std::path::Path::new("/media/other.jpg"),
+            egui::vec2(100.0, 100.0),
+            1.0,
+        );
+        include(&ctx, &scaled, b"photo");
+        include(&ctx, &other, b"other");
+        forget(&ctx, &file);
+        assert!(
+            !registered(&ctx, &scaled),
+            "the scaled copy goes with its file"
+        );
+        assert!(registered(&ctx, &other), "another file's copy stays");
+    }
+
+    #[test]
+    fn offscreen_texture_budget_after_scrolling() {
+        let ctx = context();
+        ctx.add_image_loader(Arc::new(ReadyLoader));
+        let bytes = egui::ColorImage::example().as_raw().len();
+        for index in 0..160 {
+            let name = uri(index);
+            include(&ctx, &name, b"fixture");
+            registry(&ctx).sized(&name, bytes);
+            draw(&ctx, &[name]).textures_delta.clear();
+        }
+        draw(&ctx, &[]).textures_delta.clear();
+        let retained = registry(&ctx).count();
+        println!("retained {} textures, {} bytes", retained, retained * bytes);
+        assert_eq!(retained, BUDGET / bytes);
+        assert_eq!(allocated(&ctx), retained + 1); // plus the font atlas
+    }
+
+    #[test]
+    fn images_that_scroll_away_free_their_texture() {
+        let ctx = context();
+        ctx.add_image_loader(std::sync::Arc::new(ReadyLoader));
+        let uris: Vec<String> = (0..UNSIZED_RESIDENT + 8).map(uri).collect();
+        for uri in &uris {
+            include(&ctx, uri, b"image bytes");
+        }
+        let mut showing = draw(&ctx, &uris);
+        let shown = allocated(&ctx);
+        assert!(
+            shown >= uris.len(),
+            "a drawn image should own a texture, saw {shown} for {} images",
+            uris.len()
+        );
+        showing.textures_delta.clear();
+
+        // Nothing on screen: the images past the window go, and the frame that
+        // released them is the one that tells the painter to delete them.
+        let mut empty = draw(&ctx, &[]);
+        assert_eq!(
+            empty.textures_delta.free.len(),
+            8,
+            "the swept textures should be freed by the painter"
+        );
+        assert_eq!(allocated(&ctx), shown - 8);
+        empty.textures_delta.clear();
     }
 }

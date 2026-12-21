@@ -25,6 +25,13 @@ use fastframe_ui::{
 
 use crate::theme::{self, Icon, Palette};
 
+impl Icon {
+    /// Untinted source. The menu style applies its foreground at draw time.
+    pub(super) fn menu_image(self) -> egui::Image<'static> {
+        self.image(Color32::WHITE, 16.0)
+    }
+}
+
 /// The height of a menu row, as FS Whats's menus have always drawn them.
 pub const MENU_ROW: f32 = 28.0;
 

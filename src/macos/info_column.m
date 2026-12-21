@@ -145,13 +145,14 @@ static CGFloat const kMargin = 14;
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 @end
 
-@interface FSIColumn : NSObject
+@interface FSIColumn : NSObject <NSTextViewDelegate, NSSearchFieldDelegate>
+@property (nonatomic, strong) NSSearchField *search;
+@property (nonatomic, strong) NSScrollView *editor;
 @property (nonatomic, strong) NSScrollView *scroll;
 @property (nonatomic, strong) FSIDocument *doc;
 @property (nonatomic, assign) FSINotify notify;
-@property (nonatomic, copy) NSString *last;
+@property (nonatomic, copy) NSData *last;
 @property (nonatomic, copy) NSString *key;
-@property (nonatomic, strong) NSDictionary *model;
 @property (nonatomic, assign) CGFloat laidWidth;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSData *> *blobs;
 @property (nonatomic, strong) NSCache<NSString *, NSImage *> *pictures;
@@ -228,17 +229,100 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
     return row;
 }
 
+- (void)controlTextDidChange:(NSNotification *)notification {
+    NSSearchField *field = notification.object;
+    NSTextView *editor = (NSTextView *)field.currentEditor;
+    if (field == self.search && !editor.hasMarkedText)
+        [self send:[field.identifier stringByAppendingString:editor.string ?: field.stringValue]];
+}
+
+- (void)textDidChange:(NSNotification *)notification {
+    NSTextView *view = notification.object;
+    if (view == self.editor.documentView && !view.hasMarkedText)
+        [self send:[view.identifier stringByAppendingString:view.string]];
+}
+
 // Lays the page out for `width`. Returns the height.
 - (CGFloat)layout:(NSDictionary *)model width:(CGFloat)w {
-    for (NSView *v in [self.doc.subviews copy]) [v removeFromSuperview];
+    // Keep the actual editor and field editor mounted while results arrive,
+    // including during marked-text input and while resizing the pane.
+    NSDictionary *first = [model[@"items"] firstObject];
+    NSString *control = str(first[@"id"]);
+    if (![self.search.identifier isEqual:control]) self.search = nil;
+    if (![self.editor.identifier isEqual:control]) self.editor = nil;
+    for (NSView *v in [self.doc.subviews copy]) {
+        if (v != self.search && v != self.editor) [v removeFromSuperview];
+    }
     CGFloat y = 12;
-    CGFloat inner = w - 2 * kMargin;
+    CGFloat inner = MAX(1, w - 2 * kMargin);
     CGFloat gap = 8;
     for (NSDictionary *item in model[@"items"]) {
         NSString *t = str(item[@"t"]);
         CGFloat extra = [item[@"space"] doubleValue];
         y += extra;
-        if ([t isEqual:@"photo"]) {
+        if ([t isEqual:@"search"]) {
+            if (!self.search) {
+                self.search = [[NSSearchField alloc] initWithFrame:NSZeroRect];
+                self.search.identifier = control;
+                self.search.stringValue = str(item[@"text"]);
+                self.search.placeholderString = str(item[@"hint"]);
+                self.search.accessibilityLabel = str(item[@"hint"]);
+                self.search.delegate = self;
+                [self.doc addSubview:self.search];
+            }
+            self.search.frame = NSMakeRect(kMargin, y, inner, 28);
+            y += 28 + gap;
+        } else if ([t isEqual:@"editor"]) {
+            NSTextField *title = [self label:str(item[@"title"]) size:14 weight:NSFontWeightSemibold colour:NSColor.labelColor];
+            title.frame = NSMakeRect(kMargin, y, inner, 20);
+            [self.doc addSubview:title];
+            y += 20 + gap;
+            BOOL fresh = !self.editor;
+            if (fresh) {
+                self.editor = [NSTextView scrollableTextView];
+                self.editor.identifier = control;
+                self.editor.borderType = NSBezelBorder;
+                self.editor.autohidesScrollers = YES;
+                [self.doc addSubview:self.editor];
+            }
+            self.editor.frame = NSMakeRect(kMargin, y, inner, 100);
+            NSTextView *editor = (NSTextView *)self.editor.documentView;
+            if (fresh) {
+                editor.identifier = control;
+                editor.richText = NO;
+                editor.importsGraphics = NO;
+                editor.font = [NSFont systemFontOfSize:14];
+                editor.textContainerInset = NSMakeSize(5, 6);
+                editor.string = str(item[@"text"]);
+                editor.accessibilityLabel = str(item[@"hint"]);
+                editor.delegate = self;
+            }
+            editor.editable = [item[@"enabled"] boolValue];
+            if (fresh && editor.isEditable) [editor.window makeFirstResponder:editor];
+            y += 100 + gap;
+        } else if ([t isEqual:@"annotation"] || [t isEqual:@"source"]) {
+            BOOL source = [t isEqual:@"source"];
+            if (source) {
+                NSTextField *sender = [self label:str(item[@"sender"]) size:12 weight:NSFontWeightRegular colour:NSColor.secondaryLabelColor];
+                sender.frame = NSMakeRect(kMargin, y, inner, 17);
+                [self.doc addSubview:sender];
+                y += 19;
+            }
+            NSTextField *l = [NSTextField wrappingLabelWithString:str(item[@"text"])];
+            l.font = [NSFont systemFontOfSize:source ? 13 : 14 weight:source ? NSFontWeightRegular : NSFontWeightSemibold];
+            l.selectable = YES;
+            l.preferredMaxLayoutWidth = inner;
+            CGFloat height = ceil([l sizeThatFits:NSMakeSize(inner, CGFLOAT_MAX)].height);
+            l.frame = NSMakeRect(kMargin, y, inner, height);
+            [self.doc addSubview:l];
+            y += height + gap;
+        } else if ([t isEqual:@"loading"]) {
+            NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect((w - 20) / 2, y, 20, 20)];
+            spinner.style = NSProgressIndicatorStyleSpinning;
+            [self.doc addSubview:spinner];
+            [spinner startAnimation:nil];
+            y += 20 + gap;
+        } else if ([t isEqual:@"photo"]) {
             CGFloat size = MIN(200, MAX(120, inner * 0.55));
             FSIAvatar *avatar = [[FSIAvatar alloc] initWithFrame:NSMakeRect((w - size) / 2, y, size, size)];
             NSString *name = str(item[@"name"]);
@@ -540,16 +624,16 @@ bool fs_info_column(void *hostPtr, const uint8_t *json, size_t len, const double
     if (!NSEqualRects(scroll.frame, visible)) scroll.frame = visible;
     scroll.hidden = NO;
     NSData *data = [NSData dataWithBytes:json length:len];
-    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     CGFloat width = visible.size.width;
-    if ([column.last isEqual:text] && fabs(column.laidWidth - width) < 0.01) return true;
+    if ([column.last isEqualToData:data] && fabs(column.laidWidth - width) < 0.01) return true;
     NSDictionary *model = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![model isKindOfClass:NSDictionary.class]) return true;
     NSString *key = str(model[@"key"]);
+    NSString *title = str(model[@"title"]);
+    scroll.accessibilityLabel = title.length ? title : @"Info";
     NSPoint at = scroll.contentView.bounds.origin;
-    column.last = text;
+    column.last = data;
     column.laidWidth = width;
-    column.model = model;
     CGFloat height = [column layout:model width:width];
     column.doc.frame = NSMakeRect(0, 0, width, MAX(height, visible.size.height));
     if (![column.key isEqual:key]) {
@@ -581,10 +665,8 @@ void fs_info_column_forget(void) {
 void fs_info_column_remove(void) {
     if (!column) return;
     [column.scroll removeFromSuperview];
-    column.last = nil;
-    column.key = nil;
-    [column.blobs removeAllObjects];
-    [column.pictures removeAllObjects];
+    // Never retain the previous chat's note editor, draft or snapshots.
+    column = nil;
 }
 
 // Presses the control whose id is `want`, as a click would.

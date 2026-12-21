@@ -437,7 +437,6 @@ fn run() -> eframe::Result<()> {
                 repaint.attach(move |delay| ctx.request_repaint_after(delay));
                 if let Some(state) = &cc.wgpu_render_state {
                     log::info!("FS Whats renderer: {:?}", state.adapter.get_info().backend);
-                    fs_whats::ui::glass::install(&cc.egui_ctx, state);
                     fs_whats::video::install(&cc.egui_ctx, state);
                 }
                 app.attach(&cc.egui_ctx);
@@ -515,12 +514,18 @@ fn native_options(
         });
     // The remembered size and position, from the settings, over the default
     // size. Demo runs keep their fixed screenshot size.
-    let viewport = viewport.with_inner_size(default_size);
-    let viewport = if demo {
-        viewport
+    let geometry = if demo {
+        settings::Geometry::default()
     } else {
-        geometry.apply(viewport)
+        geometry.restorable()
     };
+    let mut viewport = viewport.with_inner_size(geometry.size.unwrap_or(default_size));
+    if let Some(origin) = geometry.position {
+        viewport = viewport.with_position(origin);
+    }
+    if geometry.maximized {
+        viewport = viewport.with_maximized(true);
+    }
     let viewport = viewport
         .with_min_inner_size([720.0, 300.0])
         .with_icon(app_icon())
@@ -771,6 +776,7 @@ impl Shell<'_> {
                 if let Some((panel, x, y)) = fs_whats::macos::emoji_panel::snapshot() {
                     image::imageops::overlay(&mut buffer, &panel, x, y);
                 }
+                fs_whats::ui::login::overlay(&mut buffer);
                 if let Some((sheet, x, y)) = fs_whats::macos::sheet::snapshot() {
                     image::imageops::overlay(&mut buffer, &sheet, x, y);
                 }
@@ -780,6 +786,7 @@ impl Shell<'_> {
                 for (chips, x, y) in fs_whats::macos::labels::snapshot() {
                     image::imageops::overlay(&mut buffer, &chips, x, y);
                 }
+                fs_whats::ui::accounts::overlay(&mut buffer);
                 match buffer.save(&shot.path) {
                     Ok(()) => log::info!("wrote {}x{} to {}", width, height, shot.path.display()),
                     Err(error) => log::error!("could not write {}: {error}", shot.path.display()),
@@ -808,7 +815,7 @@ impl eframe::App for Shell<'_> {
         if fs_whats::backdrop::active() {
             [0.0; 4]
         } else {
-            fs_whats::backdrop::clear_color(self.app.palette.window).to_normalized_gamma_f32()
+            fs_whats::backdrop::clear_color(self.app.palette.window.to_normalized_gamma_f32())
         }
     }
 
@@ -816,7 +823,7 @@ impl eframe::App for Shell<'_> {
         #[cfg(feature = "demo")]
         self.demo_input(_ctx, _input);
         fs_whats::ui::keys::control_input(self.app, _input);
-        fs_whats::macos::composer::input(_ctx, _input);
+        fs_whats::ui::conversation::composer_input(_ctx, _input);
         fs_whats::ui::keys::menu_edits(_input);
     }
 
@@ -842,11 +849,11 @@ impl eframe::App for Shell<'_> {
             ctx.zoom_factor(),
             egui::Popup::is_any_open(ctx),
         );
-        fs_whats::macos::header::begin(ui.ctx());
-        fs_whats::macos::call_controls::begin(ui.ctx());
-        fs_whats::macos::composer::begin(ui.ctx());
+        fs_whats::macos::header::begin();
+        fs_whats::macos::call_controls::begin();
+        fs_whats::macos::composer::begin();
         fs_whats::macos::photo_viewer::begin(self.app, host);
-        fs_whats::macos::history::decide(self.app, ui.ctx());
+        fs_whats::ui::conversation::plan_history(self.app, ui.ctx());
         watch_frame("draw", || self.window_ui(ui));
         // Actions in window_ui may have opened a full-window viewer this frame.
         let media_overlay = self.app.media_overlay_up();
@@ -864,6 +871,8 @@ impl eframe::App for Shell<'_> {
             egui::Popup::is_any_open(ui.ctx()),
             panes.sidebar,
         );
+        fs_whats::ui::accounts::sync(host, ui.ctx().pixels_per_point(), media_overlay);
+        fs_whats::ui::login::sync(self.app, host, ui.ctx().pixels_per_point());
         fs_whats::macos::rail::sync(ui.ctx().pixels_per_point(), panes.sidebar, media_overlay);
         fs_whats::macos::labels::sync(ui.ctx().pixels_per_point(), panes.sidebar, media_overlay);
         #[cfg(feature = "demo")]
@@ -874,21 +883,39 @@ impl eframe::App for Shell<'_> {
             self.open_label_menu = false;
             fs_whats::ui::labels::open_native_menu(self.app, chat);
         }
-        fs_whats::macos::header::sync(self.app, ui.ctx(), panes.detail);
-        fs_whats::macos::history::sync(self.app, ui.ctx(), panes.detail);
-        fs_whats::macos::call_controls::sync(self.app, ui.ctx(), host);
-        fs_whats::macos::composer::sync(self.app, ui.ctx(), host);
+        fs_whats::macos::header::sync(
+            self.app,
+            ui.ctx().pixels_per_point(),
+            fs_whats::ui::conversation::header_covered(ui.ctx()),
+            panes.detail,
+        );
+        fs_whats::ui::conversation::sync_history(self.app, ui.ctx(), panes.detail);
+        fs_whats::macos::call_controls::sync(
+            self.app,
+            ui.ctx().pixels_per_point(),
+            egui::Popup::is_any_open(ui.ctx()),
+            host,
+        );
+        fs_whats::ui::conversation::sync_composer(self.app, ui.ctx(), host);
         fs_whats::macos::label_manager::sync(self.app, host);
         fs_whats::macos::settings::sync(ui.ctx().pixels_per_point(), host);
         fs_whats::macos::info_column::sync(
             ui.ctx().pixels_per_point(),
             panes.inspector,
+            host,
             media_overlay,
         );
         fs_whats::macos::emoji_panel::sync(ui.ctx().pixels_per_point(), host, media_overlay);
         fs_whats::macos::photo_viewer::sync(self.app, host);
+        fs_whats::ui::sync_playback(
+            self.app,
+            ui.ctx().pixels_per_point(),
+            egui::Popup::is_any_open(ui.ctx()),
+            host,
+        );
         let sheet = fs_whats::ui::native_dialogs::sheet_spec(self.app);
         fs_whats::macos::sheet::sync(sheet.as_ref(), host);
+        fs_whats::ui::lock::sync(self.app, host, ui.ctx().pixels_per_point());
     }
 
     /// Saves essential state before the window closes.
@@ -896,6 +923,7 @@ impl eframe::App for Shell<'_> {
         fs_whats::macos::chat_search::close();
         fs_whats::macos::emoji_panel::close();
         fs_whats::macos::chat_list::close();
+        fs_whats::ui::login::close();
         fs_whats::macos::rail::close();
         fs_whats::macos::labels::close();
         fs_whats::macos::header::close();
@@ -919,7 +947,15 @@ impl Shell<'_> {
             tour.drive(app, ctx);
         }
         app.background_frame(ctx);
-        app.window_logic(ctx);
+        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+        // During transitions either report may arrive first. Never save the
+        // temporary full-screen Space as the next ordinary window.
+        let measured = if fullscreen {
+            None
+        } else {
+            settings::Geometry::capture(host)
+        };
+        app.window_logic(ctx, measured);
         // The chat header is 60 points and zooms; the linking screen keeps
         // AppKit's own 28-point strip.
         let title_bar = if app.is_linked() && !app.app_lock.is_locked() {
@@ -931,7 +967,6 @@ impl Shell<'_> {
         // Full-screen Spaces have no desktop behind the material. Exported
         // frames also lack AppKit's backing view, so paint the theme's panel
         // there instead of saving a translucent tint over an empty background.
-        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
         let allow_material = self.transparent && !fullscreen;
         #[cfg(feature = "demo")]
         let allow_material = allow_material

@@ -79,6 +79,7 @@ struct FfiRow {
     flags: u8,
     badge: u8,
     tick: u8,
+    voice_tip: FfiStr,
     button_tip: FfiStr,
     tail: FfiStr,
     ring: [u8; 4],
@@ -153,6 +154,8 @@ pub(crate) const ICONS: usize = 13;
 pub(crate) mod kind {
     pub const DIVIDER: u8 = 1;
     pub const LINK: u8 = 2;
+    pub const HEADING: u8 = 3;
+    pub const CONTACT: u8 = 4;
 }
 
 /// A page row's extra bits, as `FSExtra*` in `chat_list.h`.
@@ -223,6 +226,8 @@ pub(crate) struct Row {
     /// The trailing button's tooltip, and the end of the line kept whole when
     /// the line is cut (page rows).
     pub button_tip: String,
+    /// Voice button on a new-call contact, before its video button.
+    pub voice_tip: String,
     pub tail: String,
     pub ring: [u8; 4],
     pub glyph_rgba: [u8; 4],
@@ -289,6 +294,7 @@ pub(crate) enum ListEvent {
     Moved,
     /// The row's trailing button.
     Button(String),
+    Voice(String),
 }
 
 #[derive(Default)]
@@ -543,6 +549,7 @@ extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64, b: f64) {
             12 => ListEvent::Focus(false),
             13 => ListEvent::Moved,
             15 => ListEvent::Button(text()),
+            16 => ListEvent::Voice(text()),
             9 | 10 | 14 => {
                 state.keys.push(if kind == 14 {
                     ControlInput::Escape
@@ -698,6 +705,7 @@ pub fn sync(app: &App, ppp: f32, popup: bool, host: WindowHost<'_>) {
                 flags: row.flags,
                 badge: row.badge,
                 tick: row.tick,
+                voice_tip: FfiStr::of(&row.voice_tip),
                 button_tip: FfiStr::of(&row.button_tip),
                 tail: FfiStr::of(&row.tail),
                 ring: row.ring,

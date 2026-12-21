@@ -1,7 +1,17 @@
 //! Window layout: panels, overlays, keyboard shortcuts.
 
 pub mod accounts;
-mod attachment_preview;
+pub(crate) mod attachment_preview;
+#[cfg(test)]
+#[path = "../demo/attachment_preview_fixture.rs"]
+pub(crate) mod attachment_preview_fixture;
+#[cfg(test)]
+#[path = "../demo/image_editor_fixture.rs"]
+pub(crate) mod image_editor_fixture;
+#[cfg(test)]
+#[path = "../demo/image_preview_fixture.rs"]
+pub(crate) mod image_preview_fixture;
+
 mod blocking;
 pub mod call;
 pub mod calls;
@@ -11,7 +21,6 @@ pub mod communities;
 pub mod conversation;
 pub mod dialogs;
 pub(crate) mod focus;
-pub mod glass;
 pub mod image_editor;
 pub mod image_preview;
 pub mod info;
@@ -30,7 +39,6 @@ pub mod new_group;
 pub(crate) mod overlay;
 pub mod pane;
 pub mod picker;
-pub mod pixels;
 pub mod polls;
 pub mod rail;
 pub mod settings;
@@ -56,6 +64,103 @@ use crate::macos::{WindowHost, chrome::Chrome};
 use crate::model::{Action, Page, ToastKind};
 use crate::theme::{self, Icon};
 
+#[cfg(test)]
+pub(crate) fn rect_id() -> egui::Id {
+    egui::Id::unique("nav-rail")
+}
+
+#[cfg(test)]
+pub(crate) fn badge_rect_id(destination: rail::Destination) -> egui::Id {
+    egui::Id::unique(("nav-rail-badge", destination.id()))
+}
+
+pub(crate) fn destination_id(destination: rail::Destination) -> egui::Id {
+    egui::Id::unique(("nav-rail-destination", destination.id()))
+}
+
+/// Keep the rail on the shared tab loop and short-window scroller until
+/// the host moves to AppKit. The native view owns drawing and mouse input.
+fn navigation_rail(app: &mut App, ui: &mut egui::Ui) {
+    use focus::{Stop, TabStop};
+    let rect = ui.max_rect();
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if theme::traffic_light_inset(ui.ctx()) > 0.0 {
+        let (bar, rest) = rect.split_top_bottom_at_y(rect.top() + theme::TOP_BAR_HEIGHT);
+        ui.painter().rect_filled(bar, 0.0, app.palette.sidebar());
+        ui.painter().rect_filled(rest, 0.0, app.palette.rail());
+        let (top, _) = ui.allocate_exact_size(
+            vec2(rect.width(), theme::TOP_BAR_HEIGHT + rail::GAP),
+            egui::Sense::hover(),
+        );
+        titlebar_drag(ui, top);
+    } else {
+        ui.painter().rect_filled(rect, 0.0, app.palette.rail());
+        ui.add_space(rail::GAP);
+    }
+    let minimum = rail::minimum(app);
+    // Only a window too short for the rail scrolls it. One that fits
+    // holds it still, so a touchpad over it cannot nudge the top plate
+    // under the edge.
+    let fits = ui.available_height() >= minimum;
+    let height = ui.available_height().max(minimum);
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("navigation-rail")
+        .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
+        .vscroll(!fits);
+    if fits {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    let popup = egui::Popup::is_any_open(ui.ctx()) || !ui.is_enabled();
+    area.show(ui, |ui| {
+        ui.set_height(height);
+        let content = ui.max_rect();
+        rail::show(
+            app,
+            bounds(content),
+            bounds(ui.clip_rect()),
+            popup,
+            |app, [x, y, w, h], stop, item| {
+                let plate = egui::Rect::from_min_size(egui::pos2(x, y), vec2(w, h));
+                let destination = rail::Destination::from_id(item.id);
+                let id = destination
+                    .map(destination_id)
+                    .unwrap_or_else(|| egui::Id::unique("account-switcher"));
+                let response = ui.interact(plate, id, egui::Sense::click()).tab_stop(stop);
+                theme::reveal_focus(&response);
+                #[cfg(test)]
+                if let (Some(dest), Some(badge)) = (destination, &item.badge) {
+                    let [x, y, w, h] = badge.outer.map(|v| v as i32 as f32 / 100.0);
+                    let outer = egui::Rect::from_min_size(egui::pos2(x, y), vec2(w, h));
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(badge_rect_id(dest), outer));
+                }
+                if stop == Stop::Profile {
+                    if app.window_attached
+                        && item
+                            .avatar
+                            .as_ref()
+                            .and_then(|a| a.picture.as_ref())
+                            .is_some_and(|path| !std::path::Path::new(path).is_file())
+                    {
+                        ui.ctx().request_repaint_after(crate::app::PICTURE_CHECK);
+                    }
+                    #[cfg(any(test, feature = "demo"))]
+                    {
+                        focus::name_button(ui.ctx(), &item.access, response.id);
+                        if !app.window_attached {
+                            accounts::fixture::menu(app, &response);
+                        }
+                    }
+                }
+                (response.has_focus(), response.clicked())
+            },
+        );
+    });
+}
+
 /// The colour a wallpaper choice draws under `palette`: a fixed colour as chosen, or the
 /// palette's chat colour for [`WallpaperColor::Theme`], read at draw time so a theme switch or
 /// Omarchy reload shows at once.
@@ -77,7 +182,194 @@ pub(crate) fn wallpaper_background(
     wallpaper_color(settings.wallpaper_color_for(palette.dark), palette)
 }
 
+/// The conversation and settings preview share one upload per window.
+/// A custom image evicts the tile, and hiding the pattern releases both.
+#[derive(Clone)]
+struct WallpaperTexture {
+    generation: Option<u64>,
+    texture: egui::TextureHandle,
+}
+
+fn wallpaper_slot() -> egui::Id {
+    egui::Id::unique("chat-wallpaper")
+}
+
+pub(crate) fn forget_wallpaper(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<WallpaperTexture>(wallpaper_slot()));
+}
+
+fn cover_uv(image: egui::Vec2, area: egui::Vec2) -> egui::Rect {
+    let [start, end] = crate::wallpaper::cover_uv(image.into(), area.into());
+    egui::Rect::from_min_max(start.into(), end.into())
+}
+
+fn paint_wallpaper(app: &mut App, ui: &egui::Ui, rect: egui::Rect) {
+    use egui::{Color32, TextureOptions};
+    let ctx = ui.ctx();
+    let look = app.wallpaper();
+    let color = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_premultiplied(r, g, b, a);
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 0.0, color(look.color));
+    if look.image.is_none() && !look.doodles {
+        forget_wallpaper(ctx);
+        return;
+    }
+
+    let cached = ctx.data(|data| data.get_temp::<WallpaperTexture>(wallpaper_slot()));
+    let texture = if let Some(slot) = cached.filter(|slot| slot.generation == look.image) {
+        slot.texture
+    } else {
+        forget_wallpaper(ctx);
+        let (image, options) = if let Some(generation) = look.image {
+            let Some(image) = app.wallpaper_image.take_pixels(generation) else {
+                ctx.request_repaint();
+                return;
+            };
+            (
+                image,
+                TextureOptions {
+                    mipmap_mode: Some(egui::TextureFilter::Linear),
+                    ..TextureOptions::LINEAR
+                },
+            )
+        } else {
+            let Some(tile) = crate::wallpaper::rasterize() else {
+                return;
+            };
+            (tile, TextureOptions::LINEAR_REPEAT)
+        };
+        let texture = ctx.load_texture(
+            "chat-wallpaper",
+            crate::bounded_image::texture_image(image),
+            options,
+        );
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                wallpaper_slot(),
+                WallpaperTexture {
+                    generation: look.image,
+                    texture: texture.clone(),
+                },
+            )
+        });
+        texture
+    };
+
+    let size = texture.resolution_vec2();
+    let (uv, tint) = if look.image.is_some() {
+        (cover_uv(size, rect.size()), Color32::WHITE)
+    } else {
+        let [start, end] = crate::wallpaper::tile_uv(size.into(), bounds(rect));
+        (
+            egui::Rect::from_min_max(start.into(), end.into()),
+            color(crate::wallpaper::doodle_ink(look.color)),
+        )
+    };
+    painter.image(texture.id(), rect, uv, tint);
+}
+
+#[cfg(test)]
+pub(crate) fn wallpaper_texture_ids(
+    ctx: &egui::Context,
+) -> (Option<egui::TextureId>, Option<egui::TextureId>) {
+    match ctx.data(|data| data.get_temp::<WallpaperTexture>(wallpaper_slot())) {
+        Some(slot) if slot.generation.is_some() => (Some(slot.texture.id()), None),
+        Some(slot) => (None, Some(slot.texture.id())),
+        None => (None, None),
+    }
+}
+
+/// Mount above the conversation only after its native controls have settled.
+pub fn sync_playback(app: &mut App, ppp: f32, popup: bool, host: WindowHost<'_>) {
+    voice_bar::sync(app, ppp, host, popup);
+    viewfinder::sync(app, ppp, host);
+}
+
+/// The pane with no chat open: what WhatsApp shows there, a way to start a
+/// call, and what FS Whats's calls are.
+fn start_call(app: &mut App, ui: &mut egui::Ui) {
+    use crate::i18n::gettext;
+    let palette = app.palette;
+    let locale = app.locale;
+    let height = ui.available_height();
+    ui.vertical_centered(|ui| {
+        ui.add_space((height / 2.0 - 110.0).max(24.0));
+        let label = gettext(locale, "Start call");
+        let response = theme::circle_button(
+            ui,
+            Icon::PhonePlus,
+            72.0,
+            palette.accent,
+            palette.accent_hover,
+            palette.on_accent,
+            label.as_ref(),
+        );
+        if response.clicked() {
+            app.actions.push(Action::ShowNewCall(true));
+        }
+        ui.add_space(10.0);
+        theme::text(ui, label.as_ref(), theme::semibold(15.0), palette.text);
+        ui.add_space(18.0);
+        ui.set_max_width(360.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(gettext(
+                    locale,
+                    "Call one person by voice or video, or choose a call in the list to see it.",
+                ))
+                .font(theme::regular(13.5))
+                .color(palette.secondary),
+            )
+            .wrap()
+            .selectable(false),
+        );
+    });
+}
+
+/// Restores the context style after the frame, including on early returns.
+pub(crate) struct CursorStyleGuard(egui::Context);
+
+impl Drop for CursorStyleGuard {
+    fn drop(&mut self) {
+        self.0
+            .global_style_mut(|style| style.visuals.text_cursor.blink = true);
+    }
+}
+
+/// Stop blinking after inactivity, and restart on input or a focus change.
+/// The state belongs to the egui context so a replacement window starts fresh.
+/// Keep the returned guard alive while drawing, including top-level modals.
+pub(crate) fn idle_text_cursor(ui: &mut egui::Ui, user_input: bool) -> Option<CursorStyleGuard> {
+    if !ui.visuals().text_cursor.blink {
+        return None;
+    }
+    let ctx = ui.ctx();
+    let (now, window_focused) = ctx.input(|input| (input.time, input.focused));
+    let focus = if window_focused {
+        ctx.memory(|memory| memory.focused().map(|id| id.value()))
+    } else {
+        None
+    };
+    let id = egui::Id::unique("idle-text-cursor");
+    let blink = ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<crate::motion::CursorActivity>(id)
+            .blinking(now, focus, user_input)
+    });
+    if blink {
+        return None;
+    }
+    ui.style_mut().visuals.text_cursor.blink = false;
+    let ctx = ui.ctx();
+    if ctx.global_style().visuals.text_cursor.blink {
+        ctx.global_style_mut(|style| style.visuals.text_cursor.blink = false);
+        Some(CursorStyleGuard(ctx.clone()))
+    } else {
+        None
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    app.voice_bar = None;
     let ctx = ui.ctx().clone();
     let ctx = &ctx;
     track_keyboard_focus(ctx);
@@ -90,9 +382,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // no toasts, and no shortcut reaches them.
     if app.app_lock.is_locked() {
         titlebar_strip(app, ui);
-        lock::show(app, ui);
+        keys::locked(app, ctx);
+        if let Some(wait) = app.app_lock.wait_left() {
+            ctx.request_repaint_after(wait.min(std::time::Duration::from_secs(1)));
+        }
+        // Clear the former editor's keyboard target. The secure text field
+        // belongs exclusively to AppKit and bypasses the renderer.
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
         focus_ring(app, ctx);
-        announce(app, ctx);
+        announce(app);
         return;
     }
     keys::handle(app, ctx);
@@ -126,22 +428,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ctx.data_mut(|data| data.remove::<egui::Rect>(composer_rect_id()));
     titlebar_strip(app, ui);
     if !app.is_linked() {
-        login::show(app, ui);
-        accounts::corner(app, ctx);
+        login::show(app, theme::traffic_light_inset(ctx));
         dialogs::show(app, ctx);
         overlay::finish(ctx);
         toasts(app, ctx);
         focus_ring(app, ctx);
-        announce(app, ctx);
+        announce(app);
         return;
     }
     // AppKit covers the window. Skip the chat, its textures and its focus
     // targets while watching. On an action frame the opener must exist
     // again so closing the viewer can give it focus in overlay::settle.
-    if app.image_preview.is_some()
+    if overlay::media(app) == Some(overlay::Media::Viewer)
         && app.actions.is_empty()
-        && app.camera.is_none()
-        && image_preview::reserve(app, ctx)
+        && reserve_viewer(app, ctx)
     {
         focus::finish(ctx, main_navigation);
         overlay::finish(ctx);
@@ -154,21 +454,48 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     focus::finish(ctx, main_navigation);
     picker::show(app, ctx);
     dialogs::show(app, ctx);
-    image_preview::show(app, ctx);
-    image_preview::show_sticker(app, ctx);
     call::show(app, ctx);
-    image_editor::show(app, ctx);
-    viewfinder::show(app, ctx);
+    media_barrier(app, ctx);
+
     overlay::finish(ctx);
     toasts(app, ctx);
     focus_ring(app, ctx);
-    announce(app, ctx);
+    announce(app);
 }
 
-/// Emits the screen reader announcement nodes; private ones stay silent
-/// while the app is locked.
-fn announce(app: &mut App, ctx: &egui::Context) {
-    app.announcer.show(ctx, !app.app_lock.is_locked());
+fn reserve_viewer(app: &App, ctx: &egui::Context) -> bool {
+    crate::macos::photo_viewer::reserve(
+        app,
+        rail::lights_past(theme::traffic_light_inset(ctx), 0.0),
+        ctx.zoom_factor(),
+    )
+}
+
+/// AppKit owns media interaction. Keep background widgets out of hit testing.
+fn media_barrier(app: &mut App, ctx: &egui::Context) {
+    #[cfg(test)]
+    if !app.window_attached {
+        image_preview_fixture::show_sticker(app, ctx);
+        image_editor_fixture::show(app, ctx);
+        return;
+    }
+    let Some(owner) = overlay::media(app) else {
+        return;
+    };
+    if owner == overlay::Media::Viewer && !reserve_viewer(app, ctx) {
+        return;
+    }
+    egui::Modal::new(widgets::media_id(owner))
+        .frame(egui::Frame::NONE)
+        .backdrop_color(egui::Color32::TRANSPARENT)
+        .show(ctx, |_| {});
+}
+
+/// Only a visible host can submit native accessibility notifications.
+fn announce(app: &mut App) {
+    if cfg!(test) || app.window_attached {
+        app.announcer.show(!app.app_lock.is_locked());
+    }
 }
 
 /// The open chat or page with the rail and the chat list beside it.
@@ -191,7 +518,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui) {
         child.shrink_clip_rect(rect);
         child
     };
-    rail::show(app, &mut pane_ui("chat-rail", rail_rect));
+    navigation_rail(app, &mut pane_ui("chat-rail", rail_rect));
     chats::show(app, &mut pane_ui("chats", list_rect));
     let ui = &mut pane_ui("workspace-detail", detail);
     let search_overlay = pane::show(app, ui);
@@ -206,7 +533,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui) {
             Page::Calls if app.current_chat().is_some() => conversation::show(app, ui),
             Page::Calls => {
                 banner(app, ui);
-                calls::show(app, ui);
+                start_call(app, ui);
             }
             Page::Updates => {
                 banner(app, ui);
@@ -343,7 +670,7 @@ pub fn focus_ring_id() -> egui::Id {
 
 /// Tab shows where focus is; a pointer press hides it again. Widgets scroll
 /// themselves into view through `theme::reveal_focus`. In a list that rings
-/// its current item (`list_nav::outline_only`), the keys that move the item
+/// its current item, the keys that move the item
 /// count as keyboard navigation too: the reader may have reached the list by
 /// a shortcut or a screen reader rather than Tab.
 fn track_keyboard_focus(ctx: &egui::Context) {
@@ -351,7 +678,7 @@ fn track_keyboard_focus(ctx: &egui::Context) {
     // registration counts.
     let in_list = ctx
         .memory(|memory| memory.focused())
-        .is_some_and(|id| list_nav::was_outline_only(ctx, id));
+        .is_some_and(|id| focus::control(ctx, focus::Stop::Messages) == Some(id));
     let (navigated, pressed) = ctx.input(|input| {
         let navigated = input.events.iter().any(|event| {
             matches!(
@@ -414,7 +741,7 @@ fn focus_ring(app: &App, ctx: &egui::Context) {
         .filter(|outline| outline.frame == ctx.cumulative_frame_nr());
     // A list rings its current item only. With that item not drawn this
     // frame there is nothing to ring, and never the whole list.
-    if custom.is_none() && list_nav::is_outline_only(ctx, response.id) {
+    if custom.is_none() && focus::control(ctx, focus::Stop::Messages) == Some(response.id) {
         return;
     }
     if !keyboard && !ctx.text_edit_focused() {
@@ -797,8 +1124,189 @@ pub fn titlebar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
 }
 
 #[cfg(test)]
-mod idle_tests {
+pub(crate) mod idle_tests {
     use super::*;
+    use crate::app::EventHost;
+    use crate::motion::{STEP, request_frame, request_frame_after};
+    use std::time::Duration;
+
+    #[test]
+    fn idle_text_field_does_not_keep_requesting_cursor_repaints() {
+        let ctx = reading(false);
+        let field = egui::Id::unique("idle-field");
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        let mut text = String::new();
+        let mut draw = |ui: &mut egui::Ui| {
+            let _cursor_style = idle_text_cursor(ui, false);
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+        };
+        // egui styles a widget it has not seen before by its default state
+        // and asks for another pass to style it right.
+        let _ = delay_after(&ctx, 1.0, &mut draw);
+        let _ = delay_after(&ctx, 1.1, &mut draw);
+        let idle = delay_after(&ctx, 7.0, &mut draw);
+        assert!(idle > Duration::from_secs(1), "idle redraw in {idle:?}");
+
+        let active = delay_after(&ctx, 8.0, |ui| {
+            let _cursor_style = idle_text_cursor(ui, true);
+            ui.add(egui::TextEdit::singleline(&mut text).id(field));
+        });
+        assert!(active < Duration::from_secs(1), "cursor did not resume");
+    }
+
+    #[test]
+    fn idle_modal_field_stops_blinking_and_restores_the_context_style() {
+        let ctx = reading(false);
+        let field = egui::Id::unique("modal-field");
+        let mut text = String::new();
+        let mut draw = |ui: &mut egui::Ui| {
+            let _cursor_style = idle_text_cursor(ui, false);
+            egui::Modal::new(egui::Id::unique("modal")).show(ui.ctx(), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            });
+        };
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        let _ = delay_after(&ctx, 1.0, &mut draw);
+        let _ = delay_after(&ctx, 2.0, &mut draw);
+        let idle = delay_after(&ctx, 7.0, &mut draw);
+        assert!(idle > Duration::from_secs(1), "modal redraw in {idle:?}");
+        assert!(ctx.global_style().visuals.text_cursor.blink);
+    }
+
+    /// Runs one pass at `time` and returns how long egui asks the window to
+    /// wait before the next one.
+    fn delay_after(ctx: &egui::Context, time: f64, draw: impl FnMut(&mut egui::Ui)) -> Duration {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            draw,
+        );
+        output.textures_delta.clear();
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    /// A context with AccessKit on or off, past the passes egui asks for
+    /// by itself after starting.
+    pub(crate) fn reading(reader: bool) -> egui::Context {
+        let ctx = egui::Context::default();
+        if reader {
+            ctx.enable_accesskit();
+        }
+        settle(&ctx);
+        ctx
+    }
+
+    /// Runs empty passes until egui asks for no further frame.
+    fn settle(ctx: &egui::Context) {
+        for _ in 0..10 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| ());
+            output.textures_delta.clear();
+            if output.viewport_output[&egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
+                return;
+            }
+        }
+        panic!("egui kept asking for frames");
+    }
+
+    /// A delay of one step: egui waits as long as it is asked to.
+    fn is_a_step(delay: Duration) -> bool {
+        delay == STEP
+    }
+
+    #[test]
+    fn the_probe_follows_accesskit_and_adds_no_node() {
+        let nodes = |reader: bool, probe: bool| {
+            let ctx = reading(reader);
+            let mut attached = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label("text");
+                if probe {
+                    attached = Some(ui.ctx().stepped_motion());
+                }
+            });
+            output.textures_delta.clear();
+            let count = output
+                .platform_output
+                .accesskit_update
+                .map(|update| update.nodes.len());
+            (attached, count)
+        };
+        assert_eq!(nodes(false, true), (Some(false), None));
+        let (attached, probed) = nodes(true, true);
+        assert_eq!(attached, Some(true));
+        assert_eq!(probed, nodes(true, false).1);
+        assert!(probed.is_some());
+    }
+
+    #[test]
+    fn decorative_frames_are_immediate_without_a_reader_and_stepped_with_one() {
+        let plain = delay_after(&reading(false), 0.0, |ui| request_frame(ui.ctx()));
+        assert_eq!(plain, Duration::ZERO);
+        let stepped = delay_after(&reading(true), 0.0, |ui| request_frame(ui.ctx()));
+        assert!(is_a_step(stepped), "{stepped:?}");
+    }
+
+    #[test]
+    fn timed_animations_wait_at_least_a_step_with_a_reader() {
+        let timed = |reader: bool, delay: u64| {
+            delay_after(&reading(reader), 0.0, |ui| {
+                request_frame_after(ui.ctx(), Duration::from_millis(delay));
+            })
+        };
+        // Without a reader every delay is what was asked for.
+        assert_eq!(timed(false, 33), Duration::from_millis(33));
+        assert_eq!(timed(false, 150), Duration::from_millis(150));
+        assert!(is_a_step(timed(true, 33)), "{:?}", timed(true, 33));
+        // A slower animation keeps its own pace.
+        assert_eq!(timed(true, 150), Duration::from_millis(150));
+    }
+
+    /// Schedules passes the way eframe does, the next one `repaint_delay`
+    /// after the previous ended, and counts them over two seconds.
+    fn frames_in_two_seconds(reader: bool) -> usize {
+        let ctx = reading(reader);
+        // A frame of a maximised 4K window costs about this much.
+        let cost = 0.010;
+        let mut time = 0.0;
+        let mut frames = 0;
+        while time < 2.0 {
+            let delay = delay_after(&ctx, time, |ui| request_frame(ui.ctx()));
+            frames += 1;
+            // An immediate repaint waits for the next refresh at most.
+            time += cost + delay.as_secs_f64().max(1.0 / 60.0 - cost);
+        }
+        frames
+    }
+
+    #[test]
+    fn stepped_animations_draw_about_ten_frames_a_second() {
+        let stepped = frames_in_two_seconds(true);
+        assert!((18..=24).contains(&stepped), "{stepped} frames in 2 s");
+        let plain = frames_in_two_seconds(false);
+        assert!(plain >= 118, "{plain} frames in 2 s");
+    }
+
+    #[test]
+    fn minimized_window_needs_no_decorative_timer() {
+        let ctx = reading(false);
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        let mut output = ctx.run_ui(input, |ui| {
+            request_frame(ui.ctx());
+            request_frame_after(ui.ctx(), STEP);
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+    }
 
     #[test]
     fn measured_width_is_local_to_the_window_and_does_not_zoom() {

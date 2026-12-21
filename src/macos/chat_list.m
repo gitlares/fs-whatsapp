@@ -78,7 +78,7 @@ static NSAttributedString *plain(NSString *s, CGFloat size, int weight, NSColor 
 @property(nonatomic, strong) NSAttributedString *preview;
 @property(nonatomic, strong) NSColor *avatarFill, *nameInk, *stampInk, *communityInk, *tickInk;
 @property(nonatomic) uint8_t placeholder, flags, badge, tick, kind, extra, glyph, button;
-@property(nonatomic, copy) NSString *buttonTip, *tail;
+@property(nonatomic, copy) NSString *voiceTip, *buttonTip, *tail;
 @property(nonatomic, strong) NSColor *ringInk, *glyphInk, *tailInk, *buttonInk, *buttonHoverInk;
 // The labels the chat wears: each one's name and colour, in order.
 @property(nonatomic, copy) NSArray<NSString *> *dotNames;
@@ -111,6 +111,7 @@ static FSRowData *makeRow(const FSRow *r) {
     d.extra = r->extra;
     d.glyph = r->glyph;
     d.button = r->button;
+    d.voiceTip = str(r->voice_tip);
     d.buttonTip = str(r->button_tip);
     d.tail = str(r->tail);
     d.ringInk = col(r->ring);
@@ -216,12 +217,16 @@ static NSImage *avatarImage(NSString *path, CGFloat pixels, void (^loaded)(void)
 // The trailing button (page rows): a view of its own for the tooltip and VoiceOver.
 @property(nonatomic, strong) FSButtonView *buttonView;
 @property(nonatomic) BOOL buttonHovered;
+@property(nonatomic, strong) NSButton *voiceButton, *videoButton;
 - (void)refresh;
 @end
 
 @interface FSChatTable : NSTableView
 @property(nonatomic, weak) FSListController *owner;
 @property(nonatomic) BOOL programmatic;
+// Follow the identity, never a recycled row index, while choosing a caller.
+@property(nonatomic, copy) NSString *contact;
+@property(nonatomic) BOOL video;
 @end
 
 @interface FSListController : NSObject <NSTableViewDataSource, NSTableViewDelegate>
@@ -327,6 +332,35 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 }
 
 
+// A contact never calls on a row click. Only explicit presses on the
+// two controls send an event, including when invoked from VoiceOver.
+- (void)callContact:(NSButton *)button {
+    if (self.data.kind != 4 || (button != self.voiceButton && button != self.videoButton)) return;
+    [self.owner emit:button == self.voiceButton ? 16 : 15 text:self.data.rid a:0 b:0];
+}
+
+- (NSButton *)contactButton:(BOOL)video {
+    NSButton *button = video ? self.videoButton : self.voiceButton;
+    if (!button) {
+        NSImage *icon = [[NSImage alloc] initWithData:self.owner.iconData[video ? 9 : 8]];
+        icon.template = YES;
+        button = [NSButton buttonWithImage:icon target:self action:@selector(callContact:)];
+        button.bordered = NO;
+        button.imageScaling = NSImageScaleNone;
+        // Reused cells are first configured at zero width, before the
+        // table assigns their frame. Keep the right inset across resizes.
+        button.autoresizingMask = NSViewMinXMargin;
+        [self addSubview:button];
+    }
+    CGFloat s = self.owner.scale ?: 1;
+    button.image.size = NSMakeSize(18 * s, 18 * s);
+    button.contentTintColor = self.data.buttonInk;
+    button.frame = NSMakeRect(NSWidth(self.bounds) - (video ? 44 : 80) * s, (kRowHeight - 32) * s / 2, 32 * s, 32 * s);
+    button.toolTip = video ? self.data.buttonTip : self.data.voiceTip;
+    [button setAccessibilityLabel:button.toolTip];
+    return button;
+}
+
 // The trailing button's square, in egui points, or empty when the row has none.
 - (CGRect)buttonRect {
     if (!self.data.button) return CGRectZero;
@@ -371,16 +405,24 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 
 - (void)refresh {
     [self syncButtonView];
+    if (self.data.kind == 4) {
+        self.voiceButton = [self contactButton:NO];
+        self.videoButton = [self contactButton:YES];
+    } else if (self.voiceButton) {
+        [self.voiceButton removeFromSuperview];
+        [self.videoButton removeFromSuperview];
+        self.voiceButton = self.videoButton = nil;
+    }
     [self setNeedsDisplay:YES];
     self.toolTip = self.data.tooltip.length ? self.data.tooltip : nil;
     [self setAccessibilityElement:self.data.kind != 1];
-    [self setAccessibilityRole:NSAccessibilityButtonRole];
+    [self setAccessibilityRole:self.data.kind == 3 ? NSAccessibilityStaticTextRole : self.data.kind == 4 ? NSAccessibilityGroupRole : NSAccessibilityButtonRole];
     [self setAccessibilityLabel:self.data.access];
     [self setAccessibilitySelected:self.selected];
 }
 
 - (void)resetCursorRects {
-    if (self.data.kind == 1) return;
+    if (self.data.kind == 1 || self.data.kind >= 3) return;
     [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
 }
 
@@ -393,10 +435,10 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
                owner:self userInfo:nil]];
     BOOL inside = self.window && NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream
                                                          fromView:nil], self.bounds);
-    inside = inside && self.data.kind != 1;
+    inside = inside && self.data.kind != 1 && self.data.kind != 3;
     if (inside != self.hovered) { self.hovered = inside; [self setNeedsDisplay:YES]; }
 }
-- (void)mouseEntered:(NSEvent *)event { self.hovered = self.data.kind != 1; [self setNeedsDisplay:YES]; }
+- (void)mouseEntered:(NSEvent *)event { self.hovered = self.data.kind != 1 && self.data.kind != 3; [self setNeedsDisplay:YES]; }
 - (void)mouseExited:(NSEvent *)event { self.hovered = NO; self.pressed = NO; self.buttonHovered = NO; [self setNeedsDisplay:YES]; }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -406,7 +448,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 - (void)mouseUp:(NSEvent *)event {
     if (!self.pressed) return;
     self.pressed = NO;
-    if (self.data.kind == 1) return;
+    if (self.data.kind == 1 || self.data.kind >= 3) return;
     if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds))
         [self.owner emit:[self overButton:event] ? 15 : 1 text:self.data.rid a:0 b:0];
 }
@@ -416,6 +458,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     [self.owner emit:2 text:self.data.rid a:p.x b:p.y];
 }
 - (BOOL)accessibilityPerformPress {
+    if (self.data.kind == 1 || self.data.kind >= 3) return NO;
     [self.owner emit:1 text:self.data.rid a:0 b:0];
     return YES;
 }
@@ -452,7 +495,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
         CGContextRestoreGState(cg);
         return;
     }
-    CGFloat height = d.kind == 2 ? kLinkHeight : kRowHeight;
+    CGFloat height = (d.kind == 2 || d.kind == 3) ? kLinkHeight : kRowHeight;
 
     // The highlight: a card inset from the list's edges.
     if (selected || self.hovered) {
@@ -470,12 +513,19 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
         }
     }
 
-    if (d.kind == 2) {
+    if (d.kind == 4 && [o.table.contact isEqualToString:d.rid]) {
+        CGFloat x = W - (o.table.video ? 44 : 80);
+        CGContextSetStrokeColorWithColor(cg, NSColor.keyboardFocusIndicatorColor.CGColor);
+        CGContextSetLineWidth(cg, 2);
+        CGContextStrokeEllipseInRect(cg, CGRectMake(x, (height - 32) / 2, 32, 32));
+    }
+    if (d.kind == 2 || d.kind == 3) {
         // "View all": the accent's medium line at the text's edge.
         NSFont *lf = font(kLineSize, 1);
         NSAttributedString *t = plain(d.title, kLineSize, 1, d.nameInk);
         CGFloat th = lf.ascender - lf.descender + lf.leading;
-        drawLine(cg, t, kTextLeft, (kLinkHeight - th) / 2, lf.ascender, MAX(W - kTextLeft - kRightInset, 0), NO);
+        CGFloat inset = d.kind == 3 ? 16 : kTextLeft;
+        drawLine(cg, t, inset, (kLinkHeight - th) / 2, lf.ascender, MAX(W - inset - kRightInset, 0), NO);
         CGContextRestoreGState(cg);
         return;
     }
@@ -532,7 +582,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     }
 
     // The time, the name and its community badge.
-    CGFloat left = kTextLeft, right = W - (d.button ? kButtonInset + kButtonSide / 2 + 6 : kRightInset), nameTop = kNameTop;
+    CGFloat left = kTextLeft, right = W - (d.kind == 4 ? 92 : d.button ? kButtonInset + kButtonSide / 2 + 6 : kRightInset), nameTop = kNameTop;
     NSFont *stampFont = font(kStampSize, 0);
     NSAttributedString *stamp = plain(d.stamp, kStampSize, 0, d.stampInk);
     CGFloat stampWidth = drawLine(cg, stamp, 0, 0, 0, 10000, YES);
@@ -688,6 +738,10 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     return [super becomeFirstResponder];
 }
 - (BOOL)resignFirstResponder {
+    if (self.contact) {
+        self.contact = nil;
+        [self setNeedsDisplay:YES];
+    }
     if (!self.programmatic) [self.owner emit:12 text:nil a:0 b:0];
     return [super resignFirstResponder];
 }
@@ -705,6 +759,41 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     // Shortcuts, and the arrows with Option or Shift, belong to the window.
     if (command || ((option || shift) && navigation)) { [self.nextResponder keyDown:event]; return; }
     FSListController *o = self.owner;
+    // The picker has one Tab stop. Arrows move between contacts and
+    // their two buttons. Return alone, without a target, cannot call.
+    if (o.rows.firstObject.kind == 3 && !option && !shift &&
+        (navigation || key == NSLeftArrowFunctionKey || key == NSRightArrowFunctionKey ||
+         key == '\r' || key == 3 || key == ' ')) {
+        NSInteger at = -1;
+        for (NSInteger i = 0; i < (NSInteger)o.rows.count; i++) {
+            FSRowData *d = o.rows[i];
+            if (d.kind == 4 && [self.contact isEqualToString:d.rid]) { at = i; break; }
+        }
+        if (key == '\r' || key == 3 || key == ' ') {
+            if (at >= 0 && !event.isARepeat && NSIntersectsRect([self rectOfRow:at], self.visibleRect))
+                [o emit:self.video ? 15 : 16 text:self.contact a:0 b:0];
+            return;
+        }
+        BOOL back = key == NSUpArrowFunctionKey || key == NSPageUpFunctionKey || key == NSEndFunctionKey;
+        NSInteger step = back ? -1 : 1;
+        NSInteger last = (NSInteger)o.rows.count - 1;
+        NSInteger next = at;
+        if (at < 0 || key == NSHomeFunctionKey || key == NSEndFunctionKey) {
+            next = back ? last : 0;
+            self.video = NO;
+        } else if (navigation) {
+            NSInteger page = [self rowsInRect:self.visibleRect].length;
+            next += step * ((key == NSPageUpFunctionKey || key == NSPageDownFunctionKey) ? MAX(1, page - 1) : 1);
+            next = MAX(0, MIN(last, next));
+        }
+        while (next >= 0 && next <= last && o.rows[next].kind != 4) next += step;
+        if (next < 0 || next > last) return;
+        if (key == NSLeftArrowFunctionKey || key == NSRightArrowFunctionKey) self.video = key == NSRightArrowFunctionKey;
+        self.contact = o.rows[next].rid;
+        [self scrollRowToVisible:next];
+        [self setNeedsDisplay:YES];
+        return;
+    }
     if (key == NSUpArrowFunctionKey) [o emit:3 text:nil a:-1 b:0];
     else if (key == NSDownArrowFunctionKey) [o emit:3 text:nil a:1 b:0];
     else if (key == NSHomeFunctionKey) [o emit:4 text:nil a:0 b:0];
@@ -713,8 +802,8 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     else if (key == NSPageDownFunctionKey) [o emit:6 text:nil a:1 b:0];
     else if (key == '\r' || key == 3) [o emit:7 text:nil a:0 b:0];
     else if (key == 0x1b) [o emit:14 text:nil a:0 b:0];
-    else if (key == '\t') [o emit:9 text:nil a:0 b:0];
     else if (key == 0x19 || (key == '\t' && shift)) [o emit:10 text:nil a:0 b:0];
+    else if (key == '\t') [o emit:9 text:nil a:0 b:0];
     else if (key == ' ') [o emit:7 text:nil a:0 b:0];
     else {
         NSString *typed = event.characters;
@@ -769,7 +858,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView { return self.total; }
 - (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row {
     FSRowData *d = [self dataAtRow:row];
-    return (d.kind == 1 ? kDividerHeight : d.kind == 2 ? kLinkHeight : kRowHeight) * self.scale;
+    return (d.kind == 1 ? kDividerHeight : (d.kind == 2 || d.kind == 3) ? kLinkHeight : kRowHeight) * self.scale;
 }
 - (BOOL)tableView:(NSTableView *)tableView shouldSelectRow:(NSInteger)row { return NO; }
 
@@ -901,6 +990,7 @@ bool fs_chat_list(void *view, const FSListFrame *f, FSListState *out, FSListEven
             [window makeFirstResponder:host];
             c.table.programmatic = NO;
         }
+        c.table.contact = nil;
         c.scroll.hidden = YES;
         report(c, out);
         return true;
@@ -932,15 +1022,18 @@ bool fs_chat_list(void *view, const FSListFrame *f, FSListState *out, FSListEven
     if (f->rows) {
         NSMutableArray *rows = [NSMutableArray arrayWithCapacity:f->row_count];
         NSUInteger signature = 0;
-        BOOL mixed = NO;
+        BOOL mixed = NO, keepsContact = NO;
         for (size_t i = 0; i < f->row_count; i++) {
-            [rows addObject:makeRow(&f->rows[i])];
+            FSRowData *row = makeRow(&f->rows[i]);
+            [rows addObject:row];
+            if (row.kind == 4 && [c.table.contact isEqualToString:row.rid]) keepsContact = YES;
             mixed |= f->rows[i].kind != 0;
         }
         if (mixed)
             for (size_t i = 0; i < f->row_count; i++) signature = signature * 31 + f->rows[i].kind + 1;
         // Rows of other heights (dividers, links) need the table laid out again.
         if (signature != c.kindSignature) { c.kindSignature = signature; reload = YES; }
+        if (!keepsContact) c.table.contact = nil;
         c.rows = rows;
         c.rowStart = (NSInteger)f->row_start;
     }

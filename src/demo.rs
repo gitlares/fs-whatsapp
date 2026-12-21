@@ -4,6 +4,8 @@ pub mod stock;
 pub mod tour;
 
 #[cfg(test)]
+mod bidi_layout;
+#[cfg(test)]
 mod focus_trace;
 #[cfg(test)]
 mod perf;
@@ -2410,32 +2412,35 @@ fn communities_sample(app: &mut App) {
     }
 }
 
-/// A synthetic dusk gradient as the wallpaper image, shown at once. The file
-/// is never written: the sample hands the decoded image over directly.
 /// Sets the demo password ("demo-password") and locks.
 fn app_lock_sample(app: &mut App) {
     app.settings.app_lock_hash = Some(crate::app_lock::verifier("demo-password"));
     app.lock_app();
 }
 
+/// A synthetic dusk gradient. Pass the decoded pixels directly, without writing a file.
 fn wallpaper_image_sample(app: &mut App) {
     let (width, height) = (1600usize, 1000usize);
-    let pixels = (0..height)
+    let words = (0..height)
         .flat_map(|y| {
             (0..width).map(move |x| {
                 let across = x as f32 / width as f32;
                 let down = y as f32 / height as f32;
                 let sun =
                     (1.0 - ((across - 0.7).powi(2) + (down - 0.35).powi(2)).sqrt() * 3.0).max(0.0);
-                egui::Color32::from_rgb(
+                u32::from_ne_bytes([
                     (40.0 + 150.0 * down + 60.0 * sun) as u8,
                     (50.0 + 60.0 * down + 50.0 * sun) as u8,
                     (110.0 - 40.0 * down + 20.0 * sun) as u8,
-                )
+                    255,
+                ])
             })
         })
         .collect();
-    let image = egui::ColorImage::new([width, height], pixels);
+    let image = crate::model::RgbaImage {
+        size: [width, height],
+        words,
+    };
     let path = app.dirs.wallpaper_file("png");
     app.wallpaper_image.show_now(&path, image);
     app.account_mut().settings.wallpaper_image = Some(path);
@@ -4056,7 +4061,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 // A stock picture stands in for the camera, as in calls.
                 app.camera_chat = app.camera_target();
                 app.camera = Some(if part == "camera" {
-                    crate::camera::Viewfinder::showing(crate::ui::pixels::decoded(camera_frame()))
+                    crate::camera::Viewfinder::showing(camera_frame())
                 } else {
                     crate::camera::Viewfinder::failed("no camera is connected")
                 });
@@ -5544,8 +5549,9 @@ pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
     });
     app.call_account = Some(app.account().id.clone());
     if video && !incoming {
-        app.call_remote_frame = Some(std::sync::Arc::new(stock_frame(stock::SPACEWALK, 720)));
-        app.call_local_frame = Some(std::sync::Arc::new(stock_frame(stock::DUSK, 320)));
+        app.call_remote_frame =
+            Some(std::sync::Arc::new(stock_frame(stock::SPACEWALK, 720)).into());
+        app.call_local_frame = Some(std::sync::Arc::new(stock_frame(stock::DUSK, 320)).into());
     }
 }
 
@@ -5586,8 +5592,10 @@ pub fn group_call_sample(app: &mut App, incoming: bool, video: bool) {
     app.call_remote_frame = None;
     if video && !incoming {
         for (id, photo) in cameras {
-            app.call_member_frames
-                .insert(id.to_owned(), std::sync::Arc::new(stock_frame(photo, 360)));
+            app.call_member_frames.insert(
+                id.to_owned(),
+                std::sync::Arc::new(stock_frame(photo, 360)).into(),
+            );
         }
     }
 }
@@ -5596,16 +5604,16 @@ pub fn group_call_sample(app: &mut App, incoming: bool, video: bool) {
 /// stand-in for a camera, with no person a real call could show.
 /// What the camera shows in the demo and in tests: a stock picture, never a
 /// real camera.
-pub fn camera_frame() -> egui::ColorImage {
+pub fn camera_frame() -> crate::model::RgbaImage {
     stock_frame(stock::DUSK, 720)
 }
 
-fn stock_frame(photo: stock::Photo, height: u32) -> egui::ColorImage {
+fn stock_frame(photo: stock::Photo, height: u32) -> crate::model::RgbaImage {
     let picture = image::load_from_memory(photo.bytes)
         .expect("the demo pictures decode")
         .resize(height * 2, height, image::imageops::FilterType::Triangle)
         .to_rgba8();
-    egui::ColorImage::from_rgba_unmultiplied(
+    crate::model::RgbaImage::from_straight(
         [picture.width() as usize, picture.height() as usize],
         picture.as_raw(),
     )
@@ -6028,8 +6036,8 @@ mod tests {
                 .iter()
                 .find(|(_, galley)| galley.text().starts_with(first_line))
                 .unwrap_or_else(|| panic!("painted body starting {first_line:?}"));
-            crate::bidi::assert_rows_follow_uba(body, &atlas);
-            crate::bidi::assert_right_aligned(body);
+            crate::demo::bidi_layout::assert_rows_follow_uba(body, &atlas);
+            crate::demo::bidi_layout::assert_right_aligned(body);
             let body_right = body
                 .rows
                 .iter()
@@ -6077,8 +6085,8 @@ mod tests {
                         .contains_rect(**image)
                 })
                 .collect();
-            let placeholders = body.text().matches(crate::emoji::PLACEHOLDER).count();
-            if crate::emoji::available() {
+            let placeholders = body.text().matches(fastframe_emoji::PLACEHOLDER).count();
+            if fastframe_emoji::available() {
                 assert_eq!(emoji.len(), placeholders, "one bitmap per emoji");
             }
             for image in &emoji {
@@ -6091,7 +6099,7 @@ mod tests {
                 for glyph in &placed.row.glyphs {
                     if glyph.uv_rect.is_nothing()
                         || glyph.chr.is_whitespace()
-                        || glyph.chr == crate::emoji::PLACEHOLDER
+                        || glyph.chr == fastframe_emoji::PLACEHOLDER
                     {
                         continue;
                     }
@@ -7212,7 +7220,7 @@ mod tests {
             }
             assert_eq!(galley.text(), "مساء الخير", "copy retains logical order");
             let mut repeated = (*galley).clone();
-            crate::bidi::reorder_rtl_runs(&mut repeated);
+            crate::demo::bidi_layout::reorder_rtl_runs(&mut repeated);
             assert_eq!(
                 repeated, *galley,
                 "a second layout correction must not reverse the words again"
@@ -7259,7 +7267,7 @@ mod tests {
         assert_eq!(
             galleys
                 .iter()
-                .filter(|g| g.text().replace(crate::emoji::PLACEHOLDER, "") == RTL_NUMBERS)
+                .filter(|g| g.text().replace(fastframe_emoji::PLACEHOLDER, "") == RTL_NUMBERS)
                 .count(),
             1,
             "bubble with numbers inside Arabic"
@@ -10606,7 +10614,7 @@ mod tests {
     }
 
     #[test]
-    fn announcer_nodes_are_in_every_frame() {
+    fn announcements_are_posted_without_leaving_content_in_the_accessibility_tree() {
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
@@ -10614,8 +10622,9 @@ mod tests {
         app.announcer
             .say(crate::announcer::Category::Status, "Fixture status");
         let labels = accessible_labels(&mut app, &ctx);
+        assert!(app.announcer.spoken().contains(&"Fixture status"));
         assert!(
-            labels.iter().any(|label| label == "Fixture status"),
+            !labels.iter().any(|label| label == "Fixture status"),
             "{labels:?}"
         );
     }
@@ -10627,6 +10636,8 @@ mod tests {
         app.attach(&ctx);
         apply_flags(&mut app, Some("app-lock"));
         let labels = accessible_labels(&mut app, &ctx);
+        let mut labels = labels;
+        labels.extend(crate::ui::lock::labels(&app));
         assert!(labels.iter().any(|label| label == "Unlock"), "{labels:?}");
         let leaks = |labels: &[String]| -> Vec<String> {
             SAMPLES
@@ -12665,7 +12676,7 @@ mod tests {
                 .first()
                 .unwrap_or_else(|| panic!("{wanted:?} is painted"));
             let atlas = ctx.fonts(|fonts| fonts.image());
-            crate::bidi::assert_rows_follow_uba(galley, &atlas);
+            crate::demo::bidi_layout::assert_rows_follow_uba(galley, &atlas);
             // Each word's middle, from the glyphs drawn for its bytes.
             let mut words = Vec::new();
             let mut start = 0;
@@ -15145,8 +15156,7 @@ mod tests {
         app.pending[0].preview =
             std::thread::spawn(move || crate::backend::picture_edit::preview(width, height, &rgba))
                 .join()
-                .unwrap()
-                .map(|image| std::sync::Arc::new(crate::ui::pixels::display(image)));
+                .unwrap();
         assert_eq!(app.pending[0].id, target);
         render(&mut app, &ctx);
         let crate::app::Pending::Picture {
@@ -16159,18 +16169,23 @@ mod tests {
         for _ in 0..8 {
             render(&mut app, &ctx);
         }
-        let editor = egui::Id::unique("private-note-editor").with((&app.id, &chat, None::<i64>));
-        assert!(ctx.memory(|m| m.has_focus(editor)), "editor focus");
+        // Drive the same per-editor action identifiers as AppKit. Headless
+        // fixtures have no NSWindow or field editor to focus.
         let original = app.composer.clone();
-        frame_with(
-            &mut app,
-            &ctx,
-            vec![egui::Event::Text("Review tomorrow".into())],
-        );
-        let shapes = info_frame(&mut app, &ctx, (1180.0, 780.0), vec![]);
-        assert!(drawn_text(&shapes).iter().any(|s| s == "Review tomorrow"));
+        let page = crate::ui::info::notes::test_model(&app);
+        let editor = &page["items"][0];
+        assert_eq!(editor["t"], "editor");
+        assert_eq!(page["items"][1]["buttons"][0]["enabled"], false);
+        let input = editor["id"].as_str().unwrap();
+        crate::macos::info_column::inject(&format!("{input}Review tomorrow"));
+        render(&mut app, &ctx);
+        let page = crate::ui::info::notes::test_model(&app);
+        assert_eq!(page["items"][0]["text"], "Review tomorrow");
         assert_eq!(app.composer, original);
-        press_labelled(&mut app, &ctx, "Save", egui::accesskit::Role::Button);
+        let save = &page["items"][1]["buttons"][0];
+        assert_eq!(save["enabled"], true);
+        crate::macos::info_column::inject(save["id"].as_str().unwrap());
+        render(&mut app, &ctx);
         crate::demo::tour::respond(&mut app);
         render(&mut app, &ctx);
         let db = app.demo_archive.as_ref().unwrap();
@@ -16512,7 +16527,7 @@ mod tests {
         assert_eq!(view.publisher(), Some("Ada Lovelace"));
         let button = || {
             ctx.data(|data| {
-                data.get_temp::<egui::Rect>(crate::ui::image_preview::sticker_favorite_id())
+                data.get_temp::<egui::Rect>(crate::ui::image_preview_fixture::sticker_favorite_id())
             })
             .expect("the favorite button is drawn")
         };
@@ -16549,7 +16564,7 @@ mod tests {
         };
         let button = || {
             ctx.data(|data| {
-                data.get_temp::<egui::Rect>(crate::ui::image_preview::sticker_favorite_id())
+                data.get_temp::<egui::Rect>(crate::ui::image_preview_fixture::sticker_favorite_id())
             })
             .expect("the favorite button is drawn")
         };
@@ -22432,7 +22447,7 @@ mod tests {
         app.attach(&ctx);
         app.camera_chat = app.camera_target();
         app.camera = Some(crate::camera::Viewfinder::showing(
-            crate::ui::pixels::decoded(egui::ColorImage::filled([4, 2], egui::Color32::RED)),
+            crate::model::RgbaImage::filled([4, 2], [255, 0, 0, 255]),
         ));
         render(&mut app, &ctx);
         ctx.data_mut(|data| {
@@ -24015,7 +24030,7 @@ mod tests {
             let mut app = app();
             let ctx = egui::Context::default();
             if native {
-                crate::macos::composer::begin(&ctx);
+                crate::macos::composer::begin();
             }
             app.attach(&ctx);
             render(&mut app, &ctx);
@@ -24025,7 +24040,7 @@ mod tests {
                     data.get_temp::<egui::Rect>(crate::ui::conversation::composer_pill_id())
                 })
                 .expect("the composer's field");
-            (rect, crate::macos::composer::fixture::described(&ctx))
+            (rect, crate::macos::composer::fixture::described())
         };
         let (original, none) = pill(false);
         assert!(none.is_none(), "headless fixtures draw egui's editor");
@@ -24033,9 +24048,11 @@ mod tests {
         // The same field in the same place, so the page lays out as before.
         assert_eq!(rect, original);
         let (placement, buttons) = described.expect("a native placement");
-        assert_eq!(placement.pill, original);
-        assert!(placement.pill.contains_rect(placement.text));
-        assert!(placement.text.width() > 100.0);
+        let rect_of =
+            |[x, y, w, h]: [f32; 4]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        assert_eq!(rect_of(placement.pill), original);
+        assert!(original.contains_rect(rect_of(placement.text)));
+        assert!(placement.text[2] > 100.0);
         // Plus, emoji and the record button: AppKit draws their pictures.
         // (The fixture never syncs, so the frames' lists pile up: the last is this frame's.)
         assert!(buttons.len() >= 3 && buttons.len() % 3 == 0);
@@ -24044,7 +24061,11 @@ mod tests {
             buttons.iter().map(|b| b.circle).collect::<Vec<_>>(),
             [false, false, true]
         );
-        assert!(buttons.iter().all(|b| placement.pill.contains_rect(b.rect)));
+        assert!(
+            buttons
+                .iter()
+                .all(|b| original.contains_rect(rect_of(b.rect)))
+        );
         assert!(buttons.iter().filter(|b| b.circle).count() == 1);
         assert!(buttons.iter().all(|b| !b.tooltip.is_empty()));
         crate::macos::composer::close();
@@ -26969,7 +26990,7 @@ mod tests {
     }
 }
 
-/// A long transcript lays out only the rows near the screen.
+/// The conversation and the settings preview share one wallpaper.
 #[cfg(test)]
 mod wallpaper_tests {
     use super::tests::{app, render};
@@ -27049,7 +27070,9 @@ mod wallpaper_tests {
                 .any(|rect| rect.width() > 600.0 && rect.height() > 600.0),
             "the conversation is filled with the theme's chat colour"
         );
-        let (_, doodles) = crate::wallpaper::texture_ids(&ctx);
+        let doodles = crate::ui::wallpaper_texture_ids(&ctx)
+            .1
+            .expect("tile uploaded");
         assert!(!textured(&chat, doodles).is_empty(), "doodles draw over it");
 
         app.page = Page::Wallpaper;
@@ -27080,6 +27103,28 @@ mod wallpaper_tests {
         );
     }
 
+    #[test]
+    fn one_tile_draw_covers_the_chat_and_hiding_it_releases_the_texture() {
+        let mut app = app();
+        apply_flags(&mut app, Some("chat"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let painted = shapes(&mut app, &ctx);
+        let tile = crate::ui::wallpaper_texture_ids(&ctx)
+            .1
+            .expect("tile uploaded");
+        let draws = textured(&painted, tile);
+        assert_eq!(draws.len(), 1);
+        assert!(draws[0].width() > 470.0 && draws[0].height() > 470.0);
+        app.page = Page::Wallpaper;
+        let preview = shapes(&mut app, &ctx);
+        assert_eq!(textured(&preview, tile).len(), 1, "preview reuses the tile");
+        app.settings.show_wallpaper = false;
+        let plain = shapes(&mut app, &ctx);
+        assert!(textured(&plain, tile).is_empty());
+        assert_eq!(crate::ui::wallpaper_texture_ids(&ctx), (None, None));
+    }
+
     /// The Messages theme draws the doodles over its conversations like any
     /// other theme, in light and dark.
     #[test]
@@ -27092,7 +27137,9 @@ mod wallpaper_tests {
             render(&mut app, &ctx);
             assert!(app.settings.show_wallpaper);
             let chat = shapes(&mut app, &ctx);
-            let (_, doodles) = crate::wallpaper::texture_ids(&ctx);
+            let doodles = crate::ui::wallpaper_texture_ids(&ctx)
+                .1
+                .expect("tile uploaded");
             assert!(
                 !textured(&chat, doodles).is_empty(),
                 "{page}: doodles draw over the conversation"
@@ -27109,24 +27156,24 @@ mod wallpaper_tests {
         let ctx = egui::Context::default();
         app.attach(&ctx);
         let page = shapes(&mut app, &ctx);
-        let (image, doodles) = crate::wallpaper::texture_ids(&ctx);
+        let (image, doodles) = crate::ui::wallpaper_texture_ids(&ctx);
         let image = image.expect("the image is uploaded");
         let previews = textured(&page, image);
         assert_eq!(previews.len(), 1, "one image fills the preview");
         assert!(previews[0].width() > 300.0 && previews[0].height() > 600.0);
-        assert!(textured(&page, doodles).is_empty(), "no doodles over it");
+        assert!(doodles.is_none(), "no tile held under an image");
 
         app.page = Page::Chats;
         let chat = shapes(&mut app, &ctx);
         assert_eq!(
-            crate::wallpaper::texture_ids(&ctx).0,
+            crate::ui::wallpaper_texture_ids(&ctx).0,
             Some(image),
             "the texture is made once"
         );
         let covers = textured(&chat, image);
         assert_eq!(covers.len(), 1);
         assert!(covers[0].width() > 600.0 && covers[0].height() > 600.0);
-        assert!(textured(&chat, doodles).is_empty());
+        assert!(crate::ui::wallpaper_texture_ids(&ctx).1.is_none());
 
         apply_flags(&mut app, Some("light"));
         let light = shapes(&mut app, &ctx);
@@ -27136,8 +27183,11 @@ mod wallpaper_tests {
         app.actions.push(crate::model::Action::RemoveWallpaperImage);
         let chat = shapes(&mut app, &ctx);
         assert!(app.account().settings.wallpaper_image.is_none());
-        assert_eq!(crate::wallpaper::texture_ids(&ctx).0, None);
+        assert_eq!(crate::ui::wallpaper_texture_ids(&ctx).0, None);
         assert!(textured(&chat, image).is_empty());
+        let doodles = crate::ui::wallpaper_texture_ids(&ctx)
+            .1
+            .expect("the tile returns");
         assert!(!textured(&chat, doodles).is_empty(), "the doodles return");
     }
 }
@@ -29555,7 +29605,7 @@ mod rail_tests {
         use crate::ui::calls;
         let (mut app, ctx) = open("calls");
         let chip = |ctx: &egui::Context, filter| {
-            recorded(ctx, calls::filter_chip_id(filter)).expect("the chip is drawn")
+            recorded(ctx, crate::ui::chats::call_filter_chip_id(filter)).expect("the chip is drawn")
         };
         let (all, missed) = (chip(&ctx, CallFilter::All), chip(&ctx, CallFilter::Missed));
         let search = stop_rect(&ctx, Stop::Search).expect("the search field");
@@ -29579,7 +29629,7 @@ mod rail_tests {
         let drawn = |ctx: &egui::Context| -> Vec<String> {
             rows.iter()
                 .filter(|(call, _)| {
-                    ctx.read_response(calls::row_id(&call.chat, &call.id))
+                    ctx.read_response(crate::ui::chats::call_row_id(&call.chat, &call.id))
                         .is_some()
                 })
                 .map(|(call, _)| call.id.clone())
@@ -29633,7 +29683,6 @@ mod rail_tests {
     #[test]
     fn missed_with_no_missed_calls_says_so() {
         use crate::model::CallFilter;
-        use crate::ui::calls;
         let (mut app, ctx) = open("calls-missed-none");
         assert_eq!(app.call_filter, CallFilter::Missed);
         assert!(!app.call_log.is_empty(), "other calls remain");
@@ -29650,13 +29699,19 @@ mod rail_tests {
         );
         assert!(
             app.call_log.iter().all(|call| ctx
-                .read_response(calls::row_id(&call.chat, &call.id))
+                .read_response(crate::ui::chats::call_row_id(&call.chat, &call.id))
                 .is_none()),
             "no rows"
         );
         let (app, ctx) = open("calls-missed");
         assert_eq!(app.call_filter, CallFilter::Missed);
-        assert!(recorded(&ctx, calls::filter_chip_id(CallFilter::Missed)).is_some());
+        assert!(
+            recorded(
+                &ctx,
+                crate::ui::chats::call_filter_chip_id(CallFilter::Missed)
+            )
+            .is_some()
+        );
     }
 
     /// Archived sits in the rail's bottom group, lit while the archive fills
@@ -29759,7 +29814,7 @@ mod rail_tests {
             .cloned()
             .expect("a call with someone else");
         let row = ctx
-            .read_response(crate::ui::calls::row_id(&other.chat, &other.id))
+            .read_response(crate::ui::chats::call_row_id(&other.chat, &other.id))
             .expect("the row is drawn")
             .rect;
         click(

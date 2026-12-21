@@ -1,15 +1,11 @@
-//! Spoken announcements for screen readers: two hidden live-region nodes
-//! take turns, so a repeated message is still a change worth reading.
-
+//! One native VoiceOver notification per nonempty frame. No view or live
+//! region retains the last announcement after it has been posted.
 use std::time::{Duration, Instant};
 
-use egui::accesskit::{Live, Role};
-
 /// How long an announcement waits to be spoken: as long as an info toast
-/// stays on screen. eframe draws no frame for a minimized, covered or
-/// hidden window, so nothing is spoken then; what is older than this when
-/// a frame comes is stale and dropped. An error waits, as its toast stays
-/// on screen until it is closed.
+/// stays on screen. Nothing is spoken while the window is hidden.
+/// Stale items are dropped on return, except for errors which stay
+/// on screen until dismissed.
 const FRESH: Duration = crate::app::INFO_TOAST_LIFETIME;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,17 +41,20 @@ impl Category {
     }
 }
 
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn fs_announce(text: *const u8, len: usize, urgent: bool);
+}
+
 #[derive(Default)]
 pub struct Announcer {
     queue: Vec<(Category, String, Instant)>,
-    /// Per slot: the text, whether it is assertive, whether it came from a
-    /// private category.
-    slots: [(String, bool, bool); 2],
-    next: usize,
-}
-
-pub fn announcer_id(slot: usize) -> egui::Id {
-    egui::Id::unique(("announcer", slot))
+    // Record only the two most recent posts for synthetic fixtures.
+    // Production never retains a second copy of private text.
+    #[cfg(test)]
+    posts: [(String, bool, bool); 2],
+    #[cfg(test)]
+    post_count: usize,
 }
 
 impl Announcer {
@@ -70,95 +69,63 @@ impl Announcer {
         }
     }
 
-    /// Drops the private text waiting to be spoken and empties the slots
-    /// that hold some, so it is no longer readable in the tree: behind the
-    /// lock screen, or once another account is on screen.
+    /// Discard pending private content on a lock or account change.
     pub fn forget_private(&mut self) {
         self.queue.retain(|(category, _, _)| !category.private());
-        for slot in &mut self.slots {
-            if slot.2 {
-                *slot = Default::default();
+        #[cfg(test)]
+        for post in &mut self.posts {
+            if post.2 {
+                *post = Default::default();
             }
         }
     }
 
-    /// Emits both announcer nodes; call once per frame.
-    pub fn show(&mut self, ctx: &egui::Context, private_allowed: bool) {
-        let now = Instant::now();
-        let items: Vec<_> = std::mem::take(&mut self.queue)
-            .into_iter()
-            .filter(|(category, _, at)| {
-                fresh(*category, *at, now) && (private_allowed || !category.private())
-            })
-            .map(|(category, text, _)| (category, text))
-            .collect();
+    pub fn show(&mut self, private_allowed: bool) {
         if !private_allowed {
-            // Text spoken before the lock must not stay readable in the tree
-            // behind the lock screen, nor come back after unlocking.
             self.forget_private();
         }
-        if !items.is_empty() {
-            // Errors first, each category in the order it was said.
-            let mut items = items;
-            items.sort_by_key(|(category, _)| *category != Category::Error);
-            let private = items.iter().any(|(category, _)| category.private());
-            let assertive = items
-                .iter()
-                .any(|(category, _)| *category == Category::Error);
-            let mut text = items
-                .into_iter()
-                .map(|(_, text)| text)
-                .collect::<Vec<_>>()
-                .join(". ");
-            let slot = self.next;
-            self.next = 1 - self.next;
-            // A screen reader only speaks a live region whose text changed,
-            // so an identical text gets an invisible zero-width space.
-            if self.slots[slot].0 == text {
-                text.push('\u{200B}');
-            }
-            self.slots[slot] = (text, assertive, private);
+        if self.queue.is_empty() {
+            return;
         }
-        let ppp = f64::from(ctx.pixels_per_point());
-        for (slot, (text, assertive, _)) in self.slots.iter().enumerate() {
-            ctx.accesskit_node_builder(announcer_id(slot), |node| {
-                node.set_role(Role::Label);
-                node.set_value(text.clone());
-                node.set_live(if *assertive {
-                    Live::Assertive
-                } else {
-                    Live::Polite
-                });
-                node.set_bounds(egui::accesskit::Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: ppp,
-                    y1: ppp,
-                });
-            });
+        let now = Instant::now();
+        self.queue
+            .retain(|(category, _, at)| fresh(*category, *at, now));
+        // Stable order puts errors first without reordering peers.
+        self.queue
+            .sort_by_key(|(category, _, _)| *category != Category::Error);
+        #[cfg(test)]
+        let private = self.queue.iter().any(|(category, _, _)| category.private());
+        let mut items = self.queue.drain(..);
+        let Some((category, mut text, _)) = items.next() else {
+            return;
+        };
+        let urgent = category == Category::Error;
+        for (_, next, _) in items {
+            text.push_str(". ");
+            text.push_str(&next);
+        }
+        #[cfg(not(test))]
+        if objc2::MainThreadMarker::new().is_some() {
+            // SAFETY: called on the main thread. Swift copies the borrowed
+            // UTF-8 slice synchronously, before this String is released.
+            unsafe { fs_announce(text.as_ptr(), text.len(), urgent) };
+        }
+        #[cfg(test)]
+        {
+            self.posts[self.post_count % 2] = (text, urgent, private);
+            self.post_count += 1;
         }
     }
 
     #[cfg(test)]
     pub fn spoken(&self) -> [&str; 2] {
-        [&self.slots[0].0, &self.slots[1].0]
+        [&self.posts[0].0, &self.posts[1].0]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn frame(announcer: &mut Announcer, private: bool) -> egui::FullOutput {
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            announcer.show(ui.ctx(), private)
-        });
-        // Dropping unapplied texture deltas would panic.
-        output.textures_delta.clear();
-        output
-    }
 
     impl Announcer {
         /// Makes everything waiting look `by` older.
@@ -177,7 +144,7 @@ mod tests {
         announcer.say(Category::Error, "Could not send");
         announcer.age(FRESH + Duration::from_millis(1));
         announcer.say(Category::Status, "Back online");
-        frame(&mut announcer, true);
+        announcer.show(true);
         assert_eq!(announcer.spoken()[0], "Could not send. Back online");
     }
 
@@ -193,21 +160,17 @@ mod tests {
     }
 
     #[test]
-    fn alternates_slots_and_repeats_identical_text() {
+    fn repeated_notices_are_separate_native_posts() {
         let mut announcer = Announcer::default();
-        announcer.say(Category::Status, "Copied");
-        frame(&mut announcer, true);
-        announcer.say(Category::Status, "Copied");
-        frame(&mut announcer, true);
-        announcer.say(Category::Status, "Copied");
-        frame(&mut announcer, true);
-        let [a, b] = announcer.spoken();
-        assert_eq!(b, "Copied");
-        assert_ne!(
-            a, "Copied",
-            "third repeat must differ from slot 0's old text"
-        );
-        assert_eq!(a.trim_end_matches('\u{200B}'), "Copied");
+        for count in 1..=3 {
+            announcer.say(Category::Status, "Copied");
+            announcer.show(true);
+            assert_eq!(announcer.post_count, count);
+            assert_eq!(
+                announcer.posts[(count - 1) % 2],
+                ("Copied".into(), false, false)
+            );
+        }
     }
 
     #[test]
@@ -215,16 +178,13 @@ mod tests {
         let mut announcer = Announcer::default();
         announcer.say(Category::Status, "Copied");
         announcer.say(Category::Error, "Could not send");
-        let output = frame(&mut announcer, true);
-        let tree = output.platform_output.accesskit_update.unwrap();
-        let node = tree
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == announcer_id(0).accesskit_id())
-            .map(|(_, node)| node)
-            .unwrap();
-        assert_eq!(node.value(), Some("Could not send. Copied"));
-        assert_eq!(node.live(), Some(egui::accesskit::Live::Assertive));
+        announcer.say(Category::Error, "Disconnected");
+        announcer.show(true);
+        assert_eq!(announcer.post_count, 1);
+        assert_eq!(
+            announcer.posts[0],
+            ("Could not send. Disconnected. Copied".into(), true, true)
+        );
     }
 
     #[test]
@@ -235,50 +195,29 @@ mod tests {
         announcer.say(Category::Toast, "Studio: Contact saved");
         announcer.say(Category::Error, "Could not send to Ada");
         announcer.say(Category::Status, "Connection lost");
-        frame(&mut announcer, false);
+        announcer.show(false);
         assert_eq!(announcer.spoken()[0], "Connection lost");
     }
 
     #[test]
-    fn nothing_new_keeps_both_nodes_every_frame() {
+    fn empty_frames_never_repeat_a_notification() {
         let mut announcer = Announcer::default();
-        let output = frame(&mut announcer, true);
-        let tree = output.platform_output.accesskit_update.unwrap();
-        for slot in 0..2 {
-            assert!(
-                tree.nodes
-                    .iter()
-                    .any(|(id, _)| *id == announcer_id(slot).accesskit_id())
-            );
-        }
+        announcer.say(Category::Status, "Copied");
+        announcer.show(true);
+        announcer.show(true);
+        assert_eq!(announcer.post_count, 1);
     }
 
     #[test]
-    fn locking_clears_text_spoken_before_it() {
+    fn locking_discards_private_notices_without_replaying_them_on_unlock() {
         let mut announcer = Announcer::default();
         announcer.say(Category::Message, "Ada: secret");
-        frame(&mut announcer, true);
+        announcer.show(true);
         assert_eq!(announcer.spoken()[0], "Ada: secret");
-        let output = frame(&mut announcer, false);
-        let tree = output.platform_output.accesskit_update.unwrap();
-        assert!(
-            tree.nodes
-                .iter()
-                .all(|(_, node)| node.value() != Some("Ada: secret"))
-        );
-        assert!(
-            announcer
-                .spoken()
-                .iter()
-                .all(|text| !text.contains("secret"))
-        );
-        // Unlocking does not bring it back.
-        frame(&mut announcer, true);
-        assert!(
-            announcer
-                .spoken()
-                .iter()
-                .all(|text| !text.contains("secret"))
-        );
+        announcer.say(Category::Typing, "Ada is typing");
+        announcer.show(false);
+        announcer.show(true);
+        assert_eq!(announcer.spoken(), ["", ""]);
+        assert_eq!(announcer.post_count, 1);
     }
 }

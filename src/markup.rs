@@ -2,7 +2,7 @@
 //!
 //! `*bold*`, `_italic_`, `~struck~`, `` `mono` ``, fenced blocks, `> `
 //! quotes, `* ` lists, links, phone numbers, email addresses, and named
-//! `@mentions`. Emoji go through [`crate::emoji`].
+//! `@mentions`. The fallback renderer uses Apple Color Emoji then Noto.
 
 pub use fs_whats_core::markup::*;
 use std::ops::Range;
@@ -12,9 +12,94 @@ use egui::emath::GuiRounding;
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, Galley, Pos2, Stroke, TextFormat};
 
-use crate::bidi;
-use crate::emoji;
 use crate::theme;
+
+/// Noto Color Emoji, behind the platform's font.
+const BUNDLED: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.ttf");
+
+/// Also called by standalone layout fixtures which have no attached window.
+fn configure_emoji() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        fastframe_emoji::EmojiSetup::default()
+            .bundled(BUNDLED)
+            .synchronous(cfg!(any(test, feature = "demo")))
+            .install();
+    });
+}
+
+/// Every window needs the plugin. Font discovery only needs one worker
+/// across all window recreations. AppKit panels use their own system font.
+pub(crate) fn install_emoji(ctx: &egui::Context) {
+    configure_emoji();
+    ctx.add_plugin(fastframe_emoji::EmojiPlugin::default());
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| {
+        std::thread::Builder::new()
+            .name("emoji-font".into())
+            .spawn(fastframe_emoji::warm_up)
+            .ok();
+    });
+}
+
+/// Shape a run with emoji placeholders and apply SF tracking to the new sections.
+pub(crate) fn append_emoji(
+    ui: &egui::Ui,
+    job: &mut LayoutJob,
+    placements: &mut Vec<String>,
+    text: &str,
+    format: &TextFormat,
+) -> usize {
+    configure_emoji();
+    let start = job.sections.len();
+    let count = fastframe_emoji::append(ui, job, placements, text, format);
+    theme::track_text(job, start);
+    count
+}
+
+/// Lays out editor text without changing the logical buffer.
+///
+/// Emoji stay in the text so character offsets match the buffer. The returned
+/// clusters are the ones the caller paints over the transparent glyphs.
+pub(crate) fn layout_editor(
+    ui: &egui::Ui,
+    text: &str,
+    format: &TextFormat,
+    wrap: f32,
+    multiline: bool,
+) -> (Arc<Galley>, Vec<(usize, usize, String)>) {
+    let (mut job, clusters) = draft_job(text, format);
+    job.wrap.max_width = wrap;
+    job.break_on_newline = multiline;
+    job.keep_trailing_whitespace = true;
+    let fixed_height =
+        (!multiline).then(|| ui.fonts_mut(|fonts| fonts.row_height(&format.font_id)));
+    for section in &mut job.sections {
+        let style = &mut section.format;
+        if fixed_height.is_some() {
+            style.line_height = fixed_height;
+        }
+        if style.color == Color32::TRANSPARENT {
+            style.font_id.size *= EMOJI_SCALE;
+            style.line_height = style.line_height.map(|height| height * EMOJI_SCALE);
+        }
+    }
+    let galley = fastframe_ui::bidi::reorder(ui.fonts_mut(|fonts| fonts.layout_job(job)));
+    (galley, clusters)
+}
+
+/// Drafts keep the original characters so caret offsets and emoji ranges
+/// survive both system font tracking and inline formatting.
+pub(crate) fn draft_job(
+    text: &str,
+    format: &TextFormat,
+) -> (LayoutJob, Vec<(usize, usize, String)>) {
+    configure_emoji();
+    let (mut job, clusters) = fastframe_emoji::editor_job(text, format);
+    theme::track_text(&mut job, 0);
+    style_draft(&mut job);
+    (job, clusters)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Style {
@@ -81,7 +166,7 @@ pub(crate) fn layout_rows(
     job.wrap.max_rows = max_rows;
     // egui keeps the galley for a job it laid out last frame, and lays it out
     // again when its fonts change, so only the parse above is cached here.
-    let galley = bidi::layout_job(ui, job);
+    let galley = fastframe_ui::bidi::layout_job(ui, job);
     Text {
         galley,
         big: prepared.big,
@@ -247,7 +332,8 @@ fn enlarge_emoji(job: &mut LayoutJob, from: usize) {
 }
 
 fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Prepared {
-    let big = style.message_emoji && emoji::only_emoji(text).is_some_and(|count| count <= 3);
+    let big =
+        style.message_emoji && fastframe_emoji::only_emoji(text).is_some_and(|count| count <= 3);
     let size = if big {
         style.size * BIG_EMOJI_SIZE
     } else {
@@ -294,10 +380,21 @@ fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Pr
         };
         let before = characters;
         let first_section = job.sections.len();
-        let after = before + emoji::append(ui, &mut job, &mut placements, &span.text, &format);
-        if style.message_emoji && !big {
-            enlarge_emoji(&mut job, first_section);
-        }
+        let count = if style.message_emoji {
+            let count = append_emoji(ui, &mut job, &mut placements, &span.text, &format);
+            if !big {
+                enlarge_emoji(&mut job, first_section);
+            }
+            count
+        } else {
+            // Descriptions keep Unicode in the selectable text and use
+            // the ordinary label emoji renderer. Link offsets use that
+            // same text, including variation selectors and joiners.
+            job.append(&span.text, 0.0, format);
+            theme::track_text(&mut job, first_section);
+            span.text.chars().count()
+        };
+        let after = before + count;
         if let Some(url) = span.link {
             links.push((before..after, url));
         }
@@ -322,7 +419,7 @@ fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Pr
 /// Paints laid-out text at `pos`.
 pub fn paint(ui: &egui::Ui, text: &Text, pos: Pos2, fallback: Color32) {
     ui.painter().galley(pos, text.galley.clone(), fallback);
-    emoji::paint(ui, &text.galley, pos, text.placements());
+    fastframe_emoji::paint(ui, &text.galley, pos, text.placements());
 }
 
 /// Paints selectable text. The response must sense clicks and drags. Set
@@ -370,7 +467,7 @@ pub fn paint_selectable(
         egui::Stroke::NONE,
     );
     if visible {
-        emoji::paint(ui, &text.galley, pos, text.placements());
+        fastframe_emoji::paint(ui, &text.galley, pos, text.placements());
     }
 }
 
@@ -403,7 +500,7 @@ impl Apply for Inline {
 
 /// Walk the draft and its emoji sections together. Only split a section
 /// when formatting changes within it. Cursor positions remain logical.
-pub(crate) fn style_draft(job: &mut LayoutJob) {
+fn style_draft(job: &mut LayoutJob) {
     const MARKERS: [char; 4] = ['*', '_', '~', '`'];
     if !job.text.contains(MARKERS) {
         return;
@@ -455,10 +552,103 @@ pub(crate) fn style_draft(job: &mut LayoutJob) {
 mod tests {
     use super::*;
 
+    /// The bundled font alone, as a Mac falls back to it.
+    fn bundled() -> fastframe_emoji::Emoji {
+        fastframe_emoji::EmojiSetup::default()
+            .system(false)
+            .bundled(BUNDLED)
+            .load()
+    }
+
+    #[test]
+    fn the_bundled_font_renders_colour_emoji() {
+        let picture = bundled().render("\u{1F600}", 72).expect("grinning face");
+        assert_eq!(picture.size[1], 72);
+        assert!(picture.has_colour());
+    }
+
+    #[test]
+    fn the_bundled_font_joins_sequences() {
+        let emoji = bundled();
+        for sequence in ["🇩🇪", "👍🏽", "👨‍👩‍👧", "#️⃣", "🏳️‍🌈"]
+        {
+            let joined = emoji.render(sequence, 72).expect("a picture");
+            let first: String = sequence.chars().take(1).collect();
+            assert_ne!(
+                Some(joined),
+                emoji.render(&first, 72),
+                "{sequence} fell back to its first part"
+            );
+        }
+    }
+
+    /// Every emoji a picker offers has the bundled font's own picture: not
+    /// nothing, and not the first part of a sequence the font can't join.
+    #[test]
+    fn the_bundled_font_draws_every_offered_emoji() {
+        let emoji = bundled();
+        let mut missing = Vec::new();
+        for offered in crate::emoji::catalogue() {
+            let text = offered.as_str();
+            let picture = emoji.render(text, 16);
+            let parts = text.chars().filter(|c| *c != '\u{FE0F}').count();
+            let first: String = text.chars().take(1).collect();
+            if picture.is_none() || (parts > 1 && picture == emoji.render(&first, 16)) {
+                missing.push(format!("{text} {}", offered.name()));
+            }
+        }
+        assert!(missing.is_empty(), "the bundled font lacks {missing:?}");
+    }
+
+    #[test]
+    fn placeholders_line_up_with_placements() {
+        let mut job = LayoutJob::default();
+        let mut placements = Vec::new();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            append_emoji(
+                ui,
+                &mut job,
+                &mut placements,
+                "a 😀 b",
+                &TextFormat::default(),
+            );
+        });
+        output.textures_delta.clear();
+        assert!(
+            fastframe_emoji::available(),
+            "the bundled font is always there"
+        );
+        assert_eq!(placements, vec!["😀".to_owned()]);
+        assert_eq!(job.text.matches(fastframe_emoji::PLACEHOLDER).count(), 1);
+    }
+
+    #[test]
+    fn an_editor_job_keeps_the_text_and_places_the_emoji() {
+        let format =
+            egui::TextFormat::simple(egui::FontId::proportional(14.0), egui::Color32::WHITE);
+        let text = "hi 😊 and 👍🏽!";
+        let (job, clusters) = draft_job(text, &format);
+        assert_eq!(job.text, text, "the galley must mirror the buffer");
+        assert_eq!(clusters.len(), 2);
+        for (start, length, cluster) in &clusters {
+            assert_eq!(
+                text.chars().skip(*start).take(*length).collect::<String>(),
+                *cluster
+            );
+        }
+    }
+
+    #[test]
+    fn emoji_only_messages_are_counted() {
+        assert_eq!(fastframe_emoji::only_emoji("😂"), Some(1));
+        assert_eq!(fastframe_emoji::only_emoji("😂 🙏"), Some(2));
+        assert_eq!(fastframe_emoji::only_emoji("ok 😂"), None);
+    }
+
     fn draft(text: &str) -> LayoutJob {
         let format = TextFormat::simple(theme::regular(14.0), Color32::WHITE);
-        let (mut job, _) = emoji::editor_job(text, &format);
-        style_draft(&mut job);
+        let (job, _) = draft_job(text, &format);
         assert_eq!(job.text, text);
         let mut cursor = 0;
         for section in &job.sections {
@@ -577,6 +767,24 @@ mod monospace_tests {
         }
     }
 
+    #[test]
+    fn selectable_description_keeps_emoji_and_link_positions() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut description = style();
+            description.message_emoji = false;
+            let prefix = "Team 👩🏽‍💻 ";
+            let link = "https://example.org/team";
+            let text = format!("{prefix}{link}");
+            let laid = layout(ui, &text, &[], &description, 400.0);
+            assert_eq!(laid.galley.text(), text);
+            assert!(laid.placements().is_empty());
+            assert_eq!(laid.link_at(prefix.chars().count() - 1), None);
+            assert_eq!(laid.link_at(prefix.chars().count()), Some(link));
+        });
+        output.textures_delta.clear();
+    }
+
     fn cached(ctx: &egui::Context) -> usize {
         cache(ctx).lock().unwrap().entries.len()
     }
@@ -672,7 +880,7 @@ mod monospace_tests {
                     font_id: theme::regular(style().size),
                     ..Default::default()
                 };
-                emoji::append(ui, &mut job, &mut placements, "hi 😀", &format);
+                append_emoji(ui, &mut job, &mut placements, "hi 😀", &format);
                 job
             };
             let prepared = prepare(ui, "hi 😀", &[], &style());

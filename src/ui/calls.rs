@@ -7,14 +7,12 @@
 //! phone's call log and the call-log messages in history) and from the calls
 //! FS Whats took part in.
 
-use egui::{Align, Frame, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
-
+use super::native_pages::{self as pages, Page, avatar_row, icon};
 use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext};
+use crate::macos::chat_list::{ListEvent, Row, Run, extra, kind};
 use crate::model::{Action, CallFilter, CallStatus, Content, Message};
-use crate::theme::{self, Icon};
-use crate::ui::focus::{Stop, TabStop};
-use crate::ui::widgets;
+use crate::theme::Icon;
 
 /// One call, as its entry reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,19 +183,16 @@ fn matches(app: &App, id: &str, needle: &str) -> bool {
         || crate::model::phone_of(id).is_some_and(|phone| phone.contains(needle))
 }
 
-/// The Calls tab's list pane, under the header the chat list's header
-/// draws for it: the call history, or the new-call list over it.
-pub fn list(app: &mut App, ui: &mut egui::Ui) {
-    if app.new_call {
-        new_call_list(app, ui);
-    } else {
-        history(app, ui);
-    }
+pub(super) struct Empty {
+    pub icon: Icon,
+    pub title: String,
+    pub body: String,
 }
 
-/// Every call of the account, newest first, a row per run of alike calls.
-fn history(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
+pub(super) fn list(app: &mut App) -> Result<Page, Empty> {
+    if app.new_call {
+        return Ok(new_call_list(app));
+    }
     let calls = visible_calls(app);
     if calls.is_empty() {
         let (title, body) = if app.call_log_loaded {
@@ -214,12 +209,12 @@ fn history(app: &mut App, ui: &mut egui::Ui) {
                 gettext(app.locale, "Reading this account's calls."),
             )
         };
-        Frame::new()
-            .inner_margin(Margin::symmetric(24, 0))
-            .show(ui, |ui| {
-                widgets::empty_state(ui, &palette, Icon::Phone, title.as_ref(), body.as_ref());
-            });
-        return;
+
+        return Err(Empty {
+            icon: Icon::Phone,
+            title: title.into_owned(),
+            body: body.into_owned(),
+        });
     }
     // The chip picks rows after they fold, so a row reads as it does
     // under All.
@@ -228,51 +223,41 @@ fn history(app: &mut App, ui: &mut egui::Ui) {
         |row: &Vec<&Message>| !missed_only || Entry::of(row[0]).is_some_and(|entry| entry.missed());
     let folded = rows(&calls);
     if !folded.iter().any(shown) {
-        Frame::new()
-            .inner_margin(Margin::symmetric(24, 0))
-            .show(ui, |ui| {
-                widgets::empty_state(
-                    ui,
-                    &palette,
-                    Icon::PhoneMissed,
-                    gettext(app.locale, "No missed calls").as_ref(),
-                    gettext(app.locale, "Choose All to see every call.").as_ref(),
-                );
-            });
-        return;
+        return Err(Empty {
+            icon: Icon::PhoneMissed,
+            title: gettext(app.locale, "No missed calls").into_owned(),
+            body: gettext(app.locale, "Choose All to see every call.").into_owned(),
+        });
     }
     let needle = crate::util::search_key(app.calls_search.trim());
-    let rows: Vec<Vec<Message>> = folded
+    let mut rows: Vec<_> = folded
         .into_iter()
-        .filter(|row| shown(row) && matches(app, &row[0].chat, &needle))
-        .map(|row| row.into_iter().cloned().collect())
+        .filter_map(|row| {
+            if shown(&row) && matches(app, &row[0].chat, &needle) {
+                native_row(app, &row)
+            } else {
+                None
+            }
+        })
         .collect();
-    if native_history(app, ui, &rows) {
-        return;
+    if rows.is_empty() {
+        rows.push(heading(
+            app,
+            "none",
+            gettext(app.locale, "No matching calls").into_owned(),
+            false,
+        ));
     }
-    let mut actions = Vec::new();
-    egui::ScrollArea::vertical()
-        .id_salt("call-history")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if rows.is_empty() {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    theme::text(
-                        ui,
-                        gettext(app.locale, "No matching calls"),
-                        theme::regular(13.0),
-                        palette.secondary,
-                    );
-                });
-            }
-            for row in &rows {
-                history_row(app, ui, row, &mut actions);
-            }
-            ui.add_space(12.0);
-        });
-    app.actions.extend(actions);
+    let selected = match (&app.picked_call, app.call_picked()) {
+        (Some((chat, id)), true) => native_id(chat, id),
+        _ => String::new(),
+    };
+    Ok(Page {
+        kind: pages::CALLS,
+        rows,
+        selected,
+        label: gettext(app.locale, "Calls").into_owned(),
+    })
 }
 
 /// The id a history row has in the AppKit table: its newest call.
@@ -281,7 +266,7 @@ fn native_id(chat: &str, message: &str) -> String {
 }
 
 /// The chat and message a table row's id names.
-fn split_native_id(id: &str) -> Option<(&str, &str)> {
+pub(super) fn split_native_id(id: &str) -> Option<(&str, &str)> {
     id.split_once('\u{1f}')
 }
 
@@ -294,11 +279,10 @@ fn callable(entry: &Entry, chat: &str) -> bool {
     chat != crate::model::CALL_LINK_CHAT && (!entry.group || group_chat)
 }
 
-/// A history row's contents for AppKit: what `history_row` draws, as data.
-fn native_row(app: &mut App, row: &[Message]) -> Option<crate::macos::chat_list::Row> {
-    use crate::macos::chat_list::extra;
-    use crate::ui::native_pages::{avatar_row, glyph_of, icon, rgba};
-    let message = &row[0];
+/// A folded row for AppKit, keyed by its most recent call.
+fn native_row(app: &mut App, row: &[&Message]) -> Option<crate::macos::chat_list::Row> {
+    use crate::ui::native_pages::glyph_of;
+    let message = row[0];
     let entry = Entry::of(message)?;
     let palette = app.palette;
     let locale = app.locale;
@@ -328,25 +312,27 @@ fn native_row(app: &mut App, row: &[Message]) -> Option<crate::macos::chat_list:
         out.picture.clear();
         out.initials.clear();
         out.placeholder = 4;
-        out.avatar_fill = rgba(palette.surface_active);
+        out.avatar_fill = palette.surface_active.to_srgba_unmultiplied();
     }
     out.access = format!("{label}, {summary}, {stamp}");
     out.stamp = stamp;
-    out.stamp_rgba = rgba(palette.dim);
+    out.stamp_rgba = palette.dim.to_srgba_unmultiplied();
     // A missed call's name is red, as on the phone.
-    out.name_rgba = rgba(if entry.missed() {
+    out.name_rgba = (if entry.missed() {
         palette.danger
     } else {
         palette.text
-    });
+    })
+    .to_srgba_unmultiplied();
     out.extra = extra::NAME_MEDIUM | extra::NAME_LARGE;
     out.glyph = glyph_of(entry.direction_icon());
-    out.glyph_rgba = rgba(if entry.status.is_bad() {
+    out.glyph_rgba = (if entry.status.is_bad() {
         palette.danger
     } else {
         palette.accent
-    });
-    let secondary = rgba(palette.secondary);
+    })
+    .to_srgba_unmultiplied();
+    let secondary = palette.secondary.to_srgba_unmultiplied();
     // Right-to-left text stays one line, laid out in its own order.
     let rtl = summary.chars().any(crate::bidi::is_strong_rtl);
     match detail.filter(|_| !rtl) {
@@ -374,263 +360,48 @@ fn native_row(app: &mut App, row: &[Message]) -> Option<crate::macos::chat_list:
         out.button = button + 1;
         out.button_tip = tip.into_owned();
         out.button_rgba = secondary;
-        out.button_hover_rgba = rgba(palette.text);
+        out.button_hover_rgba = palette.text.to_srgba_unmultiplied();
     }
     Some(out)
 }
 
-/// The history drawn by AppKit's table, when the window can host it. Returns
-/// whether it took the list: otherwise egui's rows draw it.
-fn native_history(app: &mut App, ui: &mut egui::Ui, rows: &[Vec<Message>]) -> bool {
-    use crate::macos::chat_list::ListEvent;
-    use crate::ui::native_pages as pages;
-    let Some(host) = pages::begin(app, ui) else {
-        return false;
+/// Never call from a click on a contact's name or an obsolete button.
+pub(super) fn activate(page: &Page, event: ListEvent, actions: &mut Vec<Action>) {
+    let id = match &event {
+        ListEvent::Button(id) | ListEvent::Voice(id) | ListEvent::Open(id) => id,
+        _ => return,
     };
-    for event in &host.events {
-        match event {
-            ListEvent::Open(id) => {
-                if let Some((chat, message)) = split_native_id(id)
-                    && chat != crate::model::CALL_LINK_CHAT
-                {
-                    app.actions.push(Action::PickCall {
-                        chat: chat.to_owned(),
-                        message: message.to_owned(),
-                    });
-                }
-            }
-            ListEvent::Button(id) => {
-                let Some((chat, message)) = split_native_id(id) else {
-                    continue;
-                };
-                let entry = rows
-                    .iter()
-                    .flatten()
-                    .find(|m| m.chat == chat && m.id == message)
-                    .and_then(Entry::of);
-                if let Some(entry) = entry.filter(|entry| callable(entry, chat)) {
-                    app.actions.push(if entry.video {
-                        Action::StartVideoCall(chat.to_owned())
-                    } else {
-                        Action::StartCall(chat.to_owned())
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    let native: Vec<_> = rows.iter().filter_map(|row| native_row(app, row)).collect();
-    let selected = match (&app.picked_call, app.call_picked()) {
-        (Some((chat, id)), true) => native_id(chat, id),
-        _ => String::new(),
-    };
-    let label = gettext(app.locale, "Calls").into_owned();
-    pages::finish(app, ui, &host, pages::CALLS, native, selected, label)
-}
-
-/// Stable id of a call filter chip, for tests.
-pub fn filter_chip_id(filter: CallFilter) -> egui::Id {
-    egui::Id::unique(("call-filter", filter as u8))
-}
-
-/// The chips under the Calls page's search field, drawn as the chat list's
-/// are: every call, or the missed ones. They stay while a search is typed,
-/// which looks among the chip's calls. A missed call has no unread state,
-/// so Missed carries no count.
-pub fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-        for filter in CallFilter::EVERY {
-            let selected = app.call_filter == filter;
-            let chip =
-                widgets::filter_chip(ui, &palette, filter.label(app.locale).as_ref(), 0, selected)
-                    .tab_stop(match filter {
-                        CallFilter::All => Stop::All,
-                        CallFilter::Missed => Stop::Missed,
-                    });
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(filter_chip_id(filter), chip.rect));
-            if chip.clicked() {
-                // A second click on Missed returns to every call, as the
-                // chat list's chips do.
-                let next = if selected { CallFilter::All } else { filter };
-                if next != app.call_filter {
-                    app.actions.push(Action::SetCallFilter(next));
-                }
-            }
-        }
-    });
-}
-
-/// Stable id of a history row, for tests.
-pub fn row_id(chat: &str, message: &str) -> egui::Id {
-    egui::Id::unique(("call-row", chat, message))
-}
-
-/// One history row, as WhatsApp draws it: the person, a count when calls
-/// fold together, the way the newest went and what it was, when, and a
-/// button to call back the same way. A click opens the chat beside the
-/// list at that call.
-fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut Vec<Action>) {
-    let message = &row[0];
-    let Some(entry) = Entry::of(message) else {
+    let Some(row) = page.rows.iter().find(|row| row.id == *id) else {
         return;
     };
-    let palette = app.palette;
-    let locale = app.locale;
-    // A call joined through a link has no chat to open or call back, and no
-    // photo: its row only records the call.
-    let link = message.chat == crate::model::CALL_LINK_CHAT;
-    let name = row_name(app, &message.chat);
-    let picture = if link {
-        None
-    } else {
-        app.avatar(&message.chat)
+    let Some((chat, message)) = split_native_id(id) else {
+        return;
     };
-    let selected = app.call_picked()
-        && app
-            .picked_call
-            .as_ref()
-            .is_some_and(|(chat, id)| *chat == message.chat && *id == message.id);
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, theme::ROW_HEIGHT), Sense::hover());
-    // The row's own target goes first, so the call-back button inside keeps
-    // its clicks.
-    let response = ui
-        .interact(rect, row_id(&message.chat, &message.id), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    theme::reveal_focus(&response);
-    let mut label = name.clone();
-    if row.len() > 1 {
-        label = format!("{label} ({})", row.len());
-    }
-    let summary = summary(&entry, locale);
-    let (kind, detail) = summary_parts(&entry, locale);
-    let stamp = crate::util::chat_stamp(locale, message.timestamp);
-    let spoken = format!("{label}, {summary}, {stamp}");
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            ui.is_enabled(),
-            selected,
-            spoken.as_str(),
-        )
-    });
-    if response.clicked() && !link {
-        actions.push(Action::PickCall {
-            chat: message.chat.clone(),
-            message: message.id.clone(),
-        });
-    }
-    // A person's call is called back, and a group's call in its group while
-    // group calls are on; a call among several people with no group behind
-    // it has no way back from here.
-    let button_rect = Rect::from_center_size(
-        pos2(rect.right() - 30.0, rect.center().y),
-        Vec2::splat(34.0),
-    );
-    let group_chat = crate::model::ChatKind::from_id(&message.chat)
-        == crate::model::ChatKind::Group
-        && crate::calls::group_calls_enabled();
-    if !link && (!entry.group || group_chat) {
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(button_rect)
-                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-        );
-        let (icon, tooltip) = if entry.video {
-            (Icon::Video, gettext(locale, "Video call"))
-        } else {
-            (Icon::Phone, gettext(locale, "Voice call"))
+    if row.kind == kind::CONTACT {
+        let action = match event {
+            ListEvent::Voice(_) => Action::StartCall(chat.to_owned()),
+            ListEvent::Button(_) => Action::StartVideoCall(chat.to_owned()),
+            _ => return,
         };
-        if theme::icon_button(
-            &mut child,
-            icon,
-            18.0,
-            palette.secondary,
-            palette.text,
-            tooltip.as_ref(),
-        )
-        .clicked()
-        {
-            actions.push(if entry.video {
-                Action::StartVideoCall(message.chat.clone())
-            } else {
-                Action::StartCall(message.chat.clone())
-            });
-        }
-    }
-    if !ui.is_rect_visible(rect) {
+        actions.extend([action, Action::ShowNewCall(false)]);
         return;
     }
-    if selected {
-        widgets::row_highlight(ui, &palette, rect, palette.surface_active);
-    } else if response.hovered() {
-        widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
+    if chat == crate::model::CALL_LINK_CHAT {
+        return;
     }
-    let avatar_rect =
-        Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
-    if link {
-        crate::ui::call::paint_link_avatar(ui, &palette, avatar_rect);
-    } else {
-        widgets::paint_avatar(
-            ui,
-            &palette,
-            avatar_rect,
-            &name,
-            &message.chat,
-            picture.as_deref(),
-        );
+    match event {
+        ListEvent::Open(_) => actions.push(Action::PickCall {
+            chat: chat.to_owned(),
+            message: message.to_owned(),
+        }),
+        ListEvent::Button(_) if row.button == icon::VIDEO + 1 => {
+            actions.push(Action::StartVideoCall(chat.to_owned()))
+        }
+        ListEvent::Button(_) if row.button == icon::PHONE + 1 => {
+            actions.push(Action::StartCall(chat.to_owned()))
+        }
+        _ => {}
     }
-    let left = rect.left() + 76.0;
-    let right = button_rect.left() - 6.0;
-    let stamp_galley = ui
-        .painter()
-        .layout_no_wrap(stamp, theme::regular(11.5), palette.dim);
-    let name_top = rect.top() + 14.0;
-    ui.painter().galley(
-        pos2(right - stamp_galley.size().x, name_top + 2.0),
-        stamp_galley.clone(),
-        palette.dim,
-    );
-    // A missed call's name is red, as on the phone.
-    let name_color = if entry.missed() {
-        palette.danger
-    } else {
-        palette.text
-    };
-    let name_line = widgets::line(
-        ui,
-        &label,
-        theme::medium(14.5),
-        name_color,
-        (right - stamp_galley.size().x - 8.0 - left).max(0.0),
-        1,
-    );
-    name_line.paint(ui, pos2(left, name_top), name_color);
-    let glyph_rect = Rect::from_min_size(pos2(left, rect.top() + 39.0), Vec2::splat(15.0));
-    theme::paint_icon(
-        ui,
-        entry.direction_icon(),
-        glyph_rect,
-        15.0,
-        if entry.status.is_bad() {
-            palette.danger
-        } else {
-            palette.accent
-        },
-    );
-    paint_summary(
-        ui,
-        &palette,
-        pos2(left + 21.0, rect.top() + 38.0),
-        (right - left - 21.0).max(0.0),
-        &summary,
-        &kind,
-        detail.as_deref(),
-    );
 }
 
 /// What a call was and how it went, on one line: "Video call · 12 min 34 s", with how many
@@ -653,50 +424,6 @@ fn summary_parts(entry: &Entry, locale: Locale) -> (String, Option<String>) {
         (detail, count) => detail.or(count),
     };
     (entry.title(locale), detail)
-}
-
-/// Draws a history row's summary at `at`, in `width`. A row too narrow for
-/// the whole line cuts the kind of call short and keeps what follows it whole:
-/// how long a call was is what its row is read for (#1162).
-fn paint_summary(
-    ui: &egui::Ui,
-    palette: &theme::Palette,
-    at: egui::Pos2,
-    width: f32,
-    summary: &str,
-    kind: &str,
-    detail: Option<&str>,
-) {
-    let font = theme::regular(13.0);
-    let measure = |text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), palette.secondary)
-            .size()
-            .x
-    };
-    let line =
-        |text: &str, width: f32| widgets::line(ui, text, font.clone(), palette.secondary, width, 1);
-    // Right-to-left text stays one line, laid out in its own order, and so
-    // does a row with no room for the kind but its ellipsis.
-    let split = detail.filter(|detail| {
-        !summary.chars().any(crate::bidi::is_strong_rtl)
-            && measure(summary) > width
-            && measure(&format!("· {detail}")) + measure(" ") + measure("…") <= width
-    });
-    let Some(detail) = split else {
-        line(summary, width).paint(ui, at, palette.secondary);
-        return;
-    };
-    let detail = line(&format!("· {detail}"), width);
-    let space = measure(" ");
-    let room = width - detail.galley.size().x - space;
-    let kind = line(kind, room);
-    kind.paint(ui, at, palette.secondary);
-    detail.paint(
-        ui,
-        pos2(at.x + kind.galley.size().x + space, at.y),
-        palette.secondary,
-    );
 }
 
 /// How many people were on a call, in this language's own plural form.
@@ -739,8 +466,7 @@ pub fn frequent(calls: &[Message], me: Option<&str>) -> Vec<String> {
 /// WhatsApp's new-call list: the people called most often, then every
 /// contact, each with a voice and a video button. A row alone starts
 /// nothing, so a stray click never rings anyone.
-fn new_call_list(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
+fn new_call_list(app: &mut App) -> Page {
     let needle = crate::util::search_key(app.new_call_search.trim());
     let contacts = super::dialogs::contact_choices(app, &needle);
     let frequent: Vec<String> = if needle.is_empty() {
@@ -752,179 +478,95 @@ fn new_call_list(app: &mut App, ui: &mut egui::Ui) {
     } else {
         Vec::new()
     };
-    let mut actions = Vec::new();
-    egui::ScrollArea::vertical()
-        .id_salt("new-call-contacts")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if !frequent.is_empty() {
-                section(ui, &palette, &gettext(app.locale, "Frequently contacted"));
-                for chat in &frequent {
-                    ui.push_id(("frequent", chat), |ui| {
-                        person(app, ui, chat, &mut actions);
-                    });
-                }
-            }
-            if contacts.is_empty() {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    theme::text(
-                        ui,
-                        gettext(app.locale, "No matching contacts"),
-                        theme::regular(13.0),
-                        palette.secondary,
-                    );
-                });
-            } else {
-                section(ui, &palette, &gettext(app.locale, "All contacts"));
-            }
-            for contact in &contacts {
-                ui.push_id(&contact.id, |ui| {
-                    person(app, ui, &contact.id, &mut actions);
-                });
-            }
-            ui.add_space(12.0);
-        });
-    if !actions.is_empty() {
-        actions.push(Action::ShowNewCall(false));
+
+    let mut rows = Vec::with_capacity(frequent.len() + contacts.len() + 2);
+    if !frequent.is_empty() {
+        rows.push(heading(
+            app,
+            "frequent",
+            gettext(app.locale, "Frequently contacted").into_owned(),
+            true,
+        ));
+        for id in frequent {
+            rows.push(contact(app, &id, "frequent"));
+        }
     }
-    app.actions.extend(actions);
+    let title = if contacts.is_empty() {
+        gettext(app.locale, "No matching contacts")
+    } else {
+        gettext(app.locale, "All contacts")
+    };
+    rows.push(heading(
+        app,
+        "contacts",
+        title.into_owned(),
+        !contacts.is_empty(),
+    ));
+    for contact_choice in contacts {
+        rows.push(contact(app, &contact_choice.id, "contacts"));
+    }
+    Page {
+        kind: pages::NEW_CALL,
+        rows,
+        selected: String::new(),
+        label: gettext(app.locale, "New call").into_owned(),
+    }
 }
 
-fn section(ui: &mut egui::Ui, palette: &theme::Palette, label: &str) {
-    ui.add_space(10.0);
-    Frame::new()
-        .inner_margin(Margin {
-            left: 16,
-            right: 14,
-            top: 4,
-            bottom: 6,
+fn heading(app: &App, id: &str, title: String, section: bool) -> Row {
+    Row {
+        id: id.to_owned(),
+        kind: kind::HEADING,
+        access: title.clone(),
+        title,
+        name_rgba: (if section {
+            app.palette.accent
+        } else {
+            app.palette.secondary
         })
-        .show(ui, |ui| {
-            theme::text(ui, label, theme::medium(13.0), palette.accent);
-        });
+        .to_srgba_unmultiplied(),
+        ..Default::default()
+    }
 }
 
-/// One person on the new-call list, with a voice and a video button.
-fn person(app: &mut App, ui: &mut egui::Ui, id: &str, actions: &mut Vec<Action>) {
-    let palette = app.palette;
-    let locale = app.locale;
+fn contact(app: &mut App, id: &str, section: &str) -> Row {
     let name = app.display_name(id);
     let picture = app.avatar(id);
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
-        Sense::hover(),
-    );
-    let buttons = Rect::from_min_max(
-        pos2(rect.right() - 92.0, rect.top()),
-        pos2(rect.right() - 12.0, rect.bottom()),
-    );
-    if ui.is_rect_visible(rect) {
-        if response.hovered() {
-            widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
-        }
-        let avatar_rect =
-            Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
-        widgets::paint_avatar(ui, &palette, avatar_rect, &name, id, picture.as_deref());
-        let left = rect.left() + 76.0;
-        let width = (buttons.left() - 8.0 - left).max(0.0);
-        let name_line = widgets::line(ui, &name, theme::medium(14.5), palette.text, width, 1);
-        name_line.paint(ui, pos2(left, rect.top() + 14.0), palette.text);
-        if let Some(phone) = crate::model::phone_of(id).map(crate::util::phone) {
-            let phone_line = widgets::line(ui, &phone, theme::regular(13.0), palette.dim, width, 1);
-            phone_line.paint(ui, pos2(left, rect.top() + 38.0), palette.dim);
-        }
+    // A queued call button must expire on account changes, even when the
+    // same contact appears in both address books.
+    let key = native_id(id, &format!("contact:{}:{section}", app.account().id));
+    let mut row = avatar_row(&app.palette, key, &name, id, picture);
+    row.kind = kind::CONTACT;
+    row.extra = extra::NAME_MEDIUM | extra::NAME_LARGE;
+    row.access = name.clone();
+    if let Some(phone) = crate::model::phone_of(id).map(crate::util::phone) {
+        row.access = format!("{name}, {phone}");
+        row.runs.push(Run {
+            text: phone,
+            weight: 0,
+            rgba: app.palette.dim.to_srgba_unmultiplied(),
+        });
     }
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(buttons)
-            .layout(Layout::right_to_left(Align::Center)),
-    );
-    let video = gettext(locale, "Video call {name}").replace("{name}", &name);
-    if theme::icon_button(
-        &mut child,
-        Icon::Video,
-        18.0,
-        palette.secondary,
-        palette.text,
-        &video,
-    )
-    .clicked()
-    {
-        actions.push(Action::StartVideoCall(id.to_owned()));
-    }
-    child.add_space(4.0);
-    let voice = gettext(locale, "Voice call {name}").replace("{name}", &name);
-    if theme::icon_button(
-        &mut child,
-        Icon::Phone,
-        18.0,
-        palette.secondary,
-        palette.text,
-        &voice,
-    )
-    .clicked()
-    {
-        actions.push(Action::StartCall(id.to_owned()));
-    }
-}
-
-/// The Calls tab's main pane when no chat is open beside the history:
-/// WhatsApp's start of a call. An open chat shows there instead, the one
-/// picked from the history or the one that was open before.
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    start(app, ui);
-}
-
-/// The pane with no chat open: what WhatsApp shows there, a way to start a
-/// call, and what FS Whats's calls are.
-fn start(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let locale = app.locale;
-    let height = ui.available_height();
-    ui.vertical_centered(|ui| {
-        ui.add_space((height / 2.0 - 110.0).max(24.0));
-        let label = gettext(locale, "Start call");
-        let response = theme::circle_button(
-            ui,
-            Icon::PhonePlus,
-            72.0,
-            palette.accent,
-            palette.accent_hover,
-            palette.on_accent,
-            label.as_ref(),
-        );
-        if response.clicked() {
-            app.actions.push(Action::ShowNewCall(true));
-        }
-        ui.add_space(10.0);
-        theme::text(ui, label.as_ref(), theme::semibold(15.0), palette.text);
-        ui.add_space(18.0);
-        ui.set_max_width(360.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(gettext(
-                    locale,
-                    "Call one person by voice or video, or choose a call in the list to see it.",
-                ))
-                .font(theme::regular(13.5))
-                .color(palette.secondary),
-            )
-            .wrap()
-            .selectable(false),
-        );
-    });
+    row.voice_tip = gettext(app.locale, "Voice call {name}").replace("{name}", &name);
+    row.button_tip = gettext(app.locale, "Video call {name}").replace("{name}", &name);
+    row.button_rgba = app.palette.secondary.to_srgba_unmultiplied();
+    row
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    const ADA: &str = "4917000000001@s.whatsapp.net";
-    const GRACE: &str = "4917000000002@s.whatsapp.net";
+    pub(in crate::ui) const ADA: &str = "4917000000001@s.whatsapp.net";
+    pub(in crate::ui) const GRACE: &str = "4917000000002@s.whatsapp.net";
 
-    fn call(chat: &str, id: &str, from_me: bool, timestamp: i64, status: CallStatus) -> Message {
+    pub(in crate::ui) fn call(
+        chat: &str,
+        id: &str,
+        from_me: bool,
+        timestamp: i64,
+        status: CallStatus,
+    ) -> Message {
         Message {
             id: id.to_owned(),
             chat: chat.to_owned(),
@@ -993,163 +635,6 @@ mod tests {
         assert_eq!(frequent(&log, Some("me@s.whatsapp.net")), [ADA, GRACE]);
     }
 
-    fn calls_app() -> (tempfile::TempDir, App, egui::Context) {
-        let directory = tempfile::tempdir().unwrap();
-        let (mut app, _events) = App::headless(
-            crate::paths::AppDirs::under(directory.path()),
-            crate::settings::Settings::default(),
-        );
-        app.page = crate::model::Page::Calls;
-        app.call_log = vec![
-            call(ADA, "1", false, 60, CallStatus::Missed),
-            call(GRACE, "2", true, 30, CallStatus::Answered),
-        ];
-        app.call_log_loaded = true;
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        (directory, app, ctx)
-    }
-
-    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))),
-                events,
-                ..Default::default()
-            },
-            |ui| list(app, ui),
-        );
-        output.textures_delta.clear();
-    }
-
-    fn click(at: egui::Pos2) -> Vec<egui::Event> {
-        let press = |pressed| egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        vec![egui::Event::PointerMoved(at), press(true), press(false)]
-    }
-
-    #[test]
-    fn a_history_row_opens_its_chat_and_its_button_calls_back() {
-        let (_directory, mut app, ctx) = calls_app();
-        frame(&mut app, &ctx, vec![]);
-        let row = ctx.read_response(row_id(ADA, "1")).unwrap().rect;
-        frame(&mut app, &ctx, click(row.left_center() + vec2(40.0, 0.0)));
-        frame(&mut app, &ctx, vec![]);
-        assert!(matches!(
-            app.actions.as_slice(),
-            [Action::PickCall { chat, message }] if chat == ADA && message == "1"
-        ));
-        app.actions.clear();
-        // The call-back button sits at the row's right end.
-        frame(&mut app, &ctx, click(row.right_center() - vec2(30.0, 0.0)));
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            matches!(app.actions.as_slice(), [Action::StartCall(chat)] if chat == ADA),
-            "{:?}",
-            app.actions
-        );
-    }
-
-    /// A group's call is called back in its group, as its chat's header
-    /// starts one, while group calls are on.
-    #[test]
-    fn a_groups_call_is_called_back_in_the_group() {
-        let _on = crate::calls::override_group_calls(true);
-        let group = "120363000000000009@g.us";
-        let actions = press_a_groups_call_back(group);
-        assert!(
-            matches!(actions.as_slice(), [Action::StartCall(chat)] if chat == group),
-            "{actions:?}"
-        );
-    }
-
-    /// With group calls off, a group's row has no button to call it back.
-    #[test]
-    fn with_group_calls_off_a_groups_call_is_not_called_back() {
-        let _off = crate::calls::override_group_calls(false);
-        let actions = press_a_groups_call_back("120363000000000009@g.us");
-        assert!(
-            !actions
-                .iter()
-                .any(|action| matches!(action, Action::StartCall(_) | Action::StartVideoCall(_))),
-            "{actions:?}"
-        );
-    }
-
-    /// Presses where a group call's row has its call-back button, and returns what that did.
-    fn press_a_groups_call_back(group: &str) -> Vec<Action> {
-        let (_directory, mut app, ctx) = calls_app();
-        let mut entry = call(group, "8", true, 60, CallStatus::Answered);
-        if let Content::Call { group, .. } = &mut entry.content {
-            *group = true;
-        }
-        app.call_log.insert(0, entry);
-        frame(&mut app, &ctx, vec![]);
-        let row = ctx
-            .read_response(row_id(group, "8"))
-            .expect("the group's call is listed")
-            .rect;
-        frame(&mut app, &ctx, click(row.right_center() - vec2(30.0, 0.0)));
-        frame(&mut app, &ctx, vec![]);
-        std::mem::take(&mut app.actions)
-    }
-
-    /// A call joined through a link is listed as "Call link", with nothing
-    /// to open and nobody to call back: a click on it does nothing.
-    #[test]
-    fn a_call_link_row_only_records_the_call() {
-        let (_directory, mut app, ctx) = calls_app();
-        let link = crate::model::CALL_LINK_CHAT;
-        app.call_log
-            .insert(0, call(link, "9", true, 90, CallStatus::Answered));
-        app.calls_search = "call link".to_owned();
-        frame(&mut app, &ctx, vec![]);
-        let row = ctx
-            .read_response(row_id(link, "9"))
-            .expect("the row is listed and found by its name")
-            .rect;
-        frame(&mut app, &ctx, click(row.left_center() + vec2(40.0, 0.0)));
-        frame(&mut app, &ctx, click(row.right_center() - vec2(30.0, 0.0)));
-        frame(&mut app, &ctx, vec![]);
-        assert!(app.actions.is_empty(), "{:?}", app.actions);
-    }
-
-    #[test]
-    fn a_call_from_the_new_call_list_closes_it() {
-        let (_directory, mut app, ctx) = calls_app();
-        app.new_call = true;
-        app.chats.push(crate::model::Chat::new(
-            GRACE.to_owned(),
-            "Grace".to_owned(),
-        ));
-        frame(&mut app, &ctx, vec![]);
-        // The voice button is the second from the right on each row: the
-        // first one a click down the list meets calls.
-        let mut found = None;
-        for y in (0..600).step_by(4) {
-            let at = egui::pos2(400.0 - 12.0 - 30.0 - 4.0 - 15.0, y as f32);
-            app.actions.clear();
-            frame(&mut app, &ctx, click(at));
-            frame(&mut app, &ctx, vec![]);
-            if !app.actions.is_empty() {
-                found = Some(app.actions.clone());
-                break;
-            }
-        }
-        let actions = found.expect("a voice button answers a click");
-        assert!(
-            matches!(
-                actions.as_slice(),
-                [Action::StartCall(_), Action::ShowNewCall(false)]
-            ),
-            "{actions:?}"
-        );
-    }
-
     fn entry(from_me: bool, video: bool, status: CallStatus) -> Entry {
         Entry {
             from_me,
@@ -1161,61 +646,7 @@ mod tests {
         }
     }
 
-    /// Every word one frame of the history drew, in a list 400 points wide.
-    fn drawn_rows(app: &mut App, ctx: &egui::Context) -> Vec<String> {
-        drawn_lines(app, ctx, 400.0)
-            .into_iter()
-            .map(|(text, _)| text)
-            .collect()
-    }
-
-    /// Every line one frame of the history drew, in a list `width` points
-    /// wide, each with the width it was drawn at. A galley keeps its whole
-    /// text when its end is cut off, so a line's width is what tells.
-    fn drawn_lines(app: &mut App, ctx: &egui::Context, width: f32) -> Vec<(String, f32)> {
-        fn texts(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
-            match shape {
-                egui::Shape::Text(text) => {
-                    out.push((text.galley.text().to_owned(), text.galley.size().x));
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
-                _ => {}
-            }
-        }
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0))),
-                ..Default::default()
-            },
-            |ui| list(app, ui),
-        );
-        output.textures_delta.clear();
-        let mut out = Vec::new();
-        for clipped in &output.shapes {
-            texts(&clipped.shape, &mut out);
-        }
-        out
-    }
-
-    /// How wide `text` is in a history row's font, laid out whole.
-    fn whole_width(ctx: &egui::Context, text: &str) -> f32 {
-        let mut width = 0.0;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            width = ui
-                .painter()
-                .layout_no_wrap(
-                    text.to_owned(),
-                    crate::theme::regular(13.0),
-                    egui::Color32::WHITE,
-                )
-                .size()
-                .x;
-        });
-        output.textures_delta.clear();
-        width
-    }
-
-    fn group_entry(chat: &str, id: &str, count: Option<u32>) -> Message {
+    pub(in crate::ui) fn group_entry(chat: &str, id: &str, count: Option<u32>) -> Message {
         let mut message = call(chat, id, true, 60, CallStatus::Answered);
         message.content = Content::Call {
             video: true,
@@ -1225,62 +656,6 @@ mod tests {
             participants: count,
         };
         message
-    }
-
-    /// A group call's history row says how many people were on it, as the rest of the summary
-    /// is, and a one-to-one row says nothing of the kind. The 400-point list has no room for
-    /// the whole line, so the count comes after a kind cut short.
-    #[test]
-    fn a_groups_history_row_says_how_many_were_on_the_call() {
-        let (_directory, mut app, ctx) = calls_app();
-        let group = "120363000000000009@g.us";
-        app.call_log.insert(0, group_entry(group, "g", Some(4)));
-        frame(&mut app, &ctx, vec![]);
-        let drawn = drawn_rows(&mut app, &ctx);
-        let counted: Vec<&String> = drawn
-            .iter()
-            .filter(|text| text.contains("participant"))
-            .collect();
-        assert_eq!(
-            counted,
-            ["· 12 min 34 s · 4 participants"],
-            "only the group's row is counted: {drawn:?}"
-        );
-        // The one-to-one rows the same list holds keep to what they said before.
-        assert!(
-            drawn.iter().any(|text| text == "Missed voice call"),
-            "{drawn:?}"
-        );
-        assert!(drawn.iter().any(|text| text == "Voice call"), "{drawn:?}");
-    }
-
-    /// A row too narrow for its whole summary cuts the kind of call short and keeps how long the
-    /// call was, with everyone on it, whole (#1162).
-    #[test]
-    fn a_narrow_history_row_keeps_how_long_the_call_was() {
-        let (_directory, mut app, ctx) = calls_app();
-        let group = "120363000000000009@g.us";
-        app.call_log.insert(0, group_entry(group, "g", Some(4)));
-        frame(&mut app, &ctx, vec![]);
-        let drawn = drawn_lines(&mut app, &ctx, 400.0);
-        let drawn_width = |text: &str| {
-            drawn
-                .iter()
-                .find(|(drawn, _)| drawn == text)
-                .map(|(_, width)| *width)
-        };
-        let rest = "· 12 min 34 s · 4 participants";
-        let rest_width = drawn_width(rest).expect("the length and the count are drawn");
-        assert!(
-            (rest_width - whole_width(&ctx, rest)).abs() < 0.5,
-            "they are drawn whole, {rest_width} of {}: {drawn:?}",
-            whole_width(&ctx, rest)
-        );
-        let kind = drawn_width("Group video call").expect("the kind is drawn");
-        assert!(
-            kind < whole_width(&ctx, "Group video call") - 1.0,
-            "the kind of call gives way: {drawn:?}"
-        );
     }
 
     /// The count is a plural message of its own, so one person reads as one and the rest as many,
@@ -1361,5 +736,41 @@ mod tests {
         assert!(entry.group);
         let one_to_one = call(ADA, "1", true, 60, CallStatus::Answered);
         assert_eq!(Entry::of(&one_to_one).unwrap().participants, None);
+    }
+
+    #[test]
+    fn contacts_require_explicit_fresh_button_presses() {
+        let id = native_id(ADA, "contact:1:frequent");
+        let mut page = Page {
+            kind: pages::NEW_CALL,
+            rows: vec![Row {
+                kind: kind::CONTACT,
+                id: id.clone(),
+                ..Default::default()
+            }],
+            selected: String::new(),
+            label: String::new(),
+        };
+        let mut actions = Vec::new();
+        activate(&page, ListEvent::Open(id.clone()), &mut actions);
+        assert!(actions.is_empty());
+        activate(&page, ListEvent::Voice(id.clone()), &mut actions);
+        assert!(
+            matches!(actions.as_slice(),[Action::StartCall(chat), Action::ShowNewCall(false)] if chat==ADA)
+        );
+        actions.clear();
+        activate(&page, ListEvent::Button(id.clone()), &mut actions);
+        assert!(
+            matches!(actions.as_slice(),[Action::StartVideoCall(chat), Action::ShowNewCall(false)] if chat==ADA)
+        );
+        actions.clear();
+        page.rows[0].id = native_id(ADA, "contact:2:frequent");
+        activate(&page, ListEvent::Button(id.clone()), &mut actions);
+        activate(&page, ListEvent::Voice(id.clone()), &mut actions);
+        assert!(actions.is_empty());
+        page.rows.clear();
+        activate(&page, ListEvent::Button(id.clone()), &mut actions);
+        activate(&page, ListEvent::Voice(id), &mut actions);
+        assert!(actions.is_empty());
     }
 }

@@ -89,14 +89,11 @@ fn videos(app: &mut App) {
     // The clip's own picture as the poster, not a blurry placeholder.
     let poster = |path: &std::path::Path| {
         crate::animation::video_frame(path, 12).and_then(|frame| {
-            let [width, height] = frame.resolution();
+            let [width, height] = frame.size;
             let rgb: Vec<u8> = frame
                 .pixels()
                 .iter()
-                .flat_map(|pixel| {
-                    let [r, g, b, _] = pixel.to_srgba_unmultiplied();
-                    [r, g, b]
-                })
+                .flat_map(|&[r, g, b, _]| [r, g, b])
                 .collect();
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)

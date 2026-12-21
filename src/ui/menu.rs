@@ -1,90 +1,17 @@
-//! Menu rows as FS Whats writes them, on fastframe-ui's [`Menu`]: an icon,
-//! a label, and whether the row can be chosen, or taken focus on to hear why
-//! not. fastframe's menu lays the rows out, sizes itself to them, keeps
-//! itself and its submenus inside the window, and moves through them with
-//! the arrows, Tab and typed letters (folding Arabic alefs as FS Whats did).
-//!
-//! A focused row shows by its highlight, so FS Whats's central focus ring
-//! leaves menu rows alone ([`theme::no_focus_ring_in_layer`]).
-//!
-//! [`Menu`]: fastframe_ui::Menu
-
-use egui::{Color32, Response};
+//! Rows for the remaining fastframe menus. Native menus use AppKit actions.
+use crate::theme::{self, Icon};
 use fastframe_ui::{MenuItem, MenuUi};
 
-use crate::theme::{self, Icon};
-
-/// The size icons are handed to a menu at; it paints them at its own.
-const ICON: f32 = 16.0;
-
-/// A row; whether it was chosen.
 pub fn item(menu: &mut MenuUi<'_>, icon: Option<Icon>, label: &str) -> bool {
     item_enabled(menu, icon, label, true)
 }
 
-/// A row that is greyed out and cannot be chosen unless `enabled`.
 pub fn item_enabled(menu: &mut MenuUi<'_>, icon: Option<Icon>, label: &str, enabled: bool) -> bool {
-    let response = item_response(menu, icon, label, enabled);
-    enabled && response.clicked()
-}
-
-/// [`item_enabled`]'s response, for a menu that needs the row's id.
-pub fn item_response(
-    menu: &mut MenuUi<'_>,
-    icon: Option<Icon>,
-    label: &str,
-    enabled: bool,
-) -> Response {
-    item_focusable(menu, icon, label, label, enabled, enabled)
-}
-
-/// A row whose name for a screen reader differs from its `label`, such as
-/// one that says why it is unavailable.
-pub fn item_named(
-    menu: &mut MenuUi<'_>,
-    icon: Option<Icon>,
-    label: &str,
-    accessible: &str,
-    enabled: bool,
-) -> Response {
-    item_focusable(menu, icon, label, accessible, enabled, enabled)
-}
-
-/// [`item_named`] whose row takes focus even while disabled, so a screen
-/// reader reads it and why it is unavailable.
-pub fn item_focusable(
-    menu: &mut MenuUi<'_>,
-    icon: Option<Icon>,
-    label: &str,
-    accessible: &str,
-    enabled: bool,
-    focusable: bool,
-) -> Response {
-    let mut row = MenuItem::new(label)
-        .disabled(!enabled)
-        .focusable(focusable && !enabled);
-    if accessible != label {
-        row = row.accessibility_label(accessible);
-    }
+    let mut row = MenuItem::new(label).disabled(!enabled);
     if let Some(icon) = icon {
-        row = row.icon(icon.image(Color32::WHITE, ICON));
+        row = row.icon(icon.menu_image());
     }
-    let response = menu.add(row);
+    let clicked = menu.add(row).clicked();
     theme::no_focus_ring_in_layer(menu.ui());
-    response
-}
-
-/// A row that opens a submenu of the rows `add` adds.
-pub fn submenu<R>(
-    menu: &mut MenuUi<'_>,
-    icon: Icon,
-    label: &str,
-    add: impl FnOnce(&mut MenuUi<'_>) -> R,
-) -> Option<R> {
-    let shown = menu.submenu(
-        MenuItem::new(label).icon(icon.image(Color32::WHITE, ICON)),
-        add,
-    );
-    theme::no_focus_ring_in_layer(menu.ui());
-    shown.inner
+    enabled && clicked
 }

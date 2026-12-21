@@ -1,11 +1,10 @@
 //! The chat wallpaper: a colour, the default doodles over it, or an image of
 //! the reader's own in place of both.
 
+use crate::model::RgbaImage;
 pub use fs_whats_core::wallpaper::*;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
-
-use egui::{Color32, ColorImage, Rect, TextureHandle, TextureOptions, Vec2, pos2};
+use std::sync::mpsc;
 
 /// The default doodle tile: line drawings of the Yucatan, stored as an 8-bit
 /// grey mask (940 px square, 32 levels, under 90 KB) whose brightness is how
@@ -17,80 +16,15 @@ const DEFAULT_TILE: &[u8] = include_bytes!("../assets/wallpaper.png");
 /// Retina screen shows it pixel for pixel and a 940 px file covers 470 points.
 const TILE_SCALE: f32 = 2.0;
 
-#[derive(Clone, Default)]
-struct Cache(Arc<Mutex<Option<TextureHandle>>>);
-
-/// The uploaded custom image and which image it was made from.
-#[derive(Clone)]
-struct ImageTexture {
-    generation: u64,
-    texture: TextureHandle,
-}
-
 /// What the conversation shows behind its bubbles.
 #[derive(Clone)]
 pub struct Look {
     /// The background colour, with the Theme choice already resolved.
-    pub color: Color32,
+    pub color: [u8; 4],
     /// Whether the doodles are drawn over the colour.
     pub doodles: bool,
-    /// A decoded image of the reader's, which wins over colour and doodles.
-    pub image: Option<(u64, Arc<ColorImage>)>,
-}
-
-/// Paint the wallpaper over the conversation panel.
-pub fn paint(ui: &egui::Ui, look: &Look) {
-    paint_rect(ui, ui.max_rect(), look);
-}
-
-/// Paint the wallpaper into a bounded rectangle: the image cover-fitted if
-/// there is one, otherwise the colour with the doodle tile repeated in both
-/// axes.
-pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 0.0, look.color);
-
-    match &look.image {
-        Some(image) => {
-            let texture = image_texture(ui.ctx(), image);
-            let uv = cover_uv(texture.resolution_vec2(), rect.size());
-            painter.image(texture.id(), rect, uv, Color32::WHITE);
-            return;
-        }
-        None => forget_image(ui.ctx()),
-    }
-
-    if !look.doodles {
-        return;
-    }
-
-    let Some(texture) = texture(ui.ctx()) else {
-        return;
-    };
-
-    let tile = texture.resolution_vec2() / TILE_SCALE;
-    if tile.x <= 0.0 || tile.y <= 0.0 {
-        return;
-    }
-
-    let line = doodle_ink(look.color);
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    let origin = pos2(0.0, 0.0);
-    let first_x = origin.x + (rect.left() - origin.x).div_euclid(tile.x) * tile.x;
-    let first_y = origin.y + (rect.top() - origin.y).div_euclid(tile.y) * tile.y;
-
-    let mut y = first_y;
-    while y < rect.bottom() {
-        let mut x = first_x;
-        while x < rect.right() {
-            let tile_rect = Rect::from_min_size(pos2(x, y), tile);
-            if tile_rect.intersects(rect) {
-                painter.image(texture.id(), tile_rect, uv, line);
-            }
-            x += tile.x;
-        }
-        y += tile.y;
-    }
+    /// Generation of the custom image, which wins over colour and doodles.
+    pub image: Option<u64>,
 }
 
 /// How far a doodle line's luma stands below a light background. WhatsApp
@@ -106,12 +40,12 @@ const LIGHT_INK_STEP: f32 = 20.0;
 /// stands further from it, as opaque as it takes to differ from the
 /// background by a fixed step. Any theme colour then shows the doodles
 /// equally strongly, mid-tones included.
-pub fn doodle_ink(background: Color32) -> Color32 {
+pub fn doodle_ink(background: [u8; 4]) -> [u8; 4] {
     const DARK_INK: u8 = 30;
     const LIGHT_INK: u8 = 255;
-    let luma = 0.2126 * f32::from(background.r())
-        + 0.7152 * f32::from(background.g())
-        + 0.0722 * f32::from(background.b());
+    let luma = 0.2126 * f32::from(background[0])
+        + 0.7152 * f32::from(background[1])
+        + 0.0722 * f32::from(background[2]);
     let (ink, step) = if luma - f32::from(DARK_INK) > f32::from(LIGHT_INK) - luma {
         (DARK_INK, -DARK_INK_STEP)
     } else {
@@ -120,10 +54,10 @@ pub fn doodle_ink(background: Color32) -> Color32 {
     // The ink chosen is always the further one, at least half of 225 away,
     // so the alpha stays under a quarter.
     let ideal = step / (f32::from(ink) - luma) * 255.0;
-    // egui stores and blends the tint premultiplied, rounded to a byte, so a
+    // The renderer blends the tint premultiplied, rounded to a byte, so a
     // step this small is kept by whichever neighbouring alpha draws closer.
-    let tint = |alpha: f32| Color32::from_rgba_unmultiplied(ink, ink, ink, alpha as u8);
-    let drawn = |tint: Color32| f32::from(tint.r()) - f32::from(tint.a()) / 255.0 * luma;
+    let tint = |alpha: f32| RgbaImage::premultiply([ink, ink, ink, alpha as u8]);
+    let drawn = |tint: [u8; 4]| f32::from(tint[0]) - f32::from(tint[3]) / 255.0 * luma;
     let (lower, upper) = (tint(ideal.floor()), tint(ideal.ceil()));
     if (drawn(lower) - step).abs() <= (drawn(upper) - step).abs() {
         lower
@@ -134,103 +68,52 @@ pub fn doodle_ink(background: Color32) -> Color32 {
 
 /// The part of an image of `image` size that covers `area` while keeping its
 /// aspect ratio: the whole of its shorter dimension, centred on the longer.
-pub fn cover_uv(image: Vec2, area: Vec2) -> Rect {
-    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    if image.x <= 0.0 || image.y <= 0.0 || area.x <= 0.0 || area.y <= 0.0 {
+pub fn cover_uv(image: [f32; 2], area: [f32; 2]) -> [[f32; 2]; 2] {
+    let full = [[0.0, 0.0], [1.0, 1.0]];
+    if image[0] <= 0.0 || image[1] <= 0.0 || area[0] <= 0.0 || area[1] <= 0.0 {
         return full;
     }
-    let image_aspect = image.x / image.y;
-    let area_aspect = area.x / area.y;
+    let image_aspect = image[0] / image[1];
+    let area_aspect = area[0] / area[1];
     if image_aspect > area_aspect {
         let visible = area_aspect / image_aspect;
         let left = (1.0 - visible) / 2.0;
-        Rect::from_min_max(pos2(left, 0.0), pos2(left + visible, 1.0))
+        [[left, 0.0], [left + visible, 1.0]]
     } else {
         let visible = image_aspect / area_aspect;
         let top = (1.0 - visible) / 2.0;
-        Rect::from_min_max(pos2(0.0, top), pos2(1.0, top + visible))
+        [[0.0, top], [1.0, top + visible]]
     }
 }
 
-fn image_texture_id() -> egui::Id {
-    egui::Id::unique("chat-wallpaper-image")
+/// UV corners for a single repeating tile anchored to the window origin.
+pub(crate) fn tile_uv(tile: [f32; 2], [x, y, w, h]: [f32; 4]) -> [[f32; 2]; 2] {
+    let [tw, th] = tile.map(|pixels| pixels / TILE_SCALE);
+    [[x / tw, y / th], [(x + w) / tw, (y + h) / th]]
 }
 
-/// The custom image's texture, uploaded once per image and window.
-fn image_texture(
-    ctx: &egui::Context,
-    (generation, image): &(u64, Arc<ColorImage>),
-) -> TextureHandle {
-    let cached = ctx.data(|data| data.get_temp::<ImageTexture>(image_texture_id()));
-    if let Some(cached) = cached.filter(|cached| cached.generation == *generation) {
-        return cached.texture;
-    }
-    let options = TextureOptions {
-        mipmap_mode: Some(egui::TextureFilter::Linear),
-        ..TextureOptions::LINEAR
-    };
-    let texture = ctx.load_texture("chat-wallpaper-image", Arc::clone(image), options);
-    ctx.data_mut(|data| {
-        data.insert_temp(
-            image_texture_id(),
-            ImageTexture {
-                generation: *generation,
-                texture: texture.clone(),
-            },
-        );
-    });
-    texture
-}
-
-/// Drops the custom image's texture, which frees it once nothing draws it.
-pub fn forget_image(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<ImageTexture>(image_texture_id()));
-}
-
-/// The textures a window holds for the custom image and the doodle tile, for
-/// telling them apart in painted shapes.
-#[cfg(test)]
-pub(crate) fn texture_ids(ctx: &egui::Context) -> (Option<egui::TextureId>, egui::TextureId) {
-    let image = ctx.data(|data| data.get_temp::<ImageTexture>(image_texture_id()));
-    let doodles = texture(ctx).expect("the doodle tile renders");
-    (image.map(|image| image.texture.id()), doodles.id())
-}
-
-fn texture(ctx: &egui::Context) -> Option<TextureHandle> {
-    let cache = ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Cache>(egui::Id::unique("chat-wallpaper"))
-            .clone()
-    });
-    let mut cached = cache
-        .0
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(texture) = cached.as_ref() {
-        return Some(texture.clone());
-    }
-
-    let image = rasterize()?;
-    let texture = ctx.load_texture("chat-wallpaper", image, TextureOptions::LINEAR);
-    *cached = Some(texture.clone());
-    Some(texture)
-}
-
-fn rasterize() -> Option<ColorImage> {
-    // The file is a grey mask. Make it a white image whose alpha is the ink,
-    // then use the painter tint to adapt the line colour and opacity to the
-    // active theme.
+/// A premultiplied white pixel has all four channels equal to coverage.
+/// Expand the grayscale mask straight into the final aligned pixel buffer.
+pub(crate) fn rasterize() -> Option<RgbaImage> {
     let mask = image::load_from_memory_with_format(DEFAULT_TILE, image::ImageFormat::Png)
         .ok()?
-        .to_luma8();
-    let (width, height) = mask.dimensions();
-    let rgba = mask
-        .pixels()
-        .flat_map(|ink| [255, 255, 255, ink.0[0]])
-        .collect::<Vec<u8>>();
-    Some(ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        &rgba,
-    ))
+        .into_luma8();
+    Some(RgbaImage {
+        size: [mask.width() as usize, mask.height() as usize],
+        words: mask
+            .as_raw()
+            .iter()
+            .map(|&ink| u32::from_ne_bytes([ink; 4]))
+            .collect(),
+    })
+}
+
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Empty,
+    Ready(RgbaImage),
+    Submitted,
 }
 
 /// The wallpaper image named in the settings, decoded off the interface
@@ -243,8 +126,8 @@ pub struct CustomImage {
     /// Bumped for every new file, so a window's texture of an earlier one is
     /// replaced even when the copy kept its name.
     generation: u64,
-    image: Option<Arc<ColorImage>>,
-    pending: Option<mpsc::Receiver<Result<ColorImage, String>>>,
+    image: Stage,
+    pending: Option<mpsc::Receiver<Result<RgbaImage, String>>>,
 }
 
 impl CustomImage {
@@ -254,7 +137,7 @@ impl CustomImage {
         if self.path.as_deref() != wanted {
             self.path = wanted.map(Path::to_path_buf);
             self.generation += 1;
-            self.image = None;
+            self.image = Stage::Empty;
             self.pending = None;
             if let Some(path) = self.path.clone() {
                 let (sender, receiver) = mpsc::channel();
@@ -276,7 +159,7 @@ impl CustomImage {
         };
         match pending.try_recv() {
             Ok(Ok(image)) => {
-                self.image = Some(Arc::new(image));
+                self.image = Stage::Ready(image);
                 self.pending = None;
             }
             Ok(Err(error)) => {
@@ -298,54 +181,65 @@ impl CustomImage {
     /// copied over the old one's name.
     pub fn reload(&mut self) {
         self.path = None;
+        self.pending = None;
+        self.image = Stage::Empty;
     }
 
-    /// The decoded image, if one is ready, with its generation.
-    pub fn ready(&self) -> Option<(u64, Arc<ColorImage>)> {
-        self.image
-            .as_ref()
-            .map(|image| (self.generation, Arc::clone(image)))
+    /// The active generation survives the handoff of its pixels.
+    pub fn ready(&self) -> Option<u64> {
+        (!matches!(self.image, Stage::Empty)).then_some(self.generation)
+    }
+
+    /// Called only on a renderer cache miss. Move the only decoded buffer
+    /// into the upload. If the window was recreated after that handoff,
+    /// schedule a fresh decode on the next sync instead of retaining a copy.
+    pub(crate) fn take_pixels(&mut self, generation: u64) -> Option<RgbaImage> {
+        if self.ready() != Some(generation) {
+            return None;
+        }
+        match std::mem::replace(&mut self.image, Stage::Submitted) {
+            Stage::Ready(image) => Some(image),
+            _ => {
+                self.reload();
+                None
+            }
+        }
     }
 
     /// Shows `image` for `path` at once, for demos and layout tests.
     #[cfg(any(test, feature = "demo"))]
-    pub fn show_now(&mut self, path: &Path, image: ColorImage) {
+    pub fn show_now(&mut self, path: &Path, image: RgbaImage) {
         self.path = Some(path.to_path_buf());
         self.generation += 1;
-        self.image = Some(Arc::new(image));
+        self.image = Stage::Ready(image);
         self.pending = None;
     }
 }
 
 /// Reads an image for display, no larger than [`MAX_SIDE`].
-pub fn decode(path: &Path) -> Result<ColorImage, String> {
+pub fn decode(path: &Path) -> Result<RgbaImage, String> {
     let decoded = image::ImageReader::open(path)
         .and_then(image::ImageReader::with_guessed_format)
         .map_err(|error| error.to_string())?
         .decode()
         .map_err(|error| error.to_string())?;
-    let rgba = bounded(decoded).to_rgba8();
+    let rgba = bounded(decoded).into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    Ok(RgbaImage::from_straight(size, rgba.as_raw()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::paths::AppDirs;
-    use egui::vec2;
 
     #[test]
     fn default_tile_keeps_its_intrinsic_dimensions() {
         let image = rasterize().expect("default wallpaper tile decodes");
-        assert_eq!(image.resolution(), [940, 940]);
-        assert!(image.pixels().iter().any(|pixel| pixel.a() != 0));
+        assert_eq!(image.size, [940, 940]);
+        assert!(image.pixels().iter().any(|pixel| pixel[3] != 0));
         // Mostly paper: the doodles take a small share of the tile.
-        let inked = image
-            .pixels()
-            .iter()
-            .filter(|pixel| pixel.a() > 128)
-            .count();
+        let inked = image.pixels().iter().filter(|pixel| pixel[3] > 128).count();
         assert!(inked > 0 && inked < image.pixels().len() / 4);
     }
 
@@ -360,30 +254,44 @@ mod tests {
 
     #[test]
     fn cover_fit_fills_the_area_and_crops_the_centre() {
-        let close = |a: Rect, b: Rect| {
+        let close = |a: [[f32; 2]; 2], b: [[f32; 2]; 2]| {
             assert!(
-                (a.min - b.min).length() < 1e-5 && (a.max - b.max).length() < 1e-5,
+                a.iter()
+                    .flatten()
+                    .zip(b.iter().flatten())
+                    .all(|(a, b)| (a - b).abs() < 1e-5),
                 "{a:?} != {b:?}"
             );
         };
-        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        close(cover_uv(vec2(1600.0, 900.0), vec2(800.0, 450.0)), full);
+        let full = [[0.0, 0.0], [1.0, 1.0]];
+        close(cover_uv([1600.0, 900.0], [800.0, 450.0]), full);
         // A wide image in a square keeps its middle square.
         close(
-            cover_uv(vec2(2000.0, 1000.0), vec2(500.0, 500.0)),
-            Rect::from_min_max(pos2(0.25, 0.0), pos2(0.75, 1.0)),
+            cover_uv([2000.0, 1000.0], [500.0, 500.0]),
+            [[0.25, 0.0], [0.75, 1.0]],
         );
         // A tall image in a wide area keeps its middle band.
         close(
-            cover_uv(vec2(1000.0, 2000.0), vec2(800.0, 400.0)),
-            Rect::from_min_max(pos2(0.0, 0.375), pos2(1.0, 0.625)),
+            cover_uv([1000.0, 2000.0], [800.0, 400.0]),
+            [[0.0, 0.375], [1.0, 0.625]],
         );
         // The shown part always has the area's aspect ratio.
-        let uv = cover_uv(vec2(1234.0, 567.0), vec2(300.0, 700.0));
-        let shown = vec2(uv.width() * 1234.0, uv.height() * 567.0);
-        assert!((shown.x / shown.y - 300.0 / 700.0).abs() < 1e-4);
-        close(cover_uv(vec2(0.0, 10.0), vec2(10.0, 10.0)), full);
-        close(cover_uv(vec2(10.0, 10.0), vec2(0.0, 0.0)), full);
+        let uv = cover_uv([1234.0, 567.0], [300.0, 700.0]);
+        let shown = [
+            (uv[1][0] - uv[0][0]) * 1234.0,
+            (uv[1][1] - uv[0][1]) * 567.0,
+        ];
+        assert!((shown[0] / shown[1] - 300.0 / 700.0).abs() < 1e-4);
+        close(cover_uv([0.0, 10.0], [10.0, 10.0]), full);
+        close(cover_uv([10.0, 10.0], [0.0, 0.0]), full);
+    }
+
+    #[test]
+    fn the_tile_repeats_at_window_coordinates() {
+        assert_eq!(
+            tile_uv([940., 940.], [235., 470., 940., 235.]),
+            [[0.5, 1.0], [2.5, 1.5]]
+        );
     }
 
     fn luma(r: f32, g: f32, b: f32) -> f32 {
@@ -391,20 +299,20 @@ mod tests {
     }
 
     /// How far a doodle line's luma moves from `background` once its tint is
-    /// drawn over it as egui draws it: premultiplied, blended in gamma space.
-    fn doodle_step(background: Color32) -> f32 {
+    /// drawn over it: premultiplied, blended in gamma space.
+    fn doodle_step(background: [u8; 4]) -> f32 {
         let tint = doodle_ink(background);
-        let alpha = f32::from(tint.a()) / 255.0;
+        let alpha = f32::from(tint[3]) / 255.0;
         let over = |channel: u8, tint: u8| f32::from(tint) + f32::from(channel) * (1.0 - alpha);
         let before = luma(
-            f32::from(background.r()),
-            f32::from(background.g()),
-            f32::from(background.b()),
+            f32::from(background[0]),
+            f32::from(background[1]),
+            f32::from(background[2]),
         );
         let after = luma(
-            over(background.r(), tint.r()),
-            over(background.g(), tint.g()),
-            over(background.b(), tint.b()),
+            over(background[0], tint[0]),
+            over(background[1], tint[1]),
+            over(background[2], tint[2]),
         );
         after - before
     }
@@ -413,17 +321,17 @@ mod tests {
     fn doodles_show_equally_on_every_background() {
         for level in 0..=255u8 {
             for background in [
-                Color32::from_rgb(level, level, level),
-                Color32::from_rgb(level, 0, 0),
-                Color32::from_rgb(0, level, level / 2),
+                [level, level, level, 255],
+                [level, 0, 0, 255],
+                [0, level, level / 2, 255],
             ] {
                 let step = doodle_step(background);
                 // Dark lines on light colours, light lines on dark ones, each
                 // within the half step of alpha a byte cannot resolve.
                 let light = luma(
-                    f32::from(background.r()),
-                    f32::from(background.g()),
-                    f32::from(background.b()),
+                    f32::from(background[0]),
+                    f32::from(background[1]),
+                    f32::from(background[2]),
                 ) > 142.5;
                 let wanted = if light {
                     -DARK_INK_STEP
@@ -443,30 +351,26 @@ mod tests {
         // The light theme's cream and the dark theme's navy (and WhatsApp's
         // earlier greys), at the steps this wallpaper chose in place of
         // WhatsApp Web's fainter 12.8 and 14.
-        let close = |background: Color32, wanted: f32| {
+        let close = |background: [u8; 4], wanted: f32| {
             let step = doodle_step(background);
             assert!(
                 (step - wanted).abs() <= 0.5,
                 "doodles on {background:?} move luma by {step}, not {wanted}"
             );
         };
-        close(Color32::from_rgb(0x16, 0x17, 0x17), LIGHT_INK_STEP);
-        close(Color32::from_rgb(0x0b, 0x14, 0x1a), LIGHT_INK_STEP);
-        close(Color32::from_rgb(0xf5, 0xf1, 0xeb), -DARK_INK_STEP);
-        close(Color32::from_rgb(0xef, 0xea, 0xe2), -DARK_INK_STEP);
+        close([0x16, 0x17, 0x17, 255], LIGHT_INK_STEP);
+        close([0x0b, 0x14, 0x1a, 255], LIGHT_INK_STEP);
+        close([0xf5, 0xf1, 0xeb, 255], -DARK_INK_STEP);
+        close([0xef, 0xea, 0xe2, 255], -DARK_INK_STEP);
         // Still a tint, never a heavy overlay: a quarter of opacity at most.
         for background in [
-            Color32::from_rgb(22, 23, 23),
-            Color32::from_rgb(11, 20, 26),
-            Color32::from_rgb(245, 241, 235),
-            Color32::from_rgb(239, 234, 226),
+            [22, 23, 23, 255],
+            [11, 20, 26, 255],
+            [245, 241, 235, 255],
+            [239, 234, 226, 255],
         ] {
-            assert!(ink_alpha(doodle_ink(background)) <= 64);
+            assert!(doodle_ink(background)[3] <= 64);
         }
-    }
-
-    fn ink_alpha(ink: Color32) -> u8 {
-        ink.to_srgba_unmultiplied()[3]
     }
 
     fn write_image(path: &Path, width: u32, height: u32) {
@@ -489,7 +393,7 @@ mod tests {
             std::fs::read(&small).unwrap(),
             std::fs::read(&chosen).unwrap()
         );
-        assert_eq!(decode(&small).unwrap().resolution(), [64, 32]);
+        assert_eq!(decode(&small).unwrap().size, [64, 32]);
         assert!(chosen.exists(), "the original stays where it was");
 
         // A large photo is scaled to the bound, keeps its shape, and
@@ -501,7 +405,7 @@ mod tests {
         assert!(!small.exists(), "the earlier copy is gone");
         let (width, height) = image::image_dimensions(&copy).unwrap();
         assert_eq!((width, height), (MAX_SIDE, 640));
-        assert_eq!(decode(&copy).unwrap().resolution(), [2560, 640]);
+        assert_eq!(decode(&copy).unwrap().size, [2560, 640]);
 
         // Something that is not an image is refused and the copy survives.
         let text = root.path().join("notes.png");
@@ -538,6 +442,25 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_wallpaper_invalidates_old_uploads_even_at_the_same_path() {
+        let mut custom = CustomImage::default();
+        let path = Path::new("wallpaper.png");
+        custom.show_now(path, RgbaImage::filled([1, 1], [0, 0, 0, 255]));
+        let old = custom.ready().unwrap();
+        custom.reload();
+        assert!(custom.ready().is_none());
+        let replacement = RgbaImage::filled([1, 1], [255; 4]);
+        let buffer = replacement.words.as_ptr();
+        custom.show_now(path, replacement);
+        let new = custom.ready().unwrap();
+        assert_ne!(old, new);
+        assert!(custom.take_pixels(old).is_none());
+        let image = custom.take_pixels(new).unwrap();
+        assert_eq!(image.words.as_ptr(), buffer);
+        assert_eq!(image.pixels(), &[[255; 4]]);
+    }
+
+    #[test]
     fn the_image_follows_the_setting() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("wallpaper.png");
@@ -550,11 +473,16 @@ mod tests {
             std::thread::yield_now();
             custom.sync(Some(&path), &waker);
         }
-        let (generation, image) = custom.ready().expect("decoded");
-        assert_eq!(image.resolution(), [20, 10]);
-        custom.reload();
+        let generation = custom.ready().expect("decoded");
+        assert!(custom.take_pixels(generation + 1).is_none());
+        let image = custom.take_pixels(generation).expect("upload");
+        assert_eq!(custom.ready(), Some(generation));
+        assert!(matches!(custom.image, Stage::Submitted));
+        assert_eq!(image.size, [20, 10]);
+        assert!(custom.take_pixels(generation).is_none());
+        assert!(custom.ready().is_none(), "a lost surface triggers a reload");
         custom.sync(Some(&path), &waker);
-        assert!(custom.ready().is_none_or(|(next, _)| next > generation));
+        assert!(custom.ready().is_none_or(|next| next > generation));
         custom.sync(None, &waker);
         assert!(custom.ready().is_none());
     }

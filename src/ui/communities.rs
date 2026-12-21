@@ -194,31 +194,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    if native_list(app, ui, &communities, &needle) {
-        return;
-    }
-    egui::ScrollArea::vertical()
-        .id_salt("communities-list")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            // Rows touch, as the chat list's do.
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut stop_index: u16 = 0;
-            for (index, community) in communities.iter().enumerate() {
-                if index > 0 {
-                    // A hairline from the text's edge parts one community
-                    // from the next.
-                    let (rect, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
-                    ui.painter().hline(
-                        (rect.left() + row_layout::TEXT_LEFT)..=rect.right(),
-                        rect.center().y,
-                        Stroke::new(1.0, palette.outline),
-                    );
-                }
-                community_rows(app, ui, community, &needle, &mut stop_index);
-            }
-        });
+    native_list(app, ui, &communities, &needle);
 }
 
 /// One row of the list for AppKit, with what a click on it does.
@@ -228,7 +204,6 @@ struct NativeEntry {
     selected: bool,
 }
 
-/// What `entry_row` draws for one `Entry`, as data for AppKit's table.
 #[allow(clippy::too_many_arguments)]
 fn native_entry(
     app: &mut App,
@@ -243,7 +218,8 @@ fn native_entry(
     action: Action,
 ) -> NativeEntry {
     use crate::macos::chat_list::{Run, extra, flag};
-    use crate::ui::native_pages::{avatar_row, badge_text, rgba};
+    use crate::ui::native_pages::{avatar_row, badge_text};
+    let rgba = |color: Color32| color.to_srgba_unmultiplied();
     let palette = app.palette;
     let mut row = match lead {
         Lead::Avatar { name, id: lead_id } => {
@@ -310,7 +286,6 @@ fn native_entry(
     }
 }
 
-/// A community's rows for AppKit, as `community_rows` lays them out.
 fn native_community(
     app: &mut App,
     community: &CommunityInfo,
@@ -318,7 +293,7 @@ fn native_community(
     out: &mut Vec<NativeEntry>,
 ) {
     use crate::macos::chat_list::{Row, kind};
-    use crate::ui::native_pages::rgba;
+    let rgba = |color: Color32| color.to_srgba_unmultiplied();
     let palette = app.palette;
     let locale = app.locale;
     let visible_count = visible_subgroups(app, community).len();
@@ -452,18 +427,10 @@ fn native_subgroup(
 }
 
 /// The communities drawn by AppKit's table, when the window can host it.
-/// Returns whether it took the list: otherwise egui's rows draw it.
-fn native_list(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    communities: &[CommunityInfo],
-    needle: &str,
-) -> bool {
+fn native_list(app: &mut App, ui: &mut egui::Ui, communities: &[CommunityInfo], needle: &str) {
     use crate::macos::chat_list::{ListEvent, Row, kind};
     use crate::ui::native_pages as pages;
-    let Some(host) = pages::begin(app, ui) else {
-        return false;
-    };
+
     let mut entries: Vec<NativeEntry> = Vec::new();
     for (index, community) in communities.iter().enumerate() {
         if index > 0 {
@@ -471,7 +438,7 @@ fn native_list(
             entries.push(NativeEntry {
                 row: Row {
                     id: format!("d:{index}"),
-                    name_rgba: pages::rgba(app.palette.outline),
+                    name_rgba: app.palette.outline.to_srgba_unmultiplied(),
                     kind: kind::DIVIDER,
                     ..Default::default()
                 },
@@ -481,24 +448,30 @@ fn native_list(
         }
         native_community(app, community, needle, &mut entries);
     }
-    for event in &host.events {
-        if let ListEvent::Open(id) = event
-            && let Some(action) = entries
-                .iter()
-                .find(|entry| entry.row.id == *id)
-                .and_then(|entry| entry.action.clone())
-        {
-            app.actions.push(action);
-        }
-    }
     let selected = entries
         .iter()
         .find(|entry| entry.selected)
         .map(|entry| entry.row.id.clone())
         .unwrap_or_default();
-    let rows = entries.into_iter().map(|entry| entry.row).collect();
+    let (rows, actions): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .map(|entry| (entry.row, entry.action))
+        .unzip();
     let label = gettext(app.locale, "Communities").into_owned();
-    pages::finish(app, ui, &host, pages::COMMUNITIES, rows, selected, label)
+    let mut page = pages::Page {
+        kind: pages::COMMUNITIES,
+        rows,
+        selected,
+        label,
+    };
+    super::chats::present_page(app, ui, &mut page, |page, event, out| {
+        if let ListEvent::Open(id) = event
+            && let Some(index) = page.rows.iter().position(|r| r.id == id)
+            && let Some(action) = actions[index].clone()
+        {
+            out.push(action);
+        }
+    })
 }
 
 fn next_stop(counter: &mut u16, make: fn(u16) -> Stop) -> Stop {
@@ -518,137 +491,6 @@ enum Lead<'a> {
     Announcements,
 }
 
-/// A row laid out exactly as a chat row ([`row_layout`]): its lead at the
-/// left, the name with the time beside it, the line under the name with an
-/// unread badge or a chevron at its end.
-struct Entry<'a> {
-    id: egui::Id,
-    lead: Lead<'a>,
-    title: &'a str,
-    line: &'a str,
-    stamp: String,
-    unread: Option<(u32, bool, bool)>,
-    chevron: bool,
-    selected: bool,
-    stop: Stop,
-}
-
-fn entry_row(app: &mut App, ui: &mut egui::Ui, entry: Entry<'_>) -> egui::Response {
-    let palette = app.palette;
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme::ROW_HEIGHT),
-        Sense::hover(),
-    );
-    let response = ui
-        .interact(rect, entry.id, Sense::click())
-        .tab_stop(entry.stop)
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    theme::reveal_focus(&response);
-    let spoken = if entry.line.is_empty() {
-        entry.title.to_owned()
-    } else {
-        format!("{}, {}", entry.title, entry.line)
-    };
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            ui.is_enabled(),
-            entry.selected,
-            spoken.as_str(),
-        )
-    });
-    if !ui.is_rect_visible(rect) {
-        return response;
-    }
-    if entry.selected {
-        widgets::row_highlight(ui, &palette, rect, palette.surface_active);
-    } else if response.hovered() {
-        widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
-    }
-    let lead = Rect::from_center_size(
-        pos2(rect.left() + row_layout::AVATAR_CENTER, rect.center().y),
-        Vec2::splat(row_layout::AVATAR),
-    );
-    match entry.lead {
-        Lead::Avatar { name, id } => {
-            let picture = app.avatar(id);
-            widgets::paint_avatar(ui, &palette, lead, name, id, picture.as_deref());
-        }
-        Lead::Announcements => {
-            ui.painter().circle_filled(
-                lead.center(),
-                row_layout::AVATAR / 2.0,
-                ANNOUNCEMENTS_COLOR.gamma_multiply(0.20),
-            );
-            Icon::Bell
-                .image(ANNOUNCEMENTS_COLOR, 22.0)
-                .paint_at(ui, Rect::from_center_size(lead.center(), Vec2::splat(22.0)));
-        }
-    }
-    let left = rect.left() + row_layout::TEXT_LEFT;
-    let right = rect.right() - row_layout::RIGHT_INSET;
-    let unread = entry
-        .unread
-        .is_some_and(|(count, marked, _)| count > 0 || marked);
-    let stamp_color = if unread { palette.accent } else { palette.dim };
-    let stamp = ui.painter().layout_no_wrap(
-        entry.stamp,
-        theme::regular(row_layout::STAMP_SIZE),
-        stamp_color,
-    );
-    let name_top = rect.top() + row_layout::NAME_TOP;
-    ui.painter().galley(
-        pos2(right - stamp.size().x, name_top + 1.0),
-        stamp.clone(),
-        stamp_color,
-    );
-    let name_font = if unread {
-        theme::semibold(row_layout::NAME_SIZE)
-    } else {
-        theme::medium(row_layout::NAME_SIZE)
-    };
-    let name_width = (right - stamp.size().x - 8.0 - left).max(0.0);
-    widgets::line(ui, entry.title, name_font, palette.text, name_width, 1).paint(
-        ui,
-        pos2(left, name_top),
-        palette.text,
-    );
-    let line_y = rect.top() + row_layout::LINE_TOP;
-    let mut line_right = right;
-    if let Some((count, marked, muted)) = entry.unread.filter(|_| unread) {
-        let width = widgets::unread_indicator(
-            ui,
-            &palette,
-            pos2(line_right - 10.0, line_y + 8.0),
-            count,
-            marked,
-            muted,
-        );
-        line_right -= width + 6.0;
-    } else if entry.chevron {
-        Icon::ChevronRight.image(palette.dim, 14.0).paint_at(
-            ui,
-            Rect::from_center_size(pos2(line_right - 7.0, line_y + 8.0), Vec2::splat(14.0)),
-        );
-        line_right -= 20.0;
-    }
-    let line_color = if unread {
-        palette.secondary
-    } else {
-        palette.dim
-    };
-    widgets::line(
-        ui,
-        entry.line,
-        theme::regular(row_layout::LINE_SIZE),
-        line_color,
-        (line_right - left).max(0.0),
-        1,
-    )
-    .paint(ui, pos2(left, line_y), line_color);
-    response
-}
-
 /// What a community's own row says under its name.
 fn community_meta(locale: Locale, groups: usize, members: Option<u32>) -> String {
     match (groups, members) {
@@ -660,114 +502,6 @@ fn community_meta(locale: Locale, groups: usize, members: Option<u32>) -> String
         (g, None) if g > 0 => groups_count_label(locale, g),
         (_, Some(m)) => members_count_label(locale, m as usize),
         _ => gettext(locale, "Community").into_owned(),
-    }
-}
-
-/// One community in the list: its own row, its Announcements, up to three
-/// of its groups that were active last, and View all.
-fn community_rows(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    community: &CommunityInfo,
-    needle: &str,
-    stop_index: &mut u16,
-) {
-    let palette = app.palette;
-    let locale = app.locale;
-    let visible_count = visible_subgroups(app, community).len();
-    let unread = app.community_unread(community);
-    let meta = community_meta(locale, visible_count, community.participant_count);
-    let response = entry_row(
-        app,
-        ui,
-        Entry {
-            id: community_row_id(&community.id),
-            lead: Lead::Avatar {
-                name: &community.name,
-                id: &community.id,
-            },
-            title: &community.name,
-            line: &meta,
-            stamp: String::new(),
-            unread: (unread > 0).then(|| (u32::try_from(unread).unwrap_or(u32::MAX), false, false)),
-            chevron: true,
-            selected: app.selected_community.as_deref() == Some(community.id.as_str())
-                && app.open_chat.is_none(),
-            stop: next_stop(stop_index, Stop::CommunityList),
-        },
-    );
-    if response.clicked() {
-        app.actions
-            .push(Action::OpenCommunity(community.id.clone()));
-    }
-
-    if let Some(announce) = visible_announcements(app, community) {
-        let stop = next_stop(stop_index, Stop::CommunityList);
-        subgroup_row(app, ui, community, announce, true, stop);
-    }
-
-    // Up to three joined groups, the latest active first (or those matching
-    // the search), leaving out locked and left chats.
-    let mut joined: Vec<&CommunitySubgroup> = community
-        .subgroups
-        .iter()
-        .filter(|sg| !sg.is_default_sub_group)
-        .filter(|sg| is_joined(app, &sg.id))
-        .filter(|sg| needle.is_empty() || app.name_matches(&sg.name, needle))
-        .collect();
-    joined.sort_by_key(|sg| {
-        std::cmp::Reverse(visible_chat(app, &sg.id).map_or(0, |chat| chat.last_activity))
-    });
-    for sg in joined.iter().take(3) {
-        let stop = next_stop(stop_index, Stop::CommunityList);
-        subgroup_row(app, ui, community, sg, false, stop);
-    }
-
-    if visible_count > 0 {
-        // View all lines up with the rows' text.
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-        let view = ui
-            .interact(
-                rect,
-                egui::Id::unique(("community-view-all", &community.id)),
-                Sense::click(),
-            )
-            .tab_stop(next_stop(stop_index, Stop::CommunityList))
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        theme::reveal_focus(&view);
-        let label = format!("{} ({visible_count})", gettext(locale, "View all"));
-        view.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                ui.is_enabled(),
-                format!("{label} · {}", community.name),
-            )
-        });
-        if ui.is_rect_visible(rect) {
-            if view.hovered() {
-                widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
-            }
-            let text = widgets::line(
-                ui,
-                &label,
-                theme::medium(row_layout::LINE_SIZE),
-                palette.accent,
-                (rect.width() - row_layout::TEXT_LEFT - row_layout::RIGHT_INSET).max(0.0),
-                1,
-            );
-            text.paint(
-                ui,
-                pos2(
-                    rect.left() + row_layout::TEXT_LEFT,
-                    rect.center().y - text.size().y / 2.0,
-                ),
-                palette.accent,
-            );
-        }
-        if view.clicked() {
-            app.actions
-                .push(Action::OpenCommunity(community.id.clone()));
-        }
     }
 }
 
@@ -786,73 +520,12 @@ fn subgroup_row(
     is_announcements: bool,
     stop: Stop,
 ) {
-    if is_locked(app, &sg.id) {
-        return;
-    }
-    let locale = app.locale;
-    let chat = visible_chat(app, &sg.id).filter(|c| !c.left).cloned();
-    let title = if is_announcements {
-        gettext(locale, "Announcements").into_owned()
-    } else {
-        sg.name.clone()
-    };
-    let line = match &chat {
-        Some(chat) => chat
-            .last
-            .as_ref()
-            .map(|last| last_message_preview(app, last))
-            .unwrap_or_default(),
-        None => match sg.participant_count {
-            Some(count) => format!(
-                "{} · {}",
-                members_count_label(locale, count as usize),
-                gettext(locale, "Not joined")
-            ),
-            None => gettext(locale, "Not joined").into_owned(),
-        },
-    };
-    let stamp = chat
-        .as_ref()
-        .filter(|c| c.last_activity > 0)
-        .map(|c| crate::util::chat_stamp(locale, c.last_activity))
-        .unwrap_or_default();
-    let response = entry_row(
-        app,
-        ui,
-        Entry {
-            // The same group is listed under its community and in the overview:
-            // each place gives its row an id of its own.
-            id: ui
-                .scope_id()
-                .with(("community-subgroup", &community.id, &sg.id)),
-            lead: if is_announcements {
-                Lead::Announcements
-            } else {
-                Lead::Avatar {
-                    name: &sg.name,
-                    id: &sg.id,
-                }
-            },
-            title: &title,
-            line: &line,
-            stamp,
-            unread: chat
-                .as_ref()
-                .map(|c| (c.unread, c.marked_unread, c.muted(crate::util::now()))),
-            chevron: false,
-            selected: app.open_chat.as_deref() == Some(sg.id.as_str()),
-            stop,
-        },
-    );
-    if response.clicked() {
-        if chat.is_some() {
-            app.actions.push(Action::OpenChat(sg.id.clone()));
-        } else {
-            app.actions.push(Action::JoinCommunitySubgroup {
-                community: community.id.clone(),
-                subgroup: sg.id.clone(),
-            });
-        }
+    if let Some(entry) = native_subgroup(app, community, sg, is_announcements)
+        && super::chats::page_row(ui, &app.palette, &entry.row, entry.selected, Some(stop))
+            .is_some()
+        && let Some(action) = entry.action
+    {
+        app.actions.push(action);
     }
 }
 

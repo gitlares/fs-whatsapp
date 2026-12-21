@@ -1,34 +1,7 @@
 //! WhatsApp-style text for selections across messages:
 //! `[22:41, 8/18/2026] Ada: message`.
-//!
-//! Each frame registers its message bodies and headers. The output hook adds
-//! those headers when a selection spans multiple messages.
-
-/// Rewrites copied message text in `output_hook`, after egui's selection hook.
-pub struct CopyAnnotator {
-    /// Message bodies drawn during the frame, in order.
-    pub rows: std::sync::Arc<std::sync::Mutex<Vec<Row>>>,
-}
-
-impl egui::plugin::Plugin for CopyAnnotator {
-    fn debug_name(&self) -> &'static str {
-        "fs-whats-transcript"
-    }
-
-    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
-        let rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
-        if rows.is_empty() {
-            return;
-        }
-        for command in &mut output.platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = command
-                && let Some(refined) = refine(text, &rows)
-            {
-                *text = refined;
-            }
-        }
-    }
-}
+//! The native text view copies the selected range directly. Rust formats
+//! whole-message exports and refines partial selections in headless tests.
 
 /// One drawn message body with its copy header and emoji placeholders.
 #[derive(Clone, Debug, Default)]
@@ -72,11 +45,11 @@ impl Row {
         }
         let mut next = self.body[..start]
             .chars()
-            .filter(|&c| c == crate::emoji::PLACEHOLDER)
+            .filter(|&c| c == fastframe_emoji::PLACEHOLDER)
             .count();
         let mut out = String::with_capacity(segment.len());
         for character in segment.chars() {
-            if character == crate::emoji::PLACEHOLDER {
+            if character == fastframe_emoji::PLACEHOLDER {
                 match self.placements.get(next) {
                     Some(emoji) => out.push_str(emoji),
                     None => out.push(character),
@@ -97,7 +70,7 @@ pub fn refine(copied: &str, rows: &[Row]) -> Option<String> {
         return Some(annotated);
     }
     // Single-message selections only need emoji restored.
-    if !copied.contains(crate::emoji::PLACEHOLDER) {
+    if !copied.contains(fastframe_emoji::PLACEHOLDER) {
         return None;
     }
     for row in rows {
@@ -190,7 +163,7 @@ mod tests {
             body: body.to_owned(),
             placements: body
                 .chars()
-                .filter(|&c| c == crate::emoji::PLACEHOLDER)
+                .filter(|&c| c == fastframe_emoji::PLACEHOLDER)
                 .map(|_| "🎉".to_owned())
                 .collect(),
             ..Default::default()
@@ -241,7 +214,7 @@ mod tests {
 
     #[test]
     fn emoji_come_back_out_of_their_placeholders() {
-        let placeholder = crate::emoji::PLACEHOLDER;
+        let placeholder = fastframe_emoji::PLACEHOLDER;
         let rows = vec![Row {
             header: "[9:00, 1/2/2026] Ada: ".to_owned(),
             body: format!("well {placeholder} done {placeholder}"),

@@ -475,7 +475,7 @@ fn perf_startup() {
     // Pieces, each on its own.
     for run in 0..2 {
         let t = Instant::now();
-        crate::emoji::warm_up();
+        fastframe_emoji::warm_up();
         let emoji = t.elapsed();
         let ctx = egui::Context::default();
         let t = Instant::now();

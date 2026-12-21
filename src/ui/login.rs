@@ -1,309 +1,271 @@
-//! Phone linking with a QR code or pairing code.
+//! Native linking card. Rust keeps the account binding and QR payload.
+use crate::{
+    app::App,
+    backend::LinkStatus,
+    i18n::{Locale, gettext},
+    macos::WindowHost,
+    model::{AccountId, Action, Dialog},
+    qr::Qr,
+};
+use std::{cell::RefCell, ffi::c_void};
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Vec2};
-
-use crate::app::App;
-use crate::backend::LinkStatus;
-use crate::model::{Action, Dialog};
-use crate::qr::Qr;
-use crate::theme::{self, Icon};
-
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    card(app, ui, "login", "Fuking Simple WhatsApp", body);
+unsafe extern "C" {
+    fn fs_login(
+        view: *mut c_void,
+        data: *const u8,
+        len: usize,
+        pixels: *const u8,
+        count: usize,
+        mark: *const u8,
+        mark_len: usize,
+        notify: extern "C" fn(i32),
+    );
+    fn fs_login_close();
 }
 
-/// The centred card of the linking and lock screens: the logo, the name,
-/// a line under it, and `body`.
-pub(super) fn card(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    salt: &str,
-    tagline: &str,
-    body: impl FnOnce(&mut App, &mut egui::Ui),
-) {
-    let palette = app.palette;
-    egui::CentralPanel::default()
-        .frame(Frame::new().fill(palette.sidebar()))
-        .show(ui, |ui| {
-            let rect = ui.max_rect();
-            let card_width = (460.0_f32.min(rect.width() - 24.0)).max(0.0);
-            // Center the card using its previous height. Its content determines
-            // the next frame's height.
-            let height_id = ui.scope_id().with(format!("{salt}-card-height"));
-            let known_height = ui
-                .ctx()
-                .data(|data| data.get_temp::<f32>(height_id))
-                .unwrap_or(560.0);
-            let card_height = (known_height.min(rect.height() - 24.0)).max(0.0);
-            let card =
-                egui::Rect::from_center_size(rect.center(), Vec2::new(card_width, card_height));
-            let mut card_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(card)
-                    .layout(Layout::top_down(Align::Center)),
-            );
-            let shown = Frame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.outline))
-                .corner_radius(CornerRadius::same(theme::RADIUS + 8))
-                .inner_margin(Margin::same(32))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 16],
-                    blur: 48,
-                    spread: 0,
-                    color: palette.shadow,
-                })
-                .show(&mut card_ui, |ui| {
-                    ui.set_width((card_width - 64.0).max(0.0));
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
-                    theme::mark(ui, logo.center(), 64.0);
-                    ui.add_space(4.0);
-                    theme::text(ui, "FS Whats", theme::semibold(26.0), palette.text);
-                    theme::text(ui, tagline, theme::regular(13.0), palette.secondary);
-                    ui.add_space(16.0);
-                    body(app, ui);
-                });
-            let height = shown.response.rect.height();
-            if (height - known_height).abs() > 2.0 {
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(height_id, height.round()));
-                ui.ctx().request_repaint();
+#[derive(PartialEq)]
+struct State {
+    owner: AccountId,
+    link: LinkStatus,
+    locale: Locale,
+    multiple: bool,
+    adding: bool,
+    disabled: bool,
+    inset: f32,
+    scale: f32,
+    colors: [u32; 7],
+}
+
+#[derive(Default)]
+struct Card {
+    current: Option<State>,
+    clicked: Option<i32>,
+    inset: f32,
+}
+
+thread_local! {
+    static CARD:RefCell<Card>=RefCell::new(Card::default());
+}
+
+extern "C" fn notify(tag: i32) {
+    CARD.with_borrow_mut(|card| card.clicked = Some(tag));
+    crate::macos::wake_process();
+}
+
+impl State {
+    fn matches(&self, app: &App) -> bool {
+        self.owner == app.core.id
+            && self.link == app.link
+            && self.multiple == app.has_several_accounts()
+            && self.adding == app.adding_account
+            && !self.disabled
+            && app.dialog.is_none()
+            && !app.app_lock.is_locked()
+    }
+
+    fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
+        let locale = self.locale;
+        let mut title = String::new();
+        let mut detail = String::new();
+        let mut code = String::new();
+        let mut steps = Vec::new();
+        let mut busy = String::new();
+        let mut pixels = Vec::new();
+        let mut error = false;
+        let mut buttons = Vec::new();
+        match &self.link {
+            LinkStatus::Starting | LinkStatus::Connecting => {
+                busy = gettext(locale, "Connecting to WhatsApp…").into_owned()
             }
-        });
-}
-
-fn body(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let locale = app.locale;
-    match app.link.clone() {
-        LinkStatus::Starting | LinkStatus::Connecting => {
-            busy(
-                ui,
-                palette.accent,
-                &crate::i18n::gettext(locale, "Connecting to WhatsApp…"),
-            );
-        }
-        LinkStatus::Connected | LinkStatus::Disconnected { .. } => {
-            busy(
-                ui,
-                palette.accent,
-                &crate::i18n::gettext(locale, "Linked. Waiting for your chats…"),
-            );
-        }
-        LinkStatus::LoggedOut => {
-            theme::icon(ui, Icon::Smartphone, 28.0, palette.warning);
-            theme::paragraph(
-                ui,
-                crate::i18n::gettext(
+            LinkStatus::Connected | LinkStatus::Disconnected { .. } => {
+                busy = gettext(locale, "Linked. Waiting for your chats…").into_owned()
+            }
+            LinkStatus::LoggedOut => {
+                detail = gettext(
                     locale,
                     "This computer was unlinked from your phone. Requesting a new code.",
-                ),
-                theme::regular(14.0),
-                palette.text,
-            );
-            ui.add_space(8.0);
-            busy(
-                ui,
-                palette.accent,
-                &crate::i18n::gettext(locale, "Requesting a new code…"),
-            );
-        }
-        LinkStatus::Failed(message) => {
-            let key_lost = archive_key_lost(&message);
-            theme::icon(ui, Icon::CircleAlert, 28.0, palette.danger);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(message)
-                        .font(theme::regular(13.5))
-                        .color(palette.danger),
                 )
-                .wrap(),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if theme::pill_button(
-                    ui,
-                    &palette,
-                    &crate::i18n::gettext(locale, "Try again"),
-                    true,
-                )
-                .clicked()
-                {
-                    app.actions.push(Action::Reconnect);
+                .into_owned();
+                busy = gettext(locale, "Requesting a new code…").into_owned();
+            }
+            LinkStatus::Failed(message) => {
+                error = true;
+                detail = message.clone();
+                buttons.push((1, gettext(locale, "Try again")));
+                if archive_key_lost(message) {
+                    buttons.push((2, gettext(locale, "Start over…")));
                 }
-                if key_lost
-                    && theme::pill_button(
-                        ui,
-                        &palette,
-                        &crate::i18n::gettext(locale, "Start over…"),
-                        false,
-                    )
-                    .clicked()
-                {
-                    app.actions
-                        .push(Action::ShowDialog(crate::model::Dialog::ConfirmStartOver));
+            }
+            LinkStatus::Unlinked {
+                qr,
+                pair_code,
+                pairing_phone,
+            } => {
+                if let Some(pair) = pair_code {
+                    title = gettext(locale, "Enter this code on your phone").into_owned();
+                    code = if pair.len() == 8 && pair.is_ascii() && !pair.contains('-') {
+                        format!("{}-{}", &pair[..4], &pair[4..])
+                    } else {
+                        pair.clone()
+                    };
+                    if let Some(phone) = pairing_phone {
+                        detail = gettext(locale, "for +{phone}").replace("{phone}", phone);
+                    }
+                    buttons.push((3, gettext(locale, "Copy code")));
+                } else if let Some(phone) = pairing_phone {
+                    busy = gettext(locale, "Requesting a code for +{phone}…")
+                        .replace("{phone}", phone);
+                } else if let Some(text) = qr {
+                    title = gettext(locale, "Link this computer").into_owned();
+                    if let Some(qr) = Qr::encode(text) {
+                        pixels = qr.grayscale();
+                    } else {
+                        error = true;
+                    }
+                    buttons.push((4, gettext(locale, "Link with phone number instead")));
+                } else {
+                    busy = gettext(locale, "Waiting for a code from WhatsApp…").into_owned();
                 }
-            });
-        }
-        LinkStatus::Unlinked {
-            qr,
-            pair_code,
-            pairing_phone,
-        } => {
-            if let Some(code) = pair_code {
-                pair_code_view(app, ui, &code, pairing_phone.as_deref());
-            } else if let Some(phone) = pairing_phone {
-                let requesting = crate::i18n::gettext(locale, "Requesting a code for +{phone}…")
-                    .replace("{phone}", &phone);
-                busy(ui, palette.accent, &requesting);
-            } else if let Some(qr) = qr {
-                qr_view(app, ui, &qr);
-            } else {
-                busy(
-                    ui,
-                    palette.accent,
-                    &crate::i18n::gettext(locale, "Waiting for a code from WhatsApp…"),
-                );
+                if !title.is_empty() {
+                    steps.push(gettext(locale, "Open WhatsApp on your phone"));
+                    steps.push(gettext(locale, "Tap Menu or Settings, then Linked devices"));
+                    steps.push(if pair_code.is_some() {
+                        gettext(
+                            locale,
+                            "Tap Link a device, then Link with phone number instead",
+                        )
+                    } else {
+                        gettext(locale, "Tap Link a device and point the phone at this code")
+                    });
+                }
             }
         }
-    }
-    super::accounts::login_choices(app, ui);
-    ui.add_space(18.0);
-    theme::paragraph(
-        ui,
-        crate::i18n::gettext(
-            locale,
-            "Unofficial client. Using it may be against WhatsApp's terms of service.",
-        ),
-        theme::regular(11.5),
-        palette.dim,
-    );
-}
-
-pub(super) fn busy(ui: &mut egui::Ui, color: egui::Color32, label: &str) {
-    ui.horizontal(|ui| {
-        let width = 24.0
-            + 8.0
-            + ui.painter()
-                .layout_no_wrap(label.to_owned(), theme::medium(14.0), color)
-                .size()
-                .x;
-        ui.add_space((ui.available_width() - width).max(0.0) / 2.0);
-        theme::spinner(ui, 18.0, color);
-        theme::text(ui, label, theme::medium(14.0), ui.visuals().text_color());
-    });
-}
-
-fn qr_view(app: &mut App, ui: &mut egui::Ui, code: &str) {
-    let palette = app.palette;
-    let locale = app.locale;
-    theme::text(
-        ui,
-        crate::i18n::gettext(locale, "Link this computer"),
-        theme::semibold(16.0),
-        palette.text,
-    );
-    let side = 260.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
-    match Qr::encode(code) {
-        Some(qr) => qr.paint(ui, rect, egui::Color32::BLACK, egui::Color32::WHITE),
-        None => {
-            ui.painter().rect_filled(rect, 8.0, palette.surface);
-            theme::paint_icon(ui, Icon::CircleAlert, rect, 32.0, palette.danger);
+        if self.multiple {
+            if self.adding {
+                buttons.push((5, gettext(locale, "Cancel")));
+            } else {
+                buttons.push((6, gettext(locale, "Use another account")));
+                buttons.push((7, gettext(locale, "Remove this account")));
+            }
         }
-    }
-    ui.add_space(4.0);
-    let step1 = crate::i18n::gettext(locale, "Open WhatsApp on your phone");
-    let step2 = crate::i18n::gettext(locale, "Tap Menu or Settings, then Linked devices");
-    let step3 = crate::i18n::gettext(locale, "Tap Link a device and point the phone at this code");
-    let steps = [&step1, &step2, &step3];
-    for (index, step) in steps.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            theme::text(
-                ui,
-                format!("{}.", index + 1),
-                theme::semibold(13.0),
-                palette.accent,
-            );
-            theme::text(ui, step.as_ref(), theme::regular(13.0), palette.secondary);
+        let json = serde_json::json!({
+            "title":title, "detail":detail, "code":code, "steps":steps, "busy":busy, "error":error,
+            "buttons":buttons.into_iter().map(|(tag,label)|serde_json::json!({"tag":tag,"label":label})).collect::<Vec<_>>(),
+            "switcher":self.multiple.then(||gettext(locale,"Switch account")),
+            "disabled":self.disabled, "inset":self.inset, "scale":self.scale,"colors":self.colors,
+            "disclaimer":gettext(locale,"Unofficial client. Using it may be against WhatsApp's terms of service."),
         });
-    }
-    ui.add_space(10.0);
-    if theme::link(
-        ui,
-        crate::i18n::gettext(locale, "Link with phone number instead"),
-        theme::medium(13.0),
-        palette.link,
-    )
-    .clicked()
-    {
-        app.actions.push(Action::ShowDialog(Dialog::PairWithPhone));
+        (json.to_string().into_bytes(), pixels)
     }
 }
 
-fn pair_code_view(app: &mut App, ui: &mut egui::Ui, code: &str, phone: Option<&str>) {
-    let palette = app.palette;
-    let locale = app.locale;
-    theme::text(
-        ui,
-        crate::i18n::gettext(locale, "Enter this code on your phone"),
-        theme::semibold(16.0),
-        palette.text,
-    );
-    if let Some(phone) = phone {
-        let for_phone = crate::i18n::gettext(locale, "for +{phone}").replace("{phone}", phone);
-        theme::text(ui, for_phone, theme::regular(13.0), palette.secondary);
+pub fn show(app: &mut App, inset: f32) {
+    let tag = CARD.with_borrow_mut(|card| {
+        card.inset = inset;
+        card.clicked
+            .take()
+            .filter(|_| card.current.as_ref().is_some_and(|s| s.matches(app)))
+    });
+    match (tag, &app.link) {
+        (Some(1), LinkStatus::Failed(_)) => app.actions.push(Action::Reconnect),
+        (Some(2), LinkStatus::Failed(msg)) if archive_key_lost(msg) => app
+            .actions
+            .push(Action::ShowDialog(Dialog::ConfirmStartOver)),
+        (
+            Some(3),
+            LinkStatus::Unlinked {
+                pair_code: Some(code),
+                ..
+            },
+        ) => {
+            let code = code.clone();
+            app.actions.push(Action::CopyText(code));
+        }
+        (
+            Some(4),
+            LinkStatus::Unlinked {
+                qr: Some(_),
+                pair_code: None,
+                pairing_phone: None,
+            },
+        ) => app.actions.push(Action::ShowDialog(Dialog::PairWithPhone)),
+        (Some(5), _) if app.adding_account => app.actions.push(Action::CancelAddAccount),
+        (Some(7), _) if !app.adding_account && app.has_several_accounts() => {
+            let owner = app.core.id.clone();
+            app.actions
+                .push(Action::ShowDialog(Dialog::ConfirmRemoveAccount(owner)));
+        }
+        _ => {}
     }
-    ui.add_space(8.0);
-    let shown = if code.len() == 8 && !code.contains('-') {
-        format!("{}-{}", &code[..4], &code[4..])
-    } else {
-        code.to_owned()
+    if app.has_several_accounts() && app.window_attached {
+        super::accounts::update(app, [14. + inset, 12., 34., 34.], tag == Some(6));
+    }
+}
+
+pub fn sync(app: &App, host: WindowHost<'_>, scale: f32) {
+    let Some(view) = host.view() else { return };
+    if app.is_linked() || app.app_lock.is_locked() {
+        close();
+        return;
+    }
+    let p = &app.palette;
+    let colors = [
+        p.sidebar(),
+        p.panel,
+        p.text,
+        p.secondary,
+        p.accent,
+        p.danger,
+        p.outline,
+    ]
+    .map(|c| u32::from_be_bytes(c.to_srgba_unmultiplied()));
+    let next = State {
+        owner: app.core.id.clone(),
+        link: app.link.clone(),
+        locale: app.locale,
+        multiple: app.has_several_accounts(),
+        adding: app.adding_account,
+        disabled: app.dialog.is_some(),
+        inset: CARD.with_borrow(|card| card.inset),
+        scale,
+        colors,
     };
-    Frame::new()
-        .fill(palette.surface)
-        .corner_radius(CornerRadius::same(theme::RADIUS))
-        .inner_margin(Margin::symmetric(22, 12))
-        .show(ui, |ui| {
-            theme::text(ui, &shown, theme::bold(30.0), palette.text);
-        });
-    ui.add_space(8.0);
-    let step1 = crate::i18n::gettext(locale, "Open WhatsApp on your phone");
-    let step2 = crate::i18n::gettext(locale, "Tap Menu or Settings, then Linked devices");
-    let step3 = crate::i18n::gettext(
-        locale,
-        "Tap Link a device, then Link with phone number instead",
-    );
-    let steps = [&step1, &step2, &step3];
-    for (index, step) in steps.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            theme::text(
-                ui,
-                format!("{}.", index + 1),
-                theme::semibold(13.0),
-                palette.accent,
-            );
-            theme::text(ui, step.as_ref(), theme::regular(13.0), palette.secondary);
-        });
-    }
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.add_space((ui.available_width() - 200.0).max(0.0) / 2.0);
-        if theme::soft_button(
-            ui,
-            &palette,
-            Some(Icon::Copy),
-            &crate::i18n::gettext(locale, "Copy code"),
-            false,
-        )
-        .clicked()
-        {
-            app.actions.push(Action::CopyText(code.to_owned()));
+    let Some((data, pixels)) = CARD.with_borrow_mut(|card| {
+        if card.current.as_ref() == Some(&next) {
+            return None;
         }
-    });
+        let snapshot = next.snapshot();
+        card.current = Some(next);
+        card.clicked = None;
+        Some(snapshot)
+    }) else {
+        return;
+    };
+    const MARK: &[u8] = include_bytes!("../../packaging/macos/FS-Wink-Plano.svg");
+    // SAFETY: Swift copies all bytes before returning. WindowHost has a
+    // main-thread NSView. The only retained callback is static.
+    unsafe {
+        fs_login(
+            view,
+            data.as_ptr(),
+            data.len(),
+            pixels.as_ptr(),
+            pixels.len(),
+            MARK.as_ptr(),
+            MARK.len(),
+            notify,
+        )
+    }
+}
+
+pub fn close() {
+    if CARD.with_borrow(|c| c.current.is_some()) {
+        CARD.take();
+        if objc2::MainThreadMarker::new().is_some() {
+            // SAFETY: NSView removal on the main thread.
+            unsafe { fs_login_close() }
+        }
+    }
 }
 
 /// Whether the archive's key is gone for good, rather than the keyring being
@@ -314,8 +276,82 @@ fn archive_key_lost(message: &str) -> bool {
         || message.contains("could not be unlocked with its OS keyring key")
 }
 
+/// The demo compositor receives straight RGBA, borrowed for this one draw.
+#[cfg(feature = "demo")]
+pub fn overlay(buffer: &mut image::RgbaImage) {
+    unsafe extern "C" {
+        fn fs_login_overlay(bytes: *mut u8, width: u32, height: u32);
+    }
+    let (width, height) = buffer.dimensions();
+    // SAFETY: the image contains width * height * 4 contiguous bytes. Swift
+    // draws synchronously, and never keeps the pointer after returning.
+    unsafe { fs_login_overlay(buffer.as_mut_ptr(), width, height) }
+}
+
 #[cfg(test)]
 mod start_over_tests {
+    use super::*;
+
+    fn state(link: LinkStatus) -> State {
+        State {
+            owner: AccountId::parse("1").unwrap(),
+            link,
+            locale: Locale::English,
+            multiple: false,
+            adding: false,
+            disabled: false,
+            inset: 84.,
+            scale: 2.,
+            colors: [0; 7],
+        }
+    }
+
+    #[test]
+    fn only_the_bitmap_crosses_for_a_qr() {
+        let sentinel = "sample-fixture-not-a-live-account";
+        let (data, pixels) = state(LinkStatus::Unlinked {
+            qr: Some(sentinel.into()),
+            pair_code: None,
+            pairing_phone: None,
+        })
+        .snapshot();
+        assert!(!pixels.is_empty());
+        assert!(!String::from_utf8(data.clone()).unwrap().contains(sentinel));
+        let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(value["buttons"][0]["tag"], 4);
+        assert_eq!(value["steps"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn pair_code_displays_separator_and_copies_original_only_if_still_current() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        app.link = LinkStatus::Unlinked {
+            qr: None,
+            pair_code: Some("ABCD1234".into()),
+            pairing_phone: None,
+        };
+        let mut page = state(app.link.clone());
+        page.owner = app.core.id.clone();
+        page.adding = app.adding_account;
+        let (data, pixels) = page.snapshot();
+        assert!(pixels.is_empty());
+        let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(value["code"], "ABCD-1234");
+        CARD.with_borrow_mut(|c| c.current = Some(page));
+        notify(3);
+        show(&mut app, 84.);
+        assert_eq!(app.actions.pop(), Some(Action::CopyText("ABCD1234".into())));
+        app.link = LinkStatus::Starting;
+        notify(3);
+        show(&mut app, 84.);
+        assert!(app.actions.is_empty());
+        CARD.take();
+    }
+
     #[test]
     fn only_a_lost_key_offers_to_start_over() {
         for lost in [

@@ -40,12 +40,11 @@ pub fn set_window_transparent(transparent: bool) {
 /// The colour a frame clears to: `window`, made opaque on an opaque window,
 /// where alpha would leave the last frame's pixels behind (a theme with
 /// alpha chosen while the window is open, until the next one is made).
-pub fn clear_color(window: egui::Color32) -> egui::Color32 {
-    if WINDOW_TRANSPARENT.load(Ordering::Relaxed) {
-        window
-    } else {
-        egui::Color32::from_rgb(window.r(), window.g(), window.b())
+pub fn clear_color(mut window: [f32; 4]) -> [f32; 4] {
+    if !WINDOW_TRANSPARENT.load(Ordering::Relaxed) {
+        window[3] = 1.;
     }
+    window
 }
 
 /// Gives the window its material while `palette` wants one, takes it away
@@ -79,9 +78,9 @@ mod tests {
     #[test]
     fn a_see_through_theme_gets_a_transparent_window() {
         assert!(transparent_window(false, true));
-        let glass = egui::Color32::from_rgba_premultiplied(0, 0, 0, 0);
+        let glass = [0.; 4];
         set_window_transparent(false);
-        assert_eq!(clear_color(glass).a(), 255);
+        assert_eq!(clear_color(glass)[3], 1.);
         set_window_transparent(true);
         assert_eq!(clear_color(glass), glass);
         set_window_transparent(false);

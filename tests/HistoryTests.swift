@@ -573,6 +573,13 @@ struct HistoryTests {
             present()
         }
         frame.movie.rgba = nil
+        press(123)
+        check(event?.0 == 25)
+        press(124)
+        check(event?.0 == 26)
+        event = nil
+        press(124, modifiers: .command)
+        check(event == nil)
         for tag in [21, 22] {
             let button = controls(viewer).first { $0.tag == tag }!
             check(!button.isHiddenOrHasHiddenAncestor)
@@ -663,10 +670,17 @@ struct HistoryTests {
             }
         }
 
-        sync(1, 100..<180)
+        Array("Messages with Ada".utf8).withUnsafeBufferPointer { bytes in
+            frame.list_label = FSHStr(ptr: bytes.baseAddress, len: bytes.count)
+            sync(1, 100..<180)
+            frame.list_label = FSHStr()
+        }
         check(state.messages == 80 && state.at_bottom == 1 && state.bottom_key == 179)
         let surface = host.subviews.compactMap { $0 as? HistorySurface }.first!
         let scroll = surface.subviews.compactMap { $0 as? NSScrollView }.first!
+        check(scroll.accessibilityLabel() == "Messages with Ada")
+        sync(0, 0..<0)
+        check(scroll.accessibilityLabel() != "Messages with Ada")
         let text = scroll.documentView as! HistoryText
         let start = text.start(of: 110)!
         func copied(until key: UInt64) -> String? {

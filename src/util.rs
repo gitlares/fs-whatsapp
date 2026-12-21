@@ -174,28 +174,22 @@ mod tests {
     use super::*;
     #[test]
     fn image_loader_reads_native_paths() {
-        use egui::load::BytesPoll;
-        let dir = std::env::temp_dir().join(format!("fs-whats-image-paths-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("猫 photo 100% #1.png");
-        std::fs::write(&path, b"image bytes").unwrap();
-        let ctx = egui::Context::default();
-        egui_extras::install_image_loaders(&ctx);
-        let uri = super::image_uri(&path);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match ctx.try_load_bytes(&uri).unwrap() {
-                BytesPoll::Ready { bytes, .. } => {
-                    assert_eq!(bytes.as_ref(), b"image bytes");
-                    break;
-                }
-                BytesPoll::Pending { .. } => {
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-        }
-        std::fs::remove_dir_all(dir).unwrap();
+        use objc2_foundation::{NSData, NSString};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("猫 photo 100% #1.png");
+        let picture = image::RgbaImage::from_pixel(2, 1, image::Rgba([4, 12, 23, 255]));
+        picture.save(&path).unwrap();
+
+        // The identifier carries a literal path. Passing it through a URL
+        // decoder would change the percent sign or discard the fragment.
+        let uri = image_uri(&path);
+        let native = NSString::from_str(uri.strip_prefix("file://").unwrap());
+        let data = NSData::dataWithContentsOfFile(&native).unwrap();
+        assert_eq!(
+            image::load_from_memory(&data.to_vec()).unwrap().to_rgba8(),
+            picture
+        );
     }
 
     #[test]

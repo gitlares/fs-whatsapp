@@ -4,6 +4,7 @@ use egui::{Align, Frame, Key, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::app::App;
 use crate::macos::labels as native;
+use crate::model::CallFilter;
 use crate::model::{Action, Chat, ChatActivity, ChatFilter, Contact, Dialog, Message, Page};
 use crate::theme::{self, Icon, Palette};
 
@@ -32,7 +33,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 /// tab the call history or the new-call list.
 fn body(app: &mut App, ui: &mut egui::Ui) {
     if app.page == Page::Calls {
-        super::calls::list(app, ui);
+        call_list(app, ui);
     } else if app.page == Page::Updates {
         super::updates::list(app, ui);
     } else if app.page == Page::Communities {
@@ -40,6 +41,393 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     } else {
         list(app, ui);
     }
+}
+
+pub(crate) fn call_row_id(chat: &str, message: &str) -> egui::Id {
+    egui::Id::unique(("call-row", chat, message))
+}
+
+fn call_list(app: &mut App, ui: &mut egui::Ui) {
+    match super::calls::list(app) {
+        Ok(mut page) => {
+            present_page(app, ui, &mut page, super::calls::activate);
+        }
+        Err(empty) => {
+            Frame::new()
+                .inner_margin(Margin::symmetric(24, 0))
+                .show(ui, |ui| {
+                    widgets::empty_state(ui, &app.palette, empty.icon, &empty.title, &empty.body);
+                });
+        }
+    }
+}
+
+/// The host alone owns layout and keyboard focus. Both native and fixture
+/// clicks resolve against the same current rows before any action is queued.
+pub(super) fn present_page(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    page: &mut super::native_pages::Page,
+    mut activate: impl FnMut(
+        &super::native_pages::Page,
+        crate::macos::chat_list::ListEvent,
+        &mut Vec<Action>,
+    ),
+) {
+    use crate::macos::chat_list::{self as table, ListEvent};
+    let rect = ui.available_rect_before_wrap();
+    let id = super::table_focus_id();
+    if app.window_attached
+        && ui.is_enabled()
+        && rect.width() > 1.0
+        && rect.height() > 1.0
+        && ui.clip_rect().contains_rect(rect)
+        && app.dialog.is_none()
+        && !app.call_screen_up()
+        && !app.app_lock.is_locked()
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
+        for event in table::take_events() {
+            match event {
+                ListEvent::Focus(true) => ui.memory_mut(|m| m.request_focus(id)),
+                ListEvent::Focus(false) => ui.memory_mut(|m| {
+                    if m.has_focus(id) {
+                        m.surrender_focus(id);
+                    }
+                }),
+                other => activate(page, other, &mut app.actions),
+            }
+        }
+        if page.present(app, super::bounds(rect), ui.memory(|m| m.has_focus(id))) {
+            ui.interact(rect, id, Sense::focusable_noninteractive())
+                .tab_stop(Stop::ChatList);
+            ui.advance_cursor_after_rect(rect);
+            return;
+        }
+    }
+    egui::ScrollArea::vertical()
+        .id_salt(("page", page.kind))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut index = 0u16;
+            for row in &page.rows {
+                let stop = (page.kind == super::native_pages::COMMUNITIES
+                    && row.kind != table::kind::DIVIDER)
+                    .then(|| {
+                        let stop = Stop::CommunityList(index);
+                        index = index.saturating_add(1);
+                        stop
+                    });
+                if let Some(event) = page_row(ui, &app.palette, row, row.id == page.selected, stop)
+                {
+                    activate(page, event, &mut app.actions);
+                }
+            }
+        });
+}
+
+/// A single fallback for a covered table or a headless fixture. No secondary
+/// contact search, grouping, call eligibility or action logic here.
+pub(super) fn page_row(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    row: &crate::macos::chat_list::Row,
+    selected: bool,
+    stop: Option<Stop>,
+) -> Option<crate::macos::chat_list::ListEvent> {
+    use super::native_pages::icon;
+    use crate::macos::chat_list::{ListEvent, extra, flag, kind};
+    let ink = |[r, g, b, a]: [u8; 4]| egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+    if row.kind == kind::DIVIDER {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.), Sense::hover());
+        ui.painter().hline(
+            (rect.left() + row_layout::TEXT_LEFT)..=rect.right(),
+            rect.center().y,
+            egui::Stroke::new(1., palette.outline),
+        );
+        return None;
+    }
+    let heading = row.kind == kind::HEADING;
+    let link = row.kind == kind::LINK;
+    let contact = row.kind == kind::CONTACT;
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(
+            ui.available_width(),
+            if heading || link {
+                36.0
+            } else {
+                theme::ROW_HEIGHT
+            },
+        ),
+        Sense::hover(),
+    );
+    if heading {
+        ui.painter().text(
+            rect.left_center() + vec2(16.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            &row.title,
+            theme::medium(13.0),
+            ink(row.name_rgba),
+        );
+        return None;
+    }
+    let (chat, id) = if let Some(community) = row.id.strip_prefix("c:") {
+        (community, super::communities::community_row_id(community))
+    } else if stop.is_some() {
+        (
+            row.id.rsplit(':').next().unwrap_or_default(),
+            ui.scope_id().with(&row.id),
+        )
+    } else {
+        match super::calls::split_native_id(&row.id) {
+            Some((chat, message)) => (chat, call_row_id(chat, message)),
+            None => (row.id.as_str(), super::updates::row_id(&row.id)),
+        }
+    };
+    let response = ui.interact(
+        rect,
+        id,
+        if contact {
+            Sense::hover()
+        } else {
+            Sense::click()
+        },
+    );
+    let response = if let Some(stop) = stop {
+        response.tab_stop(stop)
+    } else {
+        response
+    };
+    let response = if contact {
+        response
+    } else {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    theme::reveal_focus(&response);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            ui.is_enabled(),
+            selected,
+            row.access.as_str(),
+        )
+    });
+    let mut action = response.clicked().then(|| ListEvent::Open(row.id.clone()));
+    let mut button = |inset: f32, icon, tip: &str| {
+        let button_rect =
+            Rect::from_center_size(rect.right_center() - vec2(inset, 0.), Vec2::splat(34.));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(button_rect)
+                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        theme::icon_button(&mut child, icon, 18., palette.secondary, palette.text, tip).clicked()
+    };
+    if contact && button(64., Icon::Phone, &row.voice_tip) {
+        action = Some(ListEvent::Voice(row.id.clone()));
+    }
+    if (contact || row.button != 0)
+        && button(
+            30.,
+            if contact || row.button == icon::VIDEO + 1 {
+                Icon::Video
+            } else {
+                Icon::Phone
+            },
+            &row.button_tip,
+        )
+    {
+        action = Some(ListEvent::Button(row.id.clone()));
+    }
+    if !ui.is_rect_visible(rect) {
+        return action;
+    }
+    if selected || response.hovered() {
+        widgets::row_highlight(
+            ui,
+            palette,
+            rect,
+            if selected {
+                palette.surface_active
+            } else {
+                palette.surface_hover
+            },
+        );
+    }
+    if link {
+        let text = widgets::line(
+            ui,
+            &row.title,
+            theme::medium(13.),
+            palette.accent,
+            (rect.width() - 90.).max(0.),
+            1,
+        );
+        text.paint(
+            ui,
+            rect.left_center() + vec2(76., -text.size().y / 2.),
+            palette.accent,
+        );
+        return action;
+    }
+    let avatar = Rect::from_center_size(rect.left_center() + vec2(38., 0.), Vec2::splat(48.));
+    if row.placeholder == 3 {
+        ui.painter()
+            .circle_filled(avatar.center(), 24., ink(row.avatar_fill));
+        Icon::Bell.image(ink(row.ring), 22.).paint_at(
+            ui,
+            Rect::from_center_size(avatar.center(), Vec2::splat(22.)),
+        );
+    } else if row.placeholder == 4 {
+        super::call::paint_link_avatar(ui, palette, avatar);
+    } else {
+        widgets::paint_avatar(
+            ui,
+            palette,
+            avatar,
+            &row.title,
+            chat,
+            (!row.picture.is_empty()).then(|| std::path::Path::new(&row.picture)),
+        );
+    }
+    if row.extra & extra::RING != 0 {
+        ui.painter()
+            .circle_stroke(avatar.center(), 27., (2., ink(row.ring)));
+    }
+    let left = rect.left() + 76.;
+    let right = rect.right()
+        - if contact {
+            92.
+        } else if row.button != 0 {
+            53.
+        } else {
+            14.
+        };
+    let stamp =
+        ui.painter()
+            .layout_no_wrap(row.stamp.clone(), theme::regular(11.5), ink(row.stamp_rgba));
+    let width = (right - stamp.size().x - 8. - left).max(0.);
+    ui.painter().galley(
+        pos2(right - stamp.size().x, rect.top() + 15.),
+        stamp,
+        ink(row.stamp_rgba),
+    );
+    let font = if row.flags & flag::NAME_BOLD != 0 {
+        theme::semibold(13.5)
+    } else if row.extra & extra::NAME_LARGE != 0 {
+        theme::medium(14.5)
+    } else {
+        theme::medium(13.5)
+    };
+    widgets::line(ui, &row.title, font, ink(row.name_rgba), width, 1).paint(
+        ui,
+        pos2(left, rect.top() + 14.),
+        ink(row.name_rgba),
+    );
+    if let Some(run) = row.runs.first() {
+        let mut at = pos2(left, rect.top() + 38.);
+        if row.glyph != 0 {
+            let glyph = match row.glyph - 1 {
+                icon::PHONE_MISSED => Icon::PhoneMissed,
+                icon::PHONE_INCOMING => Icon::PhoneIncoming,
+                _ => Icon::PhoneOutgoing,
+            };
+            theme::paint_icon(
+                ui,
+                glyph,
+                Rect::from_min_size(at + vec2(0., 1.), Vec2::splat(15.)),
+                15.,
+                ink(row.glyph_rgba),
+            );
+            at.x += 21.;
+        }
+        let mut width = (right - at.x).max(0.);
+        if row.badge != 0 {
+            let count = if row.badge == 1 {
+                row.badge_text.parse().unwrap_or(100)
+            } else {
+                0
+            };
+            width -= widgets::unread_indicator(
+                ui,
+                palette,
+                pos2(right - 10., at.y + 8.),
+                count,
+                row.badge == 2,
+                row.flags & flag::BADGE_MUTED != 0,
+            ) + 6.;
+        } else if row.extra & extra::CHEVRON != 0 {
+            Icon::ChevronRight.image(palette.dim, 14.).paint_at(
+                ui,
+                Rect::from_center_size(pos2(right - 7., at.y + 8.), Vec2::splat(14.)),
+            );
+            width -= 20.;
+        }
+        let width = width.max(0.);
+        if row.tail.is_empty() {
+            widgets::line(ui, &run.text, theme::regular(13.), ink(run.rgba), width, 1).paint(
+                ui,
+                at,
+                ink(run.rgba),
+            );
+        } else {
+            paint_summary(
+                ui,
+                palette,
+                at,
+                width,
+                &format!("{} {}", run.text, row.tail),
+                &run.text,
+                row.tail.strip_prefix("· "),
+            );
+        }
+    }
+    action
+}
+
+/// Draws a history row's summary at `at`, in `width`. A row too narrow for
+/// the whole line cuts the kind of call short and keeps what follows it whole:
+/// how long a call was is what its row is read for (#1162).
+fn paint_summary(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    at: egui::Pos2,
+    width: f32,
+    summary: &str,
+    kind: &str,
+    detail: Option<&str>,
+) {
+    let font = theme::regular(13.0);
+    let measure = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), palette.secondary)
+            .size()
+            .x
+    };
+    let line =
+        |text: &str, width: f32| widgets::line(ui, text, font.clone(), palette.secondary, width, 1);
+    // Right-to-left text stays one line, laid out in its own order, and so
+    // does a row with no room for the kind but its ellipsis.
+    let split = detail.filter(|detail| {
+        !summary.chars().any(crate::bidi::is_strong_rtl)
+            && measure(summary) > width
+            && measure(&format!("· {detail}")) + measure(" ") + measure("…") <= width
+    });
+    let Some(detail) = split else {
+        line(summary, width).paint(ui, at, palette.secondary);
+        return;
+    };
+    let detail = line(&format!("· {detail}"), width);
+    let space = measure(" ");
+    let room = width - detail.galley.size().x - space;
+    let kind = line(kind, room);
+    kind.paint(ui, at, palette.secondary);
+    detail.paint(
+        ui,
+        pos2(at.x + kind.galley.size().x + space, at.y),
+        palette.secondary,
+    );
 }
 
 /// Walks matching chats while the global search field keeps keyboard focus.
@@ -193,7 +581,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
             app.new_call_search = text;
         } else {
             app.calls_search = text;
-            super::calls::filter_chips(app, ui);
+            chip_row(app, ui, Chips::Calls);
         }
         return;
     }
@@ -420,7 +808,9 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             let row = ui.horizontal(|ui| {
                 ui.set_min_height(super::conversation::HEADER_ROW);
                 // The traffic lights reach past the rail over this header.
-                ui.add_space(super::rail::lights_overhang(ui.ctx()));
+                ui.add_space(super::rail::lights_overhang(
+                    crate::theme::traffic_light_inset(ui.ctx()),
+                ));
                 let buttons = list_header_buttons(app);
                 if app.page == Page::Calls && app.new_call {
                     new_call_header(app, ui, 16.0, header_buttons_width(ui, &buttons));
@@ -545,6 +935,24 @@ fn filter_selected(app: &App, filter: ChatFilter) -> bool {
 
 /// A click AppKit's chips took, applied as the egui chip applies its own.
 pub(super) fn apply_native_filter(app: &mut App, id: &str) {
+    if let Some(key) = id.strip_prefix("calls:") {
+        if app.page == Page::Calls
+            && !app.new_call
+            && let Some(filter) = CallFilter::EVERY
+                .iter()
+                .find(|f| f.key().as_deref().unwrap_or("all") == key)
+        {
+            let next = if *filter == app.call_filter {
+                CallFilter::All
+            } else {
+                *filter
+            };
+            if next != app.call_filter {
+                app.actions.push(Action::SetCallFilter(next));
+            }
+        }
+        return;
+    }
     let Some(filter) = id
         .parse::<usize>()
         .ok()
@@ -568,118 +976,247 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     if !app.locked_folder_open() && !app.search.trim().is_empty() {
         return;
     }
+    chip_row(app, ui, Chips::Chats);
+    if !app.labels.is_empty() {
+        chip_row(app, ui, Chips::Labels);
+    }
+}
+
+fn label_ink(palette: &Palette, hex: &str) -> egui::Color32 {
+    let [r, g, b, a] = labels::color_of(palette, hex);
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+pub fn call_filter_chip_id(filter: CallFilter) -> egui::Id {
+    egui::Id::unique(("call-filter", filter as u8))
+}
+
+/// Stable label-chip id used by interaction tests.
+pub fn chip_id(label: &str) -> egui::Id {
+    egui::Id::unique(("label-chip", label))
+}
+
+/// Stable id for the label chip row, used by interaction tests.
+pub fn chip_row_id() -> egui::Id {
+    egui::Id::unique("label-chip-row")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chips {
+    Chats,
+    Calls,
+    Labels,
+}
+
+#[derive(Clone, Copy)]
+enum Chip<'a> {
+    Chat(ChatFilter),
+    Call(CallFilter),
+    Label(u8, &'a str),
+}
+
+/// All three rows share one native layout, scroll window and keyboard order.
+/// The Calls row uses the filters slot (the chat list isn't mounted there).
+fn chip_row(app: &mut App, ui: &mut egui::Ui, kind: Chips) {
     let palette = app.palette;
     let locale = app.locale;
     let hosted = app.window_attached;
-    let live = hosted && labels::native_live(ui.ctx(), app, native::Row::Filters);
-    let mut items: Vec<native::Item> = Vec::new();
-    ui.add_space(8.0);
-    let counts = ChatFilter::unread_counts(&app.chats);
-    let output = widgets::chip_scroll_row(ui, "chat-filters", |ui| {
+    let (row, salt, gap) = match kind {
+        Chips::Chats => (native::Row::Filters, "chat-filters", 8.0),
+        Chips::Calls => (native::Row::Filters, "call-filters", 8.0),
+        Chips::Labels => (native::Row::Labels, "label-chips", 2.0),
+    };
+    let live = hosted
+        && native::ready(row)
+        && !egui::Popup::is_any_open(ui.ctx())
+        && app.dialog.is_none()
+        && !app.call_screen_up();
+    let mut items = Vec::new();
+    let mut picked = None;
+    ui.add_space(gap);
+    let output = widgets::chip_scroll_row(ui, salt, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-            for filter in ChatFilter::EVERY {
-                let count = match filter {
-                    ChatFilter::All => 0,
-                    _ => counts[filter as usize],
+            let mut add = |ui: &mut egui::Ui,
+                           choice: Chip<'_>,
+                           name: &str,
+                           count: usize,
+                           selected: bool,
+                           dot: Option<egui::Color32>| {
+                let (id, tag, stop) = match choice {
+                    Chip::Chat(filter) => (
+                        (filter as u8).to_string(),
+                        filter_chip_id(filter),
+                        match filter {
+                            ChatFilter::All => Stop::All,
+                            ChatFilter::Unread => Stop::Unread,
+                            ChatFilter::Private => Stop::Private,
+                            ChatFilter::Favorites => Stop::Favorites,
+                            ChatFilter::Groups => Stop::Groups,
+                            ChatFilter::Channels => Stop::Channels,
+                        },
+                    ),
+                    Chip::Label(index, id) => (id.to_owned(), chip_id(id), Stop::Label(index)),
+                    Chip::Call(filter) => (
+                        format!("calls:{}", filter.key().as_deref().unwrap_or("all")),
+                        call_filter_chip_id(filter),
+                        match filter {
+                            CallFilter::All => Stop::All,
+                            CallFilter::Missed => Stop::Missed,
+                        },
+                    ),
                 };
-                let selected = filter_selected(app, filter);
-                let name = filter.label(app.locale);
                 let chip = widgets::unread_chip_painting(
-                    ui,
-                    app.locale,
-                    &palette,
-                    None,
-                    name.as_ref(),
-                    count,
-                    selected,
-                    !live,
+                    ui, locale, &palette, dot, name, count, selected, !live,
                 )
-                .tab_stop(match filter {
-                    ChatFilter::All => Stop::All,
-                    ChatFilter::Unread => Stop::Unread,
-                    ChatFilter::Private => Stop::Private,
-                    ChatFilter::Favorites => Stop::Favorites,
-                    ChatFilter::Groups => Stop::Groups,
-                    ChatFilter::Channels => Stop::Channels,
-                });
-                // Store the chip rect for interaction tests.
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(filter_chip_id(filter), chip.rect));
+                .tab_stop(stop);
+                ui.ctx().data_mut(|data| data.insert_temp(tag, chip.rect));
+                if chip.clicked() {
+                    picked = Some(id.clone());
+                }
                 if hosted {
                     items.push(native::Item {
-                        id: (filter as u8).to_string(),
+                        id,
                         manage: false,
                         selected,
                         focus: chip.has_focus(),
                         rect: crate::macos::pack(crate::ui::bounds(chip.rect)),
-                        dot: None,
-                        name: name.to_string(),
+                        dot: dot.map(|c| c.to_srgba_unmultiplied()),
+                        name: name.to_owned(),
                         count: if count > 0 {
                             count.to_string()
                         } else {
                             String::new()
                         },
                         tooltip: String::new(),
-                        access: widgets::unread_chats_label(app.locale, name.as_ref(), count),
+                        access: widgets::unread_chats_label(locale, name, count),
                         icon: &[],
                     });
                 }
-                let chip = if filter == ChatFilter::Channels {
-                    let now = crate::util::now();
-                    let all_muted = app
-                        .chats
-                        .iter()
-                        .filter(|chat| chat.is_channel())
-                        .all(|chat| chat.muted(now));
-                    fastframe_ui::Menu::new().show_context(&chip, |ui| {
-                        let (icon, label) = if all_muted {
-                            (
-                                Icon::Bell,
-                                crate::i18n::gettext(locale, "Unmute all channels"),
-                            )
+                chip
+            };
+            match kind {
+                Chips::Chats => {
+                    let counts = ChatFilter::unread_counts(&app.chats);
+                    for filter in ChatFilter::EVERY {
+                        let count = if filter == ChatFilter::All {
+                            0
                         } else {
-                            (
-                                Icon::BellOff,
-                                crate::i18n::gettext(locale, "Mute all channels"),
-                            )
+                            counts[filter as usize]
                         };
-                        if super::menu::item(ui, Some(icon), &label) {
-                            app.actions.push(Action::MuteAllChannels(!all_muted));
-                            ui.close();
+                        let chip = add(
+                            ui,
+                            Chip::Chat(filter),
+                            filter.label(locale).as_ref(),
+                            count,
+                            filter_selected(app, filter),
+                            None,
+                        );
+                        if filter == ChatFilter::Channels {
+                            let now = crate::util::now();
+                            let all_muted = app
+                                .chats
+                                .iter()
+                                .filter(|chat| chat.is_channel())
+                                .all(|chat| chat.muted(now));
+                            fastframe_ui::Menu::new().show_context(&chip, |ui| {
+                                let (icon, label) = if all_muted {
+                                    (
+                                        Icon::Bell,
+                                        crate::i18n::gettext(locale, "Unmute all channels"),
+                                    )
+                                } else {
+                                    (
+                                        Icon::BellOff,
+                                        crate::i18n::gettext(locale, "Mute all channels"),
+                                    )
+                                };
+                                if super::menu::item(ui, Some(icon), &label) {
+                                    app.actions.push(Action::MuteAllChannels(!all_muted));
+                                    ui.close();
+                                }
+                            });
                         }
-                    });
-                    chip
-                } else {
-                    chip
-                };
-                if chip.clicked() {
-                    // A second click on the active chip returns to every chat.
-                    let next = filter.on_press(selected);
-                    app.actions.push(Action::SetChatFilter(next));
+                    }
+                }
+                Chips::Calls => {
+                    for filter in CallFilter::EVERY {
+                        let _ = add(
+                            ui,
+                            Chip::Call(filter),
+                            filter.label(locale).as_ref(),
+                            0,
+                            filter == app.call_filter,
+                            None,
+                        );
+                    }
+                }
+                Chips::Labels => {
+                    for (idx, label) in fs_whats_core::labels::unread_rows(&app.core)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let _ = add(
+                            ui,
+                            Chip::Label(u8::try_from(idx).unwrap_or(u8::MAX), label.id),
+                            label.name,
+                            label.chats,
+                            labels::active_label(app) == Some(label.id),
+                            Some(label_ink(&palette, label.color_hex)),
+                        );
+                    }
+                    let locale = app.locale;
+                    let manage = crate::i18n::gettext(locale, "Manage labels");
+                    // AppKit draws the plus; egui keeps its room, focus and name.
+                    let ink = |color: egui::Color32| {
+                        if live {
+                            egui::Color32::TRANSPARENT
+                        } else {
+                            color
+                        }
+                    };
+                    let button = theme::icon_button(
+                        ui,
+                        Icon::Plus,
+                        15.0,
+                        ink(palette.secondary),
+                        ink(palette.text),
+                        &manage,
+                    )
+                    .tab_stop(Stop::ManageLabels);
+                    if hosted {
+                        items.push(native::Item {
+                            id: String::new(),
+                            manage: true,
+                            selected: false,
+                            focus: button.has_focus(),
+                            rect: crate::macos::pack(crate::ui::bounds(button.rect)),
+                            dot: None,
+                            name: String::new(),
+                            count: String::new(),
+                            tooltip: manage.to_string(),
+                            access: manage.to_string(),
+                            icon: Icon::Plus.bytes(),
+                        });
+                    }
+                    if button.clicked() {
+                        app.actions.push(Action::ShowDialog(Dialog::Labels));
+                    }
                 }
             }
             ui.add_space(4.0);
-        })
+        });
     });
-    // Chips cut off at the edge fade into the panel, which says the row
-    // scrolls on.
     let hidden =
         output.content_size.x - output.state.clamped_offset().x - output.inner_rect.width();
-    if hidden > 0.5 {
-        // A translucent sidebar would show the fade as a band; the chips
-        // are only cut there.
-        if !palette.vibrant() && !live {
-            widgets::fade_right(ui, output.inner_rect, CHIP_FADE, palette.panel);
-        }
+    if hidden > 0.5 && !live && (!palette.vibrant() || kind == Chips::Labels) {
+        widgets::fade_right(ui, output.inner_rect, CHIP_FADE, palette.panel);
     }
     if hosted {
-        // The scroll area's rectangle can run on down the column: the view
-        // covers the chips' own height only.
         let mut view = output.inner_rect;
         view.max.y = view.max.y.min(view.min.y + labels::CHIP_ROW_HEIGHT);
         native::submit(native::Frame {
-            row: native::Row::Filters,
+            row,
             rect: super::bounds(view),
             hidden: !live,
             fade: (hidden > 0.5).then_some(CHIP_FADE),
@@ -688,7 +1225,17 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
             style: labels::native_style(&palette),
         });
     }
-    labels::chip_row(app, ui, &palette);
+    if kind == Chips::Labels {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(chip_row_id(), output.inner_rect));
+    }
+    if let Some(id) = picked {
+        if kind == Chips::Labels {
+            labels::select(app, id);
+        } else {
+            apply_native_filter(app, &id);
+        }
+    }
 }
 
 /// Stable id for a starred row, so its menu can be addressed by the demo,
@@ -1298,7 +1845,7 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
                     memory.surrender_focus(list_id);
                 }
             }),
-            ListEvent::Moved | ListEvent::Button(_) => {}
+            ListEvent::Moved | ListEvent::Voice(_) | ListEvent::Button(_) => {}
             step @ (ListEvent::Step(_) | ListEvent::Home | ListEvent::End | ListEvent::Page(_)) => {
                 let (_, visible) = native::visible();
                 let chats: Vec<String> = order
@@ -1585,7 +2132,7 @@ pub(super) fn label_dots(app: &App, chat: &Chat) -> Vec<(String, egui::Color32)>
         .map(|label| {
             (
                 label.name.clone(),
-                labels::color_of(&app.palette, &label.color_hex),
+                label_ink(&app.palette, &label.color_hex),
             )
         })
         .collect()
@@ -2935,7 +3482,7 @@ mod tests {
                 .expect("the filter chips are drawn")
         };
         let first_label = ctx
-            .data(|data| data.get_temp::<Rect>(super::labels::chip_id("0")))
+            .data(|data| data.get_temp::<Rect>(super::chip_id("0")))
             .expect("the first label chip is drawn");
 
         /// Collects every visible thin rectangle in `shape` into `bars`. A
@@ -3144,5 +3691,402 @@ mod tests {
         let ctx = egui::Context::default();
         app.attach(&ctx);
         (directory, app, ids, ctx)
+    }
+}
+
+#[cfg(test)]
+mod chip_tests {
+    use super::*;
+    use crate::{model::Label, paths::AppDirs, settings::Settings};
+    #[test]
+    fn native_call_filters_only_target_call_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        app.page = Page::Calls;
+        apply_native_filter(&mut app, "calls:missed");
+        assert_eq!(
+            app.actions.pop(),
+            Some(Action::SetCallFilter(CallFilter::Missed))
+        );
+        app.call_filter = CallFilter::Missed;
+        apply_native_filter(&mut app, "calls:missed");
+        assert_eq!(
+            app.actions.pop(),
+            Some(Action::SetCallFilter(CallFilter::All))
+        );
+        app.page = Page::Chats;
+        apply_native_filter(&mut app, "calls:missed");
+        assert!(app.actions.is_empty());
+    }
+
+    fn label(id: &str, name: &str) -> Label {
+        Label {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            color_hex: "#22c55e".to_owned(),
+            created_at: 1,
+        }
+    }
+
+    /// Draws the label chips once, so their rects are recorded.
+    fn draw(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 240.0))),
+            events,
+            ..Default::default()
+        };
+
+        let mut output = ctx.run_ui(input, |ui| {
+            if !app.labels.is_empty() {
+                chip_row(app, ui, Chips::Labels);
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn a_label_chip_picks_its_label_and_a_second_click_shows_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        app.labels = vec![label("label-1", "Work")];
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        draw(&mut app, &ctx, Vec::new());
+        let rect = ctx
+            .data(|data| data.get_temp::<Rect>(chip_id("label-1")))
+            .expect("the label chip is drawn");
+        let pos = rect.center();
+        draw(&mut app, &ctx, click(pos));
+        assert!(
+            app.actions
+                .contains(&Action::SelectLabel(Some("label-1".into()))),
+            "a click picks the label"
+        );
+        app.actions.clear();
+        app.label_filter = Some("label-1".into());
+        draw(&mut app, &ctx, Vec::new());
+        draw(&mut app, &ctx, click(pos));
+        assert!(
+            app.actions.contains(&Action::SelectLabel(None)),
+            "a second click on the active chip shows every chat"
+        );
+    }
+
+    #[test]
+    fn the_label_row_appears_with_the_first_label() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        draw(&mut app, &ctx, Vec::new());
+        let drawn = |ctx: &egui::Context, id| ctx.data(|data| data.get_temp::<Rect>(id)).is_some();
+        assert!(
+            !drawn(&ctx, chip_row_id()),
+            "no label row before there is a label"
+        );
+        app.labels = vec![label("label-1", "Work")];
+        draw(&mut app, &ctx, Vec::new());
+        assert!(drawn(&ctx, chip_row_id()), "the row appears with a label");
+        assert!(
+            drawn(&ctx, chip_id("label-1")),
+            "each label gets its own chip"
+        );
+    }
+}
+
+#[cfg(test)]
+mod call_table_tests {
+    use super::super::calls::tests::{ADA, GRACE, call, group_entry};
+    use super::{call_list as list, call_row_id as row_id};
+    use crate::app::App;
+    use crate::model::{Action, CallStatus, Content};
+    use egui::{Rect, vec2};
+
+    fn calls_app() -> (tempfile::TempDir, App, egui::Context) {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        app.page = crate::model::Page::Calls;
+        app.call_log = vec![
+            call(ADA, "1", false, 60, CallStatus::Missed),
+            call(GRACE, "2", true, 30, CallStatus::Answered),
+        ];
+        app.call_log_loaded = true;
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        (directory, app, ctx)
+    }
+
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| list(app, ui),
+        );
+        output.textures_delta.clear();
+    }
+
+    fn click(at: egui::Pos2) -> Vec<egui::Event> {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(at), press(true), press(false)]
+    }
+
+    #[test]
+    fn a_history_row_opens_its_chat_and_its_button_calls_back() {
+        let (_directory, mut app, ctx) = calls_app();
+        frame(&mut app, &ctx, vec![]);
+        let row = ctx.read_response(row_id(ADA, "1")).unwrap().rect;
+        frame(&mut app, &ctx, click(row.left_center() + vec2(40.0, 0.0)));
+        frame(&mut app, &ctx, vec![]);
+        assert!(matches!(
+            app.actions.as_slice(),
+            [Action::PickCall { chat, message }] if chat == ADA && message == "1"
+        ));
+        app.actions.clear();
+        // The call-back button sits at the row's right end.
+        frame(&mut app, &ctx, click(row.right_center() - vec2(30.0, 0.0)));
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            matches!(app.actions.as_slice(), [Action::StartCall(chat)] if chat == ADA),
+            "{:?}",
+            app.actions
+        );
+    }
+
+    /// A group's call is called back in its group, as its chat's header
+    /// starts one, while group calls are on.
+    #[test]
+    fn a_groups_call_is_called_back_in_the_group() {
+        let _on = crate::calls::override_group_calls(true);
+        let group = "120363000000000009@g.us";
+        let actions = press_a_groups_call_back(group);
+        assert!(
+            matches!(actions.as_slice(), [Action::StartCall(chat)] if chat == group),
+            "{actions:?}"
+        );
+    }
+
+    /// With group calls off, a group's row has no button to call it back.
+    #[test]
+    fn with_group_calls_off_a_groups_call_is_not_called_back() {
+        let _off = crate::calls::override_group_calls(false);
+        let actions = press_a_groups_call_back("120363000000000009@g.us");
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::StartCall(_) | Action::StartVideoCall(_))),
+            "{actions:?}"
+        );
+    }
+
+    /// Presses where a group call's row has its call-back button, and returns what that did.
+    fn press_a_groups_call_back(group: &str) -> Vec<Action> {
+        let (_directory, mut app, ctx) = calls_app();
+        let mut entry = call(group, "8", true, 60, CallStatus::Answered);
+        if let Content::Call { group, .. } = &mut entry.content {
+            *group = true;
+        }
+        app.call_log.insert(0, entry);
+        frame(&mut app, &ctx, vec![]);
+        let row = ctx
+            .read_response(row_id(group, "8"))
+            .expect("the group's call is listed")
+            .rect;
+        frame(&mut app, &ctx, click(row.right_center() - vec2(30.0, 0.0)));
+        frame(&mut app, &ctx, vec![]);
+        std::mem::take(&mut app.actions)
+    }
+
+    /// A call joined through a link is listed as "Call link", with nothing
+    /// to open and nobody to call back: a click on it does nothing.
+    #[test]
+    fn a_call_link_row_only_records_the_call() {
+        let (_directory, mut app, ctx) = calls_app();
+        let link = crate::model::CALL_LINK_CHAT;
+        app.call_log
+            .insert(0, call(link, "9", true, 90, CallStatus::Answered));
+        app.calls_search = "call link".to_owned();
+        frame(&mut app, &ctx, vec![]);
+        let row = ctx
+            .read_response(row_id(link, "9"))
+            .expect("the row is listed and found by its name")
+            .rect;
+        frame(&mut app, &ctx, click(row.left_center() + vec2(40.0, 0.0)));
+        frame(&mut app, &ctx, click(row.right_center() - vec2(30.0, 0.0)));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.actions.is_empty(), "{:?}", app.actions);
+    }
+
+    #[test]
+    fn a_call_from_the_new_call_list_closes_it() {
+        let (_directory, mut app, ctx) = calls_app();
+        app.new_call = true;
+        app.chats.push(crate::model::Chat::new(
+            GRACE.to_owned(),
+            "Grace".to_owned(),
+        ));
+        frame(&mut app, &ctx, vec![]);
+        // The voice button is the second from the right on each row: the
+        // first one a click down the list meets calls.
+        let mut found = None;
+        for y in (0..600).step_by(4) {
+            let at = egui::pos2(400.0 - 12.0 - 30.0 - 4.0 - 15.0, y as f32);
+            app.actions.clear();
+            frame(&mut app, &ctx, click(at));
+            frame(&mut app, &ctx, vec![]);
+            if !app.actions.is_empty() {
+                found = Some(app.actions.clone());
+                break;
+            }
+        }
+        let actions = found.expect("a voice button answers a click");
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::StartCall(_), Action::ShowNewCall(false)]
+            ),
+            "{actions:?}"
+        );
+    }
+
+    /// Every word one frame of the history drew, in a list 400 points wide.
+    fn drawn_rows(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        drawn_lines(app, ctx, 400.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    /// Every line one frame of the history drew, in a list `width` points
+    /// wide, each with the width it was drawn at. A galley keeps its whole
+    /// text when its end is cut off, so a line's width is what tells.
+    fn drawn_lines(app: &mut App, ctx: &egui::Context, width: f32) -> Vec<(String, f32)> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.galley.size().x));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0))),
+                ..Default::default()
+            },
+            |ui| list(app, ui),
+        );
+        output.textures_delta.clear();
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// How wide `text` is in a history row's font, laid out whole.
+    fn whole_width(ctx: &egui::Context, text: &str) -> f32 {
+        let mut width = 0.0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = ui
+                .painter()
+                .layout_no_wrap(
+                    text.to_owned(),
+                    crate::theme::regular(13.0),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x;
+        });
+        output.textures_delta.clear();
+        width
+    }
+
+    /// A group call's history row says how many people were on it, as the rest of the summary
+    /// is, and a one-to-one row says nothing of the kind. The 400-point list has no room for
+    /// the whole line, so the count comes after a kind cut short.
+    #[test]
+    fn a_groups_history_row_says_how_many_were_on_the_call() {
+        let (_directory, mut app, ctx) = calls_app();
+        let group = "120363000000000009@g.us";
+        app.call_log.insert(0, group_entry(group, "g", Some(4)));
+        frame(&mut app, &ctx, vec![]);
+        let drawn = drawn_rows(&mut app, &ctx);
+        let counted: Vec<&String> = drawn
+            .iter()
+            .filter(|text| text.contains("participant"))
+            .collect();
+        assert_eq!(
+            counted,
+            ["· 12 min 34 s · 4 participants"],
+            "only the group's row is counted: {drawn:?}"
+        );
+        // The one-to-one rows the same list holds keep to what they said before.
+        assert!(
+            drawn.iter().any(|text| text == "Missed voice call"),
+            "{drawn:?}"
+        );
+        assert!(drawn.iter().any(|text| text == "Voice call"), "{drawn:?}");
+    }
+
+    /// A row too narrow for its whole summary cuts the kind of call short and keeps how long the
+    /// call was, with everyone on it, whole (#1162).
+    #[test]
+    fn a_narrow_history_row_keeps_how_long_the_call_was() {
+        let (_directory, mut app, ctx) = calls_app();
+        let group = "120363000000000009@g.us";
+        app.call_log.insert(0, group_entry(group, "g", Some(4)));
+        frame(&mut app, &ctx, vec![]);
+        let drawn = drawn_lines(&mut app, &ctx, 400.0);
+        let drawn_width = |text: &str| {
+            drawn
+                .iter()
+                .find(|(drawn, _)| drawn == text)
+                .map(|(_, width)| *width)
+        };
+        let rest = "· 12 min 34 s · 4 participants";
+        let rest_width = drawn_width(rest).expect("the length and the count are drawn");
+        assert!(
+            (rest_width - whole_width(&ctx, rest)).abs() < 0.5,
+            "they are drawn whole, {rest_width} of {}: {drawn:?}",
+            whole_width(&ctx, rest)
+        );
+        let kind = drawn_width("Group video call").expect("the kind is drawn");
+        assert!(
+            kind < whole_width(&ctx, "Group video call") - 1.0,
+            "the kind of call gives way: {drawn:?}"
+        );
     }
 }

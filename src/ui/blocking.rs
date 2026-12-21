@@ -2,11 +2,8 @@
 
 use crate::app::App;
 use crate::i18n::gettext;
+use crate::macos::sheet::{Button, Picker, Role, Row, Spec};
 use crate::model::{Action, Dialog};
-use crate::theme::{self, Icon};
-
-use super::focus::{Stop, TabStop};
-use super::widgets;
 
 pub(super) fn label(app: &App, chat: &str) -> std::borrow::Cow<'static, str> {
     if app.blocklist.contains(chat) {
@@ -24,38 +21,18 @@ pub(super) fn confirm(chat: &str, blocked: bool, from_list: bool) -> Action {
     })
 }
 
-pub(super) fn menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &str) {
-    if !crate::blocking::eligible(chat, app.me.as_deref(), app.me_lid.as_deref()) {
-        return;
-    }
-    if super::menu::item_enabled(
-        ui,
-        Some(Icon::Ban),
-        &label(app, chat),
-        app.is_connected() && app.blocklist.editable(),
-    ) {
-        app.actions
-            .push(confirm(chat, !app.blocklist.contains(chat), false));
-    }
+pub(super) struct Control {
+    pub text: std::borrow::Cow<'static, str>,
+    pub enabled: bool,
+    pub action: Action,
 }
 
-pub(super) fn button(app: &mut App, ui: &mut egui::Ui, chat: &str, stop: Stop) {
-    if !crate::blocking::eligible(chat, app.me.as_deref(), app.me_lid.as_deref()) {
-        return;
-    }
-    let text = label(app, chat);
-    let enabled = app.is_connected() && app.blocklist.editable();
-    if ui
-        .add_enabled_ui(enabled, |ui| {
-            theme::soft_button(ui, &app.palette, Some(Icon::Ban), &text, false)
-        })
-        .inner
-        .tab_stop(stop)
-        .clicked()
-    {
-        app.actions
-            .push(confirm(chat, !app.blocklist.contains(chat), false));
-    }
+pub(super) fn control(app: &App, chat: &str) -> Option<Control> {
+    crate::blocking::eligible(chat, app.me.as_deref(), app.me_lid.as_deref()).then(|| Control {
+        text: label(app, chat),
+        enabled: app.is_connected() && app.blocklist.editable(),
+        action: confirm(chat, !app.blocklist.contains(chat), false),
+    })
 }
 
 fn hidden(app: &App, chat: &str) -> bool {
@@ -70,102 +47,56 @@ pub(super) fn name(app: &App, chat: &str) -> String {
     }
 }
 
-pub(super) fn list(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    theme::text(
-        ui,
-        gettext(app.locale, "Blocked contacts"),
-        theme::semibold(20.0),
-        palette.text,
-    );
-    if app.blocklist.loading || app.blocklist.pending {
-        theme::spinner(ui, 16.0, palette.accent);
-    }
-    if !app.is_connected() {
-        theme::paragraph(
-            ui,
-            gettext(
-                app.locale,
-                "Connect to WhatsApp to block or unblock contacts.",
-            ),
-            theme::regular(13.5),
-            palette.secondary,
-        );
-    }
-    if app.blocklist.failed {
-        theme::paragraph(
-            ui,
-            gettext(app.locale, "Could not load blocked contacts."),
-            theme::regular(13.5),
-            palette.secondary,
-        );
-        if ui
-            .add_enabled_ui(app.is_connected(), |ui| {
-                theme::pill_button(ui, &palette, &gettext(app.locale, "Try again"), false)
-            })
-            .inner
-            .clicked()
-        {
-            app.actions.push(Action::FetchBlocklist);
-        }
-    }
+pub(super) fn spec(app: &mut App, key: String) -> Spec {
+    let locale = app.locale;
     let mut ids: Vec<_> = app.blocklist.ids.iter().flatten().cloned().collect();
     ids.sort_by_cached_key(|id| crate::util::search_key(&name(app, id)));
-    if app.blocklist.ids.is_some() && ids.is_empty() {
-        theme::paragraph(
-            ui,
-            gettext(app.locale, "No blocked contacts"),
-            theme::regular(13.5),
-            palette.secondary,
-        );
-    }
-    let unblock = gettext(app.locale, "Unblock");
-    let button_width = ui
-        .painter()
-        .layout_no_wrap(unblock.to_string(), theme::semibold(13.0), palette.text)
-        .size()
-        .x
-        + 36.0
-        + ui.spacing().item_spacing.x;
-    egui::ScrollArea::vertical()
-        .max_height((ui.ctx().content_rect().height() - 220.0).max(80.0))
-        .show_rows(ui, 36.0, ids.len(), |ui, range| {
-            for id in &ids[range] {
-                ui.push_id(id, |ui| {
-                    ui.horizontal(|ui| {
-                        let private = hidden(app, id);
-                        let name = name(app, id);
-                        let picture = (!private).then(|| app.avatar(id)).flatten();
-                        widgets::avatar(
-                            ui,
-                            &palette,
-                            &name,
-                            if private { "locked" } else { id },
-                            32.0,
-                            picture.as_deref(),
-                        );
-                        ui.allocate_ui_with_layout(
-                            egui::vec2((ui.available_width() - button_width).max(20.0), 36.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_min_width(ui.available_width());
-                                theme::text(ui, &name, theme::regular(14.0), palette.text);
-                            },
-                        );
-                        if ui
-                            .add_enabled_ui(app.is_connected() && app.blocklist.editable(), |ui| {
-                                theme::pill_button(ui, &palette, &unblock, false)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            app.actions.push(confirm(id, false, true));
-                        }
-                    });
-                });
+    let enabled = app.is_connected() && app.blocklist.editable();
+    let rows = ids
+        .into_iter()
+        .map(|id| {
+            let private = hidden(app, &id);
+            Row {
+                title: name(app, &id),
+                seed: if private { "locked".into() } else { id.clone() },
+                avatar: (!private)
+                    .then(|| app.avatar(&id))
+                    .flatten()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                id,
+                enabled,
+                ..Row::default()
             }
-        });
-    if theme::pill_button(ui, &palette, &gettext(app.locale, "Close"), false).clicked() {
-        app.actions.push(Action::CloseDialog);
+        })
+        .collect();
+    Spec {
+        key,
+        title: gettext(locale, "Blocked contacts").into_owned(),
+        picker: Some(Picker {
+            rows,
+            action: gettext(locale, "Unblock").into_owned(),
+            empty: if app.blocklist.ids.is_some() {
+                gettext(locale, "No blocked contacts").into_owned()
+            } else {
+                String::new()
+            },
+            ..Picker::default()
+        }),
+        busy: (app.blocklist.loading || app.blocklist.pending)
+            .then(|| gettext(locale, "Loading…").into_owned()),
+        error: app
+            .blocklist
+            .failed
+            .then(|| gettext(locale, "Could not load blocked contacts.").into_owned()),
+        note: (!app.is_connected()).then(|| {
+            gettext(locale, "Connect to WhatsApp to block or unblock contacts.").into_owned()
+        }),
+        buttons: vec![
+            Button::new(gettext(locale, "Close"), Role::Cancel),
+            Button::new(gettext(locale, "Try again"), Role::Normal)
+                .enabled(app.blocklist.failed && app.is_connected()),
+        ],
+        ..Spec::default()
     }
 }

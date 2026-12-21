@@ -99,9 +99,9 @@ mod native {
     use crate::macos::chat_list::FfiStr;
     use crate::macos::history_rows::{self, Change, Held, Kind, Look, Row, Tick};
     use crate::model::AccountId;
-    use egui::{Color32, Context};
     use std::collections::HashSet;
     use std::rc::Rc;
+    use std::time::Duration;
     use std::{cell::Cell, cell::RefCell, ffi::c_void};
 
     // Borrowed strings live in State::sent through the synchronous call.
@@ -227,6 +227,7 @@ mod native {
         status: FfiStr,
         drop_title: FfiStr,
         drop_chat: FfiStr,
+        list_label: FfiStr,
     }
 
     #[repr(C)]
@@ -385,7 +386,7 @@ mod native {
         static TOASTS: RefCell<(Vec<(String, bool)>, f32)> = const { RefCell::new((Vec::new(), 0.0)) };
         static EVENTS: RefCell<Vec<(i32, i64)>> = const { RefCell::new(Vec::new()) };
         static CHIP: RefCell<Option<super::Chip>> = const { RefCell::new(None) };
-        static BAND: RefCell<Option<(egui::Rect, f32, Color32)>> = const { RefCell::new(None) };
+        static BAND: RefCell<Option<super::Band>> = const { RefCell::new(None) };
         static FIELD_BOTTOM: Cell<Option<f32>> = const { Cell::new(None) };
         static UNDER: Cell<f32> = const { Cell::new(0.0) };
         static COVERING: Cell<bool> = const { Cell::new(false) };
@@ -399,6 +400,7 @@ mod native {
     /// What the screen asked of the list's scroll this frame.
     #[derive(Default)]
     struct Requests {
+        list_label: String,
         bottom: bool,
         key: u64,
         page: i8,
@@ -410,6 +412,12 @@ mod native {
         fn is_cursor_jump(&self) -> bool {
             self.cursor != 0 && self.key == self.cursor
         }
+    }
+
+    /// Reuse the already resolved chat title. The label expires with the
+    /// visible frame and is discarded on lock or an account switch.
+    pub fn list_label(label: String) {
+        REQUESTS.with_borrow_mut(|requests| requests.list_label = label);
     }
 
     /// A focus ring persists, but only a keyboard move requests a reveal.
@@ -446,21 +454,7 @@ mod native {
 
     /// Only AppKit lays out the native transcript. Keep the screen's clipping,
     /// scroll routing and one-shot commands without constructing egui rows.
-    pub fn reserve(
-        app: &mut App,
-        ui: &mut egui::Ui,
-        chat: &str,
-        under: f32,
-        field_bottom: Option<f32>,
-    ) {
-        let list = ui.available_rect_before_wrap();
-        let visible = list
-            .with_min_y(list.top() + under)
-            .intersect(ui.clip_rect());
-        *app.selection_view.lock().unwrap_or_else(|p| p.into_inner()) = Some(visible);
-        ui.advance_cursor_after_rect(list);
-        app.scroll_route
-            .place(crate::app::ScrollPane::Messages, list);
+    pub fn reserve(app: &mut App, chat: &str, under: f32, field_bottom: Option<f32>) {
         UNDER.set(under);
         FIELD_BOTTOM.set(field_bottom);
         let Some(conversation) = app.conversations.get_mut(chat) else {
@@ -554,8 +548,8 @@ mod native {
 
     /// The header's frost band (its rectangle, how far the frost eases off at
     /// the bottom, and the veil's colour), drawn natively over the messages.
-    pub fn band(rect: egui::Rect, ease: f32, veil: Color32) {
-        BAND.with_borrow_mut(|slot| *slot = Some((rect, ease, veil)));
+    pub fn band(band: super::Band) {
+        BAND.with_borrow_mut(|slot| *slot = Some(band));
     }
 
     /// The hint row under the composer, drawn natively over the history.
@@ -592,64 +586,36 @@ mod native {
         }
     }
 
-    fn rgba(color: Color32) -> [u8; 4] {
-        color.to_srgba_unmultiplied()
-    }
-
     /// Called after layout: hosts, moves or hides the history over the
     /// transcript's rectangle.
-    fn blocked(app: &App, ctx: &Context) -> bool {
+    fn blocked(app: &App, popup: bool) -> bool {
         app.dropping
             || app.dialog.is_some()
             || app.reaction_target.is_some()
             || app.chat_search_calendar
             || app.picker.is_some()
-            || egui::Popup::is_any_open(ctx)
+            || popup
     }
 
-    // Only cut through for floating surfaces painted in this pass. The previous
-    // frame's area list also contains menus that were just dismissed.
-    fn foreground_rects(
-        ctx: &Context,
-        bounds: egui::Rect,
-        rect4: impl Fn(egui::Rect) -> [f64; 4],
-    ) -> Vec<[f64; 4]> {
-        let areas: Vec<_> = ctx.memory(|m| {
-            m.layer_ids()
-                .filter(|layer| {
-                    matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip)
-                        && m.areas().is_visible(layer)
-                })
-                .filter_map(|layer| Some((layer, m.area_rect(layer.id)?)))
-                .collect()
-        });
-        areas
-            .into_iter()
-            .filter_map(|(layer, rect)| {
-                let rect = ctx.layer_transform_to_global(layer).unwrap_or_default() * rect;
-                if !rect.is_positive() || !bounds.intersects(rect) {
-                    return None;
-                }
-                ctx.graphics(|g| {
-                    g.get(layer).is_some_and(|list| {
-                        list.all_entries()
-                            .any(|entry| !matches!(entry.shape, egui::Shape::Noop))
-                    })
-                })
-                .then(|| rect4(rect))
-            })
-            .collect()
+    /// Maximum vertical bleed for filtering the window's overlay cutouts.
+    pub(crate) fn bleed(bottom: f32) -> f32 {
+        UNDER
+            .get()
+            .max(FIELD_BOTTOM.get().unwrap_or(bottom) - bottom)
+            .max(0.)
     }
 
-    pub fn sync(app: &mut App, ctx: &Context, host: WindowHost<'_>) {
+    pub fn sync(
+        app: &mut App,
+        viewport: super::Viewport,
+        host: WindowHost<'_>,
+        wake: impl Fn(Duration),
+    ) {
         let Some(view) = host.view() else {
             return;
         };
         window_shot(view);
-        let rect = *app
-            .selection_view
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rect = viewport.visible;
         STATE.with_borrow_mut(|state| {
             state.host = view as usize;
         });
@@ -684,7 +650,7 @@ mod native {
                 }
             });
         }
-        let Some(rect) = rect else {
+        let Some([x, y, width, height]) = rect else {
             hide(view);
             return;
         };
@@ -699,7 +665,7 @@ mod native {
             });
         }
         let pending = app.actions.len();
-        if blocked(app, ctx) {
+        if blocked(app, viewport.popup) {
             EVENTS.with_borrow_mut(Vec::clear);
             MENU.with_borrow_mut(Option::take);
         } else if available && let Some((chat, id)) = app.open_message_menu.take() {
@@ -715,7 +681,7 @@ mod native {
         // App::frame_ui already consumed this frame's actions. A native click
         // must take effect even when the mouse stops and no timer is running.
         if app.actions.len() > pending {
-            ctx.request_repaint();
+            wake(Duration::ZERO);
         }
         // The native view holds only a window of rows around what is on screen: the
         // slice below, recentred when the reader nears its edge or jumps.
@@ -806,7 +772,7 @@ mod native {
         let Some((mode, send_from, send_to, ask_older, _first)) = update else {
             MENU.with_borrow_mut(Option::take);
             hide(view);
-            ctx.request_repaint();
+            wake(Duration::ZERO);
             return;
         };
         // AppKit can call back during the FFI call. Keep the same allocation
@@ -975,7 +941,7 @@ mod native {
                                 }),
                     ),
                     call_detail: row.call_detail.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
-                    tint: rgba(if let Some(q) = &row.quote {
+                    tint: (if let Some(q) = &row.quote {
                         let bubble = if row.own {
                             palette.bubble_out
                         } else {
@@ -988,11 +954,12 @@ mod native {
                         palette.danger
                     } else {
                         palette.accent
-                    }),
+                    })
+                    .to_srgba_unmultiplied(),
                     reactions: FfiStr::of(&row.reactions),
                     footer: FfiStr::of(&row.footer),
                     header: FfiStr::of(&row.copy_header),
-                    name_rgba: rgba(palette.avatar(row.name_hue)),
+                    name_rgba: palette.avatar(row.name_hue).to_srgba_unmultiplied(),
                     spans: row_spans.as_ptr(),
                     span_count: row_spans.len(),
                     media: attachments
@@ -1002,14 +969,7 @@ mod native {
             })
             .collect();
         let chip_data = CHIP.with_borrow_mut(Option::take);
-        let rect4 = |rect: egui::Rect| {
-            [
-                f64::from(rect.min.x),
-                f64::from(rect.min.y),
-                f64::from(rect.width()),
-                f64::from(rect.height()),
-            ]
-        };
+        let rect4 = |rect: [f32; 4]| rect.map(f64::from);
         let chip = match &chip_data {
             Some(data) => FfiChip {
                 shown: 1,
@@ -1020,12 +980,12 @@ mod native {
                 subtitle: FfiStr::of(&data.subtitle),
                 picture: data.picture.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
                 initials: FfiStr::of(&data.initials),
-                fill: rgba(data.fill),
-                text: rgba(data.text),
-                sub: rgba(data.sub),
+                fill: data.fill,
+                text: data.text,
+                sub: data.sub,
                 on_avatar: [255, 255, 255, 255],
                 badge: u8::from(data.badge),
-                dots: std::array::from_fn(|i| data.dots.get(i).map_or([0; 4], |c| rgba(*c))),
+                dots: std::array::from_fn(|i| data.dots.get(i).copied().unwrap_or_default()),
                 dot_count: data.dots.len().min(3),
             },
             None => FfiChip {
@@ -1048,16 +1008,14 @@ mod native {
         };
         // Above and across the composer: the messages that pass under it are frosted too,
         // easing in over the same tail the header's eases out over.
-        let composer_top = ctx
-            .data(|data| data.get_temp::<egui::Rect>(crate::ui::composer_rect_id()))
-            .map(|panel| panel.top());
+        let composer_top = viewport.composer_top;
         let bottom_band = match (composer_top, FIELD_BOTTOM.get()) {
             (Some(top), Some(end)) if end > top => FfiBand {
                 shown: 1,
                 rect: [
-                    f64::from(rect.min.x),
+                    f64::from(x),
                     f64::from(top - 24.0),
-                    f64::from(rect.width()),
+                    f64::from(width),
                     f64::from(end - top + 24.0),
                 ],
                 ease: 24.0,
@@ -1071,11 +1029,11 @@ mod native {
             },
         };
         let band = match BAND.with_borrow_mut(Option::take) {
-            Some((rect, ease, veil)) => FfiBand {
+            Some(super::Band { rect, ease, veil }) => FfiBand {
                 shown: 1,
                 rect: rect4(rect),
                 ease: f64::from(ease),
-                veil: rgba(veil),
+                veil,
             },
             None => FfiBand {
                 shown: 0,
@@ -1092,7 +1050,7 @@ mod native {
                 close: rect4(data.close),
                 keys: rect4(data.keys),
                 text: FfiStr::of(&data.text),
-                color: rgba(data.color),
+                color: data.color,
             },
             None => FfiHint {
                 shown: 0,
@@ -1115,7 +1073,7 @@ mod native {
         let under = UNDER.get().max(0.0);
         let bottom = FIELD_BOTTOM
             .get()
-            .map_or(0.0, |end| (end - rect.max.y).max(0.0));
+            .map_or(0.0, |end| (end - (y + height)).max(0.0));
         let (audio_key, progress, playing) = media::playback(app);
         let save_all = crate::i18n::gettext(app.locale, "Save all…");
         let download_all = crate::i18n::gettext(app.locale, "Download all");
@@ -1130,14 +1088,8 @@ mod native {
                 .map(|row| row.key)
                 .collect()
         });
-        let cutouts = foreground_rects(ctx, rect.expand2(egui::vec2(0., under.max(bottom))), rect4);
-        let modal = ctx.graphics(|g| {
-            g.get(egui::LayerId::new(
-                egui::Order::Foreground,
-                crate::ui::dialogs::modal_id(),
-            ))
-            .is_some_and(|list| list.all_entries().next().is_some())
-        });
+        let cutouts = viewport.cutouts;
+        let modal = viewport.modal;
         let status = plan
             .as_ref()
             .and_then(|plan| app.conversations.get(&plan.chat))
@@ -1150,16 +1102,17 @@ mod native {
             .and_then(|_| app.current_chat())
             .map(|chat| app.chat_title(chat));
         let frame = FfiFrame {
+            list_label: FfiStr::of(&requests.list_label),
             status: status.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
             drop_title: drop_title.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
             drop_chat: drop_chat.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
-            x: f64::from(rect.min.x),
-            y: f64::from(rect.min.y - under),
-            w: f64::from(rect.width()),
-            h: f64::from(rect.height() + under + bottom),
+            x: f64::from(x),
+            y: f64::from(y - under),
+            w: f64::from(width),
+            h: f64::from(height + under + bottom),
             inset_top: f64::from(under),
             inset_bottom: f64::from(bottom),
-            ppp: f64::from(ctx.pixels_per_point()),
+            ppp: f64::from(viewport.pixels_per_point),
             hidden: u8::from(!available),
             chip,
             band,
@@ -1174,15 +1127,15 @@ mod native {
             scroll_bottom: u8::from(requests.bottom),
             scroll_key: requests.key,
             page: requests.page,
-            background: rgba(palette.chat),
-            bubble_in: rgba(palette.bubble_in),
-            bubble_out: rgba(palette.bubble_out),
-            text: rgba(palette.text),
-            dim: rgba(palette.secondary),
-            pill: rgba(palette.surface),
-            pill_text: rgba(palette.secondary),
-            link: rgba(palette.link),
-            mention: rgba(palette.accent),
+            background: palette.chat.to_srgba_unmultiplied(),
+            bubble_in: palette.bubble_in.to_srgba_unmultiplied(),
+            bubble_out: palette.bubble_out.to_srgba_unmultiplied(),
+            text: palette.text.to_srgba_unmultiplied(),
+            dim: palette.secondary.to_srgba_unmultiplied(),
+            pill: palette.surface.to_srgba_unmultiplied(),
+            pill_text: palette.secondary.to_srgba_unmultiplied(),
+            link: palette.link.to_srgba_unmultiplied(),
+            mention: palette.accent.to_srgba_unmultiplied(),
             audio_key,
             progress,
             speed: app.voice_speed_in(app.open_chat.as_deref()),
@@ -1200,8 +1153,12 @@ mod native {
             cutouts: cutouts.as_ptr().cast(),
             cutout_count: cutouts.len(),
             selecting: u8::from(selection.is_some()),
-            blocked: u8::from(blocked(app, ctx) || modal),
-            shade: if modal { rgba(palette.shadow) } else { [0; 4] },
+            blocked: u8::from(blocked(app, viewport.popup) || modal),
+            shade: if modal {
+                palette.shadow.to_srgba_unmultiplied()
+            } else {
+                [0; 4]
+            },
             highlight: requests.highlight,
             cursor: requests.cursor,
             elapsed: app
@@ -1221,7 +1178,7 @@ mod native {
             // Loading precedes the first playback clock tick. The demo has
             // no backend wake and an idle cursor must still start the movie.
             if app.video.is_active() && app.video.inline_pixels().is_none() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                wake(Duration::from_millis(40));
             }
         }
         STATE.with_borrow_mut(|held| {
@@ -1237,7 +1194,7 @@ mod native {
                     .slots
                     .first()
                     .is_some_and(|slot| slot.key == held.first);
-                let top = state.offset + f64::from(under) * f64::from(ctx.zoom_factor());
+                let top = state.offset + f64::from(under) * f64::from(viewport.zoom);
                 let fits = state.max_offset - state.offset <= 1.0 && top <= 1.0;
                 let end = held.tail && state.at_bottom != 0;
                 if app.scroll_anchor.is_none()
@@ -1260,7 +1217,7 @@ mod native {
                             chat: plan.chat,
                             explicit,
                         });
-                        ctx.request_repaint();
+                        wake(Duration::ZERO);
                     }
                 }
             }
@@ -1268,7 +1225,7 @@ mod native {
         let pending = app.actions.len();
         pop_menu(app, view);
         if app.actions.len() > pending {
-            ctx.request_repaint();
+            wake(Duration::ZERO);
         }
     }
 
@@ -1299,16 +1256,12 @@ mod native {
 
     /// Index the chat before layout. Dragging blocks input but keeps its rows
     /// visible. Full-window presentations take the transcript off screen.
-    pub fn decide(app: &mut App, ctx: &Context) {
-        plan_history(app, ctx);
-        {
-            let native = (covering() && !app.media_overlay_up())
-                || crate::macos::photo_viewer::owns_video(app);
-            app.video.route_inline(native, ctx);
-        }
+    pub fn decide(app: &App, wake: impl Fn(Duration)) -> bool {
+        plan_history(app, wake);
+        (covering() && !app.media_overlay_up()) || crate::macos::photo_viewer::owns_video(app)
     }
 
-    fn plan_history(app: &App, ctx: &Context) {
+    fn plan_history(app: &App, wake: impl Fn(Duration)) {
         COVERING.set(false);
         PLAN.with_borrow_mut(|plan| *plan = None);
         if objc2::MainThreadMarker::new().is_none()
@@ -1317,7 +1270,7 @@ mod native {
             || app.app_lock.is_locked()
             || app.call_screen_up()
             || app.media_overlay_up()
-            || (cfg!(test) && !crate::macos::composer::hosted(ctx))
+            || (cfg!(test) && !crate::macos::composer::hosted())
         {
             return;
         }
@@ -1348,7 +1301,7 @@ mod native {
             app.locale,
         );
         if let Some(delay) = expiry {
-            ctx.request_repaint_after(delay);
+            wake(delay);
         }
         // Split albums into selectable messages only when entering selection.
         let key = choices::fingerprint(
@@ -1529,19 +1482,13 @@ mod native {
                     }
                 }
                 42 if app.recording.is_none() && app.dialog.is_none() && app.picker.is_none() => {
-                    use crate::model::ListStep;
+                    use crate::ui::list_nav::Direction;
                     if value == 0 {
                         app.actions.push(Action::FocusMessages);
-                    } else if app.messages_focused {
-                        let step = match value {
-                            1 => ListStep::Previous,
-                            2 => ListStep::Next,
-                            3 => ListStep::First,
-                            4 => ListStep::Last,
-                            5 => ListStep::PageUp(page_rows(app, &chat).unwrap_or(8)),
-                            6 => ListStep::PageDown(page_rows(app, &chat).unwrap_or(8)),
-                            _ => continue,
-                        };
+                    } else if app.messages_focused
+                        && let Some(direction) = Direction::from_native(value)
+                    {
+                        let step = direction.resolve(|| page_rows(app, &chat).unwrap_or(8));
                         app.actions.push(Action::MessageCursor(step));
                     }
                 }
@@ -2665,20 +2612,8 @@ mod native {
         );
         crate::demo::populate(&mut app);
         crate::demo::apply_flags(&mut app, Some("history-date"));
-        let ctx = Context::default();
-        app.attach(&ctx);
+        let render = crate::ui::conversation::transcript_fixture(&mut app);
         let chat = app.open_chat.clone().unwrap();
-        let render = |app: &mut App| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1096., 781.),
-                )),
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
-            output.textures_delta.clear();
-        };
         let slots = history_rows::index(
             &app.conversations[&chat].messages,
             app.locale,
@@ -2707,7 +2642,7 @@ mod native {
             },
         );
         COVERING.set(true);
-        render(&mut app);
+        render(&mut app, false);
         let rect = app.selection_view.lock().unwrap().unwrap();
         assert!(rect.width() > 500. && rect.height() > 500.);
         assert_eq!(app.conversations[&chat].rows.capacity(), 0);
@@ -2718,17 +2653,17 @@ mod native {
         assert!(app.scroll_anchor.is_none());
         assert!(app.unread_divider.as_ref().unwrap().placed);
         app.scroll_page = Some(crate::model::Scroll::PageUp);
-        render(&mut app);
+        render(&mut app, false);
         let request = REQUESTS.with_borrow_mut(std::mem::take);
         assert_eq!((request.key, request.page), (0, -1));
         assert!(app.scroll_page.is_none());
         app.conversations.get_mut(&chat).unwrap().loading_older = true;
         app.scroll_anchor = Some("pending".into());
-        render(&mut app);
+        render(&mut app, false);
         assert_eq!(app.scroll_anchor.as_deref(), Some("pending"));
         assert_eq!(REQUESTS.with_borrow_mut(std::mem::take).key, 0);
         app.conversations.get_mut(&chat).unwrap().loading_older = false;
-        render(&mut app);
+        render(&mut app, false);
         assert!(app.scroll_anchor.is_none());
         {
             REQUESTS.with_borrow_mut(std::mem::take);
@@ -2736,13 +2671,12 @@ mod native {
             app.focus_composer = false;
             app.message_cursor
                 .insert(chat.clone(), "history-date-30".into());
-            ctx.data_mut(|data| data.insert_temp(crate::theme::keyboard_focus_id(), true));
-            render(&mut app);
+            render(&mut app, true);
             let focus = REQUESTS.with_borrow_mut(std::mem::take);
             assert!(app.messages_focused && !app.focus_messages);
             assert_eq!(focus.cursor, history_rows::key_of("history-date-30"));
             assert!(focus.is_cursor_jump());
-            render(&mut app);
+            render(&mut app, false);
             let idle = REQUESTS.with_borrow_mut(std::mem::take);
             assert_eq!((idle.cursor, idle.key), (focus.cursor, 0));
             STATE.with_borrow_mut(|state| {
@@ -2761,15 +2695,15 @@ mod native {
             assert_eq!(page_rows(&app, "other"), None);
             EVENTS.with_borrow_mut(|events| events.push((42, 1)));
             drain_events(&mut app);
-            render(&mut app);
-            render(&mut app);
+            render(&mut app, false);
+            render(&mut app, false);
             let moved = REQUESTS.with_borrow_mut(std::mem::take);
             assert!(moved.is_cursor_jump());
             assert_eq!(moved.cursor, history_rows::key_of("history-date-29"));
             assert_eq!(app.conversations[&chat].rows.capacity(), 0);
         }
         close();
-        render(&mut app);
+        render(&mut app, false);
         assert!(!app.conversations[&chat].rows.is_empty());
     }
 
@@ -2838,33 +2772,52 @@ mod native {
     }
 }
 
+pub(crate) use native::bleed;
 pub use native::{band, chip, close, covering, decide, hint, reserve, sync, toasts};
-pub use native::{keyboard_cursor, page_rows};
+pub use native::{keyboard_cursor, list_label, page_rows};
 
-/// What the native title chip shows (plain data, egui points).
+/// Geometry and occlusion after layout. Rectangles are x/y/width/height in
+/// logical points. The native transcript owns indexing, scroll and rendering.
+pub struct Viewport {
+    pub visible: Option<[f32; 4]>,
+    pub composer_top: Option<f32>,
+    pub pixels_per_point: f32,
+    pub zoom: f32,
+    pub popup: bool,
+    pub modal: bool,
+    pub cutouts: Vec<[f64; 4]>,
+}
+
+pub struct Band {
+    pub rect: [f32; 4],
+    pub ease: f32,
+    pub veil: [u8; 4],
+}
+
+/// What the native title chip shows, with straight-alpha sRGB colours.
 pub struct Chip {
-    pub glass: egui::Rect,
-    pub avatar: egui::Rect,
+    pub glass: [f32; 4],
+    pub avatar: [f32; 4],
     pub title: String,
     pub subtitle: String,
     pub picture: Option<String>,
     pub initials: String,
-    pub fill: egui::Color32,
-    pub text: egui::Color32,
-    pub sub: egui::Color32,
+    pub fill: [u8; 4],
+    pub text: [u8; 4],
+    pub sub: [u8; 4],
     pub radius: f32,
     pub two_lines: bool,
     pub badge: bool,
-    pub dots: Vec<egui::Color32>,
+    pub dots: Vec<[u8; 4]>,
 }
 
 /// The hint row under the composer: egui lays it out, the history draws it.
 pub struct Hint {
-    pub row: egui::Rect,
-    pub close: egui::Rect,
-    pub keys: egui::Rect,
+    pub row: [f32; 4],
+    pub close: [f32; 4],
+    pub keys: [f32; 4],
     pub text: String,
-    pub color: egui::Color32,
+    pub color: [u8; 4],
 }
 
 #[cfg(test)]

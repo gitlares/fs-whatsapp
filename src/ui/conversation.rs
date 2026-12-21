@@ -14,6 +14,7 @@ use egui::{
     Rect, Sense, Stroke, Vec2, pos2, vec2,
 };
 
+#[cfg(test)]
 use crate::animation;
 use crate::app::{App, Conversation, LinkPreviewState};
 #[cfg(test)]
@@ -30,23 +31,203 @@ use crate::model::{Media, Scroll};
 #[cfg(test)]
 use crate::shared_card::{self, SharedContact, shared_contact_details, shared_contact_number};
 use crate::theme::{self, Icon, Palette};
-use crate::wallpaper;
 
 #[cfg(test)]
 use super::focus;
 use super::focus::{Stop, TabStop};
 use super::widgets;
 
+/// Playback still uses the window clock. AppKit decides which surface owns it.
+pub fn plan_history(app: &mut App, ctx: &egui::Context) {
+    let native = crate::macos::history::decide(app, |delay| ctx.request_repaint_after(delay));
+    app.video.route_inline(native, ctx);
+}
+
+pub fn sync_history(app: &mut App, ctx: &egui::Context, host: crate::macos::WindowHost<'_>) {
+    use crate::macos::history;
+    let visible = *app.selection_view.lock().unwrap_or_else(|p| p.into_inner());
+    let cutouts = visible.map_or_else(Vec::new, |rect| {
+        foreground_rects(ctx, rect.expand2(vec2(0., history::bleed(rect.bottom()))))
+    });
+    let modal = ctx.graphics(|g| {
+        g.get(egui::LayerId::new(
+            egui::Order::Foreground,
+            crate::ui::dialogs::modal_id(),
+        ))
+        .is_some_and(|list| list.all_entries().next().is_some())
+    });
+    let viewport = history::Viewport {
+        visible: visible.map(super::bounds),
+        composer_top: ctx
+            .data(|data| data.get_temp::<Rect>(super::composer_rect_id()))
+            .map(|panel| panel.top()),
+        pixels_per_point: ctx.pixels_per_point(),
+        zoom: ctx.zoom_factor(),
+        popup: egui::Popup::is_any_open(ctx),
+        modal,
+        cutouts,
+    };
+    history::sync(app, viewport, host, |delay| {
+        ctx.request_repaint_after(delay)
+    });
+}
+
+// Only cut through for floating surfaces painted in this pass. The previous
+// frame's area list also contains menus that were just dismissed.
+fn foreground_rects(ctx: &egui::Context, bounds: egui::Rect) -> Vec<[f64; 4]> {
+    let areas: Vec<_> = ctx.memory(|m| {
+        m.layer_ids()
+            .filter(|layer| {
+                matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip)
+                    && m.areas().is_visible(layer)
+            })
+            .filter_map(|layer| Some((layer, m.area_rect(layer.id)?)))
+            .collect()
+    });
+    areas
+        .into_iter()
+        .filter_map(|(layer, rect)| {
+            let rect = ctx.layer_transform_to_global(layer).unwrap_or_default() * rect;
+            if !rect.is_positive() || !bounds.intersects(rect) {
+                return None;
+            }
+            ctx.graphics(|g| {
+                g.get(layer).is_some_and(|list| {
+                    list.all_entries()
+                        .any(|entry| !matches!(entry.shape, egui::Shape::Noop))
+                })
+            })
+            .then(|| super::bounds(rect).map(f64::from))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn transcript_fixture(app: &mut App) -> impl Fn(&mut App, bool) + use<> {
+    let ctx = egui::Context::default();
+    app.attach(&ctx);
+    move |app: &mut App, keyboard: bool| {
+        if keyboard {
+            ctx.data_mut(|data| data.insert_temp(crate::theme::keyboard_focus_id(), true));
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1096., 781.),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
+    }
+}
+
 // The editor needs extra height for fallback glyphs in multiline drafts.
 const COMPOSER_SIZE: f32 = 14.5;
+
+/// The header's status line after `subtitle`: the chat's labels as a colour dot
+/// and a name each, two at most and then "+N". Returns the line's rectangle and
+/// the labels' own, which the header makes one button.
+fn header_line(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    font: egui::FontId,
+    subtitle: &str,
+    color: Color32,
+    dots: &[(String, Color32)],
+    max_width: f32,
+) -> (Rect, Rect) {
+    // One allocation of the status line's own height, so the name above it
+    // and the glass around both keep the places they have without labels.
+    const GAP: f32 = 8.0;
+    const DOT: f32 = 12.0;
+    let ink = palette.secondary;
+    let mut height: f32 = 0.0;
+    let mut x = 0.0;
+    let mut pieces = Vec::new();
+    if !subtitle.is_empty() {
+        let line = widgets::line(ui, subtitle, font.clone(), color, max_width, 1);
+        height = height.max(line.size().y);
+        x += line.size().x;
+        pieces.push((0.0, line, None));
+    }
+    let first = x;
+    let shown = dots.len().min(2);
+    for (name, dot) in &dots[..shown] {
+        if x > 0.0 {
+            x += GAP;
+        }
+        let room = (max_width - x - DOT).clamp(24.0, 110.0);
+        let line = widgets::line(ui, name, font.clone(), ink, room, 1);
+        height = height.max(line.size().y);
+        pieces.push((x, line, Some(*dot)));
+        x += DOT + pieces.last().map_or(0.0, |piece| piece.1.size().x);
+    }
+    if dots.len() > shown {
+        if x > 0.0 {
+            x += GAP;
+        }
+        let line = widgets::line(ui, &format!("+{}", dots.len() - shown), font, ink, 40.0, 1);
+        height = height.max(line.size().y);
+        let width = line.size().x;
+        pieces.push((x, line, None));
+        x += width;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(x, height), Sense::hover());
+    let mut labels = Rect::NOTHING;
+    for (at, line, dot) in &pieces {
+        let origin = pos2(rect.left() + at, rect.top());
+        match dot {
+            Some(dot) => {
+                let center = pos2(origin.x + 4.0, rect.center().y);
+                ui.painter().circle_filled(center, 4.0, *dot);
+                line.paint(ui, pos2(origin.x + DOT, origin.y), ink);
+            }
+            None => line.paint(
+                ui,
+                origin,
+                if *at == 0.0 && !subtitle.is_empty() {
+                    color
+                } else {
+                    ink
+                },
+            ),
+        }
+    }
+    if x > first {
+        let start = if subtitle.is_empty() {
+            0.0
+        } else {
+            first + GAP
+        };
+        labels = Rect::from_min_max(pos2(rect.left() + start, rect.top()), rect.right_bottom());
+    }
+    (rect, labels)
+}
+
+/// Stable id of the header's labels button.
+fn header_labels_id(chat: &str) -> egui::Id {
+    egui::Id::unique(("header-labels", chat))
+}
+
+fn voice_bar(app: &mut App, ui: &mut egui::Ui) {
+    if app.voice_elsewhere().is_some() {
+        let (bar, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), super::voice_bar::HEIGHT),
+            Sense::hover(),
+        );
+        app.voice_bar = Some(super::bounds(bar));
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let Some(chat) = app.current_chat().cloned() else {
         super::banner(app, ui);
-        super::voice_bar::show(app, ui);
+        voice_bar(app, ui);
         empty(app, ui);
         return;
     };
-    wallpaper::paint(ui, &app.wallpaper());
+    super::paint_wallpaper(app, ui, ui.max_rect());
     // On a vibrant window the messages scroll on under the header, as in
     // Messages: the header and any banner go on a layer above them.
     if app.palette.vibrant() {
@@ -55,11 +236,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| {
                 // Beneath the header: the messages under it, frosted, and a
                 // veil of the chat's colour that keeps the title readable.
-                let glass = ui.painter().add(egui::Shape::Noop);
                 let veil = ui.painter().add(egui::Shape::Noop);
                 header(app, ui, &chat);
                 super::banner(app, ui);
-                super::voice_bar::show(app, ui);
+                voice_bar(app, ui);
                 let bar = ui.min_rect();
                 // Strongest at the top, both ease off from within the bar to
                 // a little below it, so where they start never shows.
@@ -69,13 +249,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // header itself, with the same band and ease.
                 let native_band = crate::macos::history::covering();
                 if native_band {
-                    crate::macos::history::band(
-                        frosted,
+                    crate::macos::history::band(crate::macos::history::Band {
+                        rect: super::bounds(frosted),
                         ease,
-                        app.palette.vibrant_header(app.palette.chat),
-                    );
+                        veil: app
+                            .palette
+                            .vibrant_header(app.palette.chat)
+                            .to_srgba_unmultiplied(),
+                    });
                 } else {
-                    ui.painter().set(glass, super::glass::shape(frosted, ease));
                     ui.painter()
                         .set(veil, header_veil(&app.palette, frosted, ease));
                 }
@@ -85,7 +267,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let review = attachment_review(app, ui, &chat);
         let field_bottom = composer(app, ui, &chat, review);
         if review.is_some() {
-            super::attachment_preview::show(app, ui);
+            review_stage(app, ui);
             return;
         }
         let list = ui.available_rect_before_wrap().with_min_y(bar.top());
@@ -97,12 +279,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let header = header(app, ui, &chat);
     super::banner(app, ui);
-    super::voice_bar::show(app, ui);
+    voice_bar(app, ui);
     pin_banner(app, ui, &chat);
     let review = attachment_review(app, ui, &chat);
     let field_bottom = composer(app, ui, &chat, review);
     if review.is_some() {
-        super::attachment_preview::show(app, ui);
+        review_stage(app, ui);
     } else {
         messages(app, ui, &chat, 0.0, field_bottom);
     }
@@ -355,7 +537,7 @@ const NAME_GLASS_SINGLE: f32 = 7.0;
 /// avatar, so the two lines sit a little closer around its middle.
 const NAME_GLASS_LINES: f32 = 32.0;
 /// How wide the round glass under each of a vibrant header's buttons is.
-const BUTTON_GLASS: f32 = 36.0;
+const BUTTON_GLASS: f32 = crate::macos::header::GLASS;
 /// How wide `buttons` of the chat header are together.
 fn controls_width(buttons: f32, vibrant: bool) -> f32 {
     if vibrant {
@@ -431,10 +613,41 @@ fn toggle_chat_media(app: &mut App, chat: &Chat, active: bool) {
     }
 }
 
-use crate::macos::header::{Button as HeaderButton, Kind};
+use crate::macos::header::{self as native_header, Kind};
 
-/// One of the header's icon buttons: AppKit's glass on a vibrant window that
-/// can host it, egui's button otherwise.
+fn header_menu_id(kind: Kind) -> egui::Id {
+    egui::Id::unique("chat-header-menu").with(kind)
+}
+
+/// More and Community open below the strip. Other popups may cover it.
+pub fn header_covered(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx)
+        && ![Kind::More, Kind::Community].into_iter().any(|kind| {
+            ctx.data(|data| data.get_temp::<egui::Id>(header_menu_id(kind)))
+                .is_some_and(|id| egui::Popup::is_id_open(ctx, id))
+        })
+}
+
+struct HeaderButton {
+    response: egui::Response,
+    native: bool,
+    pressed: bool,
+}
+
+impl HeaderButton {
+    fn clicked(&self) -> bool {
+        self.pressed || self.response.clicked()
+    }
+
+    fn toggle_menu(&self) {
+        if self.pressed {
+            egui::Popup::toggle_id(&self.response.ctx, self.response.id.with("popup"));
+        }
+    }
+}
+
+/// Keep the existing Tab order and popup anchors until the window takes over
+/// keyboard traversal. The AppKit strip takes clicks directly from NSButton.
 fn header_button(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -443,22 +656,69 @@ fn header_button(
     color: Color32,
     tooltip: &str,
 ) -> HeaderButton {
-    crate::macos::header::button(
-        ui,
-        palette,
-        kind,
-        icon,
-        18.0,
-        color,
-        palette.text,
-        tooltip,
-        palette.vibrant(),
-    )
+    let size = native_header::ICON;
+    let native = palette.vibrant()
+        && ui.is_enabled()
+        && native_header::available()
+        && !header_covered(ui.ctx());
+    let button = if native {
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::splat(size + theme::ICON_BUTTON_PAD), Sense::click());
+        theme::reveal_focus(&response);
+        theme::focus_outline(ui, response.id, Rect::NOTHING, 0.0);
+        #[cfg(any(test, feature = "demo"))]
+        crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
+        // A sliding panel may clip the slot. Never leave a native hit target
+        // over the adjacent pane while the button is only partly visible.
+        let visible = ui.clip_rect().contains_rect(rect);
+        let pressed = if visible {
+            let keyboard = ui.ctx().data(|data| {
+                data.get_temp::<bool>(theme::keyboard_focus_id())
+                    .unwrap_or(false)
+            });
+            native_header::place(native_header::Button {
+                kind,
+                rect: super::bounds(rect),
+                focus: keyboard && ui.ctx().memory(|m| m.has_focus(response.id)),
+                color: color.to_srgba_unmultiplied(),
+                hover: palette.text.to_srgba_unmultiplied(),
+                tooltip: tooltip.to_owned(),
+                icon: icon.bytes(),
+            })
+        } else {
+            theme::paint_icon(ui, icon, rect, size, color);
+            false
+        };
+        HeaderButton {
+            response,
+            native: visible,
+            pressed,
+        }
+    } else {
+        HeaderButton {
+            response: theme::icon_button(ui, icon, size, color, palette.text, tooltip),
+            native: false,
+            pressed: false,
+        }
+    };
+    if matches!(kind, Kind::More | Kind::Community) {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(header_menu_id(kind), button.response.id.with("popup"));
+        });
+    }
+    button
 }
 
 fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
     let palette = app.palette;
     let title = app.chat_title(chat);
+    if crate::macos::history::covering() {
+        crate::macos::history::list_label(crate::a11y::messages_list_label(
+            app.locale,
+            &title,
+            chat.is_group(),
+        ));
+    }
     let rect = egui::Panel::top("chat-header")
         .show_separator_line(false)
         .frame(
@@ -636,22 +896,19 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                                 ui.with_layout(
                                                     Layout::bottom_up(Align::Min),
                                                     |ui| {
-                                                        let (line, labels) =
-                                                            super::labels::header_line(
-                                                                ui,
-                                                                &palette,
-                                                                theme::regular(
-                                                                    if palette.vibrant() {
-                                                                        11.5
-                                                                    } else {
-                                                                        12.5
-                                                                    },
-                                                                ),
-                                                                &subtitle,
-                                                                color,
-                                                                &dots,
-                                                                width,
-                                                            );
+                                                        let (line, labels) = header_line(
+                                                            ui,
+                                                            &palette,
+                                                            theme::regular(if palette.vibrant() {
+                                                                11.5
+                                                            } else {
+                                                                12.5
+                                                            }),
+                                                            &subtitle,
+                                                            color,
+                                                            &dots,
+                                                            width,
+                                                        );
                                                         labels_rect = labels;
                                                         text = text.union(line);
                                                     },
@@ -683,19 +940,25 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     let native = crate::macos::history::covering();
                     if native {
                         crate::macos::history::chip(crate::macos::history::Chip {
-                            glass: glass_rect,
-                            avatar,
+                            glass: super::bounds(glass_rect),
+                            avatar: super::bounds(avatar),
                             title: title.clone(),
                             subtitle: subtitle.clone(),
                             picture: picture.as_ref().map(|path| path.display().to_string()),
                             initials: title.chars().next().map(String::from).unwrap_or_default(),
-                            fill: palette.avatar(crate::util::hue(&chat.id)),
-                            text: palette.text,
-                            sub: color,
+                            fill: palette
+                                .avatar(crate::util::hue(&chat.id))
+                                .to_srgba_unmultiplied(),
+                            text: palette.text.to_srgba_unmultiplied(),
+                            sub: color.to_srgba_unmultiplied(),
                             radius: NAME_GLASS_RADIUS,
                             two_lines: second_line,
                             badge: chat.disappearing_timer().is_some(),
-                            dots: dots.iter().take(3).map(|(_, color)| *color).collect(),
+                            dots: dots
+                                .iter()
+                                .take(3)
+                                .map(|(_, color)| color.to_srgba_unmultiplied())
+                                .collect(),
                         });
                     } else {
                         ui.painter()
@@ -722,7 +985,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     let button = ui
                         .interact(
                             labels_rect.expand2(vec2(2.0, 2.0)),
-                            super::labels::header_labels_id(&chat.id),
+                            header_labels_id(&chat.id),
                             Sense::click(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -764,8 +1027,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         &crate::i18n::gettext(app.locale, "More"),
                     );
                     if palette.vibrant() && !more_button.native {
-                        ui.painter()
-                            .set(more_glass, glass_button(&palette, more_button.rect));
+                        ui.painter().set(
+                            more_glass,
+                            glass_button(&palette, more_button.response.rect),
+                        );
                     }
                     // AppKit's click is not egui's: open the menu from it.
                     more_button.toggle_menu();
@@ -878,7 +1143,16 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                     include_media: false,
                                 }));
                             }
-                            super::blocking::menu(app, ui, &chat.id);
+                            if let Some(control) = super::blocking::control(app, &chat.id)
+                                && super::menu::item_enabled(
+                                    ui,
+                                    Some(Icon::Ban),
+                                    &control.text,
+                                    control.enabled,
+                                )
+                            {
+                                app.actions.push(control.action);
+                            }
                             // Clearing reaches the phone, so it waits for a
                             // connection, as deleting does in the chat list.
                             if super::menu::item_enabled(
@@ -949,8 +1223,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             &call_tooltip,
                         );
                         if palette.vibrant() && !call_button.native {
-                            ui.painter()
-                                .set(call_glass, glass_button(&palette, call_button.rect));
+                            ui.painter().set(
+                                call_glass,
+                                glass_button(&palette, call_button.response.rect),
+                            );
                         }
                         if call_button.clicked() {
                             app.actions.push(call);
@@ -971,7 +1247,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             );
                             if palette.vibrant() && !video.native {
                                 ui.painter()
-                                    .set(video_glass, glass_button(&palette, video.rect));
+                                    .set(video_glass, glass_button(&palette, video.response.rect));
                             }
                             if video.clicked() {
                                 app.actions.push(Action::StartVideoCall(chat.id.clone()));
@@ -1004,7 +1280,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         search.response.clone().tab_stop(Stop::ChatSearch);
                         if palette.vibrant() && !search.native {
                             ui.painter()
-                                .set(search_glass, glass_button(&palette, search.rect));
+                                .set(search_glass, glass_button(&palette, search.response.rect));
                         }
                         if search.clicked() {
                             app.actions.push(if searching {
@@ -1029,8 +1305,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 &comm_tip,
                             );
                             if palette.vibrant() && !comm_button.native {
-                                ui.painter()
-                                    .set(comm_glass, glass_button(&palette, comm_button.rect));
+                                ui.painter().set(
+                                    comm_glass,
+                                    glass_button(&palette, comm_button.response.rect),
+                                );
                             }
                             comm_button.toggle_menu();
                             let comm_btn = comm_button.response;
@@ -1062,7 +1340,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         media.response.clone().tab_stop(Stop::ChatMedia);
                         if palette.vibrant() && !media.native {
                             ui.painter()
-                                .set(backdrop, glass_button(&palette, media.rect));
+                                .set(backdrop, glass_button(&palette, media.response.rect));
                         }
                         if media.clicked() {
                             toggle_chat_media(app, chat, media_active);
@@ -1088,7 +1366,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                         notes.response.clone().tab_stop(Stop::ChatNotes);
                         if palette.vibrant() && !notes.native {
                             ui.painter()
-                                .set(backdrop, glass_button(&palette, notes.rect));
+                                .set(backdrop, glass_button(&palette, notes.response.rect));
                         }
                         if notes.clicked() {
                             app.actions.push(notes_action());
@@ -1751,7 +2029,34 @@ fn reviewing_attachments(app: &App, chat: &Chat) -> bool {
 }
 
 fn attachment_review(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Option<bool> {
-    reviewing_attachments(app, chat).then(|| super::attachment_preview::bar(app, ui))
+    if !reviewing_attachments(app, chat) {
+        return None;
+    }
+    #[cfg(test)]
+    if !app.window_attached {
+        return Some(super::attachment_preview_fixture::bar(app, ui));
+    }
+    let panel = egui::Panel::bottom("attachment-review-strip")
+        .show_separator_line(false)
+        .resizable(false)
+        .exact_size(68.)
+        .frame(egui::Frame::NONE)
+        .show(ui, |_| {});
+    Some(super::attachment_preview::bar(
+        app,
+        super::bounds(panel.response.rect),
+        ui.ctx().zoom_factor(),
+    ))
+}
+
+fn review_stage(app: &mut App, ui: &mut egui::Ui) {
+    #[cfg(test)]
+    if !app.window_attached {
+        return super::attachment_preview_fixture::show(app, ui);
+    }
+    if !egui::Popup::is_any_open(ui.ctx()) {
+        super::attachment_preview::stage(super::bounds(ui.available_rect_before_wrap()), app);
+    }
 }
 
 /// What the last keystroke typed, for the suggestion triggers.
@@ -1844,7 +2149,12 @@ fn composer(
                 }
                 ui.vertical_centered(|ui| {
                     theme::text(ui, crate::i18n::gettext(app.locale, "You blocked this contact"), theme::regular(13.5), palette.secondary);
-                    super::blocking::button(app, ui, &chat.id, Stop::Composer);
+                    if let Some(control) = super::blocking::control(app, &chat.id)
+                        && ui.add_enabled_ui(control.enabled, |ui| {
+                            theme::soft_button(ui, &app.palette, Some(Icon::Ban), &control.text, false)
+                        }).inner.tab_stop(Stop::Composer).clicked() {
+                        app.actions.push(control.action);
+                    };
                 });
                 return;
             }
@@ -1974,7 +2284,7 @@ fn composer(
             let id = composer_id();
             // AppKit's text view in a glass capsule, in a live window with
             // nothing over the composer. egui's editor stays the fallback.
-            let native = app.recording.is_none() && crate::macos::composer::usable(app, ui.ctx());
+            let native = app.recording.is_none() && crate::macos::composer::usable(app, egui::Popup::is_any_open(ui.ctx()));
             let native_edit = if native { native_edit(app, ui.ctx(), id) } else { None };
             let has_focus = ui.memory(|memory| memory.has_focus(id));
             let enter_sends = app.settings.enter_sends;
@@ -2075,7 +2385,7 @@ fn composer(
                 .map(|wrap| {
                     let format =
                         egui::TextFormat::simple(theme::regular(COMPOSER_SIZE), palette.text);
-                    crate::bidi::layout_editor(ui, &app.composer, &format, wrap, true)
+                    crate::markup::layout_editor(ui, &app.composer, &format, wrap, true)
                         .0
                         .size()
                         .y
@@ -2209,7 +2519,7 @@ fn composer(
                                 let mut layouter = |ui: &egui::Ui,
                                                     text: &dyn egui::TextBuffer,
                                                     wrap: f32| {
-                                    let (galley, found) = crate::bidi::layout_editor(
+                                    let (galley, found) = crate::markup::layout_editor(
                                         ui,
                                         text.as_str(),
                                         &format,
@@ -2292,7 +2602,7 @@ fn composer(
                                     egui::TextEdit::store_state(ui.ctx(), id, output.state.clone());
                                 }
                                 for (start, length, cluster) in &clusters {
-                                    let Some(bounds) = crate::bidi::char_bounds(
+                                    let Some(bounds) = fastframe_ui::bidi::char_bounds(
                                         &output.galley,
                                         *start,
                                         start + length,
@@ -2306,7 +2616,7 @@ fn composer(
                                         continue;
                                     }
                                     let rect = bounds.translate(output.galley_pos.to_vec2());
-                                    crate::emoji::paint_cluster(ui, cluster, rect);
+                                    fastframe_emoji::paint_cluster(ui, cluster, rect);
                                 }
                                 // The row was sized from last frame's text. When a
                                 // keystroke wraps or unwraps a line, lay the frame
@@ -2320,7 +2630,7 @@ fn composer(
                                     output.galley_pos,
                                     output.galley.size(),
                                 );
-                                let measured = crate::bidi::layout_editor(
+                                let measured = crate::markup::layout_editor(
                                     ui,
                                     &app.composer,
                                     &format,
@@ -2514,10 +2824,9 @@ fn composer(
                     crate::i18n::gettext(app.locale, "Add a caption")
                 };
                 crate::macos::composer::place(
-                    ui.ctx(),
                     crate::macos::composer::Placement {
-                        pill: pill.response.rect,
-                        text,
+                        pill: super::bounds(pill.response.rect),
+                        text: super::bounds(text),
                         inset: field_margin,
                         radius: f32::from(COMPOSER_RADIUS),
                         font: COMPOSER_SIZE,
@@ -2529,9 +2838,9 @@ fn composer(
                             crate::i18n::gettext(app.locale, "Strikethrough").into_owned(),
                             crate::i18n::gettext(app.locale, "Monospace").into_owned(),
                         ],
-                        ink: palette.text,
-                        dim: palette.dim,
-                        accent: palette.accent,
+                        ink: palette.text.to_srgba_unmultiplied(),
+                        dim: palette.dim.to_srgba_unmultiplied(),
+                        accent: palette.accent.to_srgba_unmultiplied(),
                         enter_sends,
                         generation: app.composer_owner_key(),
                         ring_width: theme::FOCUS_STROKE_WIDTH,
@@ -2613,14 +2922,14 @@ fn composer(
                 });
                 if native_hint {
                     crate::macos::history::hint(crate::macos::history::Hint {
-                        row: egui::Rect::from_min_max(
+                        row: super::bounds(egui::Rect::from_min_max(
                             pos2(ui.max_rect().left(), hint_top),
                             pos2(ui.max_rect().right(), ui.min_rect().bottom()),
-                        ),
-                        close: close_rect,
-                        keys: keys_rect,
+                        )),
+                        close: super::bounds(close_rect),
+                        keys: super::bounds(keys_rect),
                         text: hint.to_string(),
-                        color: palette.dim,
+                        color: palette.dim.to_srgba_unmultiplied(),
                     });
                 }
             }
@@ -2644,7 +2953,7 @@ fn composer(
     // Never draw through a reply, upload, link preview or selection bar.
     field
         .filter(|r| {
-            super::glass::enabled(ui.ctx()) && (r.top() - shown.response.rect.top()).abs() < 2.0
+            crate::macos::history::covering() && (r.top() - shown.response.rect.top()).abs() < 2.0
         })
         .map(|r| r.bottom())
 }
@@ -2705,7 +3014,7 @@ fn whole_points(points: f32) -> i8 {
 /// at this scale: halfway from a capital's top to a descender's bottom.
 fn ink_middle(ui: &egui::Ui, line_height: f32) -> f32 {
     let format = egui::TextFormat::simple(theme::regular(COMPOSER_SIZE), Color32::WHITE);
-    let (galley, _) = crate::bidi::layout_editor(ui, "Hy", &format, f32::INFINITY, true);
+    let (galley, _) = crate::markup::layout_editor(ui, "Hy", &format, f32::INFINITY, true);
     widgets::ink_middle(&galley).unwrap_or(line_height / 2.0)
 }
 
@@ -2728,29 +3037,19 @@ fn composer_field<R>(
             .fill(Color32::TRANSPARENT)
             .show(ui, add);
     }
-    let frame = composer_pill(palette);
-    if !super::glass::enabled(ui.ctx()) {
-        return frame.show(ui, add);
-    }
-    let layer = egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("chat-field"));
-    ui.scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| {
-        let shadow = ui.painter().add(egui::Shape::Noop);
-        let glass = ui.painter().add(egui::Shape::Noop);
-        let pill = frame.show(ui, add);
-        // Put the shadow behind the Metal surface, never over the text.
-        ui.painter().set(
-            shadow,
-            chat_glass_shadow(
-                palette,
-                pill.response.rect,
-                CornerRadius::same(COMPOSER_RADIUS),
-            ),
-        );
-        ui.painter()
-            .set(glass, super::glass::composer(pill.response.rect));
-        pill
-    })
-    .inner
+    // While a menu covers the native editor, keep its contrast and shadow.
+    // The native history owns the live blur, including the lower fade.
+    let shadow = ui.painter().add(egui::Shape::Noop);
+    let pill = composer_pill(palette).show(ui, add);
+    ui.painter().set(
+        shadow,
+        chat_glass_shadow(
+            palette,
+            pill.response.rect,
+            CornerRadius::same(COMPOSER_RADIUS),
+        ),
+    );
+    pill
 }
 
 /// Where AppKit's text sits in the capsule this frame, for `place`.
@@ -2857,23 +3156,21 @@ fn composer_icon(
     crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
-    crate::macos::composer::describe_button(
-        ui.ctx(),
-        crate::macos::composer::ButtonSpec {
-            rect,
-            ink: if response.hovered() || response.has_focus() {
-                hover
-            } else {
-                color
-            },
-            fill: Color32::TRANSPARENT,
-            circle: false,
-            ring: composer_ring(ui.ctx(), &response),
-            size,
-            tooltip: tooltip.to_owned(),
-            icon: icon.bytes(),
-        },
-    );
+    crate::macos::composer::describe_button(crate::macos::composer::ButtonSpec {
+        rect: super::bounds(rect),
+        ink: if response.hovered() || response.has_focus() {
+            hover
+        } else {
+            color
+        }
+        .to_srgba_unmultiplied(),
+        fill: [0; 4],
+        circle: false,
+        ring: composer_ring(ui.ctx(), &response),
+        size,
+        tooltip: tooltip.to_owned(),
+        icon: icon.bytes(),
+    });
     response
 }
 
@@ -2899,24 +3196,86 @@ fn composer_circle(
     crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
-    crate::macos::composer::describe_button(
-        ui.ctx(),
-        crate::macos::composer::ButtonSpec {
-            rect,
-            ink: icon_color,
-            fill: if response.hovered() || response.has_focus() {
-                fill_hover
-            } else {
-                fill
-            },
-            circle: true,
-            ring: composer_ring(ui.ctx(), &response),
-            size: diameter * 0.46,
-            tooltip: tooltip.to_owned(),
-            icon: icon.bytes(),
-        },
-    );
+    crate::macos::composer::describe_button(crate::macos::composer::ButtonSpec {
+        rect: super::bounds(rect),
+        ink: icon_color.to_srgba_unmultiplied(),
+        fill: if response.hovered() || response.has_focus() {
+            fill_hover
+        } else {
+            fill
+        }
+        .to_srgba_unmultiplied(),
+        circle: true,
+        ring: composer_ring(ui.ctx(), &response),
+        size: diameter * 0.46,
+        tooltip: tooltip.to_owned(),
+        icon: icon.bytes(),
+    });
     response
+}
+
+/// Translate the text view's shortcuts at the boundary with the existing
+/// window key handler. A letter forwarded from the list belongs to the
+/// focused native editor, not to the window shortcuts.
+pub fn composer_input(ctx: &egui::Context, input: &mut egui::RawInput) {
+    use crate::macos::composer::{self, Key as NativeKey};
+    let Some((keys, paste)) = composer::take_input() else {
+        return;
+    };
+    if ctx.memory(|memory| memory.has_focus(composer_id())) {
+        input.events.retain(|event| {
+            if let egui::Event::Text(text) = event {
+                composer::insert(text);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for event in keys {
+        let key = match event.key {
+            NativeKey::ArrowUp => Key::ArrowUp,
+            NativeKey::ArrowDown => Key::ArrowDown,
+            NativeKey::Enter => Key::Enter,
+            NativeKey::Escape => Key::Escape,
+            NativeKey::Tab => Key::Tab,
+        };
+        for pressed in [true, false] {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers {
+                    shift: event.shift,
+                    ctrl: event.ctrl,
+                    alt: event.alt,
+                    command: event.command,
+                    mac_cmd: event.command,
+                },
+            });
+        }
+    }
+    if paste {
+        input.events.push(egui::Event::Paste(String::new()));
+    }
+}
+
+/// Submit the final focus and any selection changed by a window action
+/// after layout. The native adapter owns UTF-16 conversion and draft identity.
+pub fn sync_composer(app: &App, ctx: &egui::Context, host: crate::macos::WindowHost<'_>) {
+    let id = composer_id();
+    let wanted = egui::TextEdit::load_state(ctx, id)
+        .and_then(|state| state.cursor.char_range())
+        .map(|range| (range.primary.index.0, range.secondary.index.0));
+    crate::macos::composer::sync(
+        app,
+        ctx.pixels_per_point(),
+        egui::Popup::is_any_open(ctx),
+        ctx.memory(|m| m.has_focus(id)),
+        wanted,
+        host,
+    );
 }
 
 /// Takes what AppKit's text reported since the last frame: the draft it
@@ -2935,9 +3294,7 @@ fn native_edit(
     if gained {
         ctx.memory_mut(|memory| memory.request_focus(id));
     }
-    let edit = crate::macos::composer::take_edit(app)?;
-    let from = crate::macos::composer::chars_before(&edit.text, edit.start);
-    let to = crate::macos::composer::chars_before(&edit.text, edit.start + edit.len);
+    let (edit, (from, to)) = crate::macos::composer::take_edit(app)?;
     let mut keys = EditKeys::default();
     if edit.changed {
         let typed = crate::macos::composer::inserted(&app.composer, &edit.text);
@@ -2949,7 +3306,7 @@ fn native_edit(
         app.composer = edit.text;
     }
     // The caret is the end the selection grew toward, which a caret is.
-    crate::macos::composer::store_selection(ctx, id, from, to);
+    crate::app::EventHost::select(ctx, from, to);
     Some((edit.changed, keys, to))
 }
 
@@ -3585,18 +3942,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
             ui.memory_mut(|memory| memory.request_focus(list_id));
         }
         let rect = ui.available_rect_before_wrap();
-        let count = app
-            .conversations
-            .get(&chat.id)
-            .map_or(0, |c| c.messages.len());
-        let response = super::list_nav::container(
-            ui,
-            list_id,
-            rect,
-            || crate::a11y::messages_list_label(app.locale, &app.chat_title(chat), chat.is_group()),
-            count,
-        )
-        .tab_stop(Stop::Messages);
+        let response = widgets::messages_stop(ui, list_id, rect);
         app.messages_focused = ui.memory(|memory| memory.has_focus(list_id));
         let cursor = (app.messages_focused && keyboard)
             .then(|| current_message(app, &chat.id))
@@ -3605,7 +3951,15 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
             cursor,
             reveal || response.gained_focus() || focus_list,
         );
-        crate::macos::history::reserve(app, ui, &chat.id, under, field_bottom);
+        let list = ui.available_rect_before_wrap();
+        let visible = list
+            .with_min_y(list.top() + under)
+            .intersect(ui.clip_rect());
+        *app.selection_view.lock().unwrap_or_else(|p| p.into_inner()) = Some(visible);
+        ui.advance_cursor_after_rect(list);
+        app.scroll_route
+            .place(crate::app::ScrollPane::Messages, list);
+        crate::macos::history::reserve(app, &chat.id, under, field_bottom);
     } else {
         #[cfg(test)]
         headless::draw(
@@ -5464,7 +5818,7 @@ pub(crate) fn thumbnail_uri(ctx: &egui::Context, chat: &str, id: &str, bytes: &[
             .collect::<String>(),
         id
     );
-    crate::image_cache::include(ctx, &uri, bytes);
+    crate::bounded_image::include(ctx, &uri, bytes);
     uri
 }
 
@@ -5474,6 +5828,7 @@ pub(crate) const HEADER_ROW: f32 = 44.0;
 
 /// Whether an audio sticker's sound is playing. When it starts, the
 /// sticker's animation starts over, so picture and sound begin together.
+#[cfg(test)]
 pub(crate) fn sound_in_step(
     ctx: &egui::Context,
     id: egui::Id,
@@ -5515,6 +5870,7 @@ pub(crate) fn sound_action(
 
 /// The speaker in an audio sticker's top left corner, in its bubble and in
 /// its large view.
+#[cfg(test)]
 pub(crate) fn sound_badge(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -5547,6 +5903,7 @@ pub(crate) fn sound_badge(
 
 /// The round button in a picture's top left corner: a motion photo's play
 /// button or an audio sticker's speaker. `None` draws a spinner.
+#[cfg(test)]
 fn corner_badge(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -6003,6 +6360,41 @@ fn chat_of(chat: &ChatId) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_native_header_slot_matches_the_original_button() {
+        use super::{Icon, Kind, Palette, header_button, native_header, theme};
+        let ctx = egui::Context::default();
+        let palette = Palette::messages_light();
+        theme::apply(&ctx, &palette);
+        native_header::close();
+        let mut original = None;
+        for native in [false, true] {
+            if native {
+                native_header::begin();
+            }
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = header_button(
+                        ui,
+                        &palette,
+                        Kind::Search,
+                        Icon::Search,
+                        palette.secondary,
+                        "Search",
+                    );
+                    assert_eq!(b.native, native);
+                    if native {
+                        assert_eq!(Some(b.response.rect), original);
+                    } else {
+                        original = Some(b.response.rect);
+                    }
+                });
+            });
+            output.textures_delta.clear();
+        }
+        native_header::close();
+    }
+
     /// A participant named like a placeholder of the header's line goes in
     /// as they are, whoever else is typing or recording.
     #[test]
@@ -7942,7 +8334,7 @@ END:VCARD"
     fn typing_dots_repaint_ten_times_a_second() {
         let palette = crate::theme::Palette::dark();
         for (time, predicted_dt) in [(5.0, 1.0 / 144.0), (5.03, 1.0 / 60.0), (5.07, 1.0 / 144.0)] {
-            let ctx = crate::motion::tests::reading(false);
+            let ctx = crate::ui::idle_tests::reading(false);
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     time: Some(time),
@@ -7967,7 +8359,7 @@ END:VCARD"
     fn typing_dots_step_with_a_screen_reader_and_keep_their_phase() {
         let palette = crate::theme::Palette::dark();
         let draw = |reader: bool, time: f64| {
-            let ctx = crate::motion::tests::reading(reader);
+            let ctx = crate::ui::idle_tests::reading(reader);
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     time: Some(time),
@@ -8100,6 +8492,29 @@ END:VCARD"
             crate::settings::Settings::default(),
         );
         (directory, app)
+    }
+
+    #[test]
+    fn list_typing_only_reaches_the_focused_native_composer() {
+        use crate::macos::composer::{self, fixture};
+        fixture::live("");
+        let ctx = egui::Context::default();
+        let letter = || egui::RawInput {
+            events: vec![egui::Event::Text("é".into())],
+            ..Default::default()
+        };
+        let mut raw = letter();
+        composer_input(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.memory_mut(|memory| memory.request_focus(composer_id()));
+        });
+        output.textures_delta.clear();
+        let mut raw = letter();
+        composer_input(&ctx, &mut raw);
+        assert!(raw.events.is_empty());
+        assert_eq!(fixture::inserted_text(), "é");
+        composer::close();
     }
 
     #[test]
@@ -8772,19 +9187,16 @@ fn view_once_button(app: &App, ui: &mut egui::Ui, native: bool) -> egui::Respons
             "The recipient can open this photo only once, on their phone.",
         );
         if native {
-            crate::macos::composer::describe_button(
-                ui.ctx(),
-                crate::macos::composer::ButtonSpec {
-                    rect,
-                    ink: color,
-                    fill,
-                    circle: true,
-                    ring: composer_ring(ui.ctx(), &response),
-                    size: 24.0,
-                    tooltip: tip.into_owned(),
-                    icon: Icon::ViewOnce.bytes(),
-                },
-            );
+            crate::macos::composer::describe_button(crate::macos::composer::ButtonSpec {
+                rect: super::bounds(rect),
+                ink: color.to_srgba_unmultiplied(),
+                fill: fill.to_srgba_unmultiplied(),
+                circle: true,
+                ring: composer_ring(ui.ctx(), &response),
+                size: 24.0,
+                tooltip: tip.into_owned(),
+                icon: Icon::ViewOnce.bytes(),
+            });
             return response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
         ui.painter()

@@ -94,7 +94,7 @@ typedef struct {
     uint8_t selecting, blocked;
     uint8_t shade[4];
     uint64_t highlight, cursor;
-    FSHStr status, drop_title, drop_chat;
+    FSHStr status, drop_title, drop_chat, list_label;
 } FSHFrame;
 typedef struct {
     double offset, max_offset;
@@ -128,3 +128,23 @@ typedef struct {
     uint8_t clip, motion, downloading, unreadable;
 } FSPhotoFrame;
 typedef void (*FSPhotoNotify)(uint64_t token, int32_t kind, uint64_t value, double factor);
+
+// Attachment review, sticker viewer and cropper. Every pointer is borrowed for one call.
+typedef struct {
+    uint64_t id;
+    FSHStr path;
+    const uint8_t *pixels;
+    size_t width, height;
+    uint8_t kind, straight;
+} FSReviewItem;
+typedef struct {
+    uint64_t token, selected;
+    const FSReviewItem *items;
+    size_t count;
+    const FSHStr *labels;
+    float stage[4], strip[4], scale;
+    uint32_t width, height, crop[4];
+    uint8_t mode, turns, sound, favorite;
+    uint8_t background[4], accent[4], ink[4], dim[4], shadow[4];
+} FSReview;
+typedef void (*FSReviewEvent)(uint64_t token, int32_t kind, uint64_t id, double dx, double dy);

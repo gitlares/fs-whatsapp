@@ -81,7 +81,7 @@ pub(crate) fn thumbnail_uri(chat: &str, id: &str) -> String {
 pub fn release_thumbnails(app: &mut App, ctx: &egui::Context) {
     for uri in std::mem::take(&mut app.info_released) {
         app.info_textures.remove(&uri);
-        crate::image_cache::forget(ctx, &uri);
+        crate::bounded_image::forget(ctx, &uri);
     }
 }
 
@@ -94,7 +94,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
         ui.ctx().data_mut(|data| data.remove::<bool>(docked_id()));
         // The thumbnails go with the panel, not with the resident window.
         for uri in std::mem::take(&mut app.info_textures) {
-            crate::image_cache::forget(ui.ctx(), &uri);
+            crate::bounded_image::forget(ui.ctx(), &uri);
         }
         return None;
     }
@@ -151,7 +151,18 @@ fn contents(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
             app.actions.push(Action::ShowInfo(InfoView::Overview));
             overview(app, ui, &chat, overlay);
         }
-        InfoView::Notes => notes::show(app, ui, &chat),
+        InfoView::Notes => {
+            header(
+                app,
+                ui,
+                Icon::X,
+                &crate::i18n::gettext(app.locale, "Close"),
+                &crate::i18n::gettext(app.locale, "Private notes"),
+                Action::CloseInfo,
+                false,
+            );
+            submit_column(app, ui, overlay, || notes::build(&app.notes, app.locale));
+        }
         InfoView::Media(tab) => media_view(app, ui, &chat, tab, overlay),
         // Only the group's admins see its permissions.
         InfoView::Permissions
@@ -174,6 +185,37 @@ fn contents(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
         }
         InfoView::Members => members_view(app, ui, &chat),
     }
+}
+
+/// Reserve the inspector body once, irrespective of the page drawn by AppKit.
+fn submit_column(
+    app: &App,
+    ui: &mut egui::Ui,
+    overlay: bool,
+    build: impl FnOnce() -> native::Built,
+) {
+    let mut rect = ui.available_rect_before_wrap();
+    if !overlay {
+        rect.min.x += 4.0; // The resize handle owns this strip.
+    }
+    ui.allocate_rect(rect, Sense::hover());
+    if !ui.is_rect_visible(rect) || !app.window_attached {
+        return;
+    }
+    let covered = app.dialog.is_some()
+        || app.media_overlay_up()
+        || app.reaction_target.is_some()
+        || (app.call.is_some() && !app.call_surface_hidden)
+        || app.app_lock.is_locked()
+        || app.dropping
+        || egui::Popup::is_any_open(ui.ctx());
+    native::submit(
+        build(),
+        crate::ui::bounds(rect),
+        crate::ui::bounds(ui.clip_rect()),
+        covered,
+        overlay,
+    );
 }
 
 /// The pane-style header: a button at the left, then the title. `focus`
@@ -338,7 +380,9 @@ fn overview(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
     };
     header(app, ui, icon, &close, &title, Action::CloseInfo, false);
     // The native column draws what it has controls for; the rest is egui's.
-    if native::page(app, ui, &shown, overlay) {
+    if native::eligible(app, &shown, overlay) {
+        let page = native::build(app, &shown);
+        submit_column(app, ui, overlay, || page);
         return;
     }
     egui::ScrollArea::vertical()
@@ -474,7 +518,7 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
                 let name_field = |ui: &mut egui::Ui, buffer: &mut String, salt: &str, hint| {
                     let format = egui::TextFormat::simple(theme::semibold(15.0), palette.text);
                     let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
-                        crate::bidi::layout_field(ui, text.as_str(), &format)
+                        fastframe_ui::bidi::layout_field(ui, text.as_str(), &format)
                     };
                     let align = if crate::bidi::base_rtl(buffer) {
                         Align::RIGHT
@@ -709,7 +753,19 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
     }
     ui.add_space(4.0);
     actions(app, ui, shown, mine, editable);
-    ui.vertical_centered(|ui| super::blocking::button(app, ui, id, Stop::InfoControl(BLOCK_STOP)));
+    ui.vertical_centered(|ui| {
+        if let Some(control) = super::blocking::control(app, id)
+            && ui
+                .add_enabled_ui(control.enabled, |ui| {
+                    theme::soft_button(ui, &app.palette, Some(Icon::Ban), &control.text, false)
+                })
+                .inner
+                .tab_stop(Stop::InfoControl(BLOCK_STOP))
+                .clicked()
+        {
+            app.actions.push(control.action);
+        }
+    });
     let describing = app.group_description_edit.take().filter(|_| group_editable);
     if let Some(mut draft) = describing {
         ui.add_space(8.0);
@@ -2006,7 +2062,7 @@ fn thumbnail(
 ) -> bool {
     let image = match (&message.thumbnail, uri, &message.content) {
         (Some(bytes), Some(uri), _) => {
-            crate::image_cache::include(ui.ctx(), uri, bytes);
+            crate::bounded_image::include(ui.ctx(), uri, bytes);
             egui::Image::new(uri.to_owned())
         }
         (_, _, Content::Image { media, .. }) if media.path.is_some() => {
@@ -2708,20 +2764,6 @@ fn linked_text_inner(
         *clamped = true;
     }
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    // Register the emoji placements so a copy restores the original sequences.
-    if let Some(rows) = ui.ctx().data(|data| {
-        data.get_temp::<std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>>(
-            egui::Id::unique("copy-rows"),
-        )
-    }) {
-        rows.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(crate::transcript::Row {
-                body: laid.galley.text().to_owned(),
-                placements: laid.placements().to_vec(),
-                ..Default::default()
-            });
-    }
     let visible = ui.is_rect_visible(rect);
     ui.scope(|ui| {
         ui.shrink_clip_rect(rect);
@@ -2823,7 +2865,7 @@ fn group_name_field(app: &App, ui: &mut egui::Ui, draft: &mut String) -> Option<
         ui.add_space(((ui.available_width() - width - buttons) / 2.0).max(0.0));
         let format = egui::TextFormat::simple(theme::semibold(15.0), palette.text);
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
-            crate::bidi::layout_field(ui, text.as_str(), &format)
+            fastframe_ui::bidi::layout_field(ui, text.as_str(), &format)
         };
         let align = if crate::bidi::base_rtl(draft) {
             Align::RIGHT

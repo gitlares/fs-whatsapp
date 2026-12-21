@@ -14,7 +14,6 @@ use crate::macos::split::{Inspector, InspectorKind};
 use crate::model::{Action, ChatKind, Message};
 use crate::theme::{self, Icon, Palette};
 use crate::util;
-use crate::{bidi, emoji};
 
 use super::focus::{Stop, TabStop};
 use super::widgets;
@@ -885,17 +884,17 @@ fn paint_snippet(
                 (&text[found.end..], &plain),
             ] {
                 if !part.is_empty() {
-                    emoji::append(ui, &mut job, &mut placements, part, format);
+                    crate::markup::append_emoji(ui, &mut job, &mut placements, part, format);
                 }
             }
         }
         None => {
-            emoji::append(ui, &mut job, &mut placements, text, &plain);
+            crate::markup::append_emoji(ui, &mut job, &mut placements, text, &plain);
         }
     }
-    let galley = bidi::layout_job(ui, job);
+    let galley = fastframe_ui::bidi::layout_job(ui, job);
     ui.painter().galley(pos, galley.clone(), palette.secondary);
-    emoji::paint(ui, &galley, pos, &placements);
+    fastframe_emoji::paint(ui, &galley, pos, &placements);
 }
 
 #[cfg(test)]

@@ -12,7 +12,6 @@ use crate::model::{Action, Dialog, Page};
 use crate::privacy::{PrivacyChoice, PrivacyKind};
 use crate::settings::{FontChoice, Settings, ThemeChoice, WallpaperColor};
 use crate::theme::{self, Icon, Palette};
-use crate::wallpaper;
 
 use super::widgets;
 
@@ -1780,7 +1779,7 @@ pub fn wallpaper_show(app: &mut App, ui: &mut egui::Ui) {
                         vec2(preview_width, (body_height - HEADER_HEIGHT).max(0.0)),
                     );
                     // The same look the chat draws, image and theme colour included.
-                    wallpaper::paint_rect(ui, preview, &app.wallpaper());
+                    super::paint_wallpaper(app, ui, preview);
                 },
             );
             ui.painter().line_segment(

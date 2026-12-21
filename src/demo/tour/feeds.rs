@@ -243,7 +243,9 @@ fn still<'a>(stills: &'a mut HashMap<Role, Arc<ColorImage>>, role: &Role) -> &'a
             ),
             Role::Id(_) => (stock::VENUE, 360),
         };
-        Arc::new(super::super::stock_frame(photo, height))
+        Arc::new(crate::bounded_image::texture_image(
+            super::super::stock_frame(photo, height),
+        ))
     })
 }
 

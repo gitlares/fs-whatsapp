@@ -1,5 +1,10 @@
 import AppKit
 
+private var submissions = 0
+private func submitFixture(_ target: UnsafeMutableRawPointer, _ bytes: UnsafePointer<UInt8>?, _ count: Int) {
+    precondition(String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self) == "fixture")
+    submissions += 1
+}
 private var newChatClicks = 0
 private func newChat() { newChatClicks += 1 }
 private var repaints = 0
@@ -64,6 +69,69 @@ struct WorkspaceTests {
         precondition(fsNewChat(sidebar!, nil, false, nil, nil, nil, 0, nil, 0, newChat))
         precondition(compose.superview == nil)
 
+        // Exercise the real AppKit targets, including removal on transition.
+        let names = ["Locked","Enter","Password","Unlock","Forgot","Confirm","Warning","Cancel","Remove"]
+            .map { (word: String) in word.withCString { strdup($0)! } }
+        defer { names.forEach { free($0) } }
+        let labels = names.map { UnsafePointer<CChar>($0) }
+        let palette = Array(repeating: UInt8(180), count: 28)
+        let scale = Double(window.backingScaleFactor)
+        func lock(_ mode: Int32) -> Int32 {
+            fsSecureCard(raw, mode, true, scale, labels.map { Optional($0) }, palette, wake, raw, submitFixture)
+        }
+        precondition(lock(1) == 0)
+        let overlay = root.subviews.last!
+        let card = overlay.subviews.first!
+        let editor = card.subviews.compactMap { $0 as? NSSecureTextField }.first!
+        let unlock = card.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Unlock" }!
+        precondition(!unlock.isEnabled)
+        editor.stringValue = "fixture"
+        precondition(lock(1) == 0 && unlock.isEnabled)
+        unlock.performClick(nil)
+        precondition(lock(1) == 1 && submissions == 1 && editor.stringValue.isEmpty)
+        precondition(lock(2) == 0 && editor.isHidden && unlock.title == "Cancel")
+        unlock.performClick(nil)
+        precondition(lock(2) == 3)
+        precondition(lock(0) == 0 && overlay.superview == nil)
+
+        // An asymmetric synthetic frame must stay mirrored across layout.
+        // AppKit owns its allocation until the last CGImage consumer releases it.
+        let pixels = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 4)
+        pixels.storeBytes(of: UInt64(0xff00_ff00_ff00_00ff), as: UInt64.self)
+        func camera(_ visible: Bool, frame: UnsafeMutableRawPointer? = nil, failed: Bool = false) -> Int32 {
+            fsViewfinder(raw, visible, failed, scale, frame, frame.map { UnsafeRawPointer($0) },
+                         2, 1, { $0.deallocate() }, labels, palette, wake)
+        }
+        precondition(camera(true, frame: pixels) == 0)
+        let preview = root.subviews.last!
+        preview.layoutSubtreeIfNeeded()
+        let image = preview.layer!.sublayers!.first { $0.contents != nil && $0.delegate == nil }!
+        precondition(image.position == NSPoint(x: preview.bounds.midX, y: preview.bounds.midY))
+        precondition(image.affineTransform().a == -1)
+        let shutter = preview.subviews.compactMap { $0 as? NSButton }.first { $0.tag == 2 }!
+        precondition(shutter.isEnabled)
+        shutter.performClick(nil)
+        precondition(camera(true) == 2)
+        precondition(camera(true, failed: true) == 0 && !shutter.isEnabled && image.isHidden)
+        precondition(camera(false) == 0 && preview.superview == nil)
+
+        func voice(_ frame: [Double]?, target: UInt64 = 1) -> Int32 {
+            guard let frame else { return fsVoiceBar(raw, nil, nil, nil, false, target, wake) }
+            return fsVoiceBar(raw, frame, labels, palette, true, target, wake)
+        }
+        let bar = [352.0, 60, 748, 44, scale, 0.5]
+        precondition(voice(bar) == 0)
+        let voiceView = root.subviews.last!
+        precondition(voiceView.frame.size == NSSize(width: 748, height: 44))
+        for button in voiceView.subviews.compactMap({ $0 as? NSButton }) {
+            button.performClick(nil)
+            precondition(voice(bar) == Int32(button.tag))
+            precondition(voice(bar) == 0)
+        }
+        voiceView.subviews.compactMap { $0 as? NSButton }.first!.performClick(nil)
+        precondition(voice(bar, target: 2) == 0)
+        precondition(voice(nil) == 0 && voiceView.superview == nil)
+        repaints = 0
         let point = NSPoint(x: 354, y: 120)
         precondition(split.hitTest(point) === split)
         precondition(split.hitTest(NSPoint(x: 10, y: 120)) == nil)

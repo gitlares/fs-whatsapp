@@ -90,7 +90,7 @@ struct FfiFrame {
     w: f64,
     h: f64,
     ppp: f64,
-    hidden: u8,
+    disabled: u8,
     signature: u64,
     items: *const FfiItem,
     count: usize,
@@ -166,8 +166,8 @@ pub(crate) struct Badge {
 /// What one frame asks of the view.
 pub(crate) struct Frame {
     pub rect: [f32; 4],
-    /// Laid out but not shown: egui draws the plates this frame.
-    pub hidden: bool,
+    /// Keep the rail visible while a dialog or popup owns interaction.
+    pub disabled: bool,
     pub items: Vec<Item>,
     pub style: Style,
 }
@@ -186,11 +186,6 @@ thread_local! {
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
-}
-
-/// Whether the view exists, so that a frame may leave the plates to it.
-pub(crate) fn ready() -> bool {
-    with(|state| state.exists)
 }
 
 /// Hands the view this frame's destinations.
@@ -271,7 +266,7 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
         w: f64::from(pending.rect[2]),
         h: f64::from(pending.rect[3]),
         ppp: f64::from(ppp),
-        hidden: u8::from(pending.hidden),
+        disabled: u8::from(pending.disabled),
         signature: signature(&pending),
         items: items.as_ptr(),
         count: items.len(),
@@ -280,19 +275,12 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     // SAFETY: host borrows the main-thread NSView. AppKit copies every string
     // during the call and retains only the static callback.
     let ok = unsafe { fs_rail(view, &raw const call, notify) };
-    let created = with(|state| {
-        let created = ok && !state.exists;
-        state.exists = ok;
-        created
-    });
-    if created {
-        // The first frame had to draw the plates itself; the next leaves them.
-        super::wake_process();
-    }
+    with(|state| state.exists = ok);
 }
 
 /// Release the old window's repaint handle and the view before the shell reopens.
 pub fn close() {
+    crate::ui::accounts::close();
     let host = with(|state| std::mem::take(&mut state.host));
     if host != 0 && objc2::MainThreadMarker::new().is_some() {
         // SAFETY: the view lives as long as the window being closed.
@@ -371,7 +359,7 @@ mod tests {
     fn a_changed_destination_changes_the_signature() {
         let frame = |items: Vec<Item>| Frame {
             rect: [0.0; 4],
-            hidden: false,
+            disabled: false,
             items,
             style: Style::default(),
         };

@@ -1,20 +1,11 @@
-//! The message composer as AppKit's own text view inside a system Liquid Glass
-//! capsule (`composer.m`). Rust stays the source of truth: `App::composer` is
-//! the draft, egui's `TextEdit` state for `composer_id()` keeps the caret and
-//! selection (so every action that reads or moves the caret works as before),
-//! and the native view reports each edit, selection and key through
-//! `notify`. egui still lays the capsule out, keeps the Tab stops, the hover
-//! and the clicks of the buttons (the glass lets the pointer through
-//! everywhere but the text), and applies the actions. AppKit draws the text,
-//! the placeholder, the buttons' pictures and the glass.
-//!
-//! Headless fixtures, macOS before 26,
-//! and any frame where a popup or dialog may draw over the composer keep
-//! egui's editor, which stays the reference.
+//! AppKit text view inside a system Liquid Glass capsule. Rust keeps the
+//! draft, its owner and the last confirmed native selection. UTF-16 offsets
+//! live only at the AppKit boundary. The host supplies layout, shortcuts
+//! and explicit changes to the selection.
 use crate::app::App;
 use crate::macos::WindowHost;
-use egui::{Color32, Context, Event, Id, Key, Modifiers, RawInput, Rect};
 use std::{cell::RefCell, ffi::c_void};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -131,8 +122,12 @@ pub(crate) struct Edit {
 struct State {
     host: usize,
     edit: Option<Edit>,
-    keys: Vec<Event>,
-    inserts: Vec<String>,
+    keys: Vec<KeyPress>,
+    hosted: bool,
+    failed: bool,
+    placement: Option<Placement>,
+    buttons: Vec<ButtonSpec>,
+    inserts: String,
     paste: bool,
     focus_gained: bool,
     focus_lost: bool,
@@ -145,7 +140,7 @@ struct State {
     selection: Option<(usize, usize)>,
     /// The draft's owner (chat, edit) the native text was last given.
     generation: Option<u64>,
-    /// A suggestion list is showing: its keys cross to egui.
+    /// A suggestion list is showing. Its shortcuts go to the window.
     suggestions: bool,
     live: bool,
 }
@@ -158,11 +153,24 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
 }
 
-fn key() -> Id {
-    Id::unique("native-composer")
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    ArrowUp,
+    ArrowDown,
+    Enter,
+    Escape,
+    Tab,
 }
 
-/// The keys of the native text that egui owns, by the number it sends.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KeyPress {
+    pub key: Key,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub command: bool,
+}
+
 pub(crate) fn key_of(code: i64) -> Option<Key> {
     Some(match code {
         1 => Key::ArrowUp,
@@ -195,22 +203,13 @@ extern "C" fn notify(kind: i32, bytes: *const u8, len: usize, a: i64, b: i64) {
             }
             2 => {
                 if let Some(key) = key_of(a) {
-                    let modifiers = Modifiers {
+                    state.keys.push(KeyPress {
+                        key,
                         shift: b & 1 != 0,
                         ctrl: b & 2 != 0,
                         alt: b & 4 != 0,
-                        mac_cmd: b & 8 != 0,
                         command: b & 8 != 0,
-                    };
-                    for pressed in [true, false] {
-                        state.keys.push(Event::Key {
-                            key,
-                            physical_key: None,
-                            pressed,
-                            repeat: false,
-                            modifiers,
-                        });
-                    }
+                    });
                 }
             }
             4 => state.focus_gained = true,
@@ -249,17 +248,16 @@ pub(crate) fn draft_spans(text: &str) -> Vec<FfiSpan> {
             }
         })
         .collect();
-    let (_, clusters) = crate::emoji::editor_job(text, &egui::TextFormat::default());
-    for (first, count, _) in clusters {
-        let (start, end) = (
-            first.min(utf16_at.len() - 1),
-            (first + count).min(utf16_at.len() - 1),
-        );
-        spans.push(FfiSpan {
-            start: utf16_at[start] as u64,
-            len: (utf16_at[end] - utf16_at[start]) as u64,
-            flags: EMOJI_FLAG,
-        });
+    // Use the same Unicode catalogue as the picker without creating a
+    // layout job or loading a font just to identify enlarged emoji spans.
+    for (byte, cluster) in text.grapheme_indices(true) {
+        if !cluster.is_ascii() && crate::emoji::lookup(cluster).is_some() {
+            spans.push(FfiSpan {
+                start: of_byte(byte) as u64,
+                len: cluster.encode_utf16().count() as u64,
+                flags: EMOJI_FLAG,
+            });
+        }
     }
     spans
 }
@@ -314,54 +312,35 @@ pub(crate) fn inserted<'a>(old: &str, new: &'a str) -> &'a str {
     &new[prefix..new.len() - suffix]
 }
 
-/// The live window hosts AppKit from its first frame. Headless tests draw
-/// egui's editor.
-pub fn begin(ctx: &Context) {
-    ctx.data_mut(|data| {
-        data.get_temp_mut_or_insert_with(key(), || true);
-    });
+pub fn begin() {
     with(|state| {
-        // Suggestion lists set it again each frame they draw.
+        state.hosted = !state.failed;
         state.suggestions = false;
+        state.placement = None;
+        state.buttons.clear();
     });
 }
 
-/// Feeds the native text's keys, a paste of a picture or a file, and the
-/// letter that moved focus from the chat list into the composer.
-pub fn input(ctx: &Context, input: &mut RawInput) {
+/// Consume the native shortcuts and pending file/image paste once.
+pub(crate) fn take_input() -> Option<(Vec<KeyPress>, bool)> {
     with(|state| {
-        if !state.live {
-            state.keys.clear();
-            state.paste = false;
-            return;
-        }
-        input.events.append(&mut state.keys);
-        if std::mem::take(&mut state.paste) {
-            // `take_drops_and_pastes` finds the picture or files itself.
-            input.events.push(Event::Paste(String::new()));
-        }
-        if ctx.memory(|memory| memory.has_focus(crate::ui::conversation::composer_id())) {
-            let mut kept = Vec::new();
-            for event in std::mem::take(&mut input.events) {
-                match event {
-                    Event::Text(text) => state.inserts.push(text),
-                    other => kept.push(other),
-                }
-            }
-            input.events = kept;
-        }
-    });
+        let keys = std::mem::take(&mut state.keys);
+        let paste = std::mem::take(&mut state.paste);
+        state.live.then_some((keys, paste))
+    })
 }
 
-/// The transcript shares the native host even when a sheet covers the editor.
-pub(super) fn hosted(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(key()).unwrap_or(false))
+/// Text typed in the chat list after focus moved into the composer.
+pub(crate) fn insert(text: &str) {
+    with(|state| state.inserts.push_str(text));
 }
 
-/// Whether the composer may be AppKit's this frame: the window hosts it, and
-/// nothing draws over it.
-pub(crate) fn usable(app: &App, ctx: &Context) -> bool {
-    hosted(ctx)
+pub(super) fn hosted() -> bool {
+    with(|state| state.hosted)
+}
+
+pub(crate) fn usable(app: &App, popup: bool) -> bool {
+    hosted()
         && app.accounts.get(app.active).is_some()
         && !app.app_lock.is_locked()
         && app.dialog.is_none()
@@ -369,7 +348,7 @@ pub(crate) fn usable(app: &App, ctx: &Context) -> bool {
         && !app.media_overlay_up()
         && app.reaction_target.is_none()
         && !app.dropping
-        && !egui::Popup::is_any_open(ctx)
+        && !popup
 }
 
 /// The text view's own content height and line height, once it has laid out.
@@ -384,13 +363,17 @@ pub(crate) fn suggest() {
 
 /// The edit AppKit reported since the last frame, unless Rust changed the
 /// draft meanwhile (an action, a send, another chat), which then wins.
-pub(crate) fn take_edit(app: &App) -> Option<Edit> {
+pub(crate) fn take_edit(app: &App) -> Option<(Edit, (usize, usize))> {
     with(|state| {
         let mut edit = state.edit.take()?;
         if !state.live {
             return None;
         }
-        if state.known != app.composer {
+        if state.known != app.composer
+            || state
+                .generation
+                .is_some_and(|owner| owner != app.composer_owner_key())
+        {
             return None;
         }
         // A selection report that already carries other text is an edit.
@@ -399,7 +382,7 @@ pub(crate) fn take_edit(app: &App) -> Option<Edit> {
         let from = chars_before(&edit.text, edit.start);
         let to = chars_before(&edit.text, edit.start + edit.len);
         state.selection = Some((from, to));
-        Some(edit)
+        Some((edit, (from, to)))
     })
 }
 
@@ -419,25 +402,12 @@ pub(crate) fn take_formats() -> Vec<u8> {
     with(|state| std::mem::take(&mut state.formats))
 }
 
-/// Where the caret and selection stand, which egui's text state holds for
-/// every action that reads them.
-pub(crate) fn store_selection(ctx: &Context, id: Id, from: usize, to: usize) {
-    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-    state
-        .cursor
-        .set_char_range(Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(from),
-            egui::text::CCursor::new(to),
-        )));
-    egui::TextEdit::store_state(ctx, id, state);
-}
-
 /// A button the capsule draws.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ButtonSpec {
-    pub rect: Rect,
-    pub ink: Color32,
-    pub fill: Color32,
+    pub rect: [f32; 4],
+    pub ink: [u8; 4],
+    pub fill: [u8; 4],
     pub circle: bool,
     pub ring: bool,
     pub size: f32,
@@ -448,96 +418,72 @@ pub(crate) struct ButtonSpec {
 /// Where and how this frame's capsule is drawn.
 #[derive(Clone)]
 pub(crate) struct Placement {
-    pub pill: Rect,
-    pub text: Rect,
+    pub pill: [f32; 4],
+    pub text: [f32; 4],
     pub inset: f32,
     pub radius: f32,
     pub font: f32,
     pub hint: String,
     pub label: String,
     pub menu: [String; 4],
-    pub ink: Color32,
-    pub dim: Color32,
-    pub accent: Color32,
+    pub ink: [u8; 4],
+    pub dim: [u8; 4],
+    pub accent: [u8; 4],
     pub enter_sends: bool,
     pub generation: u64,
     pub ring_width: f32,
 }
 
-pub(crate) fn describe_button(ctx: &Context, spec: ButtonSpec) {
-    ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Vec<ButtonSpec>>(key().with("buttons"))
-            .push(spec)
+pub(crate) fn describe_button(spec: ButtonSpec) {
+    with(|state| state.buttons.push(spec));
+}
+
+pub(crate) fn place(placement: Placement) {
+    with(|state| state.placement = Some(placement));
+}
+
+pub fn sync(
+    app: &App,
+    ppp: f32,
+    popup: bool,
+    focus: bool,
+    wanted: Option<(usize, usize)>,
+    host: WindowHost<'_>,
+) {
+    let Some(view) = host.view() else { return };
+    let (placement, buttons) = with(|state| {
+        state.host = view as usize;
+        (state.placement.take(), std::mem::take(&mut state.buttons))
     });
-}
-
-pub(crate) fn place(ctx: &Context, placement: Placement) {
-    ctx.data_mut(|data| data.insert_temp(key().with("placement"), placement));
-}
-
-fn rgba(color: Color32) -> [u8; 4] {
-    color.to_srgba_unmultiplied()
-}
-
-fn rect4(rect: Rect) -> [f64; 4] {
-    [rect.min.x, rect.min.y, rect.width(), rect.height()].map(f64::from)
-}
-
-/// Called after layout: shows, moves or removes the capsule.
-pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
-    let Some(view) = host.view() else {
-        return;
-    };
-    with(|state| state.host = view as usize);
-    let (enabled, placement, buttons) = ctx.data_mut(|data| {
-        (
-            data.get_temp::<bool>(key()),
-            {
-                let placement = data.get_temp::<Placement>(key().with("placement"));
-                data.remove::<Placement>(key().with("placement"));
-                placement
-            },
-            data.remove_temp::<Vec<ButtonSpec>>(key().with("buttons"))
-                .unwrap_or_default(),
-        )
-    });
-    if enabled.is_none() {
-        return;
-    }
-    let placement = placement.filter(|_| usable(app, ctx));
+    let placement = placement.filter(|_| usable(app, popup));
     let Some(place) = placement else {
         // SAFETY: only removes the capsule when there is one.
         unsafe { fs_composer_remove(view) };
         with(|state| {
+            // Do not retain drafts, formatting requests or focus reports
+            // after the owning text view has gone away.
             state.live = false;
             state.edit = None;
             state.keys.clear();
             state.inserts.clear();
             state.paste = false;
+            state.focus_gained = false;
+            state.focus_lost = false;
+            state.formats.clear();
+            state.known.clear();
+            state.selection = None;
+            state.used = None;
+            state.generation = None;
         });
         return;
     };
-    let id = crate::ui::conversation::composer_id();
-    let focus = ctx.memory(|memory| memory.has_focus(id));
-    // The caret egui's state holds, when it is not what the text view has.
-    let wanted = egui::TextEdit::load_state(ctx, id)
-        .and_then(|state| state.cursor.char_range())
-        .map(|range| {
-            let (a, b) = (range.primary.index.0, range.secondary.index.0);
-            (a.min(b), a.max(b))
-        })
-        .map(|(a, b)| {
-            (
-                a.min(app.composer.chars().count()),
-                b.min(app.composer.chars().count()),
-            )
-        });
     let (suggestions, insert, push_selection) = with(|state| {
         // Another draft (a chat, an edit): its caret is set, at the end when
-        // egui's state holds none that fits.
-        let renewed = state.generation != Some(place.generation);
+        // the window has no active selection.
+        let renewed = !state.live || state.generation != Some(place.generation);
         state.generation = Some(place.generation);
         let end = app.composer.chars().count();
+        let wanted = wanted.map(|(a, b)| (a.min(b).min(end), a.max(b).min(end)));
         let push = if renewed {
             Some(wanted.unwrap_or((end, end)))
         } else {
@@ -547,28 +493,24 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
             state.selection = Some(wanted);
         }
         state.known.clone_from(&app.composer);
-        (
-            state.suggestions,
-            std::mem::take(&mut state.inserts).concat(),
-            push,
-        )
+        (state.suggestions, std::mem::take(&mut state.inserts), push)
     });
     let (sel_start, sel_len) = push_selection.map_or((0, 0), |(from, to)| {
         let start = units_before(&app.composer, from);
         (start, units_before(&app.composer, to) - start)
     });
     let call = FfiFrame {
-        ppp: f64::from(ctx.pixels_per_point()),
-        pill: rect4(place.pill),
-        text: rect4(place.text),
+        ppp: f64::from(ppp),
+        pill: place.pill.map(f64::from),
+        text: place.text.map(f64::from),
         radius: f64::from(place.radius),
         font: f64::from(place.font),
         inset: f64::from(place.inset),
         emoji_scale: f64::from(crate::markup::EMOJI_SCALE),
         ring_width: f64::from(place.ring_width),
-        ink: rgba(place.ink),
-        dim: rgba(place.dim),
-        accent: rgba(place.accent),
+        ink: place.ink,
+        dim: place.dim,
+        accent: place.accent,
         focus: u8::from(focus),
         enter_sends: u8::from(place.enter_sends),
         suggestions: u8::from(suggestions),
@@ -590,9 +532,9 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
     let items: Vec<FfiButton> = buttons
         .iter()
         .map(|button| FfiButton {
-            rect: rect4(button.rect),
-            ink: rgba(button.ink),
-            fill: rgba(button.fill),
+            rect: button.rect.map(f64::from),
+            ink: button.ink,
+            fill: button.fill,
             circle: u8::from(button.circle),
             ring: u8::from(button.ring),
             icon_size: f64::from(button.size),
@@ -612,11 +554,12 @@ pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
             spans,
         )
     };
-    with(|state| state.live = ok);
+    with(|state| {
+        state.live = ok;
+        state.failed = !ok;
+    });
     if !ok {
-        // No glass on this system: egui keeps the field for good.
-        ctx.data_mut(|data| data.insert_temp(key(), false));
-        ctx.request_repaint();
+        super::wake_process();
     }
 }
 
@@ -723,17 +666,17 @@ pub(crate) mod fixture {
         );
     }
 
+    pub fn inserted_text() -> String {
+        with(|state| std::mem::take(&mut state.inserts))
+    }
+
     pub fn focus_gained() {
         notify(4, std::ptr::null(), 0, 0, 0);
     }
 
     /// The capsule and text rectangles a frame described, and its buttons.
-    pub fn described(ctx: &Context) -> Option<(Placement, Vec<ButtonSpec>)> {
-        let placement = ctx.data(|data| data.get_temp::<Placement>(key().with("placement")))?;
-        let buttons = ctx
-            .data(|data| data.get_temp::<Vec<ButtonSpec>>(key().with("buttons")))
-            .unwrap_or_default();
-        Some((placement, buttons))
+    pub fn described() -> Option<(Placement, Vec<ButtonSpec>)> {
+        with(|state| Some((state.placement.clone()?, state.buttons.clone())))
     }
 }
 
@@ -789,14 +732,20 @@ mod tests {
         assert!(draft_spans("plain text").is_empty());
         // UTF-16: the emoji's two units come after "ab ".
         let spans = draft_spans("ab 😀 *x*");
-        assert!(
-            spans.contains(&FfiSpan {
-                start: 3,
-                len: 2,
-                flags: EMOJI_FLAG
-            }) || crate::emoji::editor_job("😀", &egui::TextFormat::default())
-                .1
-                .is_empty()
+        assert!(spans.contains(&FfiSpan {
+            start: 3,
+            len: 2,
+            flags: EMOJI_FLAG
+        }));
+        // A joined emoji spans all its scalars but has a single style run.
+        let joined = "👩🏽‍💻";
+        assert_eq!(
+            draft_spans(joined),
+            [FfiSpan {
+                start: 0,
+                len: joined.encode_utf16().count() as u64,
+                flags: EMOJI_FLAG,
+            }]
         );
         // A paragraph in a right-to-left script keeps its offsets too.
         assert!(
@@ -818,13 +767,14 @@ mod tests {
         with(|state| state.known = "hola".into());
         // A selection alone is not an edit.
         notify(1, b"hola".as_ptr(), 4, 4, 0);
-        let moved = take_edit(&app).unwrap();
+        let (moved, _) = take_edit(&app).unwrap();
         assert!(!moved.changed);
         // Typing is, and reports the text AppKit holds (UTF-16 selection).
         let typed = "hola 😀";
         notify(0, typed.as_ptr(), typed.len(), 7, 0);
         notify(1, typed.as_ptr(), typed.len(), 7, 0);
-        let edit = take_edit(&app).unwrap();
+        let (edit, selection) = take_edit(&app).unwrap();
+        assert_eq!(selection, (6, 6));
         assert!(edit.changed);
         assert_eq!((edit.text.as_str(), edit.start), (typed, 7));
         assert_eq!(with(|state| state.selection), Some((6, 6)));
@@ -844,11 +794,18 @@ mod tests {
         notify(0, b"xy".as_ptr(), 2, 2, 0);
         // The draft was cleared by a send since the view last held "x".
         assert!(take_edit(&app).is_none());
+        // Equal drafts in two chats must not let a delayed edit cross owners.
+        with(|state| {
+            state.known.clear();
+            state.generation = Some(app.composer_owner_key().wrapping_add(1));
+        });
+        notify(0, b"x".as_ptr(), 1, 1, 0);
+        assert!(take_edit(&app).is_none());
         close();
     }
 
     #[test]
-    fn the_keys_that_cross_are_egui_shortcuts() {
+    fn the_native_shortcuts_preserve_modifiers() {
         live();
         for (code, key) in [
             (1, Key::ArrowUp),
@@ -863,48 +820,21 @@ mod tests {
         // Shift+Tab and Command+Enter keep their modifiers.
         notify(2, std::ptr::null(), 0, 5, 1);
         notify(2, std::ptr::null(), 0, 3, 8);
-        let mut raw = RawInput::default();
-        input(&Context::default(), &mut raw);
-        assert_eq!(raw.events.len(), 14);
-        assert!(matches!(
-            raw.events[10],
-            Event::Key { key: Key::Tab, modifiers, pressed: true, .. } if modifiers.shift
-        ));
-        assert!(matches!(
-            raw.events[12],
-            Event::Key { key: Key::Enter, modifiers, pressed: true, .. } if modifiers.command
-        ));
+        let (keys, paste) = take_input().unwrap();
+        assert_eq!(keys.len(), 7);
+        assert!(!paste);
+        assert!(keys[5].shift && keys[5].key == Key::Tab);
+        assert!(keys[6].command && keys[6].key == Key::Enter);
+        assert_eq!(take_input(), Some((vec![], false)));
         close();
     }
 
     #[test]
-    fn a_paste_of_a_picture_reaches_egui_as_a_paste_and_a_listed_letter_stays_in_the_text() {
+    fn a_paste_notification_is_consumed_only_once() {
         live();
         notify(6, std::ptr::null(), 0, 0, 0);
-        let ctx = Context::default();
-        let mut raw = RawInput::default();
-        input(&ctx, &mut raw);
-        assert!(matches!(raw.events.as_slice(), [Event::Paste(text)] if text.is_empty()));
-        // The letter from the chat list goes to the text view, not to egui,
-        // once the composer holds focus; elsewhere it stays egui's.
-        let letter = || RawInput {
-            events: vec![Event::Text("é".into())],
-            ..Default::default()
-        };
-        let mut raw = letter();
-        input(&ctx, &mut raw);
-        assert_eq!(raw.events.len(), 1);
-        let mut output = ctx.run_ui(RawInput::default(), |ui| {
-            ui.memory_mut(|memory| memory.request_focus(crate::ui::conversation::composer_id()));
-        });
-        output.textures_delta.clear();
-        let mut raw = letter();
-        input(&ctx, &mut raw);
-        assert!(raw.events.is_empty());
-        assert_eq!(
-            with(|state| std::mem::take(&mut state.inserts)),
-            vec!["é".to_owned()]
-        );
+        assert_eq!(take_input(), Some((vec![], true)));
+        assert_eq!(take_input(), Some((vec![], false)));
         close();
     }
 
@@ -923,19 +853,10 @@ mod tests {
 
     #[test]
     fn nothing_is_hosted_without_a_live_window() {
-        let ctx = Context::default();
-        let root = tempfile::tempdir().unwrap();
-        let (app, _events) = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            Default::default(),
-        );
-        // Headless fixtures never call `begin`, so egui's editor stays.
-        assert!(!usable(&app, &ctx));
-        begin(&ctx);
-        assert!(
-            ctx.data(|data| data.get_temp::<bool>(key()))
-                .unwrap_or(false)
-        );
+        close();
+        assert!(!hosted());
+        begin();
+        assert!(hosted());
         close();
     }
 }

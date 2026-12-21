@@ -7,6 +7,7 @@
 //! [`crate::calls::CallUpdate`], which the worker fills from the protocol's
 //! own events. This module draws them and pushes [`Action`]s.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, TextureOptions, Vec2, vec2};
@@ -18,6 +19,58 @@ use crate::macos::call_controls::{self, Kind, Look, Menu};
 use crate::model::Action;
 use crate::theme::{self, Icon, Palette};
 use crate::ui::widgets;
+
+/// Hold the worker's allocation until this participant actually gets a
+/// visible tile. After the first presentation, both the frame and texture
+/// share the same image, including across a window reattachment.
+pub struct CallFrame {
+    raw: Option<Arc<crate::model::RgbaImage>>,
+    displayed: Option<Arc<egui::ColorImage>>,
+}
+
+impl From<Arc<crate::model::RgbaImage>> for CallFrame {
+    fn from(image: Arc<crate::model::RgbaImage>) -> Self {
+        Self {
+            raw: Some(image),
+            displayed: None,
+        }
+    }
+}
+
+// The tour supplies already prepared stills and clips.
+#[cfg(any(test, feature = "demo"))]
+impl From<Arc<egui::ColorImage>> for CallFrame {
+    fn from(image: Arc<egui::ColorImage>) -> Self {
+        Self {
+            raw: None,
+            displayed: Some(image),
+        }
+    }
+}
+
+impl CallFrame {
+    pub(crate) fn present(&mut self) -> Arc<egui::ColorImage> {
+        let image = self.displayed.get_or_insert_with(|| {
+            let raw = self.raw.take().expect("a fresh frame owns its pixels");
+            Arc::new(crate::bounded_image::texture_image(Arc::unwrap_or_clone(
+                raw,
+            )))
+        });
+        Arc::clone(image)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolution(&self) -> [usize; 2] {
+        if let Some(image) = &self.raw {
+            image.size
+        } else {
+            self.displayed
+                .as_ref()
+                .expect("the frame has been presented")
+                .resolution()
+        }
+    }
+}
 
 /// The area's id, so the surface keeps its place in the layer order.
 const SURFACE: &str = "fs-whats-call-surface";
@@ -43,8 +96,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let palette = app.palette;
-    // Whether AppKit's glass draws this frame's controls, asked once.
-    call_controls::usable(app, ctx);
+    // A fixture can hold the old menu open for a screenshot.
+    #[cfg(any(test, feature = "demo"))]
+    if app.open_call_device_menu.is_some() {
+        call_controls::suspend();
+    }
+    if app.dialog.is_some() || app.app_lock.is_locked() || egui::Popup::is_any_open(ctx) {
+        call_controls::suspend();
+    }
     let peer = app.call_name();
     let picture = app.call_avatar();
     let people = app.call_people();
@@ -171,7 +230,7 @@ fn live(
     // The peer's picture fills the window when there is one, and everything
     // else is drawn over it.
     let remote = (call.video && call.remote_video)
-        .then(|| app.call_remote_frame.clone())
+        .then(|| app.call_remote_frame.as_mut().map(CallFrame::present))
         .flatten();
     if let Some(image) = &remote {
         let at = fit_inside(screen, image_size(image));
@@ -329,8 +388,40 @@ fn corner_buttons(
     });
 }
 
-/// How wide the glass under a corner button is, as the chat header's.
-const CORNER_GLASS: f32 = 36.0;
+/// Reserve keyboard traversal and the button position for the AppKit strip.
+/// Only the window layout needs the response. The native control receives
+/// logical bounds and a focus flag, and returns one-shot events by kind.
+fn native_control(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    look: Look,
+    ring: Color32,
+) -> Option<(egui::Response, call_controls::Input)> {
+    if !call_controls::available() {
+        return None;
+    }
+    let sense = if look.enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    theme::reveal_focus(&response);
+    theme::focus_outline(ui, response.id, Rect::NOTHING, 0.0);
+    #[cfg(any(test, feature = "demo"))]
+    crate::ui::focus::name_button(ui.ctx(), &look.tooltip, response.id);
+    let keyboard = ui.ctx().data(|data| {
+        data.get_temp::<bool>(theme::keyboard_focus_id())
+            .unwrap_or(false)
+    });
+    let input = call_controls::place(
+        look,
+        super::bounds(rect),
+        keyboard && ui.ctx().memory(|m| m.has_focus(response.id)),
+        ring.to_srgba_unmultiplied(),
+    );
+    Some((response, input))
+}
 
 /// One of the two small buttons along the top: the system's glass when
 /// AppKit hosts it, else egui's frameless icon. True when it was clicked.
@@ -343,10 +434,19 @@ fn corner_button(
     tooltip: &str,
     ring: Color32,
 ) -> bool {
-    let look = Look::new(kind, CORNER_GLASS, size, icon, tint, None, tooltip, true);
+    let look = Look::new(
+        kind,
+        crate::macos::header::GLASS,
+        size,
+        icon,
+        tint.to_srgba_unmultiplied(),
+        None,
+        tooltip,
+        true,
+    );
     let slot_size = Vec2::splat(size + theme::ICON_BUTTON_PAD);
-    match call_controls::slot(ui, slot_size, &look, ring) {
-        Some(slot) => slot.clicked(),
+    match native_control(ui, slot_size, look, ring) {
+        Some((response, input)) => input.pressed || response.clicked(),
         None => theme::icon_button(ui, icon, size, tint, hover, tooltip).clicked(),
     }
 }
@@ -355,7 +455,7 @@ fn corner_button(
 fn own_preview(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette, area: Rect) {
     if call.video
         && call.camera_on
-        && let Some(image) = app.call_local_frame.clone()
+        && let Some(image) = app.call_local_frame.as_mut().map(CallFrame::present)
     {
         let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
         let size = fit_inside(Rect::from_min_size(area.min, bounds), image_size(&image)).size();
@@ -536,17 +636,15 @@ fn control(
         CONTROL,
         CONTROL * 0.46,
         icon,
-        tint,
-        (!neutral).then_some(fill),
+        tint.to_srgba_unmultiplied(),
+        (!neutral).then(|| fill.to_srgba_unmultiplied()),
         tooltip,
         enabled,
     );
-    if let Some(slot) = call_controls::slot(ui, Vec2::splat(CONTROL), &look, palette.accent) {
-        let clicked = slot.clicked();
-        return Control {
-            response: slot.response,
-            clicked,
-        };
+    if let Some((response, input)) = native_control(ui, Vec2::splat(CONTROL), look, palette.accent)
+    {
+        let clicked = input.pressed || response.clicked();
+        return Control { response, clicked };
     }
     let response = ui
         .add_enabled_ui(enabled, |ui| {
@@ -791,7 +889,7 @@ fn device_menu(
         MENU_ARROW,
         MENU_ARROW * 0.46,
         Icon::ChevronUp,
-        palette.text,
+        palette.text.to_srgba_unmultiplied(),
         None,
         &tip,
         enabled,
@@ -808,10 +906,10 @@ fn device_menu(
                 .map_or(0, |index| index + 1),
         ),
     });
-    if let Some(slot) =
-        call_controls::slot(&mut corner, Vec2::splat(MENU_ARROW), &look, palette.accent)
+    if let Some((_, input)) =
+        native_control(&mut corner, Vec2::splat(MENU_ARROW), look, palette.accent)
     {
-        if let Some(pick) = slot.picked() {
+        if let Some(pick) = input.picked {
             let device = pick
                 .checked_sub(1)
                 .and_then(|index| devices.get(index))
@@ -1131,9 +1229,10 @@ fn group_live(
     // Those in the call first, then our own camera while it runs, then those
     // only asked to it; past the most a grid holds, the last tile counts the
     // rest.
-    let camera = (call.video && call.camera_on)
-        .then(|| app.call_local_frame.clone())
-        .flatten();
+    let camera = app
+        .call_local_frame
+        .as_mut()
+        .filter(|_| call.video && call.camera_on);
     let mut tiles: Vec<Tile<'_>> = who
         .people
         .iter()
@@ -1171,7 +1270,11 @@ fn group_live(
             // off.
             Tile::Person(person) => match person
                 .video
-                .then(|| app.call_member_frames.get(&person.id).cloned())
+                .then(|| {
+                    app.call_member_frames
+                        .get_mut(&person.id)
+                        .map(CallFrame::present)
+                })
                 .flatten()
             {
                 Some(image) => {
@@ -1187,7 +1290,8 @@ fn group_live(
             },
             // Our own camera takes a tile of its own beside the others rather
             // than floating over one of them.
-            Tile::Me(image) => {
+            Tile::Me(frame) => {
+                let image = frame.present();
                 let texture = call_texture(
                     ui,
                     &mut app.call_local_texture,
@@ -1225,7 +1329,7 @@ fn group_live(
 enum Tile<'a> {
     Person(&'a CallPerson),
     /// Our own camera's picture.
-    Me(std::sync::Arc<egui::ColorImage>),
+    Me(&'a mut CallFrame),
     /// Ourselves while our camera is off, or on a voice call.
     MyPhoto(&'a CallPerson),
     /// How many more are on the call than the grid holds.
@@ -1468,6 +1572,52 @@ pub(crate) fn call_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_presentation_consumes_a_worker_frame_and_reuses_its_allocation() {
+        let image = Arc::new(crate::model::RgbaImage::filled([4, 2], [1, 2, 3, 255]));
+        let pixels = image.words.as_ptr().cast::<u8>();
+        let mut frame = CallFrame::from(image);
+        assert!(frame.displayed.is_none());
+        assert_eq!(frame.resolution(), [4, 2]);
+        let first = frame.present();
+        assert!(frame.raw.is_none());
+        assert_eq!(first.as_raw().as_ptr(), pixels);
+        assert!(Arc::ptr_eq(&first, &frame.present()));
+    }
+
+    #[test]
+    fn the_native_slot_matches_the_control_size() {
+        let ctx = egui::Context::default();
+        let palette = Palette::messages_light();
+        theme::apply(&ctx, &palette);
+        call_controls::close();
+        for native in [false, true] {
+            if native {
+                call_controls::begin();
+            }
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let look = Look::new(
+                    Kind::Mute,
+                    CONTROL,
+                    25.0,
+                    Icon::Mic,
+                    palette.text.to_srgba_unmultiplied(),
+                    None,
+                    "Mute",
+                    true,
+                );
+                let slot = native_control(ui, Vec2::splat(CONTROL), look, palette.accent);
+                assert_eq!(slot.is_some(), native);
+                if let Some((response, input)) = slot {
+                    assert_eq!(response.rect.size(), Vec2::splat(CONTROL));
+                    assert!(!input.pressed);
+                }
+            });
+            output.textures_delta.clear();
+        }
+        call_controls::close();
+    }
 
     #[test]
     fn tiles_fill_the_room_without_overlapping() {
