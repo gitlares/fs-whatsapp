@@ -1054,8 +1054,10 @@ coding agent access to anyone's chats or enable a live integration.
   reader is away from that chat; a click carries the chat and the message
   id, so the reader lands on the announced message. macOS has no title bar:
   the content runs to the top. `src/macos.rs` keeps native application menus alive across window
-  recreation; `fastframe_titlebar::align_traffic_lights` centres the traffic
-  lights on the chat header. Linking retains
+  recreation. `swift/WindowChrome.swift` centres the traffic lights on the
+  chat header. `swift/Workspace.swift` hosts the list, chat and inspector
+  in one NSSplitView. Only a user drag changes a saved width. Exercise both
+  dividers with `tests/WorkspaceTests.swift` through `scripts/check`. Linking retains
   `ui::titlebar_strip`. Headers use `theme::traffic_light_inset` for the native buttons and `ui::titlebar_drag` to move the window.
 - Group delivery uses `archive::receipts`: save the recipients when filing an
   outgoing message, record each person's receipt, then take the least advanced

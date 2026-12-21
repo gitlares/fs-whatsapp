@@ -504,8 +504,6 @@ pub fn install(ctx: &egui::Context) {
     // Served by a loader that never forgets them, so `reduce_texture_memory`
     // below cannot leave an icon drawn at two sizes without bytes.
     fastframe_icons::install::<Icon>(ctx);
-    // The drawn caption buttons' fallback glyphs.
-    fastframe_titlebar::install(ctx);
     // Drop the raw bytes and the decoded pixels once a texture is on the GPU.
     // egui keeps all three copies of every image otherwise, and only ever
     // evicts the textures of SVGs.
@@ -1276,7 +1274,7 @@ pub fn readable_on(background: Color32, color: Color32, toward: Color32, target:
 
 /// AppKit reserves traffic lights at the leading edge outside fullscreen.
 pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
-    fastframe_titlebar::footprint(ctx, TOP_BAR_HEIGHT).left
+    crate::macos::chrome::traffic_light_inset(ctx)
 }
 
 /// Traffic-light strip used only while linking, before the chat header exists.

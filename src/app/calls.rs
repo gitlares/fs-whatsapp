@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{App, CALL_FAREWELL, notification_sound};
+use super::{App, CALL_FAREWELL, EventHost, notification_sound};
 use crate::backend::{Backend, Command};
 use crate::call_tones::Tone;
 use crate::calls::{CallPhase, CallUpdate};
@@ -217,10 +217,10 @@ impl App {
 
     /// Takes the window in or out of full screen for the call surface. Only
     /// the window moves; the call is not touched.
-    fn set_call_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+    fn set_call_fullscreen(&mut self, host: &impl EventHost, fullscreen: bool) {
         if self.call_fullscreen != fullscreen {
             self.call_fullscreen = fullscreen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+            host.call_fullscreen(fullscreen);
         }
     }
 
@@ -650,7 +650,7 @@ impl App {
     /// Per-frame upkeep: the farewell's end, a placing call that never heard
     /// back, full screen following the surface, the running timer, and the
     /// call's tone.
-    pub(super) fn tick_call(&mut self, ctx: &egui::Context) {
+    pub(super) fn tick_call(&mut self, host: &impl EventHost) {
         let now = Instant::now();
         if self.call_surface_until.is_some_and(|until| now >= until) {
             self.call_surface_until = None;
@@ -674,16 +674,16 @@ impl App {
         // Full screen belongs to the call surface while the reader is looking
         // at it: however the surface was put aside, the window comes back.
         if self.call_fullscreen && !self.call_surface_open() {
-            self.set_call_fullscreen(ctx, false);
+            self.set_call_fullscreen(host, false);
         }
         self.sync_call_tone();
         if let Some(until) = self.call_surface_until {
             // The farewell goes on time even with nothing else to draw.
-            ctx.request_repaint_after(until.saturating_duration_since(now));
+            host.wake_after(until.saturating_duration_since(now));
         }
         if self.call.as_ref().is_some_and(|call| call.phase.is_live()) {
             // The duration changes every second.
-            ctx.request_repaint_after(Duration::from_millis(500));
+            host.wake_after(Duration::from_millis(500));
         }
     }
 
@@ -692,7 +692,7 @@ impl App {
     pub(super) fn apply_call_action(
         &mut self,
         action: Action,
-        ctx: &egui::Context,
+        host: &impl EventHost,
     ) -> Option<Action> {
         match action {
             Action::StartCall(chat) | Action::StartVideoCall(chat) if self.call_live() => {
@@ -741,14 +741,14 @@ impl App {
                 if !self.call_is_private() {
                     self.call_surface_hidden = false;
                 } else if self.call_account.as_ref() == Some(&self.account().id) {
-                    self.apply(Action::OpenLockedFolder, ctx);
+                    self.apply(Action::OpenLockedFolder, host);
                 }
             }
             Action::ReturnToCall => {}
             Action::ToggleCallFullscreen => {
                 if self.call.is_some() {
                     let fullscreen = !self.call_fullscreen;
-                    self.set_call_fullscreen(ctx, fullscreen);
+                    self.set_call_fullscreen(host, fullscreen);
                 }
             }
             other => return Some(other),

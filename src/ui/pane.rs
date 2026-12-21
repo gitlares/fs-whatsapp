@@ -10,6 +10,7 @@ use egui::{pos2, vec2};
 use jiff::civil::Date;
 
 use crate::app::App;
+use crate::macos::split::{self, Inspector, InspectorKind};
 use crate::model::{Action, ChatKind, Message};
 use crate::theme::{self, Icon, Palette};
 use crate::util;
@@ -119,17 +120,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
         return None;
     }
     let wanted = app.settings.search_pane_width;
-    match dock(app, ui, "chat-search-pane", wanted, |app, ui| {
-        search(app, ui, false)
-    }) {
-        Docking::Docked { width, wanted } => {
-            // Only a drag moves the edge off the width asked for.
-            if (width - wanted).abs() > 1.0 {
-                app.settings.search_pane_width = width;
-                app.actions.push(Action::SettingsChanged);
-            }
-            None
-        }
+    match dock(app, ui, wanted, |app, ui| search(app, ui, false)) {
+        Docking::Docked => None,
         Docking::Overlay(region) => Some(region),
     }
 }
@@ -142,10 +134,9 @@ pub fn show_overlay(app: &mut App, ctx: &egui::Context, region: Rect) {
     });
 }
 
-/// Where [`dock`] put a pane: docked at the right, at the width it took
-/// and the width it was asked for, or left for an overlay over `region`.
+/// Floating panels leave the entire conversation region available.
 pub(super) enum Docking {
-    Docked { width: f32, wanted: f32 },
+    Docked,
     Overlay(Rect),
 }
 
@@ -155,7 +146,6 @@ pub(super) enum Docking {
 pub(super) fn dock(
     app: &mut App,
     ui: &mut egui::Ui,
-    id: &str,
     wanted: f32,
     contents: impl FnOnce(&mut App, &mut egui::Ui),
 ) -> Docking {
@@ -163,7 +153,15 @@ pub(super) fn dock(
     if region.width() < MIN_WIDTH + CONVERSATION_MIN {
         return Docking::Overlay(region);
     }
-    docked(app, ui, id, wanted, MIN_WIDTH, CONVERSATION_MIN, contents)
+    docked(
+        app,
+        ui,
+        InspectorKind::Search,
+        wanted,
+        MIN_WIDTH,
+        CONVERSATION_MIN,
+        contents,
+    )
 }
 
 /// Docks a right-hand pane whatever the room, narrowing the conversation
@@ -171,7 +169,7 @@ pub(super) fn dock(
 pub(super) fn docked(
     app: &mut App,
     ui: &mut egui::Ui,
-    id: &str,
+    kind: InspectorKind,
     wanted: f32,
     min: f32,
     conversation_min: f32,
@@ -181,47 +179,32 @@ pub(super) fn docked(
     let palette = app.palette;
     let max = (region.width() - conversation_min).clamp(min, MAX_WIDTH);
     let wanted = wanted.clamp(min, max);
-    let id = egui::Id::unique(id);
-    // Panel stores its width under the parent scope. Discard temporary
-    // widths from a slide or a narrow window before restoring the saved one.
-    let panel_id = ui.scope_id().with(id);
-    ui.ctx()
-        .data_mut(|data| data.remove::<egui::PanelState>(panel_id));
     let progress = opening(ui.ctx(), true);
-    let panel = egui::Panel::right(id)
-        .resizable(true)
-        .default_size(wanted)
-        .size_range(min..=max)
-        .show_separator_line(false)
-        .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO));
-    // Reserve only the visible strip, but keep the text and controls at
-    // their final width so they do not wrap differently on every frame.
-    let sliding = progress < 1.0;
-    let response = if sliding {
-        panel.resizable(false).exact_size(wanted * progress)
-    } else {
-        panel
-    }
-    .show(ui, |ui| {
-        let mut rect = ui.max_rect();
-        ui.set_min_width(rect.width());
-        if sliding {
-            rect.set_width(wanted);
-        }
-        // A child inherits the clip without expanding the strip's measured width.
-        let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        contents(app, &mut content);
-    });
-    let rect = response.response.rect;
+    let width = wanted * progress;
+    let (chat, strip) = region.split_left_right_at_x(region.right() - width);
+    split::dock(
+        ui.ctx(),
+        Inspector {
+            kind: kind as i32,
+            width,
+            min: if progress < 1.0 { 0.0 } else { min },
+            max,
+        },
+    );
+    // Keep text at its final width while only the visible strip slides in.
+    let rect = Rect::from_min_size(strip.min, vec2(wanted, strip.height()));
+    ui.painter().rect_filled(strip, 0.0, palette.panel);
+    let mut content = ui.new_child(egui::UiBuilder::new().id_salt(kind).max_rect(rect));
+    content.shrink_clip_rect(strip);
+    contents(app, &mut content);
     ui.painter().vline(
-        rect.left(),
-        rect.y_range(),
+        strip.left(),
+        strip.y_range(),
         Stroke::new(1.0, palette.outline),
     );
-    Docking::Docked {
-        width: if sliding { wanted } else { rect.width() },
-        wanted,
-    }
+    ui.set_max_width(chat.width());
+    ui.shrink_clip_rect(chat);
+    Docking::Docked
 }
 
 /// A pane over the right of a conversation too narrow to share.
@@ -951,13 +934,12 @@ mod tests {
                         return;
                     }
                     let before = ui.available_width();
-                    let result = dock(&mut app, ui, "test-search", 360.0, |_, ui| {
+                    let saved = app.settings.search_pane_width;
+                    let result = dock(&mut app, ui, 360.0, |_, ui| {
                         assert!((ui.available_width() - 360.0).abs() < 1.0);
                     });
-                    let Docking::Docked { width, .. } = result else {
-                        panic!()
-                    };
-                    assert!((width - 360.0).abs() < 1.0, "at {time}: {width}");
+                    let Docking::Docked = result else { panic!() };
+                    assert_eq!(app.settings.search_pane_width, saved);
                     occupied = before - ui.available_width();
                 },
             );

@@ -107,18 +107,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
     match pane::docked(
         app,
         ui,
-        "chat-info-pane",
+        crate::macos::split::InspectorKind::Info,
         wanted,
         pane::INFO_MIN,
         pane::INFO_CONVERSATION_MIN,
         |app, ui| contents(app, ui, false),
     ) {
-        Docking::Docked { width, wanted } => {
-            // Only a drag moves the edge off the width asked for.
-            if (width - wanted).abs() > 1.0 {
-                app.settings.info_pane_width = width;
-                app.actions.push(Action::SettingsChanged);
-            }
+        Docking::Docked => {
             ui.ctx()
                 .data_mut(|data| data.insert_temp(docked_id(), true));
             None

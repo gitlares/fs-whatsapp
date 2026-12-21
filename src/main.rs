@@ -449,7 +449,6 @@ fn run() -> eframe::Result<()> {
                     app.attach(&cc.egui_ctx);
                     Ok(Box::new(Shell {
                         app,
-                        window_recovery_checked: false,
                         stalls: Default::default(),
                         transparent,
                         #[cfg(feature = "demo")]
@@ -569,8 +568,6 @@ fn native_options(
 /// eframe adapter holding the long-lived [`app::App`] for one window; it goes
 /// back to the shell when the window closes.
 struct Shell {
-    /// Whether this window's first frame checked that a monitor shows it.
-    window_recovery_checked: bool,
     /// Logs an update that froze the window for a moment.
     stalls: fastframe_shell::StallWatch,
     /// Whether this window was made transparent, for the Messages theme.
@@ -834,12 +831,15 @@ impl eframe::App for Shell {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mut stalls = std::mem::take(&mut self.stalls);
-        stalls.logic(|| self.window_logic(ctx, frame));
+        let host = fs_whats::macos::WindowHost::new(frame);
+        stalls.logic(|| self.window_logic(ctx, host));
         self.stalls = stalls;
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let mut stalls = std::mem::take(&mut self.stalls);
+        let host = fs_whats::macos::WindowHost::new(frame);
+        let panes = fs_whats::macos::split::begin(&mut self.app, ui.ctx(), host);
         fs_whats::macos::chat_search::begin(ui.ctx());
         fs_whats::macos::new_chat::begin(ui.ctx());
         fs_whats::macos::chat_list::begin(ui.ctx());
@@ -852,16 +852,17 @@ impl eframe::App for Shell {
         fs_whats::macos::sheet::begin(ui.ctx());
         fs_whats::macos::info_column::begin(ui.ctx());
         fs_whats::macos::emoji_panel::begin(ui.ctx());
-        fs_whats::macos::photo_viewer::begin(&mut self.app, ui.ctx(), _frame);
+        fs_whats::macos::photo_viewer::begin(&mut self.app, ui.ctx(), host);
         fs_whats::macos::history::decide(&mut self.app, ui.ctx());
         stalls.ui(|| self.window_ui(ui));
         // Actions in window_ui may have opened a full-window viewer this frame.
         let media_overlay = self.app.media_overlay_up();
-        fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::chat_list::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::rail::sync(ui.ctx(), _frame, media_overlay);
-        fs_whats::macos::labels::sync(ui.ctx(), _frame, media_overlay);
+        fs_whats::macos::split::finish(&self.app, ui.ctx(), host);
+        fs_whats::macos::chat_search::sync(&self.app, ui.ctx(), host);
+        fs_whats::macos::new_chat::sync(&self.app, ui.ctx(), panes.sidebar);
+        fs_whats::macos::chat_list::sync(&self.app, ui.ctx(), panes.sidebar);
+        fs_whats::macos::rail::sync(ui.ctx(), panes.sidebar, media_overlay);
+        fs_whats::macos::labels::sync(ui.ctx(), panes.sidebar, media_overlay);
         #[cfg(feature = "demo")]
         if self.open_label_menu
             && fs_whats::ui::labels::native_menu_available(ui.ctx())
@@ -870,17 +871,17 @@ impl eframe::App for Shell {
             self.open_label_menu = false;
             fs_whats::ui::labels::open_native_menu(&self.app, chat);
         }
-        fs_whats::macos::header::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::history::sync(&mut self.app, ui.ctx(), _frame);
-        fs_whats::macos::call_controls::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::composer::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::label_manager::sync(&self.app, ui.ctx(), _frame);
-        fs_whats::macos::settings::sync(ui.ctx(), _frame);
-        fs_whats::macos::info_column::sync(ui.ctx(), _frame, media_overlay);
-        fs_whats::macos::emoji_panel::sync(ui.ctx(), _frame, media_overlay);
-        fs_whats::macos::photo_viewer::sync(&self.app, ui.ctx(), _frame);
+        fs_whats::macos::header::sync(&self.app, ui.ctx(), panes.detail);
+        fs_whats::macos::history::sync(&mut self.app, ui.ctx(), panes.detail);
+        fs_whats::macos::call_controls::sync(&self.app, ui.ctx(), host);
+        fs_whats::macos::composer::sync(&self.app, ui.ctx(), host);
+        fs_whats::macos::label_manager::sync(&self.app, ui.ctx(), host);
+        fs_whats::macos::settings::sync(ui.ctx(), host);
+        fs_whats::macos::info_column::sync(ui.ctx(), panes.inspector, media_overlay);
+        fs_whats::macos::emoji_panel::sync(ui.ctx(), host, media_overlay);
+        fs_whats::macos::photo_viewer::sync(&self.app, ui.ctx(), host);
         let sheet = fs_whats::ui::native_dialogs::sheet_spec(&mut self.app);
-        fs_whats::macos::sheet::sync(sheet.as_ref(), ui.ctx(), _frame);
+        fs_whats::macos::sheet::sync(sheet.as_ref(), ui.ctx(), host);
         self.stalls = stalls;
     }
 
@@ -905,10 +906,7 @@ impl eframe::App for Shell {
 }
 
 impl Shell {
-    fn window_logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if !std::mem::replace(&mut self.window_recovery_checked, true) {
-            fastframe_shell::window::recover_offscreen(ctx, frame);
-        }
+    fn window_logic(&mut self, ctx: &egui::Context, host: fs_whats::macos::WindowHost<'_>) {
         let app = &mut *self.app;
         #[cfg(feature = "demo")]
         if let Some(tour) = self.tour.as_mut() {
@@ -923,10 +921,10 @@ impl Shell {
         } else {
             28.0 / ctx.zoom_factor()
         };
-        fastframe_titlebar::align_traffic_lights(frame, ctx, title_bar);
+        fs_whats::macos::chrome::align_traffic_lights(host, ctx, title_bar);
         // In a full-screen Space the material samples black instead of the desktop.
         let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-        fs_whats::backdrop::apply(frame, &app.palette, self.transparent && !fullscreen);
+        fs_whats::backdrop::apply(host, &app.palette, self.transparent && !fullscreen);
         #[cfg(feature = "demo")]
         {
             // Keep requesting the configured screenshot size until it is applied.

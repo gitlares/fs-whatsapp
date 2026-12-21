@@ -6,8 +6,8 @@
 //! category, a tab) into the `Action`s the egui picker pushed. Headless
 //! fixtures, and the demo with `FS_WHATS_EGUI_PICKER=1`, keep the egui picker,
 //! which stays the reference.
+use crate::macos::WindowHost;
 use egui::{Context, Rect};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -263,20 +263,9 @@ pub(crate) fn system_draws(text: &str) -> bool {
     unsafe { fs_emoji_system_draws(text.as_ptr(), text.len()) }
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 /// Called after layout: shows, moves or hides the panel to match this frame.
-pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Some(view) = host(frame) else {
+pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
+    let Some(view) = host.view() else {
         return;
     };
     let pending = with(|state| {
@@ -353,7 +342,7 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
         accent: pending.accent,
         material: 0,
     };
-    // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
+    // SAFETY: host borrows the main-thread NSView. AppKit copies every string
     // and row during the call and retains only the static callback.
     let ok = unsafe { fs_emoji_panel(view, &raw const call, &raw mut out, notify) };
     let created = with(|state| {

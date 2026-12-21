@@ -10,9 +10,8 @@
 //! Before macOS 26, in headless fixtures, with `FS_WHATS_EGUI_CALL=1` in the
 //! demo, and whenever a dialog or popup may draw over the screen, egui draws
 //! the controls as it always did.
-use crate::{app::App, theme::Icon};
+use crate::{app::App, macos::WindowHost, theme::Icon};
 use egui::{Color32, Context, Id, Rect, Response, Ui, Vec2};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -344,20 +343,9 @@ pub(crate) fn slot(ui: &mut Ui, size: Vec2, look: &Look, ring: Color32) -> Optio
     })
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 /// Called after layout: shows, moves or removes the glass to match this frame.
-pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Some(view) = host(frame) else {
+pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
+    let Some(view) = host.view() else {
         return;
     };
     with(|state| state.host = view as usize);

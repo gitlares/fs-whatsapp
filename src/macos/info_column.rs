@@ -6,8 +6,8 @@
 //! an overlaid panel and every state the column has no control for (an editor
 //! open, a group's admin rows, a community's section) keep the egui page,
 //! which stays the reference.
+use crate::macos::WindowHost;
 use egui::{Context, Rect};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::RefCell, collections::HashSet, ffi::c_void};
 
 type Notify = extern "C" fn(*const u8, usize);
@@ -130,20 +130,9 @@ pub(crate) fn submit(frame: Frame) {
     with(|state| state.pending = Some(frame));
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 /// Called after layout: shows, moves or removes the column to match this frame.
-pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Some(view) = host(frame) else {
+pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
+    let Some(view) = host.view() else {
         return;
     };
     with(|state| state.host = view as usize);
@@ -184,7 +173,7 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
         ]
     };
     let (rect, clip) = (area(pending.rect), area(pending.clip));
-    // SAFETY: eframe owns the main-thread NSView. AppKit copies the page
+    // SAFETY: host borrows the main-thread NSView. AppKit copies the page
     // during the call and retains only the static callback.
     let up = unsafe {
         fs_info_column(

@@ -277,7 +277,7 @@ struct PendingFollow {
     chat: ChatId,
     message: String,
     /// The widget focused when it was asked: focus moved elsewhere ends it.
-    focus: Option<egui::Id>,
+    focus: Option<u64>,
     /// The frame it was asked in. A key or text in a later one ends it.
     frame: u64,
     /// Whether its own request for history toward the message is on its
@@ -3764,7 +3764,6 @@ impl App {
 
     fn handle_events(&mut self) {
         let mut removed = Vec::new();
-        let mut deferred = Vec::new();
         let real_active = self.active;
         for index in 0..self.accounts.len() {
             let events = self.accounts[index].backend.poll();
@@ -3785,11 +3784,13 @@ impl App {
                 self.apply_backend_event(event, live);
                 self.events_hidden = false;
             }
-            let queued: Vec<_> = self.actions.drain(pending_before..).collect();
-            deferred.extend(queued.into_iter().map(|action| (origin.clone(), action)));
+            self.deferred_account_actions.extend(
+                self.actions
+                    .drain(pending_before..)
+                    .map(|action| (origin.clone(), action)),
+            );
             self.active = real_active;
         }
-        self.deferred_account_actions.extend(deferred);
         for index in removed.into_iter().rev() {
             self.finish_removed(index);
         }
@@ -7762,7 +7763,9 @@ impl App {
         }
     }
 
-    fn apply_actions(&mut self, ctx: &egui::Context) {
+    /// Dispatch worker actions in their originating account before window actions.
+    /// Actions enqueued during dispatch follow the current batch.
+    pub(crate) fn apply_actions(&mut self, host: &impl EventHost) {
         let deferred = std::mem::take(&mut self.deferred_account_actions);
         for (id, action) in deferred {
             let Some(index) = self.accounts.iter().position(|account| account.id == id) else {
@@ -7770,13 +7773,13 @@ impl App {
             };
             let previous = self.active;
             self.active = index;
-            self.apply(action, ctx);
+            self.apply(action, host);
             self.active = previous;
         }
         let mut actions = std::mem::take(&mut self.actions);
         while !actions.is_empty() {
             for action in actions.drain(..) {
-                self.apply(action, ctx);
+                self.apply(action, host);
                 self.record_location();
             }
             actions = std::mem::take(&mut self.actions);
@@ -7787,7 +7790,7 @@ impl App {
     }
 
     /// Applies one model action after drawing the views, respecting the app lock and account state.
-    fn apply(&mut self, action: Action, ctx: &egui::Context) {
+    fn apply(&mut self, action: Action, host: &impl EventHost) {
         self.all_unread_stale = true;
         if self.app_lock.is_locked() && !allowed_while_locked(&action) {
             // A clicked notification opens its message once unlocked, and a
@@ -7831,7 +7834,7 @@ impl App {
             }
             return;
         }
-        let Some(action) = self.apply_call_action(action, ctx) else {
+        let Some(action) = self.apply_call_action(action, host) else {
             return;
         };
         let reply_send = match &action {
@@ -7891,6 +7894,10 @@ impl App {
             ));
             return;
         }
+        host.apply_window_action(self, action);
+    }
+
+    fn apply_window_action(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::FetchBlocklist => self.backend.send(Command::FetchBlocklist),
             Action::SetBlocked { chat, blocked } => {
@@ -10291,7 +10298,7 @@ impl App {
                     self.pending_follow = Some(PendingFollow {
                         chat,
                         message: id,
-                        focus: ctx.memory(|memory| memory.focused()),
+                        focus: ctx.memory(|memory| memory.focused().map(|id| id.value())),
                         frame: ctx.cumulative_frame_nr(),
                         asked,
                         answered: false,
@@ -11248,12 +11255,32 @@ impl App {
 
     /// Processes app state shared by windowed and headless modes.
     pub fn background_frame(&mut self, ctx: &egui::Context) {
+        self.poll_events(ctx);
+        for uri in std::mem::take(&mut self.stale_images) {
+            crate::image_cache::forget(ctx, &uri);
+        }
+        self.tick(ctx);
+        self.tick_audio(ctx);
+        self.tick_video(ctx);
+        self.apply_actions(ctx);
+        self.sync_chat_export_permission();
+        // Only speculative history reads pause. Incoming events, manual
+        // requests and the response to an in-flight page still run.
+        self.sync_prefetch(self.visuals_suspended(ctx));
+        self.follow_receipts();
+        self.sync_badge();
+    }
+
+    /// Process the system and workers on the main thread, before any rendering.
+    /// Resolve pending navigation before draining pages and check the lock before
+    /// reporting presence or consuming a notification.
+    pub(crate) fn poll_events(&mut self, host: &impl EventHost) {
         // Events are drained before frame_ui observes focus. Losing focus in
         // this frame must take effect before an incoming chat update can read it.
-        if self.window_hidden || ctx.input(|input| input.viewport().focused) == Some(false) {
+        if self.window_hidden || host.window_unfocused() {
             self.window_focused = false;
         }
-        self.tick_app_lock(ctx);
+        self.tick_app_lock(host);
         if let Some(id) = self.quick_look
             && !crate::macos::preview_active(
                 self.window_hidden
@@ -11279,7 +11306,7 @@ impl App {
                             self.forget_unstaged_pictures();
                         }
                     } else {
-                        self.apply(Action::CloseImagePreview, ctx);
+                        self.apply(Action::CloseImagePreview, host);
                         self.stage_all([picture]);
                     }
                 }
@@ -11306,22 +11333,9 @@ impl App {
         self.wallpaper_image.sync(wallpaper.as_deref(), &self.waker);
         self.handle_notification_opens();
         // Before this frame's pages: a reader who moved on ends the wait.
-        self.end_pending_follow(ctx);
+        self.end_pending_follow(host);
         self.handle_events();
         self.forget_vanished_pictures(Instant::now());
-        for uri in std::mem::take(&mut self.stale_images) {
-            crate::image_cache::forget(ctx, &uri);
-        }
-        self.tick(ctx);
-        self.tick_audio(ctx);
-        self.tick_video(ctx);
-        self.apply_actions(ctx);
-        self.sync_chat_export_permission();
-        // Only speculative history reads pause. Incoming events, manual
-        // requests and the response to an in-flight page still run.
-        self.sync_prefetch(self.visuals_suspended(ctx));
-        self.follow_receipts();
-        self.sync_badge();
     }
 
     /// Forgets remembered profile pictures whose file is gone, in every
@@ -11396,7 +11410,7 @@ impl App {
     /// Collects a finished password check, and locks once FS Whats has gone
     /// unused for the chosen time. Inactivity counts while the window is
     /// hidden too: only input in the window restarts it.
-    fn tick_app_lock(&mut self, ctx: &egui::Context) {
+    fn tick_app_lock(&mut self, host: &impl EventHost) {
         if let Some(outcome) = self.app_lock.poll() {
             self.app_lock_outcome(outcome);
         }
@@ -11420,7 +11434,7 @@ impl App {
         if left.is_zero() {
             self.lock_app();
         } else {
-            ctx.request_repaint_after(left);
+            host.wake_after(left);
         }
     }
 
@@ -12120,38 +12134,13 @@ impl App {
     /// text after the one that asked. A key held down is not a new one: its
     /// repeats, and the text they type, leave the wait alone. An answer that
     /// came empty says the message is not there.
-    fn end_pending_follow(&mut self, ctx: &egui::Context) {
+    fn end_pending_follow(&mut self, host: &impl EventHost) {
         let Some(pending) = self.pending_follow.as_ref() else {
             return;
         };
-        let typed = ctx.cumulative_frame_nr() > pending.frame
-            && ctx.input(|input| {
-                let events = &input.raw.events;
-                let held = events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Key {
-                            pressed: true,
-                            repeat: true,
-                            ..
-                        }
-                    )
-                });
-                events.iter().any(|event| match event {
-                    egui::Event::Key {
-                        pressed: true,
-                        repeat,
-                        ..
-                    } => !repeat,
-                    egui::Event::Text(_) => !held,
-                    egui::Event::Paste(_) => true,
-                    _ => false,
-                })
-            });
         let moved_on = self.open_chat.as_deref() != Some(pending.chat.as_str())
-            || ctx.memory(|memory| memory.focused()) != pending.focus
             || self.app_lock.is_locked()
-            || typed;
+            || host.follow_interrupted(pending.frame, pending.focus);
         let answered = pending.answered;
         if moved_on {
             self.pending_follow = None;
@@ -13269,7 +13258,9 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
 }
 
 mod calls;
+mod event_host;
 pub use calls::CallPerson;
+pub(crate) use event_host::EventHost;
 
 /// The composer characters in `start..end`, if the range is a real one.
 fn composer_char_range(text: &str, start: usize, end: usize) -> Option<String> {

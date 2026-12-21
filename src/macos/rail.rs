@@ -9,8 +9,8 @@
 //! elsewhere); its click opens the switcher and a mouse wheel over it cycles
 //! the accounts. The background stays with egui: it is the palette's tint over
 //! the window's system material (see `macos::vibrancy`).
+use crate::macos::WindowHost;
 use egui::{Context, Rect};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -259,20 +259,9 @@ fn signature(frame: &Frame) -> u64 {
     hasher.finish()
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 /// Called after layout: shows, moves or hides the view to match this frame.
-pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Some(view) = host(frame) else {
+pub fn sync(ctx: &Context, host: WindowHost<'_>, covered: bool) {
+    let Some(view) = host.view() else {
         return;
     };
     let pending = with(|state| {
@@ -330,7 +319,7 @@ pub fn sync(ctx: &Context, frame: &eframe::Frame, covered: bool) {
         count: items.len(),
         style: pending.style,
     };
-    // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
+    // SAFETY: host borrows the main-thread NSView. AppKit copies every string
     // during the call and retains only the static callback.
     let ok = unsafe { fs_rail(view, &raw const call, notify) };
     let created = with(|state| {

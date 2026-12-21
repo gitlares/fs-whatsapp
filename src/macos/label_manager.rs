@@ -3,14 +3,13 @@
 use crate::{
     app::App,
     i18n::{gettext, ngettext},
+    macos::WindowHost,
     model::{AccountId, Dialog},
 };
 use egui::Context;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
-    ffi::c_void,
     hash::{Hash, Hasher},
 };
 
@@ -107,14 +106,6 @@ fn rgb_of(hex: &str) -> [u8; 3] {
     }
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 /// The colours the manager offers, with their spoken names.
 fn colour_names(locale: crate::i18n::Locale) -> [String; 7] {
     crate::ui::labels::PRESET_COLORS
@@ -123,7 +114,7 @@ fn colour_names(locale: crate::i18n::Locale) -> [String; 7] {
 
 /// Called after layout: shows, updates or removes the sheet to match the
 /// dialog. Swift owns every frame of the sheet.
-pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
+pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
@@ -136,7 +127,7 @@ pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
         && !app.media_overlay_up()
         && matches!(app.dialog, Some(Dialog::Labels))
         && crate::macos::labels::hosted(ctx);
-    let Some(view) = host(frame) else {
+    let Some(view) = host.view() else {
         return;
     };
     let changed_account = with(|state| state.owner.as_ref().is_some_and(|id| id != &app.core.id));

@@ -2452,24 +2452,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fastframe-titlebar"
-version = "0.20.0"
-source = "git+https://github.com/crmne/fastframe?tag=v0.20.0#f142683166d072838277c8502e83786d492c00b2"
-dependencies = [
- "block2 0.6.2",
- "directories",
- "eframe",
- "egui",
- "fastframe-desktop",
- "fastframe-icons",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "raw-window-handle",
- "winit",
-]
-
-[[package]]
 name = "fastframe-tray"
 version = "0.20.0"
 source = "git+https://github.com/crmne/fastframe?tag=v0.20.0#f142683166d072838277c8502e83786d492c00b2"
@@ -2705,7 +2687,6 @@ dependencies = [
  "fastframe-shell",
  "fastframe-text",
  "fastframe-theme",
- "fastframe-titlebar",
  "fastframe-tray",
  "fastframe-ui",
  "fs-whats-core",

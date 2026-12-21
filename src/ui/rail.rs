@@ -3,7 +3,7 @@
 //! Starred, Archived and Locked chats (while there are any), Settings and our
 //! own avatar (the account switcher) at the bottom.
 
-use egui::{Color32, Frame, Margin, Rect, Sense, Vec2, vec2};
+use egui::{Color32, Rect, Sense, Vec2, vec2};
 
 use crate::app::App;
 use crate::i18n::gettext;
@@ -219,21 +219,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     // The traffic lights share the header background with the chat list.
     let title_bar = buttons_row(ui.ctx()) > 0.0;
-    // Its own panel id: sharing the list's would hand that resizable panel
-    // this narrow width, and it would save it as the list's width.
-    let panel = egui::Panel::left("chat-rail")
-        .resizable(false)
-        .exact_size(WIDTH)
-        .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(if title_bar {
-                    egui::Color32::TRANSPARENT
-                } else {
-                    palette.rail()
-                })
-                .inner_margin(Margin::ZERO),
-        );
+    let rect = ui.max_rect();
+    if !title_bar {
+        ui.painter().rect_filled(rect, 0.0, palette.rail());
+    }
     // A click AppKit's view took last frame, applied as an egui click is.
     for id in native::take_clicks() {
         match id {
@@ -261,88 +250,86 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     );
     let mut items: Vec<native::Item> = Vec::new();
     let mut native_rect = Rect::NOTHING;
-    let response = panel.show(ui, |ui| {
-        if title_bar {
-            // Side by side, never one over the other: a translucent palette
-            // would show both.
-            let rect = ui.max_rect();
-            let (bar, rest) = rect.split_top_bottom_at_y(rect.top() + theme::TOP_BAR_HEIGHT);
-            ui.painter().rect_filled(bar, 0.0, palette.sidebar());
-            ui.painter().rect_filled(rest, 0.0, palette.rail());
-        }
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let width = ui.available_width();
-        let above = buttons_row(ui.ctx());
-        if above > 0.0 {
-            // Match the side gap below the window buttons.
-            let (top, _) = ui.allocate_exact_size(vec2(width, above + GAP), Sense::hover());
-            super::titlebar_drag(ui, top);
-        } else {
-            ui.add_space(GAP);
-        }
-        let bottom: Vec<Destination> = Destination::BOTTOM
-            .into_iter()
-            .filter(|destination| destination.offered(app))
-            .collect();
-        let foot = foot_height(bottom.len());
-        let top = Destination::TOP;
-        let minimum = minimum_height(top.len(), bottom.len());
-        // Only a window too short for the rail scrolls it. One that fits
-        // holds it still, so a touchpad over it cannot nudge the top plate
-        // under the edge.
-        let fits = ui.available_height() >= minimum;
-        let height = ui.available_height().max(minimum);
-        let mut area = egui::ScrollArea::vertical()
-            .id_salt("navigation-rail")
-            .auto_shrink([false, false])
-            .min_scrolled_height(0.0)
-            .vscroll(!fits);
-        if fits {
-            area = area.vertical_scroll_offset(0.0);
-        }
-        let mut paint = Paint {
-            hosted,
-            live,
-            items: &mut items,
-        };
-        area.show(ui, |ui| {
-            // Keep the usual spacing in a tall window. In a short one
-            // the content keeps its minimum height and scrolls instead
-            // of leaving the bottom buttons beyond the window.
-            ui.set_height(height);
-            for (index, destination) in top.into_iter().enumerate() {
-                if index > 0 {
-                    ui.add_space(GAP);
-                }
-                destination_button(app, ui, &palette, destination, &mut paint);
-            }
-            let rest = (ui.available_height() - foot).max(0.0);
-            ui.add_space(rest);
-            for destination in bottom {
+    if title_bar {
+        // Side by side, never one over the other: a translucent palette
+        // would show both.
+        let rect = ui.max_rect();
+        let (bar, rest) = rect.split_top_bottom_at_y(rect.top() + theme::TOP_BAR_HEIGHT);
+        ui.painter().rect_filled(bar, 0.0, palette.sidebar());
+        ui.painter().rect_filled(rest, 0.0, palette.rail());
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let width = ui.available_width();
+    let above = buttons_row(ui.ctx());
+    if above > 0.0 {
+        // Match the side gap below the window buttons.
+        let (top, _) = ui.allocate_exact_size(vec2(width, above + GAP), Sense::hover());
+        super::titlebar_drag(ui, top);
+    } else {
+        ui.add_space(GAP);
+    }
+    let bottom: Vec<Destination> = Destination::BOTTOM
+        .into_iter()
+        .filter(|destination| destination.offered(app))
+        .collect();
+    let foot = foot_height(bottom.len());
+    let top = Destination::TOP;
+    let minimum = minimum_height(top.len(), bottom.len());
+    // Only a window too short for the rail scrolls it. One that fits
+    // holds it still, so a touchpad over it cannot nudge the top plate
+    // under the edge.
+    let fits = ui.available_height() >= minimum;
+    let height = ui.available_height().max(minimum);
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("navigation-rail")
+        .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
+        .vscroll(!fits);
+    if fits {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    let mut paint = Paint {
+        hosted,
+        live,
+        items: &mut items,
+    };
+    area.show(ui, |ui| {
+        // Keep the usual spacing in a tall window. In a short one
+        // the content keeps its minimum height and scrolls instead
+        // of leaving the bottom buttons beyond the window.
+        ui.set_height(height);
+        for (index, destination) in top.into_iter().enumerate() {
+            if index > 0 {
                 ui.add_space(GAP);
-                destination_button(app, ui, &palette, destination, &mut paint);
             }
+            destination_button(app, ui, &palette, destination, &mut paint);
+        }
+        let rest = (ui.available_height() - foot).max(0.0);
+        ui.add_space(rest);
+        for destination in bottom {
             ui.add_space(GAP);
-            ui.vertical_centered(|ui| {
-                let (button, avatar, tooltip, access) =
-                    super::accounts::avatar_button_painting(app, ui, AVATAR, !live);
-                let button = button.tab_stop(Stop::Profile);
-                if hosted {
-                    paint.items.push(native::Item {
-                        id: native::AVATAR_ID,
-                        lit: false,
-                        focus: false,
-                        plate: native::pack(button.rect),
-                        badge: None,
-                        tooltip,
-                        access,
-                        icon: super::accounts::avatar_glyph(app),
-                        avatar: Some(avatar),
-                    });
-                }
-            });
-            native_rect = ui.clip_rect();
+            destination_button(app, ui, &palette, destination, &mut paint);
+        }
+        ui.add_space(GAP);
+        ui.vertical_centered(|ui| {
+            let (button, avatar, tooltip, access) =
+                super::accounts::avatar_button_painting(app, ui, AVATAR, !live);
+            let button = button.tab_stop(Stop::Profile);
+            if hosted {
+                paint.items.push(native::Item {
+                    id: native::AVATAR_ID,
+                    lit: false,
+                    focus: false,
+                    plate: native::pack(button.rect),
+                    badge: None,
+                    tooltip,
+                    access,
+                    icon: super::accounts::avatar_glyph(app),
+                    avatar: Some(avatar),
+                });
+            }
         });
+        native_rect = ui.clip_rect();
     });
     if hosted {
         native::submit(native::Frame {
@@ -352,7 +339,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             style: native_style(&palette),
         });
     }
-    let rect = response.response.rect;
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), rect));
 }
 

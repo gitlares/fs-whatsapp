@@ -6,8 +6,8 @@
 //! decides the transparency. Headless fixtures, the demo with
 //! `FS_WHATS_EGUI_DIALOGS` and any window that cannot host AppKit keep the egui
 //! dialogs, which stay the reference.
+use crate::macos::WindowHost;
 use egui::Context;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::HashMap, ffi::c_void};
 
@@ -222,14 +222,6 @@ pub(crate) fn inject(event: Event) {
     with(|state| state.events.push(event));
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 /// Reads one event from the bytes AppKit sent, and queues it.
 fn receive(bytes: &[u8]) {
     let Ok(event) = serde_json::from_slice::<Event>(bytes) else {
@@ -253,11 +245,8 @@ extern "C" fn notify(json: *const u8, len: usize) {
 
 /// Called after layout: shows, updates or removes the sheet to match the open
 /// dialog (`spec`, `None` when the dialog is not one the sheet draws).
-pub fn sync(spec: Option<&Spec>, ctx: &Context, frame: &eframe::Frame) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Some(view) = host(frame) else {
+pub fn sync(spec: Option<&Spec>, ctx: &Context, host: WindowHost<'_>) {
+    let Some(view) = host.view() else {
         return;
     };
     let hosted = with(|state| state.hosted);
@@ -272,7 +261,7 @@ pub fn sync(spec: Option<&Spec>, ctx: &Context, frame: &eframe::Frame) {
     let Ok(json) = serde_json::to_vec(spec) else {
         return;
     };
-    // SAFETY: eframe owns the main-thread NSView. AppKit copies the bytes
+    // SAFETY: host borrows the main-thread NSView. AppKit copies the bytes
     // during the call and retains only the static callback.
     let up = unsafe { fs_sheet(view, json.as_ptr(), json.len(), notify) };
     let created = with(|state| {

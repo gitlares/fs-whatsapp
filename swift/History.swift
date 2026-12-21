@@ -241,10 +241,11 @@ final class HistoryController: NSObject {
         var f = frame
         let scale = f.ppp / backing
         // The composer can grow independently while editing a multiline draft.
-        if let composer = host.subviews.first(where: {
+        let eventHost = (host as? WorkspaceCanvas)?.eventHost ?? host
+        if let composer = eventHost.subviews.first(where: {
             !$0.isHidden && $0.frame.height > 1 && NSStringFromClass(type(of: $0)) == "FSComposerGlass"
         }) {
-            let top = (host.isFlipped ? composer.frame.minY : host.bounds.height - composer.frame.maxY) / scale
+            let top = (eventHost.isFlipped ? composer.frame.minY : eventHost.bounds.height - composer.frame.maxY) / scale
             let height = composer.frame.height / scale
             let end = f.y + f.h - f.inset_bottom
             let bottom = max(top + height, end)
@@ -304,7 +305,7 @@ final class HistoryController: NSObject {
         watchKeys(!scroll.isHidden && !text.blocked)
         text.focusMessage(scroll.isHidden || text.blocked ? 0 : f.cursor)
         if text.cursor != 0 && host.window?.firstResponder === text && f.scroll_key != 0 {
-            host.window?.makeFirstResponder(host)
+            host.window?.makeFirstResponder(eventHost)
         }
         if f.scroll_bottom != 0 {
             jump(maximum)

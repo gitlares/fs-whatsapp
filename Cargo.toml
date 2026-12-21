@@ -125,9 +125,6 @@ fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # Keeps FS Whats running without a window, remembers its geometry, recovers it
 # when a display disconnects.
 fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
-# Window chrome: centres the macOS traffic lights on FS Whats's own header and
-# lets its headers move the window.
-fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # One running copy per user: the lock, and the channel a second launch uses.
 fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 # Wheel scrolling.

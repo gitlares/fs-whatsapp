@@ -7,12 +7,12 @@
 //! macOS 26, in headless fixtures, and whenever a popup or dialog may draw
 //! over the header, egui draws the buttons as it always did. No alpha or tint
 //! is chosen here: the system decides the glass.
+use crate::macos::WindowHost;
 use crate::{
     app::App,
     theme::{self, Icon, Palette},
 };
 use egui::{Color32, Context, Id, Rect, Response, Ui};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -308,20 +308,9 @@ fn track(ctx: &Context, kind: Kind, popup: Id) {
     }
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 /// Called after layout: shows, moves or removes the glass to match this frame.
-pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Some(view) = host(frame) else {
+pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
+    let Some(view) = host.view() else {
         return;
     };
     with(|state| state.host = view as usize);

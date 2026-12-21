@@ -12,8 +12,8 @@
 //! and any frame where a popup or dialog may draw over the composer keep
 //! egui's editor, which stays the reference.
 use crate::app::App;
+use crate::macos::WindowHost;
 use egui::{Color32, Context, Event, Id, Key, Modifiers, RawInput, Rect};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::RefCell, ffi::c_void};
 
 #[repr(C)]
@@ -485,14 +485,6 @@ pub(crate) fn place(ctx: &Context, placement: Placement) {
     ctx.data_mut(|data| data.insert_temp(key().with("placement"), placement));
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 fn rgba(color: Color32) -> [u8; 4] {
     color.to_srgba_unmultiplied()
 }
@@ -502,11 +494,8 @@ fn rect4(rect: Rect) -> [f64; 4] {
 }
 
 /// Called after layout: shows, moves or removes the capsule.
-pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Some(view) = host(frame) else {
+pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
+    let Some(view) = host.view() else {
         return;
     };
     with(|state| state.host = view as usize);

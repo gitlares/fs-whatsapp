@@ -49,16 +49,31 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 | Conversación | Historial, selección, teclado, menús, burbujas, medios, chat vacío y aviso de arrastre sobre los mensajes | Reserva de espacio, foco de teclado y coordinación con los demás paneles |
 | Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host y traducción de algunos atajos. El editor y la tarjeta de sticker son vistas aparte |
 | Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas. Las filas bajo menús y sin ventana conservan dibujo alternativo |
-| Lista y navegación | Tabla de chats, menú contextual con submenús, barra de navegación, campos de búsqueda y controles del encabezado | Tamaño y posición de los paneles, resultados, destacados, carpeta bloqueada y comunidades |
-| Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes | Disposición, selector de reacciones y controles pendientes |
-| Ventana | Material y servicios del sistema | Entrada por `eframe::run_native`, eventos, foco y composición del resto de vistas |
+| Lista y navegación | Tabla de chats, menú contextual con submenús, barra de navegación, campos de búsqueda, controles del encabezado y divisor de la lista | Distribución interna de cada columna, resultados, destacados, carpeta bloqueada y comunidades |
+| Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes, divisor derecho de búsqueda e información | Animación y contenido de los paneles flotantes, disposición, selector de reacciones y controles pendientes |
+| Ventana | Material del sistema, semáforos, arrastre y tres columnas de `NSSplitView` | Entrada por `eframe::run_native`, zonas de arrastre, foco y composición de las vistas restantes |
 
 La verificación del núcleo y la del ejecutable son independientes. Eliminar una vista significa retirar su implementación antigua y comprobar sus interacciones en el reemplazo. Una línea que menciona egui puede corresponder a una prueba, una conversión de geometría o una vista entera.
+
+### Distribución nativa de la ventana
+
+`swift/Workspace.swift` mantiene una sola instancia de `NSSplitView` por ventana. Aloja la navegación y la lista, el encabezado y el historial, y la columna de información. La aplicación dejó de crear los dos paneles izquierdos, el panel central de conversación y el panel derecho de egui. El panel central de vinculación permanece. Rust sigue calculando los rectángulos interiores, el ancho visible durante la animación y la presentación flotante en ventanas estrechas.
+
+`swift/WindowChrome.swift` coloca los semáforos, atiende el arrastre y recupera una ventana que quedó en una pantalla desconectada. Se eliminó `fastframe-titlebar`. Las vistas reciben un `WindowHost` prestado. Solo los métodos `logic` y `ui` del adaptador en `src/main.rs` necesitan `eframe::Frame`.
+
+`App::poll_events` y `App::apply_actions` admiten un host de prueba sin contexto de egui. El adaptador real todavía usa ese contexto para las acciones de ventana. Las pruebas verifican el orden de los eventos por cuenta, la desaparición de una cuenta y el bloqueo.
+
+`scripts/check` incluye `tests/WorkspaceTests.swift`. Cubre los dos gestos de regresión de #239 con eventos de AppKit, la recuperación de pantalla, el zoom, ambos divisores, la separación de los anchos de búsqueda e información y el bloqueo de controles bajo el visor. Revisar las escenas `history-rich`, `chat-search`, `info` y `preview` con datos ficticios.
+
+Comparación del 21 de diciembre de 2026, anterior `c4da7dd` y compilación de desarrollo con la ventana actual. Misma demo `history-rich` a 1096 × 781 puntos, con perfiles ficticios nuevos, captura al segundo nueve y tres comprobaciones de primer plano por ejecución. Se usó la mediana de las últimas 24 de 74 muestras de huella física y tres lecturas de CPU con `ps`.
+
+- Base primero. 152,06 MiB y 0,3 % de CPU. Nueva 152,91 MiB y 0,1 %. Los picos fueron 360,64 y 359,02 MiB respectivamente. El binario de la demo pasó de 210 092 104 a 199 298 088 bytes.
+- En una pasada anterior con los tres paneles y antes de mover la recuperación de ventana a Swift, nueva primero, se midieron 152,95 MiB frente a 152,67 MiB de la base. En ambas pasadas la diferencia fue inferior a 1 MiB. No se acredita una reducción del consumo de RAM.
 
 ## Próximos pasos para retirar egui
 
 1. Llevar a las pruebas AppKit los casos que aún usan coordenadas de egui para la selección, la accesibilidad, los menús y los saltos desde búsqueda. Borrar la referencia de pruebas `src/ui/conversation/headless.rs` y las estructuras de geometría que conserva `test-support` al cubrir esos casos.
-2. Pasar a AppKit la distribución de la lista de chats, los paneles y sus atajos. Los controles nativos aún reciben geometría y foco de egui. La lista de chats permanece visible y redimensionable.
+2. Pasar a AppKit la distribución interna de cada columna, sus atajos y el foco. Retirar la reserva de espacio en Rust cuando los controles dejen de recibir rectángulos de egui. La lista de chats permanece visible y redimensionable.
 3. Completar los selectores, los diálogos pendientes, la edición, las llamadas, el bloqueo y el acceso. Cambiar el punto de entrada y verificar el árbol de dependencias del ejecutable.
 
 Para comparar versiones, ejecutar dos binarios de revisiones distintas. Las variables de selección de historial, visor y etiquetas de los ensayos históricos ya no tienen efecto. La opción de Cargo `swift` se acepta por compatibilidad y no cambia el ejecutable.
@@ -219,7 +234,7 @@ Para comprobar el contrato sin abrir una ventana visible, usar el siguiente ensa
 ```sh
 scripts/with-build sh -ec '
   swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
-    -import-objc-header swift/HistoryABI.h swift/History.swift swift/HistoryChoices.swift swift/HistorySharedCard.swift swift/HistoryCarousel.swift swift/HistoryText.swift \
+    -import-objc-header swift/HistoryABI.h swift/Workspace.swift swift/History.swift swift/HistoryChoices.swift swift/HistorySharedCard.swift swift/HistoryCarousel.swift swift/HistoryText.swift \
     swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift swift/HistoryPanel.swift swift/HistoryAlbum.swift swift/HistoryMotion.swift swift/PhotoViewer.swift tests/HistoryTests.swift -o "$FS_WHATS_WORK/ht"
   HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/ht"
 '

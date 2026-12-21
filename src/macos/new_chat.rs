@@ -2,10 +2,10 @@
 //! invokes the same New Chat action as the application menu.
 use crate::{
     app::App,
+    macos::WindowHost,
     theme::{self, Icon, Palette},
 };
 use egui::{Color32, Context, Id, Rect, Response, Ui};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 
 unsafe extern "C" {
@@ -101,17 +101,10 @@ pub(crate) fn button(ui: &mut Ui, palette: &Palette, size: f32, tooltip: &str) -
 
 /// Sync after layout so dismissing the sidebar or opening a dialog removes
 /// the hit target before the next event. Headless views keep their renderer.
-pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Ok(handle) = frame.window_handle() else {
+pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
+    let Some(view) = host.view() else {
         return;
     };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let view = handle.ns_view.as_ptr();
     let (enabled, placement) = ctx.data_mut(|data| {
         (
             data.get_temp::<bool>(key()),

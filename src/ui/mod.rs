@@ -165,38 +165,54 @@ fn announce(app: &mut App, ctx: &egui::Context) {
 fn main_view(app: &mut App, ui: &mut egui::Ui) {
     labels::apply_native(app);
     settings::apply_native(app);
-    rail::show(app, ui);
-    chats::show(app, ui);
+    // Reserve the regions of the AppKit split view for the remaining
+    // drawing and keyboard navigation. No egui panels track the divider.
+    let region = ui.available_rect_before_wrap();
+    let width = crate::macos::split::list_width(region.width(), app.settings.sidebar_width);
+    let (rail_rect, rest) = region.split_left_right_at_x(region.left() + rail::WIDTH);
+    let (list_rect, detail) = rest.split_left_right_at_x(rest.left() + width);
+    let mut pane_ui = |id, rect| {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(id)
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.shrink_clip_rect(rect);
+        child
+    };
+    rail::show(app, &mut pane_ui("chat-rail", rail_rect));
+    chats::show(app, &mut pane_ui("chats", list_rect));
+    let ui = &mut pane_ui("workspace-detail", detail);
     let search_overlay = pane::show(app, ui);
     let info_overlay = info::show(app, ui);
-    egui::CentralPanel::default()
-        .frame(central_frame(app))
-        .show(ui, |ui| {
-            let top = ui.max_rect();
-            match app.page {
-                Page::Settings => settings::show(app, ui),
-                Page::Chats => conversation::show(app, ui),
-                // The open chat stays beside the call history.
-                Page::Calls if app.current_chat().is_some() => conversation::show(app, ui),
-                Page::Calls => {
-                    banner(app, ui);
-                    calls::show(app, ui);
-                }
-                Page::Updates => {
-                    banner(app, ui);
-                    updates::show(app, ui);
-                }
-                Page::Communities if app.current_chat().is_some() => conversation::show(app, ui),
-                Page::Communities => {
-                    banner(app, ui);
-                    communities::show(app, ui);
-                }
-                Page::Wallpaper => settings::wallpaper_show(app, ui),
+    central_frame(app).show(ui, |ui| {
+        let top = ui.max_rect();
+        ui.expand_to_include_rect(top);
+        match app.page {
+            Page::Settings => settings::show(app, ui),
+            Page::Chats => conversation::show(app, ui),
+            // The open chat stays beside the call history.
+            Page::Calls if app.current_chat().is_some() => conversation::show(app, ui),
+            Page::Calls => {
+                banner(app, ui);
+                calls::show(app, ui);
             }
-            if app.dropping && !crate::macos::history::covering() {
-                drop_target(app, ui, top);
+            Page::Updates => {
+                banner(app, ui);
+                updates::show(app, ui);
             }
-        });
+            Page::Communities if app.current_chat().is_some() => conversation::show(app, ui),
+            Page::Communities => {
+                banner(app, ui);
+                communities::show(app, ui);
+            }
+            Page::Wallpaper => settings::wallpaper_show(app, ui),
+        }
+        if app.dropping && !crate::macos::history::covering() {
+            drop_target(app, ui, top);
+        }
+    });
     if let Some(region) = search_overlay {
         pane::show_overlay(app, ui.ctx(), region);
     }
@@ -731,10 +747,22 @@ pub fn appkit_bar_height(bar: f32, zoom: f32) -> f32 {
     (2.0 * room + BUTTON) / zoom
 }
 
-/// Makes `rect` drag the window, and answers a double click on it as the
-/// platform does (fastframe-titlebar).
+/// Only the empty header background drags. Widgets laid out on top keep
+/// their clicks, and the background never enters the keyboard focus order.
 pub fn titlebar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
-    fastframe_titlebar::drag(ui, rect);
+    if ui.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
+        return;
+    }
+    let hit = ui.interact(
+        rect,
+        ui.scope_id().with("window-drag"),
+        egui::Sense::CLICK | egui::Sense::DRAG,
+    );
+    if (hit.is_pointer_button_down_on() || hit.clicked())
+        && ui.input(|input| input.pointer.primary_pressed())
+    {
+        crate::macos::chrome::press(ui.ctx(), ui.input(|input| input.pointer.primary_down()));
+    }
 }
 
 #[cfg(test)]

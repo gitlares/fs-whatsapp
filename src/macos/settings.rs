@@ -6,8 +6,8 @@
 //! the width) and says where the card is and how much of it shows. Headless
 //! fixtures, the demo with `FS_WHATS_EGUI_SETTINGS`, and sections whose rows
 //! have no native form keep egui's rows, which stay the reference.
+use crate::macos::WindowHost;
 use egui::{Context, Rect};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
     collections::hash_map::DefaultHasher,
@@ -451,20 +451,9 @@ pub(crate) fn measure(ctx: &Context, rows: &[Row], width: f32) -> f32 {
     height
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    let handle = frame.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr()),
-        _ => None,
-    }
-}
-
 /// Called after layout: shows, moves or hides the cards to match this frame.
-pub fn sync(ctx: &Context, frame: &eframe::Frame) {
-    if objc2::MainThreadMarker::new().is_none() {
-        return;
-    }
-    let Some(view) = host(frame) else {
+pub fn sync(ctx: &Context, host: WindowHost<'_>) {
+    let Some(view) = host.view() else {
         return;
     };
     with(|state| state.host = view as usize);
@@ -502,7 +491,7 @@ fn sync_slot(ctx: &Context, view: *mut c_void, slot: usize) {
         rows: ffi.rows.as_ptr(),
         count: ffi.rows.len(),
     };
-    // SAFETY: eframe owns the main-thread NSView. AppKit copies every string
+    // SAFETY: host borrows the main-thread NSView. AppKit copies every string
     // during the call and retains only the static callback.
     let ok = unsafe { fs_settings(view, slot as i32, &raw const call, notify) };
     let created = with(|state| {

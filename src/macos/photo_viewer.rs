@@ -3,9 +3,9 @@
 use super::chat_list::FfiStr;
 use crate::app::App;
 use crate::image_preview::PreviewState;
+use crate::macos::WindowHost;
 use crate::model::{Action, Content, Dialog, MediaItem, MediaState, Motion};
 use egui::Context;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::RefCell,
     ffi::c_void,
@@ -273,16 +273,8 @@ fn dispatch(app: &mut App, kind: i32, value: u64, factor: f64) {
     app.actions.push(action);
 }
 
-fn host(frame: &eframe::Frame) -> Option<*mut c_void> {
-    objc2::MainThreadMarker::new()?;
-    let RawWindowHandle::AppKit(handle) = frame.window_handle().ok()?.as_raw() else {
-        return None;
-    };
-    Some(handle.ns_view.as_ptr())
-}
-
-pub fn begin(app: &mut App, ctx: &Context, frame: &eframe::Frame) {
-    let Some(view) = host(frame) else { return };
+pub fn begin(app: &mut App, ctx: &Context, host: WindowHost<'_>) {
+    let Some(view) = host.view() else { return };
     let events = STATE.with_borrow_mut(|s| {
         if s.ctx.is_none() {
             s.ctx = Some(ctx.clone());
@@ -343,8 +335,8 @@ pub fn close() {
     }
 }
 
-pub fn sync(app: &App, ctx: &Context, frame: &eframe::Frame) {
-    let Some(view) = host(frame) else { return };
+pub fn sync(app: &App, ctx: &Context, host: WindowHost<'_>) {
+    let Some(view) = host.view() else { return };
     let requested = STATE.with_borrow(|s| s.requested);
     let Some(token) = identity(app).filter(|_| requested) else {
         let visible = STATE.with_borrow_mut(|s| std::mem::take(&mut s.shown) != 0);

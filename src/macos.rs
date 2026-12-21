@@ -1,11 +1,12 @@
 //! Main-thread AppKit application menus. The menu outlives windows, just like
 //! the link and tray; reopening replaces only its repaint callback. The
-//! traffic lights are placed by fastframe-titlebar. The Messages theme's
+//! traffic lights are placed by WindowChrome. The Messages theme's
 //! translucent sidebar is AppKit's own sidebar material, behind the window.
 
 pub mod call_controls;
 pub mod chat_list;
 pub mod chat_search;
+pub mod chrome;
 pub mod composer;
 pub mod emoji_panel;
 pub mod header;
@@ -22,6 +23,7 @@ pub mod rail;
 pub mod settings;
 pub mod sheet;
 pub(crate) mod sparkle;
+pub mod split;
 
 /// Present a single local file. AppKit owns the URL after this call.
 pub(crate) fn preview(path: &std::path::Path) -> bool {
@@ -51,6 +53,44 @@ use objc2_app_kit::{NSApplication, NSText};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem as Native, Submenu};
 
 use crate::model::{Action, Dialog, Page};
+
+/// An AppKit view borrowed from the window for this update. A headless
+/// frame or a call off the main thread has no view. NonNull also keeps
+/// the host on the thread where it was obtained.
+#[derive(Clone, Copy)]
+pub struct WindowHost<'a> {
+    view: Option<std::ptr::NonNull<std::ffi::c_void>>,
+    _borrow: std::marker::PhantomData<&'a objc2_app_kit::NSView>,
+}
+
+impl<'a> WindowHost<'a> {
+    pub fn new(frame: &'a impl raw_window_handle::HasWindowHandle) -> Self {
+        let view = objc2::MainThreadMarker::new().and_then(|_| {
+            match frame.window_handle().ok()?.as_raw() {
+                raw_window_handle::RawWindowHandle::AppKit(handle) => Some(handle.ns_view),
+                _ => None,
+            }
+        });
+        Self {
+            view,
+            _borrow: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn view(self) -> Option<*mut std::ffi::c_void> {
+        self.view.map(std::ptr::NonNull::as_ptr)
+    }
+
+    /// # Safety
+    /// The caller must keep the supplied NSView attached to this window
+    /// and alive for the entire borrow of the parent host.
+    pub(crate) unsafe fn child(self, view: *mut std::ffi::c_void) -> Self {
+        Self {
+            view: self.view.and(std::ptr::NonNull::new(view)),
+            ..self
+        }
+    }
+}
 
 thread_local! {
     static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
@@ -506,25 +546,21 @@ thread_local! {
 /// Messages theme, shows the blurred desktop as Messages does. Cheap to call
 /// every frame: it changes the view only when the palette does or the
 /// window was made anew.
-pub fn vibrancy(frame: &eframe::Frame, palette: &crate::theme::Palette, on: bool) {
+pub fn vibrancy(host: WindowHost<'_>, palette: &crate::theme::Palette, on: bool) {
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
         NSAutoresizingMaskOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
         NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
     };
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return;
     };
-    let Ok(handle) = frame.window_handle() else {
+    let Some(view) = host.view() else {
         return;
     };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    // SAFETY: eframe supplies a live NSView, and this runs on its main thread.
-    let content = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
+    // SAFETY: the host borrows a live NSView on the main thread.
+    let content = unsafe { &*view.cast::<NSView>() };
     // SAFETY: as above; the content view's parent is the window's frame view.
     let Some(frame_view) = (unsafe { content.superview() }) else {
         return;

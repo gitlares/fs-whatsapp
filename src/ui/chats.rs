@@ -17,33 +17,15 @@ use super::widgets;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     search_keyboard(app, ui);
-    let max_width = (ui.available_width() - 300.0).clamp(260.0, 520.0);
-    let palette = app.palette;
-    let panel = egui::Panel::left("chats")
-        .resizable(true)
-        .default_size(app.settings.sidebar_width)
-        .size_range(260.0..=max_width)
-        .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(palette.sidebar())
-                .inner_margin(Margin::ZERO),
-        );
-    let response = panel.show(ui, |ui| {
-        // With no search under it, the Updates header meets its rows.
-        if app.page == Page::Updates {
-            ui.spacing_mut().item_spacing.y = 0.0;
-        }
-        header(app, ui);
-        body(app, ui);
-    });
-    let width = response.response.rect.width();
-    if (width - app.settings.sidebar_width.min(max_width)).abs() > 1.0 {
-        app.settings.sidebar_width = width;
-        app.actions.push(Action::SettingsChanged);
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, app.palette.sidebar());
+    // With no search under it, the Updates header meets its rows.
+    if app.page == Page::Updates {
+        ui.spacing_mut().item_spacing.y = 0.0;
     }
-    // Separate the panel from the conversation, as the header's line does.
-    widgets::paint_edge_beside(ui, &palette, response.response.rect);
+    header(app, ui);
+    body(app, ui);
+    widgets::paint_edge_beside(ui, &app.palette, rect);
 }
 
 /// What the list pane holds under its header: the chats, or on the Calls
