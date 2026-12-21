@@ -80,6 +80,7 @@ final class HistoryController: NSObject {
     private let surface = HistorySurface()
     let text = HistoryText()
     private let overlay = HistoryOverlay()
+    private var keyMonitor: Any?
     private var applying = false
     private var edgeTop = false
     private var edgeBottom = false
@@ -117,7 +118,31 @@ final class HistoryController: NSObject {
                            object: text)
     }
 
+    // A local monitor also sees Control-2 while the native editor owns
+    // first responder. Leave text editing, marked text and sheets alone.
+    private func watchKeys(_ enabled: Bool) {
+        if enabled && keyMonitor == nil {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.scroll.window, window.isKeyWindow,
+                      event.window === window, window.attachedSheet == nil,
+                      (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+                      let action = self.text.navigation(event) else { return event }
+                self.text.notify?(42, action)
+                return nil
+            }
+        } else if !enabled, let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+
+    deinit {
+        if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
+    }
+
     func hide() {
+        watchKeys(false)
+        text.focusMessage(0)
         scroll.isHidden = true
         overlay.isHidden = true
         text.discardCards(all: true)
@@ -143,6 +168,19 @@ final class HistoryController: NSObject {
     func jump(_ y: CGFloat) {
         scroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(y, minimum), maximum)))
         scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    // Keep a visible cursor stationary, including under variable-height
+    // media. The glass header and composer cover part of the clip view.
+    private func revealCursor() {
+        guard let rect = text.cursorRect else { return }
+        let top = scroll.contentInsets.top + 4
+        let end = scroll.contentView.bounds.height - scroll.contentInsets.bottom - 4
+        if rect.minY < offset + top || rect.height > end - top {
+            jump(rect.minY - top)
+        } else if rect.maxY > offset + end {
+            jump(rect.maxY - end)
+        }
     }
 
     private func visibleRow(bottom: Bool = false) -> Int? {
@@ -263,8 +301,15 @@ final class HistoryController: NSObject {
                 jump(maximum)
             }
         }
+        watchKeys(!scroll.isHidden && !text.blocked)
+        text.focusMessage(scroll.isHidden || text.blocked ? 0 : f.cursor)
+        if text.cursor != 0 && host.window?.firstResponder === text && f.scroll_key != 0 {
+            host.window?.makeFirstResponder(host)
+        }
         if f.scroll_bottom != 0 {
             jump(maximum)
+        } else if f.scroll_key != 0 && f.scroll_key == f.cursor && text.cursor != 0 {
+            revealCursor()
         } else if f.scroll_key != 0, let start = text.start(of: f.scroll_key) {
             jump(text.lineY(start) - top - 8)
         } else if f.page != 0 {

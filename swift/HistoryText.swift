@@ -45,6 +45,47 @@ final class HistoryText: NSTextView {
     private var sweepTo: UInt64?
     private var selectedKeys = Set<UInt64>()
     private var checks = [UInt64: NSButton]()
+    private(set) var cursor: UInt64 = 0
+
+    // Event 42 carries semantic steps. Rust resolves the current chat,
+    // album boundaries and requests for older history.
+    func navigation(_ event: NSEvent) -> Int64? {
+        guard !blocked else { return nil }
+        let mods = event.modifierFlags.intersection([.control, .command, .option, .shift])
+        if mods == .control && event.charactersIgnoringModifiers == "2" { return 0 }
+        guard cursor != 0, mods.isEmpty else { return nil }
+        switch event.keyCode {
+        case 126: return 1  // Up
+        case 125: return 2  // Down
+        case 115: return 3  // Home
+        case 119: return 4  // End
+        case 116: return 5  // Page Up
+        case 121: return 6  // Page Down
+        default: return nil
+        }
+    }
+
+    func focusMessage(_ key: UInt64) {
+        let next = albumParents[key] ?? key
+        guard cursor != next else { return }
+        cursor = next
+        setNeedsDisplay(visibleRect)
+        guard next != 0, window?.isKeyWindow == true, NSWorkspace.shared.isVoiceOverEnabled,
+              let start = start(of: next) else { return }
+        let row = document.mutableString.paragraphRange(for: NSRange(location: start, length: 0))
+        let header = document.attribute(.copyHeader, at: start, effectiveRange: nil) as? String ?? ""
+        let body = document.mutableString.substring(with: row).replacingOccurrences(of: "\u{fffc}", with: "")
+        NSAccessibility.post(element: self, notification: .announcementRequested, userInfo: [
+            .announcement: header + body, .priority: NSAccessibilityPriorityLevel.high.rawValue
+        ])
+    }
+
+    var cursorRect: NSRect? {
+        guard cursor != 0, let start = start(of: cursor) else { return nil }
+        let row = document.mutableString.paragraphRange(for: NSRange(location: start, length: 0))
+        return bubble(row, kind: kind(at: start))
+    }
+
     private var highlighted: UInt64?
     private var flashID: UInt64 = 0
 
@@ -717,8 +758,10 @@ final class HistoryText: NSTextView {
     override func draw(_ dirtyRect: NSRect) {
         let local = dirtyRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
         let glyphs = layout.glyphRange(forBoundingRect: local.insetBy(dx: 0, dy: -40), in: textContainer!)
+        var focused: NSRect?
         paragraphs(in: layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)) { row, kind in
             let rect = bubble(row, kind: kind)
+            if cursor != 0 && cursor == key(at: row.location) { focused = rect }
             if selecting || highlighted != nil {
                 let id = key(at: row.location)
                 if selectedKeys.contains(id) || highlighted == id {
@@ -766,6 +809,12 @@ final class HistoryText: NSTextView {
                 let rect = panel.panelRect(frame, bubble: self.bubble(row, kind: self.kind(at: part.location)))
                 if rect.intersects(dirtyRect) { panel.paint(rect) }
             }
+        }
+        if let focused {
+            accent.setStroke()
+            let ring = NSBezierPath(roundedRect: focused.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
+            ring.lineWidth = 1
+            ring.stroke()
         }
     }
 

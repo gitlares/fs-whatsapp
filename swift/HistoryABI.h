@@ -93,7 +93,7 @@ typedef struct {
     size_t cutout_count;
     uint8_t selecting, blocked;
     uint8_t shade[4];
-    uint64_t highlight;
+    uint64_t highlight, cursor;
 } FSHFrame;
 typedef struct {
     double offset, max_offset;

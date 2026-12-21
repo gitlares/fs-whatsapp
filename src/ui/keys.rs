@@ -517,7 +517,6 @@ fn is_copy_event(event: &egui::Event) -> bool {
 /// its first item. The Calls tab shows the open chat beside its history, so
 /// its list counts there too.
 pub fn focused_message(app: &App, ctx: &egui::Context) -> Option<(ChatId, String)> {
-    use crate::ui::conversation::{row_of, row_starts};
     if !app.chat_view() {
         return None;
     }
@@ -525,15 +524,8 @@ pub fn focused_message(app: &App, ctx: &egui::Context) -> Option<(ChatId, String
     if !ctx.memory(|memory| memory.has_focus(crate::ui::conversation::messages_list_id(chat))) {
         return None;
     }
-    let messages = &app.conversations.get(chat)?.messages;
-    let index = app
-        .message_cursor
-        .get(chat)
-        .and_then(|id| messages.iter().position(|message| &message.id == id))
-        .or(messages.len().checked_sub(1))?;
-    let starts = row_starts(messages, app.selecting_in(chat));
-    let first = starts.get(row_of(&starts, index)).copied().unwrap_or(index);
-    Some((chat.clone(), messages.get(first)?.id.clone()))
+    let message = super::conversation::current_message(app, chat)?;
+    Some((chat.clone(), message.to_owned()))
 }
 
 /// Takes this frame's key for the focused message `id`, if any, and returns

@@ -3510,6 +3510,23 @@ fn album_continues(messages: &[Message], index: usize) -> bool {
         && crate::util::day_key(previous.timestamp) == crate::util::day_key(message.timestamp)
 }
 
+/// Resolve the keyboard target without allocating a row index for the
+/// whole conversation on each frame. An album acts on its first message.
+pub(super) fn current_message<'a>(app: &'a App, chat: &str) -> Option<&'a str> {
+    let messages = &app.conversations.get(chat)?.messages;
+    let mut index = app
+        .message_cursor
+        .get(chat)
+        .and_then(|id| messages.iter().rposition(|message| &message.id == id))
+        .or(messages.len().checked_sub(1))?;
+    if !app.selecting_in(chat) {
+        while album_continues(messages, index) {
+            index -= 1;
+        }
+    }
+    Some(&messages[index].id)
+}
+
 /// The index of the first message of each row the message list draws: the
 /// list's items, which its cursor steps through. Every message has its own
 /// row, except an album's items outside a selection, which share their
@@ -3737,22 +3754,6 @@ struct TextSelectionRows {
 /// The conversation's messages. `under` is how much of the list's top lies
 /// beneath the header, which a vibrant window lays over it.
 fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bottom: Option<f32>) {
-    if crate::macos::history::covering() {
-        // Reserve the same viewport without running a second transcript.
-        crate::macos::history::reserve(app, ui, &chat.id, under, field_bottom);
-        return;
-    }
-    let palette = app.palette;
-    // Taken up front: `names_or` below borrows the rest of `app` for the
-    // whole function, so a pending scroll must come out before that.
-    let pending_scroll = app.scroll_page.take();
-    // A scroll gesture that began over the messages stays with them when
-    // the pointer drifts off (#274), taken here for the same reason.
-    let carried = app.scroll_route.take(crate::app::ScrollPane::Messages);
-    // An explicit jump (Ctrl+End, or the return-to-bottom button) must reach
-    // the bottom even while a message bubble retains keyboard focus.
-    let scroll_forced = std::mem::take(&mut app.scroll_to_bottom_forced);
-    // The message list's one-shot requests, taken for the same reason.
     let list_id = messages_list_id(&chat.id);
     // Whether focus last moved by keyboard. The list's focus takeover, its
     // reveal and its hold on the pin below all wait for it, so the pointer
@@ -3796,6 +3797,55 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, field_bot
         false
     };
     let mut reveal = std::mem::take(&mut app.reveal_cursor);
+    if crate::macos::history::covering() {
+        #[cfg(feature = "swift")]
+        {
+            // Only a Tab stop in the window's focus order. AppKit owns the
+            // cursor outline and the scroll position, including Page Up/Down.
+            if focus_list {
+                ui.memory_mut(|memory| memory.request_focus(list_id));
+            }
+            let rect = ui.available_rect_before_wrap();
+            let count = app
+                .conversations
+                .get(&chat.id)
+                .map_or(0, |c| c.messages.len());
+            let response = super::list_nav::container(
+                ui,
+                list_id,
+                rect,
+                || {
+                    crate::a11y::messages_list_label(
+                        app.locale,
+                        &app.chat_title(chat),
+                        chat.is_group(),
+                    )
+                },
+                count,
+            )
+            .tab_stop(Stop::Messages);
+            app.messages_focused = ui.memory(|memory| memory.has_focus(list_id));
+            let cursor = (app.messages_focused && keyboard)
+                .then(|| current_message(app, &chat.id))
+                .flatten();
+            crate::macos::history::keyboard_cursor(
+                cursor,
+                reveal || response.gained_focus() || focus_list,
+            );
+        }
+        crate::macos::history::reserve(app, ui, &chat.id, under, field_bottom);
+        return;
+    }
+    let palette = app.palette;
+    // Taken up front: `names_or` below borrows the rest of `app` for the
+    // whole function, so a pending scroll must come out before that.
+    let pending_scroll = app.scroll_page.take();
+    // A scroll gesture that began over the messages stays with them when
+    // the pointer drifts off (#274), taken here for the same reason.
+    let carried = app.scroll_route.take(crate::app::ScrollPane::Messages);
+    // An explicit jump (Ctrl+End, or the return-to-bottom button) must reach
+    // the bottom even while a message bubble retains keyboard focus.
+    let scroll_forced = std::mem::take(&mut app.scroll_to_bottom_forced);
     // Check out the conversation while drawing rows and collecting actions.
     let mut conversation = app.conversations.remove(&chat.id).unwrap_or_default();
     // The row the reader was looking at when older history was asked for, and

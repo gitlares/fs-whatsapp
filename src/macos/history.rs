@@ -264,6 +264,8 @@ mod native {
         shade: [u8; 4],
         #[cfg(feature = "swift")]
         highlight: u64,
+        #[cfg(feature = "swift")]
+        cursor: u64,
     }
 
     #[repr(C)]
@@ -457,6 +459,55 @@ mod native {
         page: i8,
         #[cfg(feature = "swift")]
         highlight: u64,
+        #[cfg(feature = "swift")]
+        cursor: u64,
+    }
+
+    impl Requests {
+        fn is_cursor_jump(&self) -> bool {
+            #[cfg(feature = "swift")]
+            {
+                self.cursor != 0 && self.key == self.cursor
+            }
+            #[cfg(not(feature = "swift"))]
+            {
+                false
+            }
+        }
+    }
+
+    /// A focus ring persists, but only a keyboard move requests a reveal.
+    /// Wheel scrolling must remain independent of the keyboard cursor.
+    #[cfg(feature = "swift")]
+    pub fn keyboard_cursor(message: Option<&str>, reveal: bool) {
+        REQUESTS.with_borrow_mut(|requests| {
+            requests.cursor = message.map_or(0, history_rows::key_of);
+            if reveal && requests.cursor != 0 {
+                requests.key = requests.cursor;
+            }
+        });
+    }
+
+    /// Count the visible rows only on a page key. Skip date/unread pills
+    /// and count each album once, just as TextKit lays them out.
+    #[cfg(feature = "swift")]
+    pub fn page_rows(app: &App, chat: &str) -> Option<usize> {
+        STATE.with_borrow(|state| {
+            if !covering() || state.chat != chat || state.account.as_ref() != Some(&app.core.id) {
+                return None;
+            }
+            let (top, bottom) = (state.top?, state.bottom?);
+            let mut at = state.sent.iter().position(|r| r.key == top)?;
+            let mut count = 0usize;
+            while let Some(row) = state.sent.get(at) {
+                count += usize::from(matches!(row.kind, Kind::Message | Kind::Notice));
+                if row.key == bottom {
+                    return Some(count.max(1));
+                }
+                at += usize::from(row.album_len.max(1));
+            }
+            None
+        })
     }
 
     /// Only AppKit lays out the native transcript. Keep the screen's clipping,
@@ -730,7 +781,7 @@ mod native {
             if app.open_chat.as_ref() == Some(&chat)
                 && let Some(entries) = message_menu(app, &chat, &id)
             {
-                crate::swift_bridge::history_menu_host().remember_click();
+                keyboard_cursor(Some(&id), true);
                 MENU.with_borrow_mut(|menu| *menu = Some(entries));
             }
         }
@@ -755,6 +806,12 @@ mod native {
                     edge_down,
                     target: if requests.page == -2 {
                         plan.slots.first().map(|slot| slot.key)
+                    } else if !new_chat && requests.is_cursor_jump()
+                        && state.sent.iter().any(|row| row.key == requests.key)
+                    {
+                        // Moving within the loaded window must not replace
+                        // every row (and its selection) on each arrow key.
+                        None
                     } else {
                         (requests.key != 0).then_some(requests.key)
                     },
@@ -1251,6 +1308,8 @@ mod native {
             #[cfg(feature = "swift")]
             highlight: requests.highlight,
             #[cfg(feature = "swift")]
+            cursor: requests.cursor,
+            #[cfg(feature = "swift")]
             elapsed: app
                 .video
                 .message()
@@ -1354,19 +1413,21 @@ mod native {
         if !wanted()
             || objc2::MainThreadMarker::new().is_none()
             || app.accounts.get(app.active).is_none()
-            || app.page != Page::Chats
+            || !app.chat_view()
+            || (!cfg!(feature = "swift") && app.page != Page::Chats)
             || app.app_lock.is_locked()
             || app.call_screen_up()
             || app.dropping
             || app.media_overlay_up()
             || !crate::macos::composer::hosted(ctx)
             || (!cfg!(feature = "swift")
-                && (!crate::macos::composer::usable(app, ctx) || app.selection.is_some()))
-            || app.focus_messages
-            || app.messages_focused
-            || (app.reveal_cursor && (!cfg!(feature = "swift") || app.open_message_menu.is_none()))
-            || app.list_focus_deferred.is_some()
-            || (!cfg!(feature = "swift") && app.open_message_menu.is_some())
+                && (!crate::macos::composer::usable(app, ctx)
+                    || app.selection.is_some()
+                    || app.focus_messages
+                    || app.messages_focused
+                    || app.reveal_cursor
+                    || app.list_focus_deferred.is_some()
+                    || app.open_message_menu.is_some()))
             || (app.video.message().is_some()
                 && (!cfg!(feature = "swift") || app.media_overlay_up()))
         {
@@ -1583,7 +1644,7 @@ mod native {
         let mut activated = HashSet::new();
         for (kind, value) in EVENTS.with_borrow_mut(std::mem::take) {
             #[cfg(feature = "swift")]
-            if app.selection.is_some() && !matches!(kind, 2..=5 | 11..=14 | 29..=35) {
+            if app.selection.is_some() && !matches!(kind, 2..=5 | 11..=14 | 29..=35 | 42) {
                 continue;
             }
             match kind {
@@ -1596,6 +1657,24 @@ mod native {
                         && let Some(action) = carousel::action(app, row, kind)
                     {
                         app.actions.push(action);
+                    }
+                }
+                #[cfg(feature = "swift")]
+                42 if app.recording.is_none() && app.dialog.is_none() && app.picker.is_none() => {
+                    use crate::model::ListStep;
+                    if value == 0 {
+                        app.actions.push(Action::FocusMessages);
+                    } else if app.messages_focused {
+                        let step = match value {
+                            1 => ListStep::Previous,
+                            2 => ListStep::Next,
+                            3 => ListStep::First,
+                            4 => ListStep::Last,
+                            5 => ListStep::PageUp(page_rows(app, &chat).unwrap_or(8)),
+                            6 => ListStep::PageDown(page_rows(app, &chat).unwrap_or(8)),
+                            _ => continue,
+                        };
+                        app.actions.push(Action::MessageCursor(step));
                     }
                 }
                 #[cfg(feature = "swift")]
@@ -2821,6 +2900,45 @@ mod native {
         app.conversations.get_mut(&chat).unwrap().loading_older = false;
         render(&mut app);
         assert!(app.scroll_anchor.is_none());
+        #[cfg(feature = "swift")]
+        {
+            REQUESTS.with_borrow_mut(std::mem::take);
+            app.focus_messages = true;
+            app.focus_composer = false;
+            app.message_cursor
+                .insert(chat.clone(), "history-date-30".into());
+            ctx.data_mut(|data| data.insert_temp(crate::theme::keyboard_focus_id(), true));
+            render(&mut app);
+            let focus = REQUESTS.with_borrow_mut(std::mem::take);
+            assert!(app.messages_focused && !app.focus_messages);
+            assert_eq!(focus.cursor, history_rows::key_of("history-date-30"));
+            assert!(focus.is_cursor_jump());
+            render(&mut app);
+            let idle = REQUESTS.with_borrow_mut(std::mem::take);
+            assert_eq!((idle.cursor, idle.key), (focus.cursor, 0));
+            STATE.with_borrow_mut(|state| {
+                state.chat.clone_from(&chat);
+                state.account = Some(app.core.id.clone());
+                let rows = PLAN.with_borrow(|plan| {
+                    let plan = plan.as_ref().unwrap();
+                    plan.rows(&app, 0..plan.slots.len()).unwrap()
+                });
+                state.top = Some(history_rows::key_of("history-date-29"));
+                state.bottom = Some(history_rows::key_of("history-date-31"));
+                state.sent = Rc::new(rows);
+            });
+            // Day separator and unread marker do not consume a step.
+            assert_eq!(page_rows(&app, &chat), Some(3));
+            assert_eq!(page_rows(&app, "other"), None);
+            EVENTS.with_borrow_mut(|events| events.push((42, 1)));
+            drain_events(&mut app);
+            render(&mut app);
+            render(&mut app);
+            let moved = REQUESTS.with_borrow_mut(std::mem::take);
+            assert!(moved.is_cursor_jump());
+            assert_eq!(moved.cursor, history_rows::key_of("history-date-29"));
+            assert_eq!(app.conversations[&chat].rows.capacity(), 0);
+        }
         close();
         render(&mut app);
         assert!(!app.conversations[&chat].rows.is_empty());
@@ -2881,6 +2999,8 @@ mod native {
 }
 
 pub use native::{band, chip, close, covering, decide, hint, reserve, sync, toasts};
+#[cfg(feature = "swift")]
+pub use native::{keyboard_cursor, page_rows};
 
 /// What the native title chip shows (plain data, egui points).
 pub struct Chip {

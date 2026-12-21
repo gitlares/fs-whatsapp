@@ -22,7 +22,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 
 ## Hecho
 
-- Historial nativo activo por defecto con la característica `swift`.
+- Historial nativo activo por defecto con la característica `swift`. Se mantiene en AppKit al navegar con el teclado y junto a las listas de Llamadas y Comunidades.
 - Prueba de toolchain: Swift compilado desde `build.rs`, puente UniFFI y gestor de etiquetas en Swift (`FS_WHATS_SWIFT_LABELS=1`, feature `swift`). Coste: +0,74 MB de binario, sin librerías dinámicas nuevas.
 - Paso 1: los tipos planos que usan `Action` y el worker viven en `model.rs`.
 - Paso 2: `RgbaImage` sustituye a `egui::ColorImage` en `Command`, `Event` y llamadas. `Color32` sale de `settings.rs`.
@@ -48,7 +48,7 @@ Para quitar egui de las pantallas, el orden es: historial (texto, medios), citas
 
 - `packaging/macos/release.sh`: compilar con `--features swift` y fijar `MACOSX_DEPLOYMENT_TARGET=14.0`. Sin cambios todavía.
 - Hacer que la feature `swift` sea la predeterminada cuando se apruebe.
-- El historial debe completar la navegación por teclado, las acciones de los menús y la accesibilidad. Falta conservar la posición en las transiciones que todavía usan egui.
+- El historial debe completar las acciones de los menús y la accesibilidad. Falta conservar la posición en las transiciones que todavía usan egui.
 
 ## Criterios de retirada de egui
 
@@ -324,3 +324,20 @@ Medición local del 21 de diciembre de 2026 con la demo de desarrollo, misma esc
 | Swift, después | 137,38 | 359,38 |
 
 El incremento observado fue de 2,94 MiB en reposo y 27,80 MiB en el pico de arranque. La prueba usa datos ficticios y ambos binarios enlazan los dos motores. Se comprobaron las acciones con datos simulados, el ancho de las burbujas y la retirada de botones al abrir un diálogo. Quedan la revisión visual de Daniel, VoiceOver y la validación en una cuenta real.
+
+### Paso 7. Teclado del historial en AppKit
+
+Con `swift`, Control + 2 dirige el foco al historial. El monitor local de AppKit recibe las flechas, Inicio, Fin y los saltos de página solo en la ventana activa. Respeta la composición de texto y se retira al ocultar o bloquear la vista. Rust conserva el cursor por conversación, comprueba la cuenta y agrupa los álbumes. El tamaño de página sale de las filas visibles, sin contar las fechas ni el separador de mensajes sin leer.
+
+TextKit dibuja el contorno de un punto con el color de acento. Al mover el cursor desplaza solo lo necesario para dejar la burbuja entre la cabecera y el campo de escritura. La rueda no devuelve el historial al cursor. Mayús + F10 abre el menú junto al mensaje. El mismo historial se usa junto a Llamadas y Comunidades.
+
+Revisar con `history-spike`, `calls-chat` y `communities-chat`. Quedan la comprobación de VoiceOver con adjuntos y la revisión visual de Daniel. La ventana aún coordina el orden de Tab y los atajos de acciones en egui. Siguen pendientes los paneles, diálogos, llamadas, bloqueo, acceso y la sustitución del bucle principal de eframe. El núcleo Rust compila sin estos motores. El MCP queda para después de la retirada de egui del ejecutable.
+
+Medición del 21 de diciembre de 2026 en Apple Silicon, compilación de desarrollo con `swift,demo`, 1096 × 781 puntos, 5.000 mensajes ficticios, Control + 2 y dos flechas arriba. Se tomaron 104 muestras por ejecución sin capturas, con la mediana de las últimas 24 y tres comprobaciones de primer plano. Se invirtió el orden en la segunda pasada.
+
+| Pasada | Base 7252f4f (MiB) | Cambio (MiB) | Diferencia (MiB) | Pico base / cambio (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Inicial, antes del ajuste de color y de las pestañas | 152,43 | 150,33 | −2,10 | 362,50 / 359,14 |
+| Final | 149,80 | 150,52 | +0,72 | 359,14 / 359,77 |
+
+La diferencia cambió de signo entre pasadas. No se demostró una reducción de memoria. En la pasada final las tres lecturas de CPU en reposo dieron 0 % en la base y entre 0 % y 0,1 % con el cambio. El envío de teclas fue idéntico en ambas versiones. La prueba mide el flujo de entrada completo, incluido cómo recibe el atajo el editor de cada versión.

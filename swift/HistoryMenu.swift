@@ -24,9 +24,25 @@ final class SwiftHistoryMenu: HistoryMenuHost, @unchecked Sendable {
         }
     }
 
+    // Shift-F10 has no click. Resolve the point after the requested
+    // message has been brought into the visible TextKit window.
+    private func keyboardPoint(in view: NSView) -> NSPoint? {
+        guard !view.isHidden else { return nil }
+        if let text = view as? HistoryText, let rect = text.cursorRect, let window = text.window {
+            let shown = rect.intersection(text.visibleRect)
+            guard !shown.isEmpty else { return nil }
+            return window.convertPoint(toScreen: text.convert(NSPoint(x: shown.midX, y: shown.midY), to: nil))
+        }
+        for child in view.subviews {
+            if let point = keyboardPoint(in: child) { return point }
+        }
+        return nil
+    }
+
     func choose(items: [HistoryMenuItem], probe: Bool) -> UInt32? {
         defer { point = nil }
-        guard let point, !items.isEmpty else { return nil }
+        guard let point = point ?? NSApp.keyWindow?.contentView.flatMap(keyboardPoint(in:)),
+              !items.isEmpty else { return nil }
         let target = MessageMenuTarget()
         let menu = NSMenu(title: "")
         menu.autoenablesItems = false

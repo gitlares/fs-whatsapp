@@ -415,9 +415,14 @@ coding agent access to anyone's chats or enable a live integration.
   With Swift, the transcript stays mounted under floating panels and during
   selection. Use the same cutouts for hit testing and compositing. Only visible
   rows get checkboxes. Resolve all selection changes against the live account
-  and chat in Rust. A headless fixture, calls, app lock,
-  file drops and the gallery still exclude the transcript. Keyboard focus in
-  the message list still uses egui navigation and accessibility nodes.
+  and chat in Rust. The same transcript stays mounted beside Calls and
+  Communities. Headless fixtures, the full call screen, app lock, file drops
+  and the gallery still exclude it.
+  Test Control+2, arrows, Home, End, Page Up/Down and Shift+F10 with
+  `history-spike`. Swift handles motion in the active window and draws the
+  cursor on the bubble. Rust resolves the target within the account and chat.
+  A cursor is persistent, a reveal is one-shot. Preserve the host's single
+  Tab stop and action shortcuts until the window moves to AppKit.
   When `history::covering()` is true, `history::reserve` records the clipped
   rectangle in `App::selection_view`, releases cached egui heights and takes
   scroll commands. Return before building any egui transcript rows. AppKit

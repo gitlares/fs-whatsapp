@@ -503,6 +503,41 @@ struct HistoryTests {
         let point = NSPoint(x: 30, y: used.midY + text.textContainerOrigin.y)
         check(text.hit(point)?.0 == 110)
         check(text.hit(NSPoint(x: 650, y: point.y), beside: true)?.0 == 110)
+        // Arrow navigation must leave a visible message where it is and
+        // reveal a distant one without hiding it under either glass band.
+        func key(_ code: UInt16, _ modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                             timestamp: 0, windowNumber: 0, context: nil, characters: "2",
+                             charactersIgnoringModifiers: "2", isARepeat: false, keyCode: code)!
+        }
+        check(text.navigation(key(19, .control)) == 0)
+        check(text.navigation(key(19, [.control, .shift])) == nil)
+        check(text.navigation(key(126)) == nil)
+        let endOffset = state.offset
+        frame.cursor = 178
+        frame.scroll_key = 178
+        sync(0, 0..<0)
+        check(text.cursor == 178 && state.offset == endOffset)
+        for (index, code) in [126, 125, 115, 119, 116, 121].enumerated() {
+            check(text.navigation(key(UInt16(code))) == Int64(index + 1))
+        }
+        check(text.navigation(key(126, .option)) == nil)
+        frame.cursor = 110
+        frame.scroll_key = 110
+        sync(0, 0..<0)
+        check(text.cursorRect!.minY - state.offset >= 63 && state.offset < endOffset)
+        let previousOffset = state.offset
+        frame.scroll_key = 0
+        frame.blocked = 1
+        sync(0, 0..<0)
+        check(text.cursor == 0 && state.offset == previousOffset)
+        check(text.navigation(key(19, .control)) == nil)
+        frame.blocked = 0
+        frame.scroll_key = 165
+        frame.cursor = 165
+        sync(0, 0..<0)
+        check(text.cursorRect!.maxY - state.offset <= 447 && state.offset > previousOffset)
+        frame.cursor = 0
         frame.scroll_key = 130
         sync(0, 0..<0)
         frame.scroll_key = 0
