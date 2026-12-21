@@ -497,7 +497,7 @@ fn tabular_family(weight: fastframe_fonts::Weight) -> egui::FontFamily {
 /// Installs fonts, icons, and base style.
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
-    // A size-bounded image loader on top of egui_extras', so a received
+    // A size-bounded image loader on the shared decode pool, so a received
     // thumbnail or photo declaring absurd dimensions cannot allocate past a
     // ceiling (a zero-click DoS otherwise); see `crate::bounded_image`.
     crate::bounded_image::install(ctx);

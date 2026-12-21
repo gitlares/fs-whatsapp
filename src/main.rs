@@ -857,6 +857,12 @@ impl eframe::App for Shell<'_> {
         // Actions in window_ui may have opened a full-window viewer this frame.
         let media_overlay = self.app.media_overlay_up();
         fs_whats::macos::split::finish(self.app, host);
+        fs_whats::ui::pane::sync(
+            self.app,
+            ui.ctx().pixels_per_point(),
+            media_overlay || egui::Popup::is_any_open(ui.ctx()),
+            host,
+        );
         fs_whats::ui::widgets::sync_search(self.app, ui.ctx(), host);
         fs_whats::macos::new_chat::sync(
             self.app,
@@ -897,7 +903,7 @@ impl eframe::App for Shell<'_> {
         );
         fs_whats::ui::conversation::sync_composer(self.app, ui.ctx(), host);
         fs_whats::macos::label_manager::sync(self.app, host);
-        fs_whats::macos::settings::sync(ui.ctx().pixels_per_point(), host);
+        fs_whats::macos::settings::sync(self.app, ui.ctx().pixels_per_point(), host);
         fs_whats::macos::info_column::sync(
             ui.ctx().pixels_per_point(),
             panes.inspector,
@@ -911,7 +917,7 @@ impl eframe::App for Shell<'_> {
             media_overlay || egui::Popup::is_any_open(ui.ctx()),
             host,
         );
-        fs_whats::ui::updates::sync_video(self.app, host);
+        fs_whats::ui::updates::sync(self.app, host, egui::Popup::is_any_open(ui.ctx()));
         fs_whats::macos::photo_viewer::sync(self.app, host);
         fs_whats::ui::sync_playback(
             self.app,

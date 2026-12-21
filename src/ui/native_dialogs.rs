@@ -15,7 +15,9 @@ use crate::model::{Action, Content, Dialog, InteractiveAction, InviteState};
 pub(crate) fn native(dialog: &Dialog) -> bool {
     matches!(
         dialog,
-        Dialog::NewChat
+        Dialog::StickerMaker
+            | Dialog::StickerPack
+            | Dialog::NewChat
             | Dialog::About
             | Dialog::Shortcuts
             | Dialog::JoinGroup
@@ -71,6 +73,20 @@ pub fn sheet_spec(app: &mut App) -> Option<Spec> {
 }
 
 fn sheet_key(app: &App, dialog: &Dialog) -> String {
+    if matches!(dialog, Dialog::StickerMaker) {
+        let draft = app
+            .sticker_draft
+            .as_ref()
+            .map(|d| (&d.source, d.width, d.height));
+        return format!(
+            "make:{}",
+            fingerprint((&app.core.id, &app.open_chat, draft))
+        );
+    }
+    if matches!(dialog, Dialog::StickerPack) {
+        let pack = app.sticker_preview.as_ref().map(|(p, _)| &p.dir);
+        return format!("stickers:{}", fingerprint((&app.core.id, pack)));
+    }
     if super::new_group::active(app, dialog)
         && let Some(draft) = app.new_group.as_ref()
     {
@@ -130,6 +146,8 @@ fn spec(app: &mut App) -> Option<Spec> {
         return super::new_group::spec(app, key);
     }
     Some(match dialog {
+        Dialog::StickerMaker => maker(app, key),
+        Dialog::StickerPack => sticker_pack(app, key),
         Dialog::NewChat => new_chat(app, key),
         Dialog::JoinGroup => invite(app, key)?,
         Dialog::InteractiveList { chat, message, button } => choices(app, key, &chat, &message, button),
@@ -367,6 +385,86 @@ fn spec(app: &mut App) -> Option<Spec> {
         Dialog::Forward { messages, .. } => forward_spec(app, key, &messages),
         _ => return None,
     })
+}
+
+fn sticker_pack(app: &App, key: String) -> Spec {
+    let locale = app.locale;
+    let Some((pack, publisher)) = &app.sticker_preview else {
+        return Spec {
+            key,
+            title: gettext(locale, "Sticker pack").into_owned(),
+            busy: Some(gettext(locale, "Downloading the pack…").into_owned()),
+            buttons: vec![cancel(locale)],
+            ..Spec::default()
+        };
+    };
+    Spec {
+        key,
+        title: pack.name.clone(),
+        paragraphs: (!publisher.trim().is_empty())
+            .then(|| publisher.clone())
+            .into_iter()
+            .collect(),
+        stickers: pack
+            .stickers
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        buttons: vec![
+            Button::new(gettext(locale, "Add to my stickers"), Role::Primary)
+                .enabled(!pack.stickers.is_empty()),
+            Button::new(gettext(locale, "Close"), Role::Cancel),
+        ],
+        ..Spec::default()
+    }
+}
+
+fn maker(app: &App, key: String) -> Spec {
+    let locale = app.locale;
+    let mut spec = Spec {
+        key,
+        title: gettext(locale, "Make a sticker").into_owned(),
+        buttons: vec![cancel(locale)],
+        ..Spec::default()
+    };
+    let Some(draft) = &app.sticker_draft else {
+        return spec;
+    };
+    let crop = draft.crop;
+    spec.maker = Some(sheet::StickerMaker {
+        source: draft.source.to_string_lossy().into_owned(),
+        width: draft.width,
+        height: draft.height,
+        crop: [crop.x, crop.y, crop.side],
+        size_label: gettext(locale, "Size").into_owned(),
+    });
+    if draft.transparent {
+        spec.checks.push(Check {
+            id: "transparent".into(),
+            title: gettext(locale, "Keep the transparent background").into_owned(),
+            value: draft.keep_transparent,
+            enabled: true,
+        });
+    }
+    spec.fields.push(Field {
+        id: "emojis".into(),
+        placeholder: gettext(locale, "Emojis that describe it, like 😂 or ❤️").into_owned(),
+        initial: draft.emojis.clone(),
+        ..Field::default()
+    });
+    let send = app.open_chat.is_some();
+    spec.buttons.insert(
+        0,
+        Button::new(
+            gettext(locale, "Add to favorites"),
+            if send { Role::Normal } else { Role::Primary },
+        ),
+    );
+    if send {
+        spec.buttons
+            .insert(0, Button::new(gettext(locale, "Send"), Role::Primary));
+    }
+    spec
 }
 
 fn invite(app: &App, key: String) -> Option<Spec> {
@@ -759,6 +857,27 @@ fn mirror(app: &mut App, dialog: &Dialog, event: &Event) {
                 app.new_contact_to_phone = to_phone;
             }
         }
+        Dialog::StickerMaker => {
+            if let Some(draft) = &mut app.sticker_draft {
+                if let Some(tags) = field("emojis") {
+                    draft.emojis = tags;
+                }
+                if draft.transparent
+                    && let Some(&keep) = event.checks.get("transparent")
+                {
+                    draft.keep_transparent = keep;
+                }
+                if let Some([x, y, side]) = event.crop {
+                    let min_side = (draft.width.min(draft.height) / 8).max(1);
+                    draft.crop = crate::model::StickerCrop {
+                        x,
+                        y,
+                        side: side.max(min_side),
+                    }
+                    .clamped(draft.width, draft.height);
+                }
+            }
+        }
         Dialog::NewChat => app.new_chat_search = event.search.clone(),
         Dialog::Forward { .. } => app.forward_search = event.search.clone(),
         _ => {}
@@ -864,6 +983,22 @@ fn press(app: &mut App, dialog: &Dialog, index: usize) {
         return;
     }
     match dialog {
+        Dialog::StickerPack
+            if index == 0
+                && app
+                    .sticker_preview
+                    .as_ref()
+                    .is_some_and(|(p, _)| !p.stickers.is_empty()) =>
+        {
+            app.actions.push(Action::AddStickerPack);
+        }
+        Dialog::StickerMaker
+            if app.sticker_draft.is_some() && index <= usize::from(app.open_chat.is_some()) =>
+        {
+            app.actions.push(Action::MakeSticker {
+                send: index == 0 && app.open_chat.is_some(),
+            });
+        }
         Dialog::About if (1..=4).contains(&index) => {
             let urls = [
                 env!("CARGO_PKG_REPOSITORY"),
@@ -1142,7 +1277,15 @@ mod tests {
         typed.fields.insert("confirm".into(), "1234".into());
         sheet::inject(typed);
         apply(&mut app);
-        assert!(spec(&mut app).unwrap().buttons[0].enabled);
+        let ready = spec(&mut app).unwrap();
+        assert!(ready.buttons[0].enabled);
+        assert!(
+            ready
+                .fields
+                .iter()
+                .all(|field| field.secure && field.initial.is_empty()),
+            "the sheet must never echo typed codes back to AppKit"
+        );
         let before = sheet::generation();
         let mut pressed = event(&key(&Dialog::UnlockLockedChats), "button");
         pressed.index = 0;
@@ -1364,14 +1507,77 @@ mod tests {
     }
 
     #[test]
-    fn sticker_dialogs_keep_their_image_controls_and_only_live_windows_have_sheets() {
+    fn sticker_sheet_crops_in_source_pixels_and_binds_send_to_the_original_chat() {
         let (mut app, _dir) = app();
-        for dialog in [Dialog::StickerPack, Dialog::StickerMaker, Dialog::Labels] {
-            assert!(!native(&dialog), "{dialog:?}");
-            app.dialog = Some(dialog);
-            assert!(spec(&mut app).is_none());
-        }
+        app.dialog = Some(Dialog::StickerMaker);
+        app.open_chat = Some("original".into());
+        app.sticker_draft = Some(crate::model::StickerDraft {
+            source: "offline.png".into(),
+            width: 320,
+            height: 160,
+            transparent: true,
+            keep_transparent: true,
+            crop: crate::model::StickerCrop::centered(320, 160),
+            emojis: String::new(),
+        });
+        let sheet = spec(&mut app).unwrap();
+        assert_eq!(sheet.maker.unwrap().crop, [80, 0, 160]);
+        let mut edit = event(&sheet.key, "change");
+        edit.crop = Some([999, 999, 0]);
+        edit.fields.insert("emojis".into(), "🦆".into());
+        edit.checks.insert("transparent".into(), false);
+        sheet::inject(edit);
+        apply(&mut app);
+        let d = app.sticker_draft.as_ref().unwrap();
+        assert_eq!((d.crop.x, d.crop.y, d.crop.side), (300, 140, 20));
+        assert!(!d.keep_transparent);
+        assert_eq!(d.emojis, "🦆");
+        sheet::inject(event(&sheet.key, "button"));
+        app.open_chat = None;
+        apply(&mut app);
+        assert!(app.actions.is_empty());
+        let favorite = spec(&mut app).unwrap();
+        assert_eq!(favorite.buttons.len(), 2);
+        sheet::inject(event(&favorite.key, "button"));
+        apply(&mut app);
+        assert_eq!(app.actions, [Action::MakeSticker { send: false }]);
+    }
+
+    #[test]
+    fn downloaded_pack_replaces_the_spinner_and_ignores_a_late_click() {
+        let (mut app, _dir) = app();
+        app.dialog = Some(Dialog::StickerPack);
+        let loading = spec(&mut app).unwrap();
+        assert!(loading.busy.is_some());
+        assert_eq!(loading.buttons.len(), 1);
+        app.sticker_preview = Some((
+            crate::model::StickerPack {
+                name: "Ducks".into(),
+                dir: "sample".into(),
+                stickers: vec!["ducks.webp".into()],
+                local: false,
+            },
+            "Creator".into(),
+        ));
+        let ready = spec(&mut app).unwrap();
+        assert_ne!(ready.key, loading.key);
+        assert_eq!(ready.stickers, ["ducks.webp"]);
+        assert_eq!(ready.paragraphs, ["Creator"]);
+        sheet::inject(event(&loading.key, "button"));
+        apply(&mut app);
+        assert!(app.actions.is_empty());
+        sheet::inject(event(&ready.key, "button"));
+        apply(&mut app);
+        assert_eq!(app.actions, [Action::AddStickerPack]);
+    }
+
+    #[test]
+    fn only_live_windows_have_sheets() {
+        let (mut app, _dir) = app();
+        assert!(!native(&Dialog::Labels));
         for dialog in [
+            Dialog::StickerMaker,
+            Dialog::StickerPack,
             Dialog::Shortcuts,
             Dialog::About,
             Dialog::NewChat,

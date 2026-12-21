@@ -19,7 +19,21 @@ mod chat_export;
 pub mod chats;
 pub mod communities;
 pub mod conversation;
+#[cfg(any(test, feature = "demo"))]
+#[path = "../demo/dialog_fixture.rs"]
+pub(crate) mod dialog_fixture;
 pub mod dialogs;
+
+fn show_dialogs(app: &mut App, ctx: &egui::Context) {
+    dialogs::show(app);
+    #[cfg(any(test, feature = "demo"))]
+    if !app.window_attached {
+        dialog_fixture::show(app, ctx);
+    }
+    #[cfg(not(any(test, feature = "demo")))]
+    let _ = ctx;
+}
+
 pub(crate) mod focus;
 pub mod image_editor;
 pub mod image_preview;
@@ -374,7 +388,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = &ctx;
     track_keyboard_focus(ctx);
     info::release_thumbnails(app, ctx);
-    picker::release_gif_animations(app, ctx);
     // The message list sets it again when it is drawn with focus.
     app.messages_focused = false;
     crate::macos::chat_list::apply_menu(app);
@@ -396,6 +409,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         focus_ring(app, ctx);
         announce(app);
         return;
+    }
+    #[cfg(any(test, feature = "demo"))]
+    if !app.window_attached
+        && app.dialog.is_none()
+        && (app.picker.is_some() || app.reaction_target.is_some())
+    {
+        fixture_picker_input(app, ctx);
     }
     keys::handle(app, ctx);
     history_buttons(app, ctx);
@@ -429,7 +449,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     titlebar_strip(app, ui);
     if !app.is_linked() {
         login::show(app, theme::traffic_light_inset(ctx));
-        dialogs::show(app, ctx);
+        show_dialogs(app, ctx);
         overlay::finish(ctx);
         toasts(app, ctx);
         focus_ring(app, ctx);
@@ -450,10 +470,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // A call the reader stepped away from keeps a strip along the bottom.
     call::strip(app, ui);
     main_view(app, ui);
-    pane::finish(app, ctx);
+    right::finish(app, ctx);
     focus::finish(ctx, main_navigation);
-    picker::show(app, ctx);
-    dialogs::show(app, ctx);
+    show_picker(app, ctx);
+    show_dialogs(app, ctx);
     call::show(app, ctx);
     media_barrier(app, ctx);
 
@@ -521,13 +541,22 @@ fn main_view(app: &mut App, ui: &mut egui::Ui) {
     navigation_rail(app, &mut pane_ui("chat-rail", rail_rect));
     chats::show(app, &mut pane_ui("chats", list_rect));
     let ui = &mut pane_ui("workspace-detail", detail);
-    let search_overlay = pane::show(app, ui);
+    let search_overlay = right::show(app, ui);
     let info_overlay = info::show(app, ui);
     central_frame(app).show(ui, |ui| {
         let top = ui.max_rect();
         ui.expand_to_include_rect(top);
         match app.page {
-            Page::Settings => settings::show(app, ui),
+            Page::Settings | Page::Wallpaper => {
+                banner(app, ui);
+                let rect = ui.available_rect_before_wrap();
+                let covered = app.dialog.is_some()
+                    || app.call_screen_up()
+                    || app.media_overlay_up()
+                    || egui::Popup::is_any_open(ui.ctx());
+                settings::show(app, bounds(rect), covered);
+                ui.advance_cursor_after_rect(rect);
+            }
             Page::Chats => conversation::show(app, ui),
             // The open chat stays beside the call history.
             Page::Calls if app.current_chat().is_some() => conversation::show(app, ui),
@@ -537,7 +566,25 @@ fn main_view(app: &mut App, ui: &mut egui::Ui) {
             }
             Page::Updates => {
                 banner(app, ui);
-                updates::show(app, ui);
+                let rect = ui.available_rect_before_wrap();
+                if app.status_viewer.is_some()
+                    && !app.status_composing
+                    && app.dialog.is_none()
+                    && !app.media_overlay_up()
+                    && !app.call_screen_up()
+                    && !ui.memory(|m| m.focused().is_some())
+                {
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                        app.actions.push(Action::PreviousStatus);
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                        app.actions.push(Action::NextStatus);
+                    }
+                }
+                updates::show(app, bounds(rect), ui.ctx().zoom_factor(), |delay| {
+                    ui.ctx().request_repaint_after(delay)
+                });
+                ui.advance_cursor_after_rect(rect);
             }
             Page::Communities if app.current_chat().is_some() => conversation::show(app, ui),
             Page::Communities => {
@@ -546,14 +593,13 @@ fn main_view(app: &mut App, ui: &mut egui::Ui) {
                 communities::show(app, bounds(rect));
                 ui.advance_cursor_after_rect(rect);
             }
-            Page::Wallpaper => settings::wallpaper_show(app, ui),
         }
         if app.dropping && !crate::macos::history::covering() {
             drop_target(app, ui, top);
         }
     });
     if let Some(region) = search_overlay {
-        pane::show_overlay(app, ui.ctx(), region);
+        right::show_overlay(app, ui.ctx(), region);
     }
     if let Some(region) = info_overlay {
         info::show_overlay(app, ui.ctx(), region);
@@ -1815,5 +1861,443 @@ mod wallpaper_tests {
             egui::Color32::from_rgb(15, 36, 36)
         );
         assert_eq!(wallpaper_background(&chosen, &light), light.chat);
+    }
+}
+
+/// An offline fixture has no AppKit field editor to consume its keystrokes.
+/// Deliver the same picker events before the composer sees them.
+#[cfg(any(test, feature = "demo"))]
+fn fixture_picker_input(app: &App, ctx: &egui::Context) {
+    use crate::macos::emoji_panel::{Event, Move, fixture_event, searching};
+    use egui::Key;
+    if !(app.picker_focus || searching()) || app.focus_composer {
+        return;
+    }
+    let mut query = if app.picker == Some(crate::model::PickerTab::Stickers) {
+        app.sticker_search.clone()
+    } else {
+        app.picker_search.clone()
+    };
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let action = match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => match key {
+                    Key::ArrowUp => Event::Key(Move::Up),
+                    Key::ArrowDown => Event::Key(Move::Down),
+                    Key::ArrowLeft => Event::Key(Move::Left),
+                    Key::ArrowRight => Event::Key(Move::Right),
+                    Key::Enter => Event::Key(Move::Enter),
+                    Key::Backspace => {
+                        query.pop();
+                        Event::Query(query.clone())
+                    }
+                    _ => return true,
+                },
+                egui::Event::Text(text) => {
+                    query.push_str(text);
+                    Event::Query(query.clone())
+                }
+                _ => return true,
+            };
+            fixture_event(action);
+            false
+        });
+    });
+}
+
+fn show_picker(app: &mut App, ctx: &egui::Context) {
+    let screen = ctx.content_rect();
+    let top = ctx
+        .data(|d| d.get_temp::<egui::Rect>(composer_rect_id()))
+        .map(|r| r.top());
+    let pressed = ctx.input(|i| {
+        if i.pointer.any_pressed() {
+            i.pointer.interact_pos().map(|p| [p.x, p.y])
+        } else {
+            None
+        }
+    });
+    #[cfg(test)]
+    if app.reaction_beside_menu
+        && let Some((chat, id)) = &app.reaction_target
+        && let Some(menu) = ctx
+            .data(|d| d.get_temp::<egui::Rect>(conversation::bubble_id(chat, id).with("menu-rect")))
+    {
+        app.reaction_anchor = Some([menu.left(), menu.top(), menu.right(), menu.bottom()]);
+    }
+    picker::show(
+        app,
+        [screen.left(), screen.top(), screen.right(), screen.bottom()],
+        top,
+        egui::Popup::is_any_open(ctx),
+        pressed,
+    );
+}
+
+/// Reserve and animate the inspector strip shared by search and chat info.
+/// AppKit owns the search results, date controls and text field.
+mod right {
+    use super::{
+        Action, App,
+        focus::{Stop, TabStop},
+        pane, widgets,
+    };
+    use crate::macos::split::{Inspector, InspectorKind};
+    use egui::{Frame, Key, Modifiers, Rect, Stroke, pos2, vec2};
+    const MIN_WIDTH: f32 = 300.0;
+    const MAX_WIDTH: f32 = 520.0;
+    /// The narrowest conversation a docked pane leaves beside it. Below this the
+    /// pane lies over the conversation instead of squeezing it.
+    const CONVERSATION_MIN: f32 = 360.0;
+    /// The info panel takes a column of its own whenever it fits, so it may be
+    /// narrower than the search pane, and the conversation beside it too.
+    pub(super) const INFO_MIN: f32 = 260.0;
+    pub(super) const INFO_CONVERSATION_MIN: f32 = 280.0;
+    /// Only explicit dismissals animate. Never keep a snapshot or delay a change
+    /// of account, lock, navigation, or the model clearing a pane for privacy.
+    fn closing_id() -> egui::Id {
+        egui::Id::unique("right-pane-dismissal")
+    }
+
+    fn identity(app: &App) -> egui::Id {
+        egui::Id::unique((
+            &app.account().id,
+            &app.open_chat,
+            app.info.as_ref().map(|info| &info.chat),
+        ))
+    }
+
+    fn opening(ctx: &egui::Context, visible: bool) -> f32 {
+        let closing = ctx.data(|data| data.get_temp::<egui::Id>(closing_id()).is_some());
+        let seconds = if visible && !super::reduce_motion() {
+            0.16
+        } else {
+            0.0
+        };
+        ctx.animate_bool_with_time_and_easing(
+            egui::Id::unique("right-pane-entrance"),
+            visible && !closing,
+            seconds,
+            egui::emath::easing::quadratic_in_out,
+        )
+    }
+
+    /// A closing pane is still drawn at full layout width behind a shrinking clip.
+    /// Return the normal close action once the strip has gone. Reopening reverses
+    /// the same animation, without resetting the panel's current position.
+    pub(super) fn finish(app: &mut App, ctx: &egui::Context) {
+        let key = closing_id();
+        let pending = ctx.data(|data| data.get_temp::<egui::Id>(key));
+        let info = app.info_visible();
+        let search = app.chat_search_visible();
+        let dismiss = |a: &Action| {
+            matches!(a, Action::CloseInfo) && info || matches!(a, Action::CloseChatSearch) && search
+        };
+        if let Some(owner) = pending {
+            if (!info && !search)
+                || owner != identity(app)
+                || app.actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        Action::OpenInfo(_) | Action::OpenChatSearch | Action::ShowInfo(_)
+                    )
+                })
+            {
+                ctx.data_mut(|data| data.remove::<egui::Id>(key));
+                ctx.request_repaint();
+            } else if opening(ctx, true) <= 0.0 {
+                ctx.data_mut(|data| data.remove::<egui::Id>(key));
+                app.actions.push(if info {
+                    Action::CloseInfo
+                } else {
+                    Action::CloseChatSearch
+                });
+                ctx.request_repaint();
+            }
+        } else if app.actions.len() == 1 && dismiss(&app.actions[0]) && !super::reduce_motion() {
+            app.actions.pop();
+            ctx.data_mut(|data| data.insert_temp(key, identity(app)));
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn search_active(app: &App, ctx: &egui::Context) -> bool {
+        app.chat_search_open && ctx.data(|data| data.get_temp::<egui::Id>(closing_id()).is_none())
+    }
+
+    pub(crate) fn field_id() -> egui::Id {
+        egui::Id::unique("chat-message-search")
+    }
+
+    /// Docks the pane when there is room, before the conversation is laid out.
+    /// Otherwise returns the conversation's rect for [`show_overlay`], drawn
+    /// after the conversation so it lies on top.
+    pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
+        if !app.chat_search_visible() {
+            if !app.info_visible() {
+                opening(ui.ctx(), false);
+            }
+            return None;
+        }
+        let wanted = app.settings.search_pane_width;
+        match dock(app, ui, wanted, |app, ui| search(app, ui, false)) {
+            Docking::Docked => None,
+            Docking::Overlay(region) => Some(region),
+        }
+    }
+
+    /// The pane over the right of a conversation too narrow to share.
+    pub fn show_overlay(app: &mut App, ctx: &egui::Context, region: Rect) {
+        let width = app.settings.search_pane_width.clamp(MIN_WIDTH, MAX_WIDTH);
+        overlay(app, ctx, "chat-search-overlay", width, region, |app, ui| {
+            search(app, ui, true)
+        });
+    }
+
+    /// Floating panels leave the entire conversation region available.
+    pub(super) enum Docking {
+        Docked,
+        Overlay(Rect),
+    }
+
+    /// Docks a right-hand pane beside the conversation when the window has room
+    /// for both, drawing `contents` in it. The info panel shares this with the
+    /// search pane, so the two dock and float the same way.
+    pub(super) fn dock(
+        app: &mut App,
+        ui: &mut egui::Ui,
+        wanted: f32,
+        contents: impl FnOnce(&mut App, &mut egui::Ui),
+    ) -> Docking {
+        let region = ui.available_rect_before_wrap();
+        if region.width() < MIN_WIDTH + CONVERSATION_MIN {
+            return Docking::Overlay(region);
+        }
+        docked(
+            app,
+            ui,
+            InspectorKind::Search,
+            wanted,
+            MIN_WIDTH,
+            CONVERSATION_MIN,
+            contents,
+        )
+    }
+
+    /// Docks a right-hand pane whatever the room, narrowing the conversation
+    /// down to `conversation_min` and the pane down to `min`.
+    pub(super) fn docked(
+        app: &mut App,
+        ui: &mut egui::Ui,
+        kind: InspectorKind,
+        wanted: f32,
+        min: f32,
+        conversation_min: f32,
+        contents: impl FnOnce(&mut App, &mut egui::Ui),
+    ) -> Docking {
+        let region = ui.available_rect_before_wrap();
+        let palette = app.palette;
+        let max = (region.width() - conversation_min).clamp(min, MAX_WIDTH);
+        let wanted = wanted.clamp(min, max);
+        let progress = opening(ui.ctx(), true);
+        let width = wanted * progress;
+        let (chat, strip) = region.split_left_right_at_x(region.right() - width);
+        app.inspector = Inspector {
+            kind: kind as i32,
+            width,
+            min: if progress < 1.0 { 0.0 } else { min },
+            max,
+        };
+        // Keep text at its final width while only the visible strip slides in.
+        let rect = Rect::from_min_size(strip.min, vec2(wanted, strip.height()));
+        ui.painter().rect_filled(strip, 0.0, palette.panel);
+        let mut content = ui.new_child(egui::UiBuilder::new().id_salt(kind).max_rect(rect));
+        content.shrink_clip_rect(strip);
+        contents(app, &mut content);
+        ui.painter().vline(
+            strip.left(),
+            strip.y_range(),
+            Stroke::new(1.0, palette.outline),
+        );
+        ui.set_max_width(chat.width());
+        ui.shrink_clip_rect(chat);
+        Docking::Docked
+    }
+
+    /// A pane over the right of a conversation too narrow to share.
+    pub(super) fn overlay(
+        app: &mut App,
+        ctx: &egui::Context,
+        id: &str,
+        width: f32,
+        region: Rect,
+        contents: impl FnOnce(&mut App, &mut egui::Ui),
+    ) {
+        let palette = app.palette;
+        let width = width.max(MIN_WIDTH).min(region.width());
+        let progress = opening(ctx, true);
+        let rect = Rect::from_min_max(pos2(region.right() - width, region.top()), region.max)
+            .translate(vec2(width * (1.0 - progress), 0.0));
+        // Above the conversation's header too, which a vibrant window draws on
+        // a layer of its own over the messages, so the header keeps its glass.
+        egui::Area::new(egui::Id::unique(id))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(rect.expand2(vec2(24.0, 0.0)));
+                Frame::new()
+                    .fill(palette.panel)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [-4, 0],
+                        blur: 16,
+                        spread: 0,
+                        color: palette.shadow,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_size(rect.size());
+                        ui.set_max_size(rect.size());
+                        contents(app, ui);
+                    });
+                ui.painter().vline(
+                    rect.left(),
+                    rect.y_range(),
+                    Stroke::new(1.0, palette.outline),
+                );
+            });
+    }
+
+    /// The pane's contents. Over a narrow conversation (`overlay`) a picked
+    /// result folds the pane away, so the message it jumps to can be seen;
+    /// the search comes back as it was with the header's Search.
+    fn search(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
+        let rect = ui.available_rect_before_wrap();
+        let keys = if ui.memory(|m| m.has_focus(field_id())) && !app.chat_search_calendar {
+            ui.input_mut(|i| {
+                [Key::ArrowUp, Key::ArrowDown, Key::Enter]
+                    .map(|k| i.consume_key(Modifiers::NONE, k))
+            })
+        } else {
+            [false; 3]
+        };
+        pane::prepare(
+            app,
+            super::bounds(rect),
+            super::bounds(ui.clip_rect()),
+            overlay,
+            keys,
+        );
+        #[cfg(any(test, feature = "demo"))]
+        if !app.window_attached {
+            crate::demo::tour::chat_search_fixture(app, ui, overlay);
+        }
+        let control = |ui: &mut egui::Ui, stop, tag, y| {
+            let bounds = Rect::from_min_size(rect.min + vec2(14.0, y), vec2(32.0, 32.0));
+            ui.interact(
+                bounds,
+                ui.scope_id().with(("search-control", tag)),
+                egui::Sense::click(),
+            )
+            .tab_stop(stop)
+        };
+        for (stop, tag, y) in [
+            (Stop::ChatSearchClose, 1, 14.0),
+            (Stop::ChatSearchDate, 2, 63.0),
+        ] {
+            if control(ui, stop, tag, y).clicked() {
+                pane::command(app, tag, overlay);
+            }
+        }
+        let field = crate::macos::chat_search::Field::Conversation;
+        let width = (rect.width() - 72.0).max(0.0);
+        let slot = Rect::from_min_size(rect.min + vec2(58.0, 62.0), vec2(width, 34.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+        let mut text = crate::macos::chat_search::take_query(app, field)
+            .unwrap_or_else(|| app.chat_search.clone());
+        let response = widgets::chat_search_field(&mut child, app, field, &mut text, width)
+            .tab_stop(Stop::ChatSearchField);
+        if text != app.chat_search {
+            app.actions.push(Action::ChatSearch(text));
+        }
+        if app.focus_chat_search {
+            app.focus_chat_search = false;
+            response.request_focus();
+        }
+        if app.chat_search_day.is_some() && control(ui, Stop::ChatSearchDay, 3, 105.0).clicked() {
+            pane::command(app, 3, overlay);
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn right_pane_slides_without_saving_intermediate_widths() {
+            let root = tempfile::tempdir().unwrap();
+            let (mut app, _) = App::headless(
+                crate::paths::AppDirs::under(root.path()),
+                crate::settings::Settings::default(),
+            );
+            let ctx = egui::Context::default();
+            let mut frame = |time: f64, visible: bool| {
+                let mut occupied = 0.0;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(1200.0, 800.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if !visible {
+                            opening(ui.ctx(), false);
+                            return;
+                        }
+                        let before = ui.available_width();
+                        let saved = app.settings.search_pane_width;
+                        let result = dock(&mut app, ui, 360.0, |_, ui| {
+                            assert!((ui.available_width() - 360.0).abs() < 1.0);
+                        });
+                        let Docking::Docked = result else { panic!() };
+                        assert_eq!(app.settings.search_pane_width, saved);
+                        occupied = before - ui.available_width();
+                    },
+                );
+                output.textures_delta.clear();
+                occupied
+            };
+            frame(0.0, false);
+            let start = frame(0.016, true);
+            let middle = frame(0.032, true);
+            assert!(
+                start > 0.0 && start < middle && middle < 360.0,
+                "{start} -> {middle}"
+            );
+            for i in 3..14 {
+                frame(i as f64 * 0.016, true);
+            }
+            assert_eq!(frame(0.24, true), 360.0);
+            ctx.data_mut(|data| data.insert_temp(closing_id(), egui::Id::unique("test")));
+            let first = frame(0.256, true);
+            let second = frame(0.272, true);
+            let third = frame(0.288, true);
+            assert!(first < 360.0 && first > second && second > third && third > 0.0);
+            assert!(first - second < second - third);
+            ctx.data_mut(|data| data.remove::<egui::Id>(closing_id()));
+            let reversed = frame(0.304, true);
+            assert!(reversed > third && reversed < 360.0);
+            ctx.data_mut(|data| data.insert_temp(closing_id(), egui::Id::unique("test")));
+            for i in 20..32 {
+                frame(i as f64 * 0.016, true);
+            }
+            assert_eq!(frame(0.52, true), 0.0);
+        }
     }
 }

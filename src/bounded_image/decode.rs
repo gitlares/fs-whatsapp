@@ -33,7 +33,7 @@ pub(super) const PHOTO: Bound = Bound {
     max_alloc: 512 * 1024 * 1024,
 };
 
-fn limits(bound: Bound) -> image::Limits {
+pub(super) fn limits(bound: Bound) -> image::Limits {
     let mut limits = image::Limits::no_limits();
     limits.max_image_width = Some(bound.max_side);
     limits.max_image_height = Some(bound.max_side);

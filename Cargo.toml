@@ -42,7 +42,6 @@ eframe = { version = "0.38.0", default-features = false, features = ["accesskit"
 # is drawn. eframe's `system_fonts` and epaint's `color_fonts` stay off, so
 # egui never draws a colour emoji of its own under fastframe-emoji's.
 egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
-egui_extras = { version = "0.38.0", features = ["file", "image", "svg", "webp", "gif"] }
 # Reads the colour emoji font's bitmaps for the demo tour's GIF fixtures. Keep
 # skrifa aligned with epaint to avoid compiling two versions.
 skrifa = "0.49"
@@ -62,17 +61,14 @@ icu_properties.workspace = true
 unicode-bidi = "0.3.18"
 # Opens downloaded attachments in their default desktop apps.
 open.workspace = true
-# File picker, clipboard images, and MIME detection for attachments. Clipboard
-# text support is already included through egui-winit, and MIME detection
-# through egui_extras.
+# File picker, clipboard images, and MIME detection for attachments.
 rfd = { version = "0.17", default-features = false }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 mime_guess2.workspace = true
 # Emoji names, groups, and shortcodes for picker search.
 emojis.workspace = true
 
-# Rasterizes the SVG logo for windows, the tray, and notifications. Already
-# included through egui_extras.
+# Rasterizes the SVG logo for windows, the tray, and notifications and local glyphs.
 resvg = { version = "0.45", default-features = false }
 
 openh264.workspace = true
@@ -164,7 +160,6 @@ eframe = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919
 egui = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 egui-wgpu = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 egui-winit = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
-egui_extras = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 emath = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 epaint = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }
 epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "b6bb69b899a7dac61bda919a47aa95aa10def5c0" }

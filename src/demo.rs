@@ -10339,6 +10339,11 @@ mod tests {
         );
     }
 
+    fn picker_rect() -> Option<egui::Rect> {
+        crate::ui::picker::bounds()
+            .map(|[x, y, w, h]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)))
+    }
+
     #[test]
     fn e_opens_the_reaction_picker_with_focus_in_its_search() {
         let mut app = app();
@@ -10348,10 +10353,7 @@ mod tests {
         let chat = focus_fixture_message(&mut app, &ctx, Content::text("Fixture react"));
         press_key(&mut app, &ctx, egui::Key::E, egui::Modifiers::NONE);
         assert_eq!(app.reaction_target, Some((chat, "key-fixture".into())));
-        assert_eq!(
-            ctx.memory(|memory| memory.focused()),
-            Some(egui::Id::unique("reaction-emoji-search"))
-        );
+        assert!(crate::macos::emoji_panel::searching());
     }
 
     /// Turns the open chat's last `count` messages into one album from
@@ -12563,15 +12565,22 @@ mod tests {
             "updates-rtl",
             "updates-viewer,light",
         ] {
-            let ctx = header_of(page);
-            let header = ctx
-                .data(|data| data.get_temp::<egui::Rect>(crate::ui::updates::header_rect_id()))
-                .expect("the Updates header");
+            let _ = header_of(page);
+            let snapshot = crate::ui::updates::snapshot();
+            let pane_rect = |key: &str| {
+                let coord = |item: &str, i: usize| snapshot[item][i].as_f64().unwrap() as f32;
+                egui::Rect::from_min_size(
+                    egui::pos2(
+                        coord("rect", 0) + coord(key, 0),
+                        coord("rect", 1) + coord(key, 1),
+                    ),
+                    egui::vec2(coord(key, 2), coord(key, 3)),
+                )
+            };
+            let header = pane_rect("header");
             assert_eq!(header.top(), chat.top(), "{page}");
             assert_eq!(header.height(), chat.height(), "{page}");
-            let card = ctx
-                .data(|data| data.get_temp::<egui::Rect>(crate::ui::updates::card_rect_id()))
-                .expect("the card");
+            let card = pane_rect("card");
             let left = card.left() - header.left();
             let right = header.right() - card.right();
             assert_eq!(left, right, "{page}");
@@ -12623,7 +12632,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{text} is drawn"))
         };
         let row = ctx
-            .read_response(crate::ui::updates::row_id(SAMPLES[0].id))
+            .read_response(egui::Id::unique(("status-row", SAMPLES[0].id)))
             .expect("Ada's row")
             .rect;
         assert_eq!(row.height(), crate::theme::ROW_HEIGHT);
@@ -12640,25 +12649,12 @@ mod tests {
         assert!(mine.top() < name.top());
     }
 
-    /// #1409: an Arabic text status, and an Arabic caption under a picture,
-    /// read right to left: the first word is drawn rightmost, every row
-    /// follows the bidi algorithm, and the text stays centred on the card.
+    /// #1409: send Arabic to the native text system in logical order. CoreText
+    /// must place each word to the left of its predecessor in both contexts.
     #[test]
     fn arabic_statuses_read_right_to_left() {
-        fn galleys(
-            shape: &egui::Shape,
-            wanted: &str,
-            out: &mut Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)>,
-        ) {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == wanted => {
-                    out.push((text.pos, text.galley.clone()));
-                }
-                egui::Shape::Vec(shapes) => {
-                    shapes.iter().for_each(|shape| galleys(shape, wanted, out));
-                }
-                _ => {}
-            }
+        unsafe extern "C" {
+            fn fs_status_rtl(text: *const u8, len: usize) -> bool;
         }
         let mut app = app();
         let ctx = egui::Context::default();
@@ -12667,44 +12663,11 @@ mod tests {
         for (index, wanted) in [RTL_STATUS, RTL_STATUS_CAPTION].into_iter().enumerate() {
             app.status_index = index;
             render(&mut app, &ctx);
-            let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
-            let mut found = Vec::new();
-            for shape in &shapes {
-                galleys(&shape.shape, wanted, &mut found);
-            }
-            let (pos, galley) = found
-                .first()
-                .unwrap_or_else(|| panic!("{wanted:?} is painted"));
-            let atlas = ctx.fonts(|fonts| fonts.image());
-            crate::demo::bidi_layout::assert_rows_follow_uba(galley, &atlas);
-            // Each word's middle, from the glyphs drawn for its bytes.
-            let mut words = Vec::new();
-            let mut start = 0;
-            for word in wanted.split(' ') {
-                let bytes = start..start + word.len();
-                start = bytes.end + 1;
-                let xs: Vec<f32> = galley
-                    .rows
-                    .iter()
-                    .flat_map(|placed| placed.row.glyphs.iter())
-                    .filter(|glyph| bytes.contains(&(glyph.cluster as usize)))
-                    .map(|glyph| glyph.pos.x + glyph.advance_width / 2.0)
-                    .collect();
-                assert!(!xs.is_empty(), "{word:?} is drawn");
-                words.push(xs.iter().sum::<f32>() / xs.len() as f32);
-            }
-            assert!(
-                words.windows(2).all(|pair| pair[0] > pair[1]),
-                "{wanted:?}: words drawn right to left, not {words:?}"
-            );
-            let card = ctx
-                .data(|data| data.get_temp::<egui::Rect>(crate::ui::updates::card_rect_id()))
-                .expect("the card is laid out");
-            let drawn = galley.rect.translate(pos.to_vec2());
-            assert!(
-                (drawn.center().x - card.center().x).abs() < 2.0,
-                "{wanted:?} centred: {drawn:?} on {card:?}"
-            );
+            let snapshot = crate::ui::updates::snapshot();
+            let text = snapshot["text"].as_str().expect("native status or caption");
+            assert_eq!(text, wanted);
+            // SAFETY: CoreText borrows this UTF-8 slice only during the call.
+            assert!(unsafe { fs_status_rtl(text.as_ptr(), text.len()) });
         }
     }
 
@@ -13137,7 +13100,7 @@ mod tests {
     /// row was drawn a moment ago and the chat changed under it.
     #[test]
     fn chat_info_says_the_timer_and_hides_what_it_does_not_know() {
-        use crate::ui::dialogs::disappearing_timer_id;
+        use crate::ui::info::disappearing_timer_id;
         for (page, expected) in [
             (
                 "disappearing,group-info",
@@ -13168,7 +13131,7 @@ mod tests {
             render(&mut app, &ctx);
             let drawn = ctx
                 .data(|data| {
-                    data.get_temp::<Option<crate::ui::dialogs::TimerRow>>(disappearing_timer_id())
+                    data.get_temp::<Option<crate::ui::info::TimerRow>>(disappearing_timer_id())
                 })
                 .flatten();
             assert_eq!(
@@ -13235,8 +13198,8 @@ mod tests {
             }
             let row = ctx
                 .data(|data| {
-                    data.get_temp::<Option<crate::ui::dialogs::TimerRow>>(
-                        crate::ui::dialogs::disappearing_timer_id(),
+                    data.get_temp::<Option<crate::ui::info::TimerRow>>(
+                        crate::ui::info::disappearing_timer_id(),
                     )
                 })
                 .flatten()
@@ -13305,7 +13268,7 @@ mod tests {
     /// row cannot be read back as this frame's.
     #[test]
     fn the_timer_row_does_not_outlive_its_chat() {
-        use crate::ui::dialogs::disappearing_timer_id;
+        use crate::ui::info::disappearing_timer_id;
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
@@ -13313,7 +13276,7 @@ mod tests {
         render(&mut app, &ctx);
         let drawn = |ctx: &egui::Context| {
             ctx.data(|data| {
-                data.get_temp::<Option<crate::ui::dialogs::TimerRow>>(disappearing_timer_id())
+                data.get_temp::<Option<crate::ui::info::TimerRow>>(disappearing_timer_id())
             })
             .flatten()
         };
@@ -17229,8 +17192,8 @@ mod tests {
                 message: "Page failed".into(),
                 bad_key: false,
             });
+            app.picker_focus = true;
             render(&mut app, &ctx);
-            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("gif-search")));
             frame_sized(
                 &mut app,
                 &ctx,
@@ -17270,40 +17233,15 @@ mod tests {
         }
         assert_eq!(app.gif_results.len(), 6);
         app.settings.giphy_key = "corrected-offline-demo".into();
-        let search = ctx
-            .read_response(egui::Id::unique("gif-search"))
-            .unwrap()
-            .rect;
-        frame_sized(
-            &mut app,
-            &ctx,
-            780.0,
-            vec![
-                egui::Event::PointerMoved(egui::pos2(search.center().x, search.bottom() + 40.0)),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -1000.0),
-                    modifiers: egui::Modifiers::NONE,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                },
-            ],
-        );
+        let spec = crate::macos::emoji_panel::media_spec().expect("GIPHY form");
+        assert_eq!(spec["key"], true);
+        assert_eq!(spec["more"], "Retry");
+        crate::macos::emoji_panel::fixture_event(crate::macos::emoji_panel::Event::Media(
+            15,
+            String::new(),
+            0,
+        ));
         render(&mut app, &ctx);
-        let nodes = accessible_nodes(&mut app, &ctx, vec![]);
-        let retry = nodes
-            .iter()
-            .find(|(label, _, _)| label == "Retry")
-            .expect("Retry stays visible with the key prompt")
-            .2;
-        frame_sized(
-            &mut app,
-            &ctx,
-            780.0,
-            vec![egui::Event::PointerMoved(retry)],
-        );
-        frame_sized(&mut app, &ctx, 780.0, vec![primary(retry, true)]);
-        frame_sized(&mut app, &ctx, 780.0, vec![primary(retry, false)]);
         assert_eq!(app.gif_results.len(), 6);
         assert!(app.backend.take_demo_commands().iter().any(|command| matches!(command,
             crate::backend::Command::SearchGifs { offset: 24, key, .. } if key == "corrected-offline-demo")));
@@ -17751,20 +17689,23 @@ mod tests {
     /// picker has to empty it: no sweep would run for it again.
     #[test]
     fn closing_the_picker_releases_the_gif_animations() {
-        let scope = crate::ui::picker::gif_animations();
-        let held = |ctx: &egui::Context, seed| crate::animation::resident(ctx, scope, seed);
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
         apply_flags(&mut app, Some("gifs"));
         app.picker = Some(crate::model::PickerTab::Gifs);
         render(&mut app, &ctx);
-        let before = held(&ctx, Some(std::path::Path::new("tile.webp")));
+        let before = crate::ui::picker::resident(Some(std::path::Path::new("tile.webp")));
         render(&mut app, &ctx);
-        assert_eq!(held(&ctx, None), before, "an open tab keeps its tiles");
+        assert!(before > 0, "the GIF tab mounted its cache");
+        assert_eq!(
+            crate::ui::picker::resident(None),
+            before,
+            "an open tab keeps its tiles"
+        );
         app.picker = None;
         render(&mut app, &ctx);
-        assert_eq!(held(&ctx, None), 0);
+        assert_eq!(crate::ui::picker::resident(None), 0);
     }
 
     /// Bounds of the largest textured shape in a rendered frame.
@@ -20400,9 +20341,7 @@ mod tests {
         let menu = ctx
             .data(|data| data.get_temp::<egui::Rect>(id.with("menu-rect")))
             .unwrap();
-        let picker = ctx
-            .data(|data| data.get_temp::<egui::Rect>(egui::Id::unique("reaction-picker-rect")))
-            .unwrap();
+        let picker = picker_rect().unwrap();
         assert!(egui::Popup::is_id_open(&ctx, id.with("popup")));
         assert!(
             !menu.intersects(picker),
@@ -21025,9 +20964,7 @@ mod tests {
             for _ in 0..4 {
                 accessible_nodes_in(&mut app, &ctx, screen, Vec::new());
             }
-            let panel = ctx
-                .memory(|memory| memory.area_rect(egui::Id::unique("picker")))
-                .expect("sticker picker");
+            let panel = picker_rect().expect("sticker picker");
             let bar = ctx
                 .data(|data| data.get_temp::<egui::Rect>(crate::ui::composer_rect_id()))
                 .expect("composer");
@@ -21056,9 +20993,7 @@ mod tests {
             .find(|(label, role, _)| label == "Remove" && *role == egui::accesskit::Role::Button)
             .map(|(_, _, centre)| centre)
             .expect("the confirm button is on screen");
-        let picker = ctx
-            .memory(|memory| memory.area_rect(egui::Id::unique("picker")))
-            .expect("the picker is laid out");
+        let picker = picker_rect().expect("the picker is laid out");
         assert!(
             !picker.contains(pos),
             "the button must lie outside the picker for this test to mean anything"
@@ -23760,105 +23695,37 @@ mod tests {
         assert!(!button_disabled(&mut app, &ctx, "Save contact"));
     }
 
-    /// Settings > Account keeps its buttons off our name and number in every
-    /// language and window width: beside the profile when they fit, on a row
-    /// of their own when not (#1303). The name is long, so it fills the room
-    /// it is given and any button drawn into that room touches it.
+    /// AppKit measures every row separately. Keep account actions in their
+    /// own row so localized titles can wrap without covering the profile.
     #[test]
     fn account_buttons_never_cover_the_profile() {
-        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match shape {
-                egui::Shape::Text(text) => out.push((
-                    text.galley.text().to_owned(),
-                    egui::Rect::from_min_size(text.pos, text.galley.size()),
-                )),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
-                _ => {}
-            }
-        }
+        use crate::macos::settings::{Kind, inspect};
         let name = "Maria Eduarda dos Santos Oliveira Pereira";
         for locale in crate::i18n::Locale::ALL {
-            // Down to the narrowest window FS Whats allows.
-            for width in [1180.0, 900.0, 720.0] {
-                let mut app = app();
-                app.locale = locale;
-                app.me_name = Some(name.to_owned());
-                let ctx = egui::Context::default();
-                app.attach(&ctx);
-                apply_flags(&mut app, Some("settings"));
-                let me = app.me.clone().expect("the demo is linked");
-                let phone = crate::model::phone_of(&me)
-                    .map(crate::util::phone)
-                    .unwrap_or(me);
-                let mut drawn = Vec::new();
-                // Tall enough that the Account section is on screen in every
-                // language, whose longer labels make the page longer.
-                for _ in 0..3 {
-                    let mut output = ctx.run_ui(
-                        egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(width, 10_000.0),
-                            )),
-                            ..Default::default()
-                        },
-                        |ui| {
-                            let ctx = ui.ctx().clone();
-                            app.background_frame(&ctx);
-                            app.frame_ui(ui);
-                        },
-                    );
-                    output.textures_delta.clear();
-                    drawn = output.shapes.iter().fold(Vec::new(), |mut out, clipped| {
-                        texts(&clipped.shape, &mut out);
-                        out
-                    });
-                }
-                let find = |text: &str| {
-                    drawn
-                        .iter()
-                        .find(|(drawn, _)| drawn == text)
-                        .map(|(_, rect)| *rect)
-                        .unwrap_or_else(|| panic!("{locale:?} at {width}: {text:?} is not drawn"))
-                };
-                let named = find(name);
-                let profile = [named, find(&phone)];
-                let buttons: Vec<(String, egui::Rect)> = ["Add account", "Unlink this computer"]
-                    .into_iter()
-                    .map(|label| {
-                        let label = crate::i18n::gettext(locale, label).to_string();
-                        let rect = find(&label);
-                        (label, rect)
-                    })
-                    .collect();
-                for (label, button) in &buttons {
-                    for line in profile {
-                        assert!(
-                            !button.intersects(line),
-                            "{locale:?} at {width}: {label:?} at {button:?} covers {line:?}"
-                        );
-                    }
-                    assert!(
-                        button.right() <= width,
-                        "{locale:?} at {width}: {label:?} at {button:?} runs off the window"
-                    );
-                    // Beside the name, the pencil after it keeps its room up
-                    // to the button's own edge: `soft_button` draws 12 points
-                    // of padding and a 15-point icon with a 6-point gap before
-                    // its label.
-                    let edge = button.left() - (12.0 + 15.0 + 6.0);
-                    if button.y_range().intersects(named.y_range()) {
-                        assert!(
-                            edge >= named.right() + crate::ui::settings::ACCOUNT_PENCIL_ROOM,
-                            "{locale:?} at {width}: {label:?} from {edge} leaves the pencil after {named:?} no room"
-                        );
-                    }
-                }
+            let mut app = app();
+            app.locale = locale;
+            app.me_name = Some(name.to_owned());
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            apply_flags(&mut app, Some("settings"));
+            let me = app.me.clone().expect("the demo is linked");
+            let phone = crate::model::phone_of(&me)
+                .map(crate::util::phone)
+                .unwrap_or(me);
+            render(&mut app, &ctx);
+            inspect(|_, cards| {
+                let rows = &cards[6].as_ref().expect("Account card").rows;
+                assert_eq!(rows[0].title, name);
+                assert_eq!(rows[0].desc, phone);
+                assert!(matches!(rows[0].ctls[0].kind, Kind::Picture { .. }));
+                let buttons = &rows.last().unwrap().ctls;
+                assert_eq!(buttons.len(), 2, "{locale:?}");
                 assert!(
-                    !buttons[0].1.intersects(buttons[1].1),
-                    "{locale:?} at {width}: the buttons overlap: {buttons:?}"
+                    buttons
+                        .iter()
+                        .all(|c| matches!(&c.kind, Kind::Button { title } if !title.is_empty()))
                 );
-            }
+            });
         }
     }
 
@@ -25596,57 +25463,16 @@ mod tests {
         let mut app = app();
         app.page = crate::model::Page::Settings;
         let ctx = egui::Context::default();
-        ctx.enable_accesskit();
         app.attach(&ctx);
         render(&mut app, &ctx);
-        let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
-        let pos = nodes
-            .into_iter()
-            .find(|(label, role, _)| {
-                label == "How to make a theme" && *role == egui::accesskit::Role::Button
-            })
-            .map(|(_, _, centre)| centre)
-            .expect("the guide button is on the Settings page");
-        let mut opened = Vec::new();
-        for pressed in [true, false] {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1180.0, 780.0),
-                    )),
-                    events: vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ui| {
-                    let ctx = ui.ctx().clone();
-                    app.background_frame(&ctx);
-                    app.frame_ui(ui);
-                },
-            );
-            output.textures_delta.clear();
-            opened.extend(
-                output
-                    .platform_output
-                    .commands
-                    .into_iter()
-                    .filter_map(|command| match command {
-                        egui::OutputCommand::OpenUrl(open) => Some(open.url),
-                        _ => None,
-                    }),
-            );
-        }
+        crate::macos::settings::press_button("How to make a theme");
+        crate::ui::settings::apply_native(&mut app);
         assert_eq!(
-            opened,
-            ["https://github.com/gitlares/fs-whatsapp/blob/main/docs/_reference/themes.md"]
+            app.actions,
+            [crate::model::Action::OpenUrl(
+                "https://github.com/gitlares/fs-whatsapp/blob/main/docs/_reference/themes.md"
+                    .into()
+            )]
         );
     }
 
@@ -27045,18 +26871,19 @@ mod wallpaper_tests {
         assert!(!textured(&chat, doodles).is_empty(), "doodles draw over it");
 
         app.page = Page::Wallpaper;
-        let page = shapes(&mut app, &ctx);
-        let fills = filled(&page, nord);
-        assert!(
-            fills
-                .iter()
-                .any(|rect| rect.width() > 300.0 && rect.height() > 600.0),
-            "the preview shows the theme's chat colour"
-        );
-        assert!(
-            fills.iter().any(|rect| (rect.width() - 80.0).abs() < 1.0),
-            "the Theme swatch shows it too"
-        );
+        let _ = shapes(&mut app, &ctx);
+        crate::macos::settings::inspect(|page, _| {
+            let preview = &page.unwrap()["preview"];
+            let color = serde_json::json!(nord.to_array());
+            assert_eq!(preview["color"], color);
+            assert!(
+                preview["colors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| { item["theme"] == true && item["color"] == color })
+            );
+        });
 
         // Switching to a light theme recolours the preview with no new choice.
         apply_flags(&mut app, Some("theme=Rose Pine Dawn.json"));
@@ -27064,12 +26891,13 @@ mod wallpaper_tests {
         assert!(!app.palette.dark);
         let dawn = app.palette.chat;
         assert_eq!(app.settings.wallpaper_color, WallpaperColor::Theme);
-        let page = shapes(&mut app, &ctx);
-        assert!(
-            filled(&page, dawn)
-                .iter()
-                .any(|rect| rect.width() > 300.0 && rect.height() > 600.0)
-        );
+        let _ = shapes(&mut app, &ctx);
+        crate::macos::settings::inspect(|page, _| {
+            assert_eq!(
+                page.unwrap()["preview"]["color"],
+                serde_json::json!(dawn.to_array())
+            );
+        });
     }
 
     #[test]
@@ -27086,9 +26914,16 @@ mod wallpaper_tests {
         assert_eq!(draws.len(), 1);
         assert!(draws[0].width() > 470.0 && draws[0].height() > 470.0);
         app.page = Page::Wallpaper;
-        let preview = shapes(&mut app, &ctx);
-        assert_eq!(textured(&preview, tile).len(), 1, "preview reuses the tile");
+        let _ = shapes(&mut app, &ctx);
+        crate::macos::settings::inspect(|page, _| {
+            assert_eq!(page.unwrap()["preview"]["doodles"], true);
+        });
         app.settings.show_wallpaper = false;
+        let _ = shapes(&mut app, &ctx);
+        crate::macos::settings::inspect(|page, _| {
+            assert_eq!(page.unwrap()["preview"]["doodles"], false);
+        });
+        app.page = Page::Chats;
         let plain = shapes(&mut app, &ctx);
         assert!(textured(&plain, tile).is_empty());
         assert_eq!(crate::ui::wallpaper_texture_ids(&ctx), (None, None));
@@ -27124,21 +26959,15 @@ mod wallpaper_tests {
         apply_flags(&mut app, Some("wallpaper,wallpaper-image"));
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        let page = shapes(&mut app, &ctx);
-        let (image, doodles) = crate::ui::wallpaper_texture_ids(&ctx);
-        let image = image.expect("the image is uploaded");
-        let previews = textured(&page, image);
-        assert_eq!(previews.len(), 1, "one image fills the preview");
-        assert!(previews[0].width() > 300.0 && previews[0].height() > 600.0);
-        assert!(doodles.is_none(), "no tile held under an image");
-
+        let _ = shapes(&mut app, &ctx);
+        crate::macos::settings::inspect(|page, _| {
+            assert!(page.unwrap()["preview"]["image"].as_str().is_some());
+        });
         app.page = Page::Chats;
         let chat = shapes(&mut app, &ctx);
-        assert_eq!(
-            crate::ui::wallpaper_texture_ids(&ctx).0,
-            Some(image),
-            "the texture is made once"
-        );
+        let image = crate::ui::wallpaper_texture_ids(&ctx)
+            .0
+            .expect("the image is uploaded");
         let covers = textured(&chat, image);
         assert_eq!(covers.len(), 1);
         assert!(covers[0].width() > 600.0 && covers[0].height() > 600.0);
@@ -28423,43 +28252,25 @@ mod bubble_detail_tests {
         let ctx = egui::Context::default();
         app.attach(&ctx);
         apply_flags(&mut app, Some("settings"));
-        let column = |ctx: &egui::Context| {
-            ctx.data(|data| data.get_temp::<egui::Rangef>(crate::ui::settings::column_id()))
-                .expect("the settings were drawn")
-        };
         let mut columns = Vec::new();
         for width in [1400.0, 1800.0] {
             frames(&mut app, &ctx, egui::vec2(width, 900.0));
-            let drawn = column(&ctx);
-            assert!((drawn.span() - 640.0).abs() < 0.5, "{drawn:?}");
-            columns.push(drawn);
+            crate::macos::settings::inspect(|page, _| {
+                assert_eq!(page.unwrap()["width"].as_f64(), Some(640.0));
+            });
+            let [x, w] = crate::ui::settings::column([0.0, 0.0, width, 900.0]);
+            columns.push(x + w / 2.0);
         }
-        let moved = columns[1].center() - columns[0].center();
-        assert!(
-            (moved - 200.0).abs() < 1.0,
-            "the column follows the middle of the page: moved {moved}"
-        );
-        // A narrow page keeps the usual margins instead.
+        assert_eq!(columns[1] - columns[0], 200.0);
         frames(&mut app, &ctx, egui::vec2(900.0, 900.0));
-        assert!(column(&ctx).span() < 640.0, "{:?}", column(&ctx));
+        crate::macos::settings::inspect(|page, _| {
+            assert!(page.unwrap()["width"].as_f64().unwrap() < 640.0);
+        });
     }
 
-    /// The background history row's title fits on its line in every
-    /// language, instead of ending in an ellipsis. Checked in a window
-    /// narrower than the default (where the longer earlier title was already
-    /// cut short here), so a wider system font still has room.
+    /// The native row keeps the full title for wrapping and VoiceOver.
     #[test]
-    fn the_older_history_title_fits_in_every_language() {
-        /// Every text drawn, and whether it was cut short with an ellipsis.
-        fn texts(shape: &egui::Shape, out: &mut Vec<(String, bool)>) {
-            match shape {
-                egui::Shape::Text(text) => {
-                    out.push((text.galley.text().to_owned(), text.galley.elided))
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
-                _ => {}
-            }
-        }
+    fn the_older_history_title_is_localized_in_every_language() {
         for locale in crate::i18n::Locale::ALL {
             let mut app = app();
             let ctx = egui::Context::default();
@@ -28468,21 +28279,17 @@ mod bubble_detail_tests {
             apply_flags(&mut app, Some("settings"));
             app.locale = locale;
             app.settings_search = title.clone();
-            let mut drawn = Vec::new();
-            // The rail takes 60 points of the old 900.
-            for clipped in &frames(&mut app, &ctx, egui::vec2(960.0, 780.0)) {
-                texts(&clipped.shape, &mut drawn);
-            }
-            let titles: Vec<bool> = drawn
-                .iter()
-                .filter(|(text, _)| *text == title)
-                .map(|(_, elided)| *elided)
-                .collect();
-            assert!(!titles.is_empty(), "{locale:?}: {title:?} is not drawn");
-            assert!(
-                !titles.contains(&true),
-                "{locale:?}: {title:?} is cut short"
-            );
+            frames(&mut app, &ctx, egui::vec2(960.0, 780.0));
+            crate::macos::settings::inspect(|_, cards| {
+                assert!(
+                    cards
+                        .iter()
+                        .flatten()
+                        .flat_map(|card| &card.rows)
+                        .any(|row| row.title == title),
+                    "{locale:?}: {title}"
+                );
+            });
         }
     }
 }

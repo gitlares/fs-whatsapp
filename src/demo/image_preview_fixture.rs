@@ -177,8 +177,8 @@ fn paint_sticker(
 ) {
     let full = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
     let loaded = if preview.animated() {
-        match crate::animation::frame(ui, preview.path(), rect, true) {
-            crate::animation::Frame::Ready(texture) => {
+        match crate::ui::conversation::fixture_animation(ui, preview.path(), rect, true) {
+            crate::ui::conversation::FixtureFrame::Ready(texture) => {
                 ui.painter().image(
                     texture.id(),
                     fit_within(texture.resolution_vec2(), rect),
@@ -187,8 +187,8 @@ fn paint_sticker(
                 );
                 Some(true)
             }
-            crate::animation::Frame::Pending => None,
-            crate::animation::Frame::Unavailable => Some(false),
+            crate::ui::conversation::FixtureFrame::Pending => None,
+            crate::ui::conversation::FixtureFrame::Unavailable => Some(false),
         }
     } else {
         let image = crate::ui::widgets::file_image(ui, preview.path());

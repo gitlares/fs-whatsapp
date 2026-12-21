@@ -1,11 +1,5 @@
-//! Settings sections as native macOS forms (`settings.m`): inset grouped cards
-//! whose rows hold AppKit's own switches, pop-up buttons, text fields, buttons
-//! and steppers. `ui::settings` still describes every row, owns every value
-//! and applies every change as the egui rows did; it lays the page out and
-//! scrolls it, reserves each card's rectangle (the height AppKit measures for
-//! the width) and says where the card is and how much of it shows. Headless
-//! fixtures, and sections whose rows
-//! have no native form keep egui's rows, which stay the reference.
+//! Native settings document, scroll view, search field and forms.
+//! AppKit borrows the page and its strings only for each synchronous call.
 use crate::macos::WindowHost;
 use std::{
     cell::RefCell,
@@ -61,11 +55,8 @@ struct FfiRow {
 
 #[repr(C)]
 struct FfiFrame {
-    rect: [f64; 4],
-    clip: [f64; 4],
+    title: FfiStr,
     signature: u64,
-    ppp: f64,
-    hidden: u8,
     rows: *const FfiRow,
     count: usize,
 }
@@ -74,7 +65,15 @@ type Notify = extern "C" fn(i32, i32, i32, i32, i64, *const u8, usize);
 
 unsafe extern "C" {
     fn fs_settings(host: *mut c_void, slot: i32, frame: *const FfiFrame, notify: Notify) -> bool;
-    fn fs_settings_measure(rows: *const FfiRow, count: usize, width: f64) -> f64;
+    fn fs_settings_page(
+        host: *mut c_void,
+        rect: *const f64,
+        data: FfiStr,
+        tile: FfiStr,
+        notify: Notify,
+    );
+    fn fs_settings_preview(pixels: *const u32, width: usize, height: usize);
+    fn fs_settings_finish();
     fn fs_settings_remove(host: *mut c_void);
     #[cfg(feature = "demo")]
     fn fs_settings_probe(step: i32, out: *mut u8, cap: usize) -> bool;
@@ -95,6 +94,13 @@ unsafe extern "C" {
 /// What one control is.
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub(crate) enum Kind {
+    Picture {
+        path: String,
+    },
+    Meter {
+        percent: u8,
+    },
+    Logo,
     Switch {
         on: bool,
     },
@@ -123,6 +129,8 @@ pub(crate) struct Ctl {
     pub enabled: bool,
     /// Changes when the view must set the text anew, even in a secure field.
     pub epoch: u32,
+    pub enter: bool,
+    pub limit: i32,
     /// What a screen reader calls it, when not the row's title.
     pub access: String,
     /// Points, for pop-up buttons and text fields.
@@ -140,6 +148,8 @@ impl Ctl {
             kind,
             enabled: true,
             epoch: 0,
+            enter: false,
+            limit: 0,
             access: String::new(),
             width,
         }
@@ -181,6 +191,7 @@ pub(crate) struct Row {
 /// What the person did to a control.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Change {
+    Enter,
     Switch(bool),
     /// An item picked, or a button pressed (a stepper's 0 is down, 1 is up).
     Index(usize),
@@ -201,10 +212,7 @@ pub(crate) struct Event {
 /// What one frame asks of a card.
 pub(crate) struct Frame {
     pub slot: usize,
-    pub rect: [f32; 4],
-    pub clip: [f32; 4],
-    /// Laid out but not shown: a dialog is over the page.
-    pub hidden: bool,
+    pub title: String,
     pub rows: Vec<Row>,
 }
 
@@ -212,9 +220,8 @@ pub(crate) struct Frame {
 struct State {
     events: Vec<Event>,
     pending: [Option<Frame>; SLOTS],
-    exists: [bool; SLOTS],
+    page: Option<([f32; 4], serde_json::Value)>,
     host: usize,
-    measured: Vec<((u64, u32), f32)>,
 }
 
 thread_local! {
@@ -247,6 +254,7 @@ extern "C" fn notify(
     len: usize,
 ) {
     let change = match kind {
+        4 => Change::Enter,
         0 => Change::Switch(value != 0),
         1 => Change::Index(value.max(0) as usize),
         2 | 3 => Change::Text {
@@ -321,6 +329,15 @@ fn ffi(rows: &[Row]) -> Ffi {
                         width: f64::from(ctl.width),
                     };
                     match &ctl.kind {
+                        Kind::Picture { path } => {
+                            out.kind = 5;
+                            out.text = FfiStr::of(path);
+                        }
+                        Kind::Meter { percent } => {
+                            out.kind = 6;
+                            out.selected = i32::from(*percent);
+                        }
+                        Kind::Logo => out.kind = 7,
                         Kind::Switch { on } => {
                             out.kind = 0;
                             out.on = u8::from(*on);
@@ -335,6 +352,8 @@ fn ffi(rows: &[Row]) -> Ffi {
                             secure,
                         } => {
                             out.kind = 2;
+                            out.on = u8::from(ctl.enter);
+                            out.selected = ctl.limit;
                             out.text = FfiStr::of(value);
                             out.hint = FfiStr::of(hint);
                             out.secure = u8::from(*secure);
@@ -379,85 +398,92 @@ pub(crate) fn signature(rows: &[Row]) -> u64 {
     hasher.finish()
 }
 
-/// The height, in egui points, AppKit lays `rows` out at `width` egui points.
-/// Equal rows at an equal width measure once.
-pub(crate) fn measure(scale: f32, rows: &[Row], width: f32) -> f32 {
-    let key = (
-        signature(rows),
-        (width * 100.0) as u32 ^ (scale * 1000.0) as u32,
-    );
-    if let Some(height) = with(|state| {
-        state
-            .measured
-            .iter()
-            .find(|(known, _)| *known == key)
-            .map(|(_, height)| *height)
-    }) {
-        return height;
-    }
-    let height = if objc2::MainThreadMarker::new().is_some() {
-        let ffi = ffi(rows);
-        // SAFETY: the rows and the strings they point at outlive the call.
-        let native = unsafe {
-            fs_settings_measure(ffi.rows.as_ptr(), ffi.rows.len(), f64::from(width * scale))
-        };
-        native as f32 / scale
-    } else {
-        rows.len() as f32 * 44.0
-    };
+pub(crate) fn begin(rect: [f32; 4], data: serde_json::Value) {
     with(|state| {
-        if state.measured.len() > 64 {
-            state.measured.clear();
-        }
-        state.measured.push((key, height));
+        state.pending.fill_with(|| None);
+        state.page = Some((rect, data));
     });
-    height
 }
 
-/// Called after layout: shows, moves or hides the cards to match this frame.
-pub fn sync(ppp: f32, host: WindowHost<'_>) {
-    let Some(view) = host.view() else {
+#[cfg(test)]
+pub(crate) fn inspect<R>(
+    read: impl FnOnce(Option<&serde_json::Value>, &[Option<Frame>]) -> R,
+) -> R {
+    with(|state| read(state.page.as_ref().map(|(_, v)| v), &state.pending))
+}
+
+#[cfg(test)]
+pub(crate) fn press_button(title: &str) {
+    let event = inspect(|_, cards| {
+        for frame in cards.iter().flatten() {
+            for (row, settings) in frame.rows.iter().enumerate() {
+                for (ctl, control) in settings.ctls.iter().enumerate() {
+                    if control.enabled
+                        && matches!(&control.kind, Kind::Button { title: text } if text == title)
+                    {
+                        assert!(control.access.contains(title));
+                        return Event {
+                            slot: frame.slot,
+                            row,
+                            ctl,
+                            change: Change::Index(0),
+                        };
+                    }
+                }
+            }
+        }
+        panic!("missing enabled settings button {title}")
+    });
+    with(|state| state.events.push(event));
+}
+
+/// Build the entire scroll document before making a requested field first responder.
+pub fn sync(app: &crate::app::App, ppp: f32, host: WindowHost<'_>) {
+    let Some(view) = host.view() else { return };
+    let Some((rect, meta)) = with(|state| state.page.take()) else {
+        if with(|state| state.host != 0) {
+            close();
+        }
         return;
     };
     with(|state| state.host = view as usize);
-    for slot in 0..SLOTS {
-        sync_slot(ppp, view, slot);
-    }
-}
-
-fn sync_slot(ppp: f32, view: *mut c_void, slot: usize) {
-    let pending = with(|state| state.pending[slot].take());
-    let Some(pending) = pending else {
-        if with(|state| state.exists[slot]) {
-            // SAFETY: a null frame only hides the card.
-            unsafe { fs_settings(view, slot as i32, std::ptr::null(), notify) };
+    let area = rect.map(|n| f64::from(n * ppp));
+    let data = meta.to_string();
+    let png = include_bytes!("../../assets/wallpaper.png");
+    let tile = FfiStr {
+        ptr: png.as_ptr(),
+        len: png.len(),
+    };
+    // SAFETY: AppKit receives a valid window on the main thread and only
+    // borrows the rectangle, metadata and row pointers while synchronizing.
+    unsafe { fs_settings_page(view, area.as_ptr(), FfiStr::of(&data), tile, notify) };
+    if meta["preview"]["image"].is_string()
+        && let Some(image) = app.wallpaper_image.preview_pixels()
+    {
+        let [width, height] = image.size;
+        if width.checked_mul(height) == Some(image.words.len()) {
+            // SAFETY: the page copies these premultiplied RGBA pixels before returning.
+            unsafe { fs_settings_preview(image.words.as_ptr(), width, height) };
         }
-        return;
-    };
-    let ffi = ffi(&pending.rows);
-
-    let mut signature = signature(&pending.rows);
-    signature ^= u64::from(ppp.to_bits()) << 16;
-    let call = FfiFrame {
-        rect: pending.rect.map(f64::from),
-        clip: pending.clip.map(f64::from),
-        signature,
-        ppp: f64::from(ppp),
-        hidden: u8::from(pending.hidden),
-        rows: ffi.rows.as_ptr(),
-        count: ffi.rows.len(),
-    };
-    // SAFETY: host borrows the main-thread NSView. AppKit copies every string
-    // during the call and retains only the static callback.
-    let ok = unsafe { fs_settings(view, slot as i32, &raw const call, notify) };
-    let created = with(|state| {
-        let created = ok && !state.exists[slot];
-        state.exists[slot] = ok;
-        created
-    });
-    if created {
-        super::wake_process();
     }
+    for slot in 0..SLOTS {
+        let Some(pending) = with(|state| state.pending[slot].take()) else {
+            // SAFETY: null means the slot is absent from this document.
+            unsafe { fs_settings(view, slot as i32, std::ptr::null(), notify) };
+            continue;
+        };
+        let ffi = ffi(&pending.rows);
+        let frame = FfiFrame {
+            title: FfiStr::of(&pending.title),
+            signature: signature(&pending.rows),
+            rows: ffi.rows.as_ptr(),
+            count: ffi.rows.len(),
+        };
+        // SAFETY: the rows and UTF-8 strings outlive this call.
+        unsafe { fs_settings(view, slot as i32, &raw const frame, notify) };
+    }
+    // SAFETY: completes the synchronous main-thread layout begun above.
+    unsafe { fs_settings_finish() };
 }
 
 /// Release the old window's repaint handle and the cards before the shell reopens.

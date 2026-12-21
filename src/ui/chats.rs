@@ -35,7 +35,10 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     if app.page == Page::Calls {
         call_list(app, ui);
     } else if app.page == Page::Updates {
-        super::updates::list(app, ui);
+        match super::updates::list(app) {
+            Ok(mut page) => present_page(app, ui, &mut page, super::updates::activate),
+            Err(empty) => page_empty(app, ui, empty),
+        }
     } else if app.page == Page::Communities {
         match super::communities::list(app) {
             Ok((mut page, actions)) => present_page(app, ui, &mut page, |page, event, out| {
@@ -242,7 +245,10 @@ pub(super) fn page_row(
     } else {
         match super::calls::split_native_id(&row.id) {
             Some((chat, message)) => (chat, call_row_id(chat, message)),
-            None => (row.id.as_str(), super::updates::row_id(&row.id)),
+            None => (
+                row.id.as_str(),
+                egui::Id::unique(("status-row", row.id.as_str())),
+            ),
         }
     };
     let response = ui.interact(

@@ -709,7 +709,7 @@ fn dialogs_opened_from_the_message_list_give_focus_back() {
         trace.assert_clean(press, &scenario);
         assert_eq!(
             trace.frames[press + 1].layer,
-            Some(crate::ui::dialogs::modal_id()),
+            Some(egui::Id::unique("dialog")),
             "{scenario}: focus is in the dialog\n{}",
             trace.dump(press)
         );
@@ -767,7 +767,7 @@ fn the_sticker_pack_and_the_expanded_video_give_focus_back() {
             let layer = if overlay == "sticker view" {
                 crate::ui::widgets::sticker_modal_id()
             } else {
-                crate::ui::dialogs::modal_id()
+                egui::Id::unique("dialog")
             };
             assert_eq!(
                 trace.frames[from + 1].layer,
@@ -893,7 +893,7 @@ fn message_menu_items_open_dialogs_with_one_focus_change() {
         trace.assert_clean(press, &scenario);
         assert_eq!(
             trace.frames[press + 1].layer,
-            Some(crate::ui::dialogs::modal_id()),
+            Some(egui::Id::unique("dialog")),
             "{scenario}\n{}",
             trace.dump(press)
         );
@@ -988,7 +988,7 @@ fn a_dialog_open_at_the_lock_takes_focus_again_after_the_unlock() {
     assert!(trace.app.dialog.is_some(), "the dialog stays, as upstream");
     assert_eq!(
         trace.last().layer,
-        Some(crate::ui::dialogs::modal_id()),
+        Some(egui::Id::unique("dialog")),
         "{}",
         trace.dump(from - 1)
     );
@@ -1161,7 +1161,10 @@ fn the_pickers_open_without_a_window_frame() {
     let press = tap(&mut trace, "E", egui::Key::E, egui::Modifiers::NONE);
     assert!(trace.app.reaction_target.is_some());
     trace.assert_clean(press, "the reaction picker");
-    assert_eq!(trace.last().name, "TextInput \"Search emoji\"");
+    assert!(
+        crate::macos::emoji_panel::searching(),
+        "AppKit takes first responder in the picker search"
+    );
     escape_back_to_the_list(&mut trace, &row, "the reaction picker");
 
     let mut trace = Trace::new(app());
@@ -1170,7 +1173,10 @@ fn the_pickers_open_without_a_window_frame() {
     let press = tap(&mut trace, "Enter", egui::Key::Enter, egui::Modifiers::NONE);
     assert!(trace.app.picker.is_some());
     trace.assert_clean(press, "the emoji picker");
-    assert_eq!(trace.last().name, "TextInput \"Search emoji\"");
+    assert!(
+        crate::macos::emoji_panel::searching(),
+        "AppKit takes first responder in the picker search"
+    );
     let from = tap(
         &mut trace,
         "Escape",

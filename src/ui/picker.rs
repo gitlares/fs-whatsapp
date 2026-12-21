@@ -1,47 +1,199 @@
-//! The picker above the composer: emoji, GIFs, and stickers.
-//! Also the full emoji picker used to react to a message.
-
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
-
-use egui::{
-    Align, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Rect, Sense, Stroke, Vec2, pos2,
-    vec2,
+//! Picker layout, search and actions. AppKit owns the live panel and its scroll view.
+use super::conversation;
+use crate::{
+    app::App,
+    emoji,
+    i18n::gettext,
+    macos::emoji_panel::{self as native, Event, Move},
+    model::{Action, Dialog, PickerTab, StickerPack, StickerShelf},
+};
+use serde_json::json;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
-use crate::app::App;
-use crate::emoji;
-use crate::i18n::gettext;
-use crate::macos::emoji_panel::Move;
-use crate::model::{Action, Dialog, PickerTab, StickerPack, StickerShelf};
-use crate::theme::{self, Icon, Palette};
+const WIDTH: f32 = 420.;
+const HEIGHT: f32 = 400.;
 
-use super::conversation;
-use super::widgets;
+const FRAME_INSET: f32 = 11.;
+const CELL: f32 = 40.;
+const COLUMNS: usize = 10;
 
-const WIDTH: f32 = 420.0;
-const HEIGHT: f32 = 400.0;
-/// Frame inner margin on each side. Placement uses the outer size.
-const FRAME_MARGIN: i8 = 10;
-const FRAME_INSET: f32 = FRAME_MARGIN as f32 + 1.0;
-
-/// The smile button follows the last line, while the glass covers the entire draft.
-fn composer_picker_rect(screen: Rect, left: f32, composer_top: f32) -> Rect {
-    let width = WIDTH + 2.0 * FRAME_INSET;
-    let x = left.clamp(
-        screen.left() + 8.0,
-        (screen.right() - width - 8.0).max(screen.left() + 8.0),
-    );
-    let bottom = composer_top - 10.0;
-    let height = (bottom - screen.top() - 8.0).clamp(0.0, HEIGHT + 2.0 * FRAME_INSET);
-    Rect::from_min_size(pos2(x, bottom - height), vec2(width, height))
+thread_local! {
+    static PANEL: RefCell<Option<[f32;4]>> = const { RefCell::new(None) };
+    static PLAY: RefCell<Option<(native::Target,crate::animation::Playback,u64)>> = const { RefCell::new(None) };
 }
 
-/// Minimum emoji cell width. Columns expand to fill the grid.
-const CELL: f32 = 40.0;
+#[cfg(any(test, feature = "demo"))]
+pub(crate) fn bounds() -> Option<[f32; 4]> {
+    PANEL.with_borrow(|r| *r)
+}
 
-/// An emoji-grid heading or row.
+#[cfg(test)]
+pub(crate) fn resident(seed: Option<&Path>) -> usize {
+    PLAY.with_borrow_mut(|p| p.as_mut().map_or(0, |(_, player, _)| player.resident(seed)))
+}
+
+pub(crate) fn with_playback(f: impl FnOnce(&crate::animation::Playback)) {
+    PLAY.with_borrow(|p| {
+        if let Some((_, player, _)) = p {
+            f(player)
+        }
+    });
+}
+
+fn composer_picker_rect([left, top, right, _]: [f32; 4], x: f32, composer_top: f32) -> [f32; 4] {
+    let w = WIDTH + FRAME_INSET * 2.;
+    let x = x.clamp(left + 8., (right - w - 8.).max(left + 8.));
+    let bottom = composer_top - 10.;
+    let h = (bottom - top - 8.).clamp(0., HEIGHT + FRAME_INSET * 2.);
+    [x, bottom - h, w, h]
+}
+fn contains([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
+    px >= x && px <= x + w && py >= y && py <= y + h
+}
+fn place_picker(
+    [left, top, right, bottom]: [f32; 4],
+    anchor: Option<[f32; 4]>,
+    w: f32,
+    h: f32,
+) -> [f32; 2] {
+    let clamp = |p: f32, lo: f32, hi: f32| p.clamp(lo + 8., (hi - 8.).max(lo + 8.));
+    let (x, y) = if let Some([x, y, _, b]) = anchor {
+        (
+            x,
+            if y - h - 10. >= top + 8. {
+                y - h - 10.
+            } else {
+                b + 10.
+            },
+        )
+    } else {
+        ((left + right - w) / 2., (top + bottom - h) / 2.)
+    };
+    [clamp(x, left, right - w), clamp(y, top, bottom - h)]
+}
+
+pub fn show(
+    app: &mut App,
+    screen: [f32; 4],
+    composer_top: Option<f32>,
+    blocked: bool,
+    pressed: Option<[f32; 2]>,
+) {
+    let reacting = app.reaction_target.is_some();
+    let tab = if reacting {
+        Some(PickerTab::Emoji)
+    } else {
+        app.picker
+    };
+    if tab == Some(PickerTab::Emoji) && !reacting {
+        if app.picker_recent.is_none() {
+            app.picker_recent = Some(app.settings.recent_emoji.clone());
+        }
+    } else {
+        app.picker_recent = None;
+    }
+    let covered = app.dialog.is_some()
+        || app.app_lock.is_locked()
+        || (blocked && !(reacting && app.reaction_beside_menu))
+        || app.media_overlay_up();
+    if covered || !matches!(tab, Some(PickerTab::Gifs | PickerTab::Stickers)) {
+        PLAY.take();
+    }
+    let Some(tab) = tab else {
+        PANEL.take();
+        native::withdraw();
+        return;
+    };
+    let (rect, anchor, summary) = if let Some((chat, id)) = &app.reaction_target {
+        let anchor = app.reaction_anchor;
+        let width = anchor.map_or(WIDTH, |a| (screen[2] - a[2] - 32.).clamp(260., WIDTH)) + 20.;
+        let height = HEIGHT + 20.;
+        let [x, y] = if let Some(a) = anchor
+            && a[2] + width + 16. <= screen[2]
+        {
+            [
+                a[2] + 8.,
+                a[1].clamp(
+                    screen[1] + 8.,
+                    (screen[3] - height - 8.).max(screen[1] + 8.),
+                ),
+            ]
+        } else {
+            place_picker(screen, anchor, width, height)
+        };
+        let Some(message) = app.conversations.get(chat).and_then(|c| c.message(id)) else {
+            app.actions.push(Action::ClosePicker);
+            return;
+        };
+        let summary: String = message
+            .content
+            .summary_in(app.locale)
+            .chars()
+            .take(180)
+            .collect();
+        (
+            [x, y, width, height],
+            anchor.map(|[l, t, r, b]| [l, t, r - l, b - t]),
+            Some(format!("{}: {summary}", app.display_name(&message.sender))),
+        )
+    } else {
+        let Some(a) = app.picker_anchor else { return };
+        (
+            composer_picker_rect(
+                screen,
+                a.left(),
+                composer_top.unwrap_or(a.top()).min(a.top()),
+            ),
+            Some([a.left(), a.top(), a.width(), a.height()]),
+            None,
+        )
+    };
+    PANEL.set(Some(rect));
+    if covered {
+        native::withdraw();
+        return;
+    }
+    if let Some(pos) = pressed {
+        if !contains(rect, pos) && !anchor.is_some_and(|a| contains(a, pos)) {
+            app.actions.push(Action::ClosePicker);
+            return;
+        }
+        #[cfg(any(test, feature = "demo"))]
+        if contains(rect, pos) {
+            fixture_press(app, tab, rect, pos);
+        }
+    }
+    if tab == PickerTab::Emoji {
+        native_emoji(app, rect, summary)
+    } else {
+        media(app, rect, tab)
+    }
+}
+
+#[cfg(any(test, feature = "demo"))]
+fn fixture_press(app: &mut App, tab: PickerTab, [x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) {
+    let (x, y) = (px - x, py - y);
+    if (10. ..48.).contains(&y) && app.reaction_target.is_none() {
+        app.picker_focus = true;
+    } else if y >= h - 45. && app.reaction_target.is_none() {
+        native::fixture_event(Event::Tab(
+            ((x - w / 2. + 114.) / 76.).clamp(0., 2.) as usize
+        ));
+    } else if tab == PickerTab::Stickers && (50. ..88.).contains(&y) {
+        native::fixture_event(Event::Media(9, String::new(), ((x - 10.) / 36.) as usize));
+    } else if tab == PickerTab::Stickers && y >= 88. {
+        native::fixture_event(Event::Media(8, String::new(), ((x - 10.) / 84.) as usize));
+    } else if tab == PickerTab::Gifs && y >= h - 70. && app.gif_next_offset.is_some() {
+        native::fixture_event(Event::Media(15, String::new(), 0));
+    } else if tab == PickerTab::Gifs && y >= 50. {
+        native::fixture_event(Event::Media(8, String::new(), ((x - 10.) / 140.) as usize));
+    }
+}
 enum Row {
     Header(&'static str),
     Emoji {
@@ -50,114 +202,9 @@ enum Row {
     },
 }
 
-/// The picker's `Area`, the layer it is drawn on.
-pub(crate) fn area_id() -> egui::Id {
-    egui::Id::unique("picker")
-}
-
-/// The reaction picker's `Area`, the layer it is drawn on.
-pub(crate) fn reaction_area_id() -> egui::Id {
-    egui::Id::unique("reaction-picker")
-}
-
-/// The animation cache of the GIF tab's playing tiles.
-pub(crate) fn gif_animations() -> egui::Id {
-    egui::Id::unique("gif-picker")
-}
-
-/// Whether the GIF tab is what the picker draws this pass.
-fn gif_tab_shown(app: &App) -> bool {
-    app.picker == Some(PickerTab::Gifs)
-        && app.reaction_target.is_none()
-        && !app.app_lock.is_locked()
-}
-
-/// Frees the GIF tab's animations once it is not drawn. The tab is their only
-/// caller, so they would never reach another idle sweep. Called before the
-/// lock screen's early return, since a locked app draws no picker either.
-pub fn release_gif_animations(app: &App, ctx: &egui::Context) {
-    if !gif_tab_shown(app) {
-        crate::animation::release(ctx, gif_animations());
-    }
-}
-
-pub fn show(app: &mut App, ctx: &egui::Context) {
-    if app.picker == Some(PickerTab::Emoji) && app.reaction_target.is_none() {
-        if app.picker_recent.is_none() {
-            app.picker_recent = Some(app.settings.recent_emoji.clone());
-        }
-    } else {
-        app.picker_recent = None;
-    }
-    if app.reaction_target.is_some() {
-        reaction_picker(app, ctx);
-        return;
-    }
-    let Some(tab) = app.picker else {
-        return;
-    };
-    let palette = app.palette;
-    let Some(anchor) = app.picker_anchor else {
-        return;
-    };
-    let top = ctx
-        .data(|data| data.get_temp::<Rect>(super::composer_rect_id()))
-        .map_or(anchor.top(), |bar| bar.top().min(anchor.top()));
-    let rect = composer_picker_rect(ctx.content_rect(), anchor.left(), top);
-    let height = rect.height() - FRAME_INSET * 2.0;
-    if tab == PickerTab::Emoji && app.window_attached {
-        if !egui::Popup::is_any_open(ctx) && app.dialog.is_none() && !app.app_lock.is_locked() {
-            native_emoji(app, rect, None);
-            close_on_outside(app, ctx, rect, anchor);
-        }
-        return;
-    }
-    let area = egui::Area::new(area_id())
-        .fixed_pos(rect.min)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(1.0, palette.outline))
-                .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-                .inner_margin(Margin::same(FRAME_MARGIN))
-                .shadow(palette.float_shadow())
-                .show(ui, |ui| {
-                    ui.set_width(WIDTH);
-                    ui.set_height(height.max(0.0));
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    let body_height = (height - 44.0).max(0.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(WIDTH, body_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| match tab {
-                            PickerTab::Emoji => {
-                                #[cfg(any(test, feature = "demo"))]
-                                emoji_tab(app, ui, &palette);
-                            }
-                            PickerTab::Gifs => gif_tab(app, ui, &palette),
-                            PickerTab::Stickers => sticker_tab(app, ui, &palette),
-                        },
-                    );
-                    // Keep the tabs at the bottom when content is short.
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        tabs(app, ui, &palette, tab);
-                    });
-                });
-        });
-    // Close on outside clicks, except on the toggle button, a sticker menu, or
-    // a dialog the picker opened.
-    close_on_outside(app, ctx, area.response.rect, anchor);
-}
-
-/// Emoji across the grid: the egui picker's width in whole cells.
-const COLUMNS: usize = 10;
-
 /// Both the composer and reactions use one AppKit panel. A reaction
 /// replaces the tab switch with a heading and a message summary.
-fn native_emoji(app: &mut App, rect: Rect, summary: Option<String>) {
-    use crate::macos::emoji_panel as native;
-    use native::Event;
+fn native_emoji(app: &mut App, rect: [f32; 4], summary: Option<String>) {
     let reacting = summary.is_some();
     let recent_label = if reacting {
         "Frequently Used"
@@ -165,13 +212,15 @@ fn native_emoji(app: &mut App, rect: Rect, summary: Option<String>) {
         "Recent"
     };
     let columns = if reacting {
-        ((rect.width() - 2.0 * FRAME_INSET - 6.0) / CELL)
+        ((rect[2] - 2.0 * FRAME_INSET - 6.0) / CELL)
             .floor()
             .max(1.0) as usize
     } else {
         COLUMNS
     };
     let target = native::Target {
+        tab: 0,
+        revision: 0,
         account: app.account().id.clone(),
         chat: app
             .reaction_target
@@ -289,7 +338,7 @@ fn native_emoji(app: &mut App, rect: Rect, summary: Option<String>) {
     }
     app.emoji_selected = app.emoji_selected.min(count.saturating_sub(1));
     // The grid's scroll: a category's jump, a new query, or the selection's row.
-    let grid_height = (rect.height() - FRAME_INSET * 2.0 - 44.0 - 40.0 - 34.0 - 6.0).max(0.0);
+    let grid_height = (rect[3] - FRAME_INSET * 2.0 - 44.0 - 40.0 - 34.0 - 6.0).max(0.0);
     let offset = native::offset();
     let jump = resolve_jump(app.emoji_jump.take(), &rows);
     let scroll_target = if let Some(row) = jump.and_then(|label| header_row(&rows, label)) {
@@ -342,7 +391,9 @@ fn native_emoji(app: &mut App, rect: Rect, summary: Option<String>) {
             summary,
             close: gettext(locale, "Close reactions").into_owned(),
         }),
-        rect: crate::ui::bounds(rect),
+        rect,
+        media: String::new(),
+        pictures: vec![],
         hidden: false,
         focus,
         offset: scroll_target,
@@ -401,65 +452,6 @@ fn visible_label_at(rows: &[Row], offset: f32, query: &str) -> Option<&'static s
         })
 }
 
-/// Closes the picker on a click outside it, except on its toggle button, a
-/// menu, or a dialog the picker opened.
-fn close_on_outside(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) {
-    let clicked_outside = !egui::Popup::is_any_open(ctx)
-        && app.dialog.is_none()
-        && ctx.input(|input| {
-            input.pointer.any_pressed()
-                && input
-                    .pointer
-                    .interact_pos()
-                    .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos))
-        });
-    if clicked_outside {
-        app.actions.push(Action::ClosePicker);
-    }
-}
-
-fn tabs(app: &mut App, ui: &mut egui::Ui, palette: &Palette, current: PickerTab) {
-    let locale = app.locale;
-    let emoji = gettext(locale, "Emoji");
-    let gif = gettext(locale, "GIF");
-    let stickers = gettext(locale, "Stickers");
-    ui.horizontal(|ui| {
-        let entries = [
-            (PickerTab::Emoji, Icon::Smile, emoji.as_ref()),
-            (PickerTab::Gifs, Icon::Gif, gif.as_ref()),
-            (PickerTab::Stickers, Icon::Sticker, stickers.as_ref()),
-        ];
-        let spacing = ui.spacing().item_spacing.x;
-        let total = entries
-            .iter()
-            .map(|(_, _, label)| theme::soft_button_width(ui, label, true))
-            .sum::<f32>()
-            + spacing * (entries.len() as f32 - 1.0);
-        ui.add_space((ui.available_width() - total).max(0.0) / 2.0);
-        for (tab, icon, label) in entries {
-            if theme::soft_button(ui, palette, Some(icon), label, tab == current).clicked()
-                && tab != current
-            {
-                app.actions.push(Action::TogglePicker(tab));
-            }
-        }
-    });
-}
-
-fn search_box(
-    ui: &mut egui::Ui,
-    locale: crate::i18n::Locale,
-    palette: &Palette,
-    id: &str,
-    text: &mut String,
-    hint: &str,
-) -> egui::Response {
-    let width = ui.available_width();
-    widgets::search_field(ui, locale, palette, egui::Id::unique(id), text, hint, width)
-}
-
-// --- emoji ---------------------------------------------------------------
-
 fn group_name(group: emojis::Group) -> &'static str {
     match group {
         emojis::Group::SmileysAndEmotion => "Smileys & Emotion",
@@ -506,12 +498,12 @@ fn usable_recent(recent: &[String]) -> Vec<&'static str> {
 
 /// About as many emoji as an opening picker shows: ten columns of eight
 /// rows, with a row to spare.
-#[cfg(any(test, feature = "demo"))]
+#[cfg(test)]
 const FIRST_PAGE: usize = 90;
 
 /// Reuse the exact rows the fallback grid will draw. Native panels
 /// never need to allocate these textures.
-#[cfg(any(test, feature = "demo"))]
+#[cfg(test)]
 fn first_page(rows: &[Row]) -> impl Iterator<Item = &'static str> + '_ {
     let cells = rows.iter().flat_map(|row| match row {
         Row::Header(_) => [].iter().copied(),
@@ -610,27 +602,6 @@ fn rows_for(
     rows
 }
 
-fn place_picker(screen: Rect, anchor: Option<Rect>, width: f32, height: f32) -> egui::Pos2 {
-    let max_x = (screen.right() - width - 8.0).max(screen.left() + 8.0);
-    let x = match anchor {
-        Some(anchor) => anchor.left().clamp(screen.left() + 8.0, max_x),
-        None => (screen.center().x - width / 2.0).clamp(screen.left() + 8.0, max_x),
-    };
-    let y = match anchor {
-        Some(anchor) => {
-            let above = anchor.top() - height - 10.0;
-            if above >= screen.top() + 8.0 {
-                above
-            } else {
-                (anchor.bottom() + 10.0)
-                    .min((screen.bottom() - height - 8.0).max(screen.top() + 8.0))
-            }
-        }
-        None => (screen.center().y - height / 2.0).max(screen.top() + 8.0),
-    };
-    pos2(x, y)
-}
-
 /// Category tabs under an emoji grid, WhatsApp-style. The first entry stands
 /// for the grid's own recent section, whatever it is called there.
 const CATEGORIES: &[(Option<emojis::Group>, &str, &str)] = &[
@@ -694,30 +665,6 @@ fn resolve_jump(jump: Option<&'static str>, rows: &[Row]) -> Option<&'static str
         .find(|name| header_row(rows, name).is_some())
 }
 
-#[cfg(any(test, feature = "demo"))]
-fn take_plain_key(ui: &mut egui::Ui, key: Key) -> bool {
-    ui.input_mut(|input| {
-        let mut taken = false;
-        input.events.retain(|event| {
-            if taken {
-                return true;
-            }
-            let matches = matches!(
-                event,
-                egui::Event::Key {
-                    key: found,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if *found == key && *modifiers == Modifiers::NONE
-            );
-            taken |= matches;
-            !matches
-        });
-        taken
-    })
-}
-
 fn move_emoji_selection(selected: usize, count: usize, columns: usize, key: Move) -> usize {
     if count == 0 {
         return 0;
@@ -732,505 +679,499 @@ fn move_emoji_selection(selected: usize, count: usize, columns: usize, key: Move
     }
 }
 
-#[cfg(any(test, feature = "demo"))]
-fn emoji_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let width = ui.available_width();
-    let grid_height = (ui.available_height() - 40.0).max(0.0);
-    ui.allocate_ui_with_layout(
-        vec2(width, grid_height),
-        Layout::top_down(Align::Min),
-        |ui| {
-            if let Some(emoji) =
-                emoji_grid(app, ui, palette, "emoji-search", "emoji-grid", "Recent")
-            {
-                app.actions.push(Action::InsertEmoji(emoji));
-            }
-        },
+fn shelf_entries(packs: &[StickerPack]) -> Vec<StickerShelf> {
+    let mut shelves = vec![
+        StickerShelf::Recent,
+        StickerShelf::Favorites,
+        StickerShelf::Received,
+    ];
+    shelves.extend(
+        packs
+            .iter()
+            .map(|pack| StickerShelf::Pack(pack.dir.clone())),
     );
-    let has_recent = app
-        .picker_recent
-        .as_ref()
-        .unwrap_or(&app.settings.recent_emoji)
-        .iter()
-        .any(|emoji| emoji::lookup(emoji).is_some());
-    category_tabs(app, ui, palette, "emoji-grid", "Recent", has_recent);
+    shelves.push(StickerShelf::Add);
+    shelves
 }
 
-fn reaction_picker(app: &mut App, ctx: &egui::Context) {
-    let Some((chat, message)) = app.reaction_target.clone() else {
-        return;
-    };
-    let screen = ctx.content_rect();
-    let anchor = app.reaction_anchor.map(|[left, top, right, bottom]| {
-        Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
-    });
-    let menu = if app.reaction_beside_menu {
-        ctx.data(|data| {
-            data.get_temp::<Rect>(conversation::bubble_id(&chat, &message).with("menu-rect"))
-        })
-        .or(anchor)
-    } else {
-        anchor
-    };
-    let width = menu.map_or(WIDTH, |menu| {
-        (screen.right() - menu.right() - 32.0).clamp(260.0, WIDTH)
-    });
-    let outer_width = width + f32::from(FRAME_MARGIN) * 2.0;
-    let outer_height = HEIGHT + f32::from(FRAME_MARGIN) * 2.0;
-    let pos = if let Some(menu) = menu
-        && menu.right() + outer_width + 16.0 <= screen.right()
-    {
-        pos2(
-            menu.right() + 8.0,
-            menu.top()
-                .min((screen.bottom() - outer_height - 8.0).max(screen.top() + 8.0)),
+fn sticker_paths(app: &App) -> Vec<PathBuf> {
+    if !app.sticker_search.trim().is_empty() {
+        crate::sticker_search::search(
+            &crate::sticker_search::Library {
+                recent: &app.stickers,
+                favorites: &app.stickers_saved,
+                packs: &app.sticker_packs,
+                received: &app.stickers_received,
+                emojis: &app.sticker_emojis,
+            },
+            app.sticker_search.trim(),
         )
     } else {
-        place_picker(screen, menu, outer_width, outer_height)
-    };
-    let preview = app
-        .conversations
-        .get(&chat)
-        .and_then(|conversation| conversation.message(&message))
-        .map(|message| {
-            (
-                app.display_name(&message.sender),
-                message.content.summary_in(app.locale),
-            )
-        });
-    if app.window_attached {
-        if app.dialog.is_some()
-            || app.app_lock.is_locked()
-            || (egui::Popup::is_any_open(ctx) && !app.reaction_beside_menu)
-        {
-            return;
+        match &app.sticker_shelf {
+            StickerShelf::Recent => app.stickers.clone(),
+            StickerShelf::Favorites => app.stickers_saved.clone(),
+            StickerShelf::Received => app.stickers_received.clone(),
+            StickerShelf::Pack(_) => app
+                .selected_pack()
+                .map(|p| p.stickers.clone())
+                .unwrap_or_default(),
+            StickerShelf::Add => Vec::new(),
         }
-        let Some((name, summary)) = preview else {
-            app.actions.push(Action::ClosePicker);
-            return;
-        };
-        let rect = Rect::from_min_size(pos, vec2(outer_width, outer_height));
-        let summary: String = summary.chars().take(180).collect();
-        native_emoji(app, rect, Some(format!("{name}: {summary}")));
-        reaction_outside(app, ctx, rect, menu);
+    }
+}
+fn media(app: &mut App, rect: [f32; 4], tab: PickerTab) {
+    use std::hash::{Hash, Hasher};
+    let gif = tab == PickerTab::Gifs;
+    let mut paths = if gif { Vec::new() } else { sticker_paths(app) };
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    if gif {
+        for item in &app.gif_results {
+            item.id.hash(&mut hash);
+        }
     } else {
-        #[cfg(any(test, feature = "demo"))]
-        {
-            let palette = app.palette;
-            let area = egui::Area::new(reaction_area_id())
-                .fixed_pos(pos)
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    // Picker chrome stays LTR even in RTL chats, matching WhatsApp.
-                    ui.allocate_ui_with_layout(
-                        vec2(outer_width, outer_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            Frame::new()
-                                .fill(palette.overlay)
-                                .stroke(Stroke::new(1.0, palette.outline))
-                                .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-                                .inner_margin(Margin::same(FRAME_MARGIN))
-                                .shadow(palette.float_shadow())
-                                .show(ui, |ui| {
-                                    ui.set_width(width);
-                                    ui.set_height(HEIGHT);
-                                    ui.spacing_mut().item_spacing.y = 6.0;
-                                    ui.horizontal(|ui| {
-                                        theme::text(
-                                            ui,
-                                            gettext(app.locale, "React to message"),
-                                            theme::semibold(13.0),
-                                            palette.text,
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if theme::icon_button(
-                                                    ui,
-                                                    Icon::X,
-                                                    14.0,
-                                                    palette.secondary,
-                                                    palette.text,
-                                                    &gettext(app.locale, "Close reactions"),
-                                                )
-                                                .clicked()
-                                                {
-                                                    app.actions.push(Action::ClosePicker);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    if let Some((name, summary)) = &preview {
-                                        let line = widgets::line(
-                                            ui,
-                                            &format!("{name}: {summary}"),
-                                            theme::regular(12.0),
-                                            palette.secondary,
-                                            width,
-                                            1,
-                                        );
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            vec2(width, line.size().y),
-                                            Sense::hover(),
-                                        );
-                                        line.paint(ui, rect.min, palette.secondary);
-                                    }
-                                    let body_height = HEIGHT - 100.0;
-                                    ui.allocate_ui_with_layout(
-                                        vec2(width, body_height),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            if let Some(emoji) = emoji_grid(
-                                                app,
-                                                ui,
-                                                &palette,
-                                                "reaction-emoji-search",
-                                                "reaction-emoji-grid",
-                                                "Frequently Used",
-                                            ) {
-                                                let current = app
-                                                    .conversations
-                                                    .get(&chat)
-                                                    .and_then(|conversation| {
-                                                        conversation.message(&message)
-                                                    })
-                                                    .and_then(conversation::own_reaction);
-                                                app.actions.push(Action::React {
-                                                    chat: chat.clone(),
-                                                    message: message.clone(),
-                                                    emoji: conversation::reaction_choice(
-                                                        current, &emoji,
-                                                    ),
-                                                });
-                                            }
-                                        },
-                                    );
-                                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                                        let has_recent = app
-                                            .settings
-                                            .reaction_emoji
-                                            .iter()
-                                            .any(|(emoji, _)| emoji::lookup(emoji).is_some());
-                                        category_tabs(
-                                            app,
-                                            ui,
-                                            &palette,
-                                            "reaction-emoji-grid",
-                                            "Frequently Used",
-                                            has_recent,
-                                        );
-                                    });
-                                });
-                        },
-                    );
-                });
-            let rect = area.response.rect;
-            reaction_outside(app, ctx, rect, menu);
+        paths.hash(&mut hash);
+        app.sticker_shelf.hash(&mut hash);
+        for pack in &app.sticker_packs {
+            pack.dir.hash(&mut hash);
         }
     }
-}
-
-fn reaction_outside(app: &mut App, ctx: &egui::Context, rect: Rect, menu: Option<Rect>) {
-    #[cfg(test)]
-    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("reaction-picker-rect"), rect));
-    let clicked_outside = ctx.input(|input| {
-        input.pointer.any_pressed()
-            && input.pointer.interact_pos().is_some_and(|pos| {
-                !rect.contains(pos) && !menu.is_some_and(|menu| menu.contains(pos))
-            })
-    });
-    if clicked_outside {
-        app.actions.push(Action::ClosePicker);
-    }
-}
-
-#[cfg(any(test, feature = "demo"))]
-fn category_tabs(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    grid_salt: &str,
-    recent_label: &'static str,
-    has_recent: bool,
-) {
-    let tabs: Vec<_> = category_entries(has_recent, recent_label).collect();
-    let default = tabs.first().map(|(_, _, label)| *label);
-    let current = visible_category(ui, grid_salt, &app.picker_search)
-        .filter(|label| tabs.iter().any(|&(_, _, tab)| tab == *label));
-    let cell = ((ui.available_width() - 4.0) / tabs.len() as f32).clamp(24.0, 36.0);
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), cell),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let extra = (ui.available_width() - cell * tabs.len() as f32).max(0.0) / 2.0;
-            ui.add_space(extra);
-            for &(_, glyph, label) in &tabs {
-                let selected = current == Some(label)
-                    || (current.is_none()
-                        && app.picker_search.is_empty()
-                        && Some(label) == default);
-                let (rect, response) = ui.allocate_exact_size(vec2(cell, cell), Sense::click());
-                if ui.is_rect_visible(rect) {
-                    if selected {
-                        ui.painter().rect_filled(
-                            rect.shrink(2.0),
-                            6.0,
-                            palette.accent.gamma_multiply(0.22),
-                        );
-                    } else if response.hovered() {
-                        ui.painter()
-                            .rect_filled(rect.shrink(2.0), 6.0, palette.surface_hover);
-                    }
-                    let line =
-                        widgets::line(ui, glyph, theme::regular(16.0), palette.text, cell, 1);
-                    line.paint(ui, rect.center() - line.size() / 2.0, palette.text);
-                    if selected {
-                        ui.painter().hline(
-                            rect.x_range().shrink(6.0),
-                            rect.bottom() - 3.0,
-                            Stroke::new(2.0, palette.accent),
-                        );
-                    }
-                }
-                if response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(section_name(app.locale, label))
-                    .clicked()
+    let target = native::Target {
+        account: app.account().id.clone(),
+        chat: app.open_chat.clone(),
+        message: None,
+        tab: if gif { 1 } else { 2 },
+        revision: hash.finish(),
+    };
+    let events = native::take_events(&target);
+    let mut reset = app.picker_focus;
+    for event in events {
+        match event {
+            Event::Tab(i) => {
+                if let Some(t) = [PickerTab::Emoji, PickerTab::Gifs, PickerTab::Stickers].get(i)
+                    && *t != tab
                 {
-                    app.picker_search.clear();
-                    app.emoji_selected = 0;
-                    app.emoji_jump = Some(label);
+                    app.actions.push(Action::TogglePicker(*t));
+                    return;
                 }
             }
-        },
-    );
-}
-
-#[cfg(any(test, feature = "demo"))]
-fn visible_category(ui: &egui::Ui, scroll_salt: &str, query: &str) -> Option<&'static str> {
-    if !query.trim().is_empty() {
-        return None;
-    }
-    ui.ctx()
-        .data(|data| {
-            data.get_temp::<Option<&'static str>>(egui::Id::unique(("emoji-visible", scroll_salt)))
-        })
-        .flatten()
-}
-
-#[cfg(any(test, feature = "demo"))]
-fn emoji_grid(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    search_id: &'static str,
-    scroll_salt: &'static str,
-    recent_label: &'static str,
-) -> Option<String> {
-    let newly_opened = app.picker_focus;
-    let search_active =
-        app.picker_focus || ui.memory(|memory| memory.has_focus(egui::Id::unique(search_id)));
-    let movement = search_active
-        .then(|| {
-            [
-                (Key::ArrowLeft, Move::Left),
-                (Key::ArrowRight, Move::Right),
-                (Key::ArrowUp, Move::Up),
-                (Key::ArrowDown, Move::Down),
-            ]
-            .into_iter()
-            .find_map(|(key, movement)| take_plain_key(ui, key).then_some(movement))
-        })
-        .flatten();
-    let submit = search_active && take_plain_key(ui, Key::Enter);
-    let mut search = app.picker_search.clone();
-    let search_hint = gettext(app.locale, "Search emoji");
-    let response = search_box(
-        ui,
-        app.locale,
-        palette,
-        search_id,
-        &mut search,
-        &search_hint,
-    );
-    let query_changed = search != app.picker_search;
-    if query_changed {
-        app.picker_search = search;
-        app.emoji_selected = 0;
-    }
-    if app.picker_focus {
-        app.picker_focus = false;
-        response.request_focus();
-    }
-    // Reserve scrollbar space and fill the remaining width with whole columns.
-    let width = ui.available_width() - 6.0;
-    let columns = ((width / CELL).floor() as usize).max(1);
-    let cell = width / columns as f32;
-    let frequent: Vec<_> = app
-        .settings
-        .reaction_emoji
-        .iter()
-        .map(|(emoji, _)| emoji.clone())
-        .collect();
-    let recent = if app.reaction_target.is_some() {
-        &frequent
-    } else {
-        app.picker_recent
-            .as_ref()
-            .unwrap_or(&app.settings.recent_emoji)
-    };
-    let rows = rows_for(&app.picker_search, recent, columns, recent_label);
-    if newly_opened {
-        fastframe_emoji::prewarm(ui.ctx(), first_page(&rows));
-    }
-    let emoji_count = rows
-        .iter()
-        .map(|row| match row {
-            Row::Header(_) => 0,
-            Row::Emoji { values, .. } => values.len(),
-        })
-        .sum();
-    if let Some(key) = movement {
-        app.emoji_selected = move_emoji_selection(app.emoji_selected, emoji_count, columns, key);
-    } else if emoji_count == 0 {
-        app.emoji_selected = 0;
-    } else {
-        app.emoji_selected = app.emoji_selected.min(emoji_count - 1);
-    }
-    let row_height = CELL;
-    let mut picked = (submit && emoji_count > 0).then(|| {
-        rows.iter()
-            .filter_map(|row| match row {
-                Row::Header(_) => None,
-                Row::Emoji { values, .. } => Some(values.as_slice()),
-            })
-            .flatten()
-            .nth(app.emoji_selected)
-            .copied()
-            .expect("emoji selection is in range")
-            .to_owned()
-    });
-    // `show_rows` must use the same zero spacing as the grid.
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
-    let scroll_id = ui.make_persistent_id(scroll_salt);
-    let mut grid = egui::ScrollArea::vertical()
-        .id_salt(scroll_salt)
-        .auto_shrink([false, false]);
-    let jump = resolve_jump(app.emoji_jump.take(), &rows);
-    if let Some(label) = jump
-        && let Some(row) = header_row(&rows, label)
-    {
-        grid = grid.vertical_scroll_offset(row as f32 * row_height);
-    } else if newly_opened || query_changed {
-        grid = grid.vertical_scroll_offset(0.0);
-    } else if movement.is_some()
-        && let Some(row) = rows.iter().position(|row| match row {
-            Row::Header(_) => false,
-            Row::Emoji { first, values } => {
-                (*first..*first + values.len()).contains(&app.emoji_selected)
-            }
-        })
-    {
-        let current = egui::scroll_area::State::load(ui.ctx(), scroll_id)
-            .map_or(0.0, |state| state.clamped_offset().y);
-        let visible = ui.available_height();
-        let top = row as f32 * row_height;
-        let bottom = top + row_height;
-        let target = if top < current {
-            top
-        } else if bottom > current + visible {
-            bottom - visible
-        } else {
-            current
-        };
-        grid = grid.vertical_scroll_offset(target.max(0.0));
-    }
-    let offset = egui::scroll_area::State::load(ui.ctx(), scroll_id)
-        .map_or(0.0, |state| state.clamped_offset().y);
-    let visible_index = (offset / row_height).floor() as usize;
-    let visible_label = rows
-        .iter()
-        .take(visible_index.saturating_add(1).min(rows.len()))
-        .rev()
-        .find_map(|row| match row {
-            Row::Header(label) => Some(*label),
-            Row::Emoji { .. } => None,
-        });
-    ui.ctx().data_mut(|data| {
-        data.insert_temp(
-            egui::Id::unique(("emoji-visible", scroll_salt)),
-            visible_label,
-        );
-    });
-    grid.show_rows(ui, row_height, rows.len(), |ui, range| {
-        for row in &rows[range] {
-            match row {
-                Row::Header(label) => {
-                    let (rect, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), row_height),
-                        Sense::hover(),
-                    );
-                    ui.painter().text(
-                        pos2(rect.left() + 4.0, rect.bottom() - 8.0),
-                        egui::Align2::LEFT_BOTTOM,
-                        section_name(app.locale, label).as_ref(),
-                        theme::semibold(12.5),
-                        palette.secondary,
-                    );
+            Event::Query(q) => {
+                reset = true;
+                if gif {
+                    app.picker_search = q
+                } else {
+                    app.sticker_search = q;
+                    paths = sticker_paths(app)
                 }
-                Row::Emoji { first, values } => {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        for (offset, emoji) in values.iter().enumerate() {
-                            let selected = *first + offset == app.emoji_selected;
-                            let (rect, response) =
-                                ui.allocate_exact_size(vec2(cell, row_height), Sense::click());
-                            if ui.is_rect_visible(rect) {
-                                if selected {
-                                    ui.painter().rect_filled(
-                                        rect.shrink(2.0),
-                                        6.0,
-                                        palette.accent.gamma_multiply(0.22),
-                                    );
-                                    ui.painter().rect_stroke(
-                                        rect.shrink(2.0),
-                                        6.0,
-                                        Stroke::new(1.0, palette.accent),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                } else if response.hovered() {
-                                    ui.painter().rect_filled(
-                                        rect.shrink(2.0),
-                                        6.0,
-                                        palette.surface_hover,
-                                    );
+            }
+            Event::Key(Move::Escape) => {
+                app.actions.push(Action::ClosePicker);
+                return;
+            }
+            Event::Key(Move::Enter) if gif => {
+                let q = app.picker_search.clone();
+                if q.trim() != app.gif_query.trim() || app.gif_error.is_some() {
+                    let a = if q.trim() == app.gif_query.trim() && app.gif_next_offset.is_some() {
+                        Action::MoreGifs
+                    } else {
+                        Action::SearchGifs(q)
+                    };
+                    app.actions.push(a);
+                }
+            }
+            Event::Media(code, text, i) => {
+                if code == 13 && gif && !text.trim().is_empty() {
+                    app.settings.giphy_key = text.trim().to_owned();
+                    app.actions.push(Action::SettingsChanged);
+                }
+                if code == 11 && !gif {
+                    app.sticker_pack_name = text;
+                    continue;
+                }
+                if code == 12 && !gif {
+                    app.sticker_link = text.clone();
+                    if !crate::backend::sticker_import::looks_like_signal_url(
+                        app.sticker_link.trim(),
+                    ) {
+                        continue;
+                    }
+                }
+                let action = match code {
+                    8 if gif => app.gif_results.get(i).cloned().map(Action::SendGif),
+                    13 if gif && !app.settings.giphy_key.trim().is_empty() => {
+                        Some(if app.gif_next_offset.is_some() {
+                            Action::MoreGifs
+                        } else {
+                            Action::SearchGifs(app.gif_query.clone())
+                        })
+                    }
+                    14 if gif => Some(Action::OpenUrl("https://developers.giphy.com/".into())),
+                    15 if gif => Some(Action::MoreGifs),
+                    _ if gif => None,
+                    9 => shelf_entries(&app.sticker_packs)
+                        .get(i)
+                        .cloned()
+                        .map(Action::SelectStickerShelf),
+                    12 | 16 if !app.sticker_link.trim().is_empty() => {
+                        Some(Action::ImportStickerUrl(app.sticker_link.trim().to_owned()))
+                    }
+                    17 => Some(Action::OpenUrl("https://signalstickers.org/".into())),
+                    18 => Some(Action::PickStickerArchive),
+                    19 if !app.sticker_pack_name.trim().is_empty() => {
+                        Some(Action::CreateStickerPack(
+                            std::mem::take(&mut app.sticker_pack_name).trim().to_owned(),
+                        ))
+                    }
+                    20 => Some(Action::PickStickerPicture),
+                    21 => app.selected_pack().map(|p| {
+                        Action::ShowDialog(Dialog::ConfirmRemoveStickerPack {
+                            name: p.name.clone(),
+                            dir: p.dir.clone(),
+                        })
+                    }),
+                    22 => app
+                        .selected_pack()
+                        .map(|p| Action::ShareStickerPack(p.dir.clone())),
+                    _ if !reset => {
+                        paths
+                            .get(i)
+                            .filter(|p| !is_lottie(p))
+                            .and_then(|p| match code {
+                                8 => Some(Action::SendSticker(p.clone())),
+                                23 => Some(Action::SaveSticker(p.clone())),
+                                24 => Some(Action::ForgetSticker(p.clone())),
+                                25 => Some(Action::RemoveRecentSticker(p.clone())),
+                                26 => {
+                                    let pack = app
+                                        .sticker_packs
+                                        .get(text.parse::<usize>().ok()?)
+                                        .filter(|p| p.local)?;
+                                    Some(Action::SetStickerPack {
+                                        pack: pack.dir.clone(),
+                                        sticker: p.clone(),
+                                        member: !pack_holds(pack, &content_hash(p)?),
+                                    })
                                 }
-                                let line = widgets::line(
-                                    ui,
-                                    emoji,
-                                    theme::regular(24.0),
-                                    palette.text,
-                                    cell,
-                                    1,
-                                );
-                                line.paint(ui, rect.center() - line.size() / 2.0, palette.text);
-                            }
-                            if response
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                app.emoji_selected = *first + offset;
-                                picked = Some((*emoji).to_owned());
-                            }
-                        }
+                                _ => None,
+                            })
+                    }
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    if code == 9 {
+                        app.sticker_search.clear();
+                    }
+                    app.actions.push(action);
+                    if matches!(code, 8 | 9 | 21 | 22) {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let locale = app.locale;
+    let tr = |name: &'static str| gettext(locale, name).into_owned();
+    let columns = if gif { 3 } else { 5 };
+    let n = if gif {
+        app.gif_results.len()
+    } else {
+        paths.len()
+    };
+    let shelves: Vec<_> = if gif {
+        vec![]
+    } else {
+        shelf_entries(&app.sticker_packs)
+    };
+    let selected = shelves.iter().position(|s| s == &app.sticker_shelf);
+    let search = !app.sticker_search.trim().is_empty();
+    let pack = app.selected_pack().filter(|_| !gif && !search);
+    let add = !gif && !search && app.sticker_shelf == StickerShelf::Add;
+    let labels: Vec<_> = shelves
+        .iter()
+        .map(|s| match s {
+            StickerShelf::Recent => tr("Recent"),
+            StickerShelf::Favorites => tr("Favorites"),
+            StickerShelf::Received => tr("Received"),
+            StickerShelf::Add => tr("Add stickers"),
+            StickerShelf::Pack(dir) => app
+                .sticker_packs
+                .iter()
+                .find(|p| p.dir == *dir)
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    let bad = gif
+        && (app.settings.effective_giphy_key().is_none()
+            || app.gif_error.as_ref().is_some_and(|e| e.bad_key));
+    let status = if gif {
+        if app.gif_pending {
+            tr("Searching…")
+        } else if let Some(e) = &app.gif_error {
+            e.message.clone()
+        } else if n == 0 {
+            tr("Search for a GIF or browse trending results.")
+        } else {
+            String::new()
+        }
+    } else if add && app.sticker_import_pending {
+        tr("Importing the pack…")
+    } else if n > 0 || add {
+        String::new()
+    } else if search {
+        tr("No stickers match your search.")
+    } else {
+        match app.sticker_shelf {
+            StickerShelf::Recent if app.stickers_pending => tr("Loading your stickers…"),
+            StickerShelf::Recent => tr("Stickers you send appear here."),
+            StickerShelf::Favorites => tr(
+                "Right-click any sticker to add it to your favorites. They stay in sync with your phone.",
+            ),
+            StickerShelf::Received => tr("Stickers people send you appear here."),
+            _ => tr("Nothing here yet. Right-click any sticker to add it to this pack."),
+        }
+    };
+    let more = if gif && !app.gif_pending && app.gif_next_offset.is_some() {
+        if app.gif_error.is_some() {
+            tr("Retry")
+        } else {
+            tr("Load more")
+        }
+    } else {
+        String::new()
+    };
+    let mut spec = json!({"count":n,"status":status,"shelves":labels,"selected":selected,"pack":pack.map(|p|p.name.as_str()),"add":add,"key":bad,"more":more,
+ "favorite":!search&&app.sticker_shelf==StickerShelf::Favorites,"recent":!search&&app.sticker_shelf==StickerShelf::Recent,
+ "actions":[tr("Remove this pack"),tr("Send this pack to the chat"),tr("Add to favorites"),tr("Remove from favorites"),tr("Remove from recents")],
+ "local":app.sticker_packs.iter().enumerate().filter(|(_,p)|p.local).map(|(i,p)|(i,&p.name)).collect::<Vec<_>>()});
+    if add {
+        spec["form"] = json!([
+            tr("Import a pack"),
+            tr("Paste a signal.art link"),
+            tr("Find packs"),
+            tr("Open file"),
+            tr("Make your own"),
+            tr("New pack…"),
+            tr("Create pack"),
+            tr("Make a sticker from a picture…"),
+            app.sticker_link,
+            app.sticker_pack_name
+        ]);
+    }
+    let (first, end, hover) = native::viewport();
+    let waker = app.process_waker();
+    let mut pictures = Vec::new();
+    let mut menus = std::collections::BTreeMap::new();
+    let mut actions = Vec::new();
+    PLAY.with_borrow_mut(|state| {
+        if state.as_ref().is_none_or(|(last, _, _)| {
+            last.account != target.account || last.chat != target.chat || last.tab != target.tab
+        }) {
+            *state = Some((target.clone(), Default::default(), 0));
+        }
+        let (_, player, pass) = state.as_mut().unwrap();
+        *pass = pass.wrapping_add(1);
+        for i in first..end.min(n) {
+            let mut animate = app.window_focused && (gif || hover == Some(i));
+            let path = if gif {
+                let item = &app.gif_results[i];
+                if !app.gif_pending
+                    && item.animated.is_none()
+                    && !app.gif_requested.contains(&item.id)
+                    && let Some((url, extension)) = &item.animated_source
+                {
+                    actions.push(Action::FetchGifAnimation {
+                        id: item.id.clone(),
+                        url: url.clone(),
+                        extension: extension.clone(),
                     });
                 }
+                item.animated.as_ref().or(item.still.as_ref())
+            } else {
+                let Some(p) = paths.get(i) else { continue };
+                animate &= moves(p);
+                if is_lottie(p) {
+                    menus.insert(i, json!(false));
+                } else if app.sticker_packs.iter().any(|p| p.local)
+                    && let Some(hash) = content_hash(p)
+                {
+                    menus.insert(
+                        i,
+                        json!(
+                            app.sticker_packs
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(j, p)| (p.local && pack_holds(p, &hash)).then_some(j))
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                }
+                Some(p)
+            };
+            if let Some(path) = path {
+                match player.frame(path, true, animate, *pass, |delay| waker.wake_after(delay)) {
+                    crate::animation::Frame::Ready(pixels) => pictures.push((i, pixels)),
+                    _ if gif => {
+                        if let Some(still) = &app.gif_results[i].still
+                            && still != path
+                            && let crate::animation::Frame::Ready(pixels) =
+                                player.frame(still, true, false, *pass, |delay| {
+                                    waker.wake_after(delay)
+                                })
+                        {
+                            pictures.push((i, pixels));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     });
-    picked
+    spec["menus"] = json!(menus);
+    let query = if gif {
+        app.picker_search.clone()
+    } else {
+        app.sticker_search.clone()
+    };
+    let hint = if gif {
+        tr("Search GIFs via GIPHY")
+    } else {
+        tr("Search by emoji, word, or pack")
+    };
+    let focus = (app.picker_focus || native::searching()) && !app.focus_composer;
+    app.picker_focus = false;
+    app.actions.extend(actions);
+    native::submit(native::Frame {
+        rect,
+        target,
+        columns,
+        reaction: None,
+        hidden: false,
+        focus,
+        offset: reset.then_some(0.),
+        rows: vec![],
+        selected: -1,
+        query,
+        hint: hint.clone(),
+        label: hint,
+        categories: vec![],
+        category: -1,
+        tabs: [tr("Emoji"), tr("GIF"), tr("Stickers")],
+        tab: if gif { 1 } else { 2 },
+        text: app.palette.text.to_srgba_unmultiplied(),
+        secondary: app.palette.secondary.to_srgba_unmultiplied(),
+        accent: app.palette.accent.to_srgba_unmultiplied(),
+        media: spec.to_string(),
+        pictures,
+    });
+}
+
+fn is_lottie(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "was")
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(metadata) => FileStamp {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+            Err(_) => FileStamp {
+                len: 0,
+                modified: None,
+            },
+        }
+    }
+}
+
+/// A memoized motion probe: the animated flag plus the file stamp it was read
+/// from.
+#[derive(Clone, Debug, PartialEq)]
+struct MotionEntry {
+    animated: bool,
+    stamp: FileStamp,
+}
+
+/// Caches one motion probe per sticker path, re-probing only when the file
+/// changes on disk. Without this the picker opened and read every visible
+/// sticker every frame, which made tiles flicker between empty and decoded
+/// and, when a read failed, left tiles permanently blank.
+#[derive(Clone, Default)]
+struct MotionMemo(HashMap<PathBuf, MotionEntry>);
+
+impl MotionMemo {
+    /// Returns whether `path` moves, calling `probe` only when the cached
+    /// result is missing or the file changed since it was last probed.
+    ///
+    /// A failed probe is not memoized: on Windows a sharing violation or a
+    /// transient read error would otherwise be remembered as "still" and an
+    /// animated sticker would stay misclassified until the file next changed.
+    fn moves(&mut self, path: &Path, probe: impl FnOnce(&Path) -> Option<bool>) -> bool {
+        let stamp = FileStamp::of(path);
+        if let Some(entry) = self.0.get(path)
+            && entry.stamp == stamp
+        {
+            return entry.animated;
+        }
+        let Some(animated) = probe(path) else {
+            // Report "still" for this frame without caching the failure, so the
+            // next frame retries instead of trusting a transient error.
+            return false;
+        };
+        self.0
+            .insert(path.to_path_buf(), MotionEntry { animated, stamp });
+        animated
+    }
+}
+
+thread_local! {
+ static MOTION:RefCell<MotionMemo>=RefCell::new(MotionMemo::default());
+ static HASH:RefCell<HashMap<PathBuf,(FileStamp,String)>>=RefCell::new(HashMap::new());
+}
+fn content_hash(path: &Path) -> Option<String> {
+    HASH.with_borrow_mut(|cache| {
+        let stamp = FileStamp::of(path);
+        if let Some((known, h)) = cache.get(path)
+            && *known == stamp
+        {
+            return Some(h.clone());
+        }
+        let h = crate::backend::sticker_store::content_hash(&std::fs::read(path).ok()?);
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), (stamp, h.clone()));
+        Some(h)
+    })
+}
+pub(crate) fn moves(path: &Path) -> bool {
+    MOTION.with_borrow_mut(|m| {
+        if m.0.len() >= 256 {
+            m.0.clear();
+        }
+        m.moves(path, probe_motion)
+    })
+}
+fn pack_holds(pack: &StickerPack, hash: &str) -> bool {
+    pack.stickers
+        .iter()
+        .any(|path| path.file_stem().is_some_and(|stem| stem == hash))
+}
+
+fn probe_motion(path: &Path) -> Option<bool> {
+    if path.extension().is_some_and(|extension| extension == "was") {
+        return Some(true);
+    }
+    let mut head = [0u8; 64];
+    let mut file = std::fs::File::open(path).ok()?;
+    let read = std::io::Read::read(&mut file, &mut head).ok()?;
+    Some(crate::animation::webp_moves(&head[..read]))
 }
 
 #[cfg(test)]
@@ -1269,8 +1210,8 @@ mod emoji_tests {
     }
 
     #[test]
-    fn the_native_grid_has_the_columns_the_egui_one_fits() {
-        // The panel's rows are chunked for the egui grid's width and cell.
+    fn the_native_grid_fits_the_column_count() {
+        // Each row fits the native grid's width and cell size.
         assert_eq!(((WIDTH - 6.0) / CELL).floor() as usize, COLUMNS);
     }
 
@@ -1415,1038 +1356,23 @@ mod emoji_tests {
 
     #[test]
     fn picker_clears_the_whole_composer_even_when_the_draft_grows() {
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 540.0));
-        for top in [490.0, 390.0] {
-            let rect = composer_picker_rect(screen, 520.0, top);
-            assert_eq!(rect.bottom(), top - 10.0);
-            assert!(rect.top() >= 8.0 && rect.right() <= screen.right() - 8.0);
-            assert!(rect.height() >= 350.0);
+        for top in [490., 390.] {
+            let [x, y, w, h] = composer_picker_rect([0., 0., 600., 540.], 520., top);
+            assert_eq!(y + h, top - 10.);
+            assert!(y >= 8. && x + w <= 592. && h >= 350.);
         }
     }
-
     #[test]
     fn place_picker_keeps_the_framed_size_on_screen() {
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 450.0));
-        let outer_width = WIDTH + f32::from(FRAME_MARGIN) * 2.0;
-        let outer_height = HEIGHT + f32::from(FRAME_MARGIN) * 2.0;
-        let anchor = Rect::from_min_size(pos2(460.0, 10.0), vec2(34.0, 34.0));
-        let inner = place_picker(screen, Some(anchor), WIDTH, HEIGHT);
-        let outer = place_picker(screen, Some(anchor), outer_width, outer_height);
-        assert!(
-            inner.x + outer_width > screen.right() - 8.0,
-            "inner size would clip the framed picker on the right: {inner:?}"
+        let [x, y] = place_picker(
+            [0., 0., 500., 450.],
+            Some([460., 10., 494., 44.]),
+            440.,
+            420.,
         );
-        assert!(
-            outer.x + outer_width <= screen.right() - 8.0 + 0.01,
-            "outer size stays on the right: {outer:?}"
-        );
-        assert!(
-            outer.y + outer_height <= screen.bottom() - 8.0 + 0.01,
-            "outer size stays on the bottom: {outer:?}"
-        );
-        assert!(outer.x >= screen.left() + 8.0 - 0.01);
-        assert!(outer.y >= screen.top() + 8.0 - 0.01);
+        assert!(x >= 8. && x + 440. <= 492. && y >= 8. && y + 420. <= 442.);
     }
 }
-
-// --- GIFs ---------------------------------------------------------------
-
-fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    // Ask for a key when none is set or GIPHY rejects it.
-    let bad_key = app.gif_error.as_ref().is_some_and(|error| error.bad_key);
-    if app.settings.effective_giphy_key().is_none() || bad_key {
-        ui.add_space(8.0);
-        if let Some(error) = app.gif_error.as_ref().filter(|error| error.bad_key) {
-            theme::paragraph(ui, &error.message, theme::regular(13.0), palette.danger);
-            ui.add_space(6.0);
-        }
-        theme::paragraph(
-            ui,
-            if bad_key {
-                "This GIPHY API key was rejected. Create a free key at developers.giphy.com and paste it here. It is saved in your settings."
-            } else {
-                "GIF search needs a GIPHY API key. Create a free key at developers.giphy.com and paste it here. It is saved in your settings."
-            },
-            theme::regular(13.0),
-            palette.text,
-        );
-        ui.add_space(6.0);
-        if theme::link(
-            ui,
-            "developers.giphy.com",
-            theme::medium(13.0),
-            palette.link,
-        )
-        .clicked()
-        {
-            app.actions
-                .push(Action::OpenUrl("https://developers.giphy.com/".to_owned()));
-        }
-        ui.add_space(6.0);
-        let field = Frame::new()
-            .fill(palette.surface)
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut app.settings.giphy_key)
-                        .hint_text(
-                            egui::RichText::new("GIPHY API key")
-                                .color(palette.dim)
-                                .font(theme::regular(13.5)),
-                        )
-                        .font(theme::regular(13.5))
-                        .text_color(palette.text)
-                        .frame(Frame::NONE)
-                        .desired_width(f32::INFINITY),
-                );
-                if response.changed() {
-                    app.actions.push(Action::SettingsChanged);
-                }
-                if response.lost_focus()
-                    && !app.settings.giphy_key.trim().is_empty()
-                    && app.gif_results.is_empty()
-                {
-                    app.actions.push(Action::SearchGifs(app.gif_query.clone()));
-                }
-                response
-            });
-        theme::focus_outline(
-            ui,
-            field.inner.id,
-            field.response.rect,
-            f32::from(theme::RADIUS),
-        );
-        if app.gif_results.is_empty() {
-            return;
-        }
-    }
-    let mut query = app.picker_search.clone();
-    let submit = ui.memory(|memory| memory.has_focus(egui::Id::unique("gif-search")))
-        && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
-    let search_hint = gettext(app.locale, "Search GIFs via GIPHY");
-    search_box(
-        ui,
-        app.locale,
-        palette,
-        "gif-search",
-        &mut query,
-        &search_hint,
-    );
-    if query != app.picker_search {
-        app.picker_search = query.clone();
-    }
-    if submit && (query.trim() != app.gif_query.trim() || app.gif_error.is_some()) {
-        if query.trim() == app.gif_query.trim() && app.gif_next_offset.is_some() {
-            app.actions.push(Action::MoreGifs);
-        } else {
-            app.actions.push(Action::SearchGifs(query));
-        }
-    }
-    if app.gif_pending {
-        ui.horizontal(|ui| {
-            theme::spinner(ui, 16.0, palette.accent);
-            theme::text(
-                ui,
-                gettext(app.locale, "Searching…"),
-                theme::regular(12.5),
-                palette.secondary,
-            );
-        });
-    } else if let Some(error) = app.gif_error.as_ref().filter(|error| !error.bad_key) {
-        theme::paragraph(ui, &error.message, theme::regular(13.0), palette.danger);
-    }
-    let results = app.gif_results.clone();
-    let columns = 3;
-    let gap = 6.0;
-    let tile_width = (ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32;
-    let mut picked = None;
-    egui::ScrollArea::vertical()
-        .id_salt("gif-grid")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(gap, gap);
-            for row in results.chunks(columns) {
-                ui.horizontal(|ui| {
-                    for gif in row {
-                        let ratio =
-                            (gif.height.max(1) as f32 / gif.width.max(1) as f32).clamp(0.5, 1.4);
-                        let size = vec2(tile_width, (tile_width * ratio).min(150.0));
-                        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                        if ui.is_rect_visible(rect) {
-                            ui.painter().rect_filled(rect, 6.0, palette.surface);
-                            if !app.gif_pending
-                                && gif.animated.is_none()
-                                && !app.gif_requested.contains(&gif.id)
-                                && let Some((url, extension)) = &gif.animated_source
-                            {
-                                app.actions.push(Action::FetchGifAnimation {
-                                    id: gif.id.clone(),
-                                    url: url.clone(),
-                                    extension: extension.clone(),
-                                });
-                            }
-                            // Visible tiles play; the animation player pauses
-                            // tiles that are off screen. The still stays
-                            // underneath while a preview decodes or fails.
-                            let playing = gif.animated.as_ref().and_then(|path| {
-                                match crate::animation::frame_with_cache(
-                                    ui,
-                                    path,
-                                    rect,
-                                    true,
-                                    gif_animations(),
-                                ) {
-                                    crate::animation::Frame::Ready(texture) => Some(texture),
-                                    _ => None,
-                                }
-                            });
-                            if let Some(texture) = playing {
-                                egui::Image::from_texture(egui::load::SizedTexture::new(
-                                    texture.id(),
-                                    texture.resolution_vec2(),
-                                ))
-                                .fit_to_exact_size(size)
-                                .corner_radius(6.0)
-                                .paint_at(ui, rect);
-                            } else if let Some(still) = &gif.still {
-                                widgets::file_image(ui, still)
-                                    .fit_to_exact_size(size)
-                                    .corner_radius(6.0)
-                                    .paint_at(ui, rect);
-                            }
-                            if response.hovered() {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    6.0,
-                                    Stroke::new(2.0, palette.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                        }
-                        if response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            picked = Some(gif.clone());
-                        }
-                    }
-                });
-            }
-            if !app.gif_pending && app.gif_next_offset.is_some() {
-                let label = if app.gif_error.is_some() {
-                    gettext(app.locale, "Retry")
-                } else {
-                    gettext(app.locale, "Load more")
-                };
-                if theme::soft_button(ui, palette, None, &label, false).clicked() {
-                    app.actions.push(Action::MoreGifs);
-                }
-            }
-            if results.is_empty() && !app.gif_pending && app.gif_error.is_none() {
-                ui.add_space(20.0);
-                ui.vertical_centered(|ui| {
-                    theme::text(
-                        ui,
-                        gettext(app.locale, "Search for a GIF or browse trending results."),
-                        theme::regular(13.0),
-                        palette.secondary,
-                    );
-                });
-            }
-        });
-    if let Some(gif) = picked {
-        app.actions.push(Action::SendGif(gif));
-    }
-}
-
-// --- stickers -----------------------------------------------------------
-
-/// Side of one tab in the sticker tab strip.
-const SHELF_TAB: f32 = 34.0;
-
-/// What a click or the right-click menu asked of a sticker tile.
-#[derive(Default)]
-struct StickerChoices {
-    send: Option<PathBuf>,
-    save: Option<PathBuf>,
-    forget: Option<PathBuf>,
-    /// Taking a sticker out of Recent.
-    unrecent: Option<PathBuf>,
-    /// Filing a sticker into a local pack, or taking it out of one.
-    pack: Option<(PathBuf, PathBuf, bool)>,
-}
-
-/// The tab strip: Recent, Favorites, and Received, then every pack and the
-/// page for adding stickers.
-fn shelf_entries(packs: &[StickerPack]) -> Vec<StickerShelf> {
-    let mut shelves = vec![
-        StickerShelf::Recent,
-        StickerShelf::Favorites,
-        StickerShelf::Received,
-    ];
-    shelves.extend(
-        packs
-            .iter()
-            .map(|pack| StickerShelf::Pack(pack.dir.clone())),
-    );
-    shelves.push(StickerShelf::Add);
-    shelves
-}
-
-/// Where a shelf's tab was drawn, so interaction tests and the tour can click it.
-pub fn shelf_tab_id(shelf: &StickerShelf) -> egui::Id {
-    egui::Id::unique(("sticker-shelf-tab", shelf))
-}
-
-/// The row of tabs under the search field. Packs show their first sticker.
-fn shelf_strip(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let current = app.sticker_shelf.clone();
-    let locale = app.locale;
-    let shelves = shelf_entries(&app.sticker_packs);
-    let mut picked = None;
-    egui::ScrollArea::horizontal()
-        .id_salt("sticker-shelves")
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for shelf in shelves {
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::splat(SHELF_TAB), Sense::click());
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(shelf_tab_id(&shelf), rect));
-                    let pack = match &shelf {
-                        StickerShelf::Pack(dir) => {
-                            app.sticker_packs.iter().find(|pack| pack.dir == *dir)
-                        }
-                        _ => None,
-                    };
-                    let selected = shelf == current;
-                    if ui.is_rect_visible(rect) {
-                        if selected {
-                            ui.painter().rect_filled(
-                                rect.shrink(1.0),
-                                6.0,
-                                palette.accent.gamma_multiply(0.22),
-                            );
-                        } else if response.hovered() {
-                            ui.painter()
-                                .rect_filled(rect.shrink(1.0), 6.0, palette.surface_hover);
-                        }
-                        let icon = match &shelf {
-                            StickerShelf::Recent => Some(Icon::Clock),
-                            StickerShelf::Favorites => Some(Icon::Star),
-                            StickerShelf::Received => Some(Icon::MessageCircle),
-                            StickerShelf::Add => Some(Icon::Plus),
-                            StickerShelf::Pack(_) => None,
-                        };
-                        let color = if selected {
-                            palette.text
-                        } else {
-                            palette.secondary
-                        };
-                        match (icon, pack.and_then(|pack| pack.stickers.first())) {
-                            (Some(icon), _) => theme::paint_icon(ui, icon, rect, 17.0, color),
-                            (None, Some(cover)) => sticker_picture(ui, cover, rect.shrink(5.0)),
-                            (None, None) => theme::paint_icon(ui, Icon::Sticker, rect, 17.0, color),
-                        }
-                        if selected {
-                            ui.painter().hline(
-                                rect.x_range().shrink(6.0),
-                                rect.bottom() - 2.0,
-                                Stroke::new(2.0, palette.accent),
-                            );
-                        }
-                    }
-                    let tip = match (&shelf, pack) {
-                        (StickerShelf::Recent, _) => gettext(locale, "Recent"),
-                        (StickerShelf::Favorites, _) => gettext(locale, "Favorites"),
-                        (StickerShelf::Received, _) => gettext(locale, "Received"),
-                        (StickerShelf::Add, _) => gettext(locale, "Add stickers"),
-                        (StickerShelf::Pack(_), Some(pack)) => pack.name.clone().into(),
-                        (StickerShelf::Pack(_), None) => "".into(),
-                    };
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(tip.as_ref())
-                        .clicked()
-                    {
-                        picked = Some(shelf);
-                    }
-                }
-            });
-        });
-    if let Some(shelf) = picked {
-        app.sticker_search.clear();
-        app.actions.push(Action::SelectStickerShelf(shelf));
-    }
-}
-
-/// A short centered note in place of an empty grid.
-fn shelf_hint(ui: &mut egui::Ui, palette: &Palette, text: &str) {
-    ui.add_space(24.0);
-    ui.vertical_centered(|ui| {
-        theme::paragraph(ui, text, theme::regular(13.0), palette.secondary);
-    });
-}
-
-fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let locale = app.locale;
-    search_box(
-        ui,
-        app.locale,
-        palette,
-        "sticker-search",
-        &mut app.sticker_search,
-        &gettext(locale, "Search by emoji, word, or pack"),
-    );
-    shelf_strip(app, ui, palette);
-    ui.add_space(2.0);
-    let query = app.sticker_search.trim().to_owned();
-    let shelf = app.sticker_shelf.clone();
-    if query.is_empty() && shelf == StickerShelf::Add {
-        add_page(app, ui, palette);
-        return;
-    }
-    let local: Vec<StickerPack> = app
-        .sticker_packs
-        .iter()
-        .filter(|pack| pack.local)
-        .cloned()
-        .collect();
-    let grid = GridContext {
-        locale,
-        animate: app.window_focused,
-        local: &local,
-    };
-    let mut choices = StickerChoices::default();
-    let mut delete_pack = None;
-    let mut share_pack = None;
-    if !query.is_empty() {
-        let found = crate::sticker_search::search(
-            &crate::sticker_search::Library {
-                recent: &app.stickers,
-                favorites: &app.stickers_saved,
-                packs: &app.sticker_packs,
-                received: &app.stickers_received,
-                emojis: &app.sticker_emojis,
-            },
-            &query,
-        );
-        if found.is_empty() {
-            shelf_hint(
-                ui,
-                palette,
-                &gettext(locale, "No stickers match your search."),
-            );
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("sticker-results")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    sticker_grid(ui, palette, &found, Shelf::Pack, &grid, &mut choices);
-                });
-        }
-    } else {
-        match &shelf {
-            StickerShelf::Recent if app.stickers.is_empty() => {
-                let text = if app.stickers_pending {
-                    gettext(locale, "Loading your stickers…")
-                } else {
-                    gettext(locale, "Stickers you send appear here.")
-                };
-                shelf_hint(ui, palette, &text);
-            }
-            StickerShelf::Favorites if app.stickers_saved.is_empty() => shelf_hint(
-                ui,
-                palette,
-                &gettext(
-                    locale,
-                    "Right-click any sticker to add it to your favorites. They stay in sync with your phone.",
-                ),
-            ),
-            StickerShelf::Received if app.stickers_received.is_empty() => shelf_hint(
-                ui,
-                palette,
-                &gettext(locale, "Stickers people send you appear here."),
-            ),
-            StickerShelf::Pack(_) => {
-                let Some(pack) = app.selected_pack().cloned() else {
-                    return;
-                };
-                ui.horizontal(|ui| {
-                    theme::text(ui, &pack.name, theme::semibold(13.0), palette.text);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let remove = theme::icon_button(
-                            ui,
-                            Icon::Trash,
-                            15.0,
-                            palette.dim,
-                            palette.danger,
-                            &gettext(locale, "Remove this pack"),
-                        );
-                        ui.ctx()
-                            .data_mut(|data| data.insert_temp(remove_pack_id(), remove.rect));
-                        if remove.clicked() {
-                            delete_pack = Some((pack.name.clone(), pack.dir.clone()));
-                        }
-                        if !pack.stickers.is_empty()
-                            && theme::icon_button(
-                                ui,
-                                Icon::Forward,
-                                15.0,
-                                palette.dim,
-                                palette.text,
-                                &gettext(locale, "Send this pack to the chat"),
-                            )
-                            .clicked()
-                        {
-                            share_pack = Some(pack.dir.clone());
-                        }
-                    });
-                });
-                if pack.stickers.is_empty() {
-                    shelf_hint(
-                        ui,
-                        palette,
-                        &gettext(
-                            locale,
-                            "Nothing here yet. Right-click any sticker to add it to this pack.",
-                        ),
-                    );
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("sticker-pack", &pack.dir))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            sticker_grid(
-                                ui,
-                                palette,
-                                &pack.stickers,
-                                Shelf::Pack,
-                                &grid,
-                                &mut choices,
-                            );
-                        });
-                }
-            }
-            StickerShelf::Recent | StickerShelf::Favorites | StickerShelf::Received => {
-                let (stickers, kind) = match shelf {
-                    StickerShelf::Recent => (&app.stickers, Shelf::Recent),
-                    StickerShelf::Favorites => (&app.stickers_saved, Shelf::Favorites),
-                    _ => (&app.stickers_received, Shelf::Pack),
-                };
-                egui::ScrollArea::vertical()
-                    .id_salt(("sticker-shelf", &shelf))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        sticker_grid(ui, palette, stickers, kind, &grid, &mut choices);
-                    });
-            }
-            StickerShelf::Add => {}
-        }
-    }
-    if let Some(path) = choices.send {
-        app.actions.push(Action::SendSticker(path));
-    }
-    if let Some(path) = choices.save {
-        app.actions.push(Action::SaveSticker(path));
-    }
-    if let Some(path) = choices.forget {
-        app.actions.push(Action::ForgetSticker(path));
-    }
-    if let Some(path) = choices.unrecent {
-        app.actions.push(Action::RemoveRecentSticker(path));
-    }
-    if let Some((pack, sticker, member)) = choices.pack {
-        app.actions.push(Action::SetStickerPack {
-            pack,
-            sticker,
-            member,
-        });
-    }
-    if let Some((name, dir)) = delete_pack {
-        app.actions
-            .push(Action::ShowDialog(Dialog::ConfirmRemoveStickerPack {
-                name,
-                dir,
-            }));
-    }
-    if let Some(dir) = share_pack {
-        app.actions.push(Action::ShareStickerPack(dir));
-    }
-}
-
-/// The page behind the strip's plus: import packs, start a pack, or make a
-/// sticker from a picture.
-fn add_page(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let locale = app.locale;
-    egui::ScrollArea::vertical()
-        .id_salt("sticker-add")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(4.0);
-            theme::text(
-                ui,
-                gettext(locale, "Import a pack"),
-                theme::semibold(13.0),
-                palette.text,
-            );
-            theme::paragraph(
-                ui,
-                gettext(
-                    locale,
-                    "Paste a signal.art link from signalstickers.org, or open a .wastickers file.",
-                ),
-                theme::regular(12.5),
-                palette.secondary,
-            );
-            ui.add_space(4.0);
-            import_row(app, ui, palette);
-            ui.add_space(14.0);
-            theme::text(
-                ui,
-                gettext(locale, "Make your own"),
-                theme::semibold(13.0),
-                palette.text,
-            );
-            theme::paragraph(
-                ui,
-                gettext(
-                    locale,
-                    "Start a pack, then right-click any sticker to add it. Or turn a picture into a sticker.",
-                ),
-                theme::regular(12.5),
-                palette.secondary,
-            );
-            ui.add_space(4.0);
-            new_pack_row(app, ui, palette);
-            ui.add_space(6.0);
-            if theme::soft_button(
-                ui,
-                palette,
-                Some(Icon::Image),
-                &gettext(locale, "Make a sticker from a picture…"),
-                false,
-            )
-            .clicked()
-            {
-                app.actions.push(Action::PickStickerPicture);
-            }
-        });
-}
-
-/// Names and creates a local pack.
-fn new_pack_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let locale = app.locale;
-    let mut create = false;
-    ui.horizontal(|ui| {
-        let label = gettext(locale, "Create pack");
-        let button = theme::soft_button_width(ui, &label, true);
-        let field = Frame::new()
-            .fill(palette.surface)
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.sticker_pack_name)
-                        .id(egui::Id::unique("sticker-pack-name"))
-                        .hint_text(
-                            egui::RichText::new(gettext(locale, "New pack…"))
-                                .color(palette.dim)
-                                .font(theme::regular(13.0)),
-                        )
-                        .font(theme::regular(13.0))
-                        .text_color(palette.text)
-                        .frame(Frame::NONE)
-                        .desired_width(ui.available_width() - button - 26.0),
-                )
-            });
-        theme::focus_outline(
-            ui,
-            field.inner.id,
-            field.response.rect,
-            f32::from(theme::RADIUS),
-        );
-        if field.inner.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
-            create = true;
-        }
-        if theme::soft_button(ui, palette, Some(Icon::Plus), &label, false).clicked() {
-            create = true;
-        }
-    });
-    let name = app.sticker_pack_name.trim().to_owned();
-    if create && !name.is_empty() {
-        app.actions.push(Action::CreateStickerPack(name));
-        app.sticker_pack_name.clear();
-    }
-}
-
-/// Imports packs from pasted signal.art links or .wastickers files.
-fn import_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let locale = app.locale;
-    let find = gettext(locale, "Find packs");
-    let open = gettext(locale, "Open file");
-    ui.horizontal(|ui| {
-        let spacing = ui.spacing().item_spacing.x;
-        let buttons = theme::soft_button_width(ui, &find, true)
-            + theme::soft_button_width(ui, &open, true)
-            + spacing * 2.0;
-        let field = Frame::new()
-            .fill(palette.surface)
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.sticker_link)
-                        .id(egui::Id::unique("sticker-link"))
-                        .hint_text(
-                            egui::RichText::new(gettext(locale, "Paste a signal.art link"))
-                                .color(palette.dim)
-                                .font(theme::regular(13.0)),
-                        )
-                        .font(theme::regular(13.0))
-                        .text_color(palette.text)
-                        .frame(Frame::NONE)
-                        .desired_width(ui.available_width() - buttons - 26.0),
-                )
-            });
-        theme::focus_outline(
-            ui,
-            field.inner.id,
-            field.response.rect,
-            f32::from(theme::RADIUS),
-        );
-        let field = field.inner;
-        let pasted = field.changed()
-            && crate::backend::sticker_import::looks_like_signal_url(app.sticker_link.trim());
-        let submitted = field.lost_focus()
-            && ui.input(|input| input.key_pressed(Key::Enter))
-            && !app.sticker_link.trim().is_empty();
-        if pasted || submitted {
-            app.actions
-                .push(Action::ImportStickerUrl(app.sticker_link.trim().to_owned()));
-        }
-        // Open the gallery where users can copy signal.art pack links.
-        if theme::soft_button(ui, palette, Some(Icon::ExternalLink), &find, false)
-            .on_hover_text(gettext(locale, "Browse signalstickers.org").as_ref())
-            .clicked()
-        {
-            app.actions
-                .push(Action::OpenUrl("https://signalstickers.org/".to_owned()));
-        }
-        if theme::soft_button(ui, palette, Some(Icon::FileText), &open, false).clicked() {
-            app.actions.push(Action::PickStickerArchive);
-        }
-    });
-    if app.sticker_import_pending {
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            theme::spinner(ui, 14.0, palette.accent);
-            theme::text(
-                ui,
-                gettext(locale, "Importing the pack…"),
-                theme::regular(12.5),
-                palette.secondary,
-            );
-        });
-    }
-}
-
-/// Which list a sticker grid shows, which decides its right-click menu.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shelf {
-    Recent,
-    Favorites,
-    Pack,
-}
-
-/// Where the pack header's remove button was drawn, for interaction tests.
-fn remove_pack_id() -> egui::Id {
-    egui::Id::unique("remove-pack-button")
-}
-
-/// Where the first tile of the last grid was drawn, so interaction tests and
-/// the demo tour can click it.
-pub fn first_tile_id() -> egui::Id {
-    egui::Id::unique("first-sticker-tile")
-}
-
-/// What every sticker grid in the tab shares.
-struct GridContext<'a> {
-    locale: crate::i18n::Locale,
-    /// Play animated stickers on hover.
-    animate: bool,
-    /// Local packs a sticker can be filed into.
-    local: &'a [StickerPack],
-}
-
-/// Sticker tiles. Click sends; right-click saves, removes, or files the tile
-/// into one of the local packs.
-fn sticker_grid(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    stickers: &[PathBuf],
-    shelf: Shelf,
-    grid: &GridContext<'_>,
-    choices: &mut StickerChoices,
-) {
-    let animate = grid.animate;
-    let remove_label = gettext(grid.locale, "Remove from favorites");
-    let save_label = gettext(grid.locale, "Add to favorites");
-    let unrecent_label = gettext(grid.locale, "Remove from recents");
-    let columns = 5;
-    let gap = 6.0;
-    let cell = (ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32;
-    ui.spacing_mut().item_spacing = vec2(gap, gap);
-    for row in stickers.chunks(columns) {
-        ui.horizontal(|ui| {
-            for path in row {
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
-                if Some(path) == stickers.first() {
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(first_tile_id(), rect));
-                }
-                paint_tile(ui, palette, path, rect, response.hovered(), animate);
-                fastframe_ui::Menu::new().show_context(&response, |ui| {
-                    // Lottie is receive-only; picker send/favorite/pack
-                    // actions currently assume raw WebP bytes.
-                    if path.extension().is_some_and(|extension| extension == "was") {
-                        return;
-                    }
-                    if shelf == Shelf::Favorites {
-                        if super::menu::item(ui, Some(Icon::StarOff), &remove_label) {
-                            choices.forget = Some(path.clone());
-                        }
-                    } else if super::menu::item(ui, Some(Icon::Star), &save_label) {
-                        choices.save = Some(path.clone());
-                    }
-                    if shelf == Shelf::Recent
-                        && super::menu::item(ui, Some(Icon::X), &unrecent_label)
-                    {
-                        choices.unrecent = Some(path.clone());
-                    }
-                    if !grid.local.is_empty() {
-                        ui.separator();
-                        let hash = content_hash(ui.ui().ctx(), path);
-                        for pack in grid.local {
-                            // A checked entry is a member: picking it again
-                            // takes the sticker back out.
-                            let member = hash.as_deref().is_some_and(|hash| pack_holds(pack, hash));
-                            let icon = member.then_some(Icon::Check);
-                            if super::menu::item(ui, icon, &pack.name) {
-                                choices.pack = Some((pack.dir.clone(), path.clone(), !member));
-                            }
-                        }
-                    }
-                });
-                if response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                    && path.extension().is_none_or(|extension| extension != "was")
-                {
-                    choices.send = Some(path.clone());
-                }
-            }
-        });
-    }
-}
-
-/// Draws one sticker tile. Only visible animated stickers decode, and they
-/// keep a still first frame until the focused pointer hovers the tile.
-fn paint_tile(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    path: &Path,
-    rect: Rect,
-    hovered: bool,
-    animate: bool,
-) {
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    if hovered {
-        ui.painter().rect_filled(rect, 8.0, palette.surface_hover);
-    }
-    let shown = rect.shrink(4.0);
-    let animated = moves(ui.ctx(), path);
-    let played = animated
-        && match crate::animation::frame(ui, path, rect, animate && hovered) {
-            crate::animation::Frame::Ready(texture) => {
-                let size = texture.resolution_vec2();
-                let scale = (shown.width() / size.x).min(shown.height() / size.y);
-                let fitted = Rect::from_center_size(shown.center(), size * scale);
-                ui.painter().image(
-                    texture.id(),
-                    fitted,
-                    Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-                true
-            }
-            _ => false,
-        };
-    if !played {
-        if animated {
-            ui.painter().rect_filled(shown, 6.0, palette.surface);
-            theme::paint_icon(ui, Icon::Sticker, shown, 24.0, palette.secondary);
-        } else {
-            sticker_picture(ui, path, shown);
-        }
-    }
-}
-
-/// Sticker tiles to look at, as in a shared pack before adding it.
-pub fn sticker_preview_grid(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    stickers: &[PathBuf],
-    animate: bool,
-) {
-    let columns = 5;
-    let gap = 6.0;
-    let cell = (ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32;
-    ui.spacing_mut().item_spacing = vec2(gap, gap);
-    for row in stickers.chunks(columns) {
-        ui.horizontal(|ui| {
-            for path in row {
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(cell), Sense::hover());
-                paint_tile(ui, palette, path, rect, response.hovered(), animate);
-            }
-        });
-    }
-}
-
-/// A file's size and modification time, used to notice when a sticker changed
-/// on disk so its memoized motion probe can be re-run.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-}
-
-impl FileStamp {
-    fn of(path: &Path) -> Self {
-        match std::fs::metadata(path) {
-            Ok(metadata) => FileStamp {
-                len: metadata.len(),
-                modified: metadata.modified().ok(),
-            },
-            Err(_) => FileStamp {
-                len: 0,
-                modified: None,
-            },
-        }
-    }
-}
-
-/// A memoized motion probe: the animated flag plus the file stamp it was read
-/// from.
-#[derive(Clone, Debug, PartialEq)]
-struct MotionEntry {
-    animated: bool,
-    stamp: FileStamp,
-}
-
-/// Caches one motion probe per sticker path, re-probing only when the file
-/// changes on disk. Without this the picker opened and read every visible
-/// sticker every frame, which made tiles flicker between empty and decoded
-/// and, when a read failed, left tiles permanently blank.
-#[derive(Clone, Default)]
-struct MotionMemo(HashMap<PathBuf, MotionEntry>);
-
-impl MotionMemo {
-    /// Returns whether `path` moves, calling `probe` only when the cached
-    /// result is missing or the file changed since it was last probed.
-    ///
-    /// A failed probe is not memoized: on Windows a sharing violation or a
-    /// transient read error would otherwise be remembered as "still" and an
-    /// animated sticker would stay misclassified until the file next changed.
-    fn moves(&mut self, path: &Path, probe: impl FnOnce(&Path) -> Option<bool>) -> bool {
-        let stamp = FileStamp::of(path);
-        if let Some(entry) = self.0.get(path)
-            && entry.stamp == stamp
-        {
-            return entry.animated;
-        }
-        let Some(animated) = probe(path) else {
-            // Report "still" for this frame without caching the failure, so the
-            // next frame retries instead of trusting a transient error.
-            return false;
-        };
-        self.0
-            .insert(path.to_path_buf(), MotionEntry { animated, stamp });
-        animated
-    }
-}
-
-/// Content hashes of sticker files, re-read only when a file changes.
-#[derive(Clone, Default)]
-struct HashMemo(HashMap<PathBuf, (FileStamp, String)>);
-
-/// A sticker's content hash, which names it inside local packs. Read once per
-/// file version, and only while a sticker menu is open.
-fn content_hash(ctx: &egui::Context, path: &Path) -> Option<String> {
-    let id = egui::Id::unique("sticker-content-hashes");
-    let stamp = FileStamp::of(path);
-    let known = ctx.data(|data| {
-        data.get_temp::<HashMemo>(id).and_then(|memo| {
-            memo.0
-                .get(path)
-                .filter(|(seen, _)| *seen == stamp)
-                .map(|(_, hash)| hash.clone())
-        })
-    });
-    if known.is_some() {
-        return known;
-    }
-    let hash = crate::backend::sticker_store::content_hash(&std::fs::read(path).ok()?);
-    ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<HashMemo>(id)
-            .0
-            .insert(path.to_path_buf(), (stamp, hash.clone()))
-    });
-    Some(hash)
-}
-
-/// Whether a local pack holds the sticker with this content hash.
-fn pack_holds(pack: &StickerPack, hash: &str) -> bool {
-    pack.stickers
-        .iter()
-        .any(|path| path.file_stem().is_some_and(|stem| stem == hash))
-}
-
-/// Returns whether a sticker moves, probing each path once and re-probing
-/// only when the file changes on disk.
-pub(crate) fn moves(ctx: &egui::Context, path: &Path) -> bool {
-    ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<MotionMemo>(egui::Id::unique("animated-sticker-paths"))
-            .moves(path, probe_motion)
-    })
-}
-
-/// Checks a WebP header for animation without decoding the file.
-///
-/// Returns `None` when the header cannot be read, so the caller can tell a read
-/// failure from a still image and retry instead of memoizing the failure.
-fn probe_motion(path: &Path) -> Option<bool> {
-    if path.extension().is_some_and(|extension| extension == "was") {
-        return Some(true);
-    }
-    let mut head = [0u8; 64];
-    let mut file = std::fs::File::open(path).ok()?;
-    let read = std::io::Read::read(&mut file, &mut head).ok()?;
-    Some(crate::animation::webp_moves(&head[..read]))
-}
-
-fn sticker_picture(ui: &egui::Ui, path: &Path, rect: Rect) {
-    widgets::file_image(ui, path)
-        .fit_to_exact_size(rect.size())
-        .paint_at(ui, rect);
-}
-
 #[cfg(test)]
 mod motion_tests {
     use super::*;
@@ -2484,9 +1410,9 @@ mod motion_tests {
         std::fs::create_dir_all(&dir).expect("creates temporary directory");
         let path = dir.join("animated.webp");
         std::fs::write(&path, b"RIFF0000WEBPANIM").expect("writes animated header");
-        let ctx = egui::Context::default();
-        assert!(moves(&ctx, &path));
-        assert!(moves(&ctx, &path), "the picker memo survives frames");
+
+        assert!(moves(&path));
+        assert!(moves(&path), "the picker memo survives frames");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2558,8 +1484,8 @@ mod pack_tests {
         let dir = tempfile::tempdir().expect("temp");
         let path = dir.path().join("from-a-chat.webp");
         std::fs::write(&path, b"sun").expect("writes");
-        let ctx = egui::Context::default();
-        let hash = content_hash(&ctx, &path).expect("hashes");
+
+        let hash = content_hash(&path).expect("hashes");
         assert_eq!(hash, crate::backend::sticker_store::content_hash(b"sun"));
         let mut holder = pack("Bom dia", true);
         assert!(!pack_holds(&holder, &hash));
@@ -2569,100 +1495,34 @@ mod pack_tests {
         assert!(pack_holds(&holder, &hash));
         // A changed file is hashed again.
         std::fs::write(&path, b"moon!").expect("writes");
-        assert_ne!(content_hash(&ctx, &path).expect("hashes"), hash);
-    }
-
-    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
-        vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ]
-    }
-
-    /// Draws one frame of the sticker tab.
-    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
-        let palette = app.palette;
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 420.0));
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events,
-                ..Default::default()
-            },
-            |ui| sticker_tab(app, ui, &palette),
-        );
-        output.textures_delta.clear();
+        assert_ne!(content_hash(&path).expect("hashes"), hash);
     }
 
     #[test]
     fn a_tab_opens_its_pack_and_the_pack_can_be_removed() {
-        let directory = tempfile::tempdir().expect("creates a temporary directory");
-        let (mut app, _events) = App::headless(
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
             crate::paths::AppDirs::under(directory.path()),
             crate::settings::Settings::default(),
         );
         app.sticker_packs = vec![pack("Bom dia", true), pack("Futebol", true)];
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        frame(&mut app, &ctx, Vec::new());
-        let futebol = StickerShelf::Pack(PathBuf::from("/packs/Futebol"));
-        let tab = ctx
-            .data(|data| data.get_temp::<egui::Rect>(shelf_tab_id(&futebol)))
-            .expect("the strip draws a tab per pack");
-        frame(&mut app, &ctx, click(tab.center()));
+        let shelf = StickerShelf::Pack(PathBuf::from("/packs/Futebol"));
+        native::fixture_event(Event::Media(9, String::new(), 4));
+        media(&mut app, [0., 0., 442., 422.], PickerTab::Stickers);
         assert!(
             app.actions
-                .contains(&Action::SelectStickerShelf(futebol.clone())),
-            "clicking the tab opens the pack"
+                .contains(&Action::SelectStickerShelf(shelf.clone()))
         );
-        app.actions.clear();
-        app.sticker_shelf = futebol;
-        frame(&mut app, &ctx, Vec::new());
-        // The pack's header offers its removal.
-        let trash = ctx
-            .data(|data| data.get_temp::<egui::Rect>(remove_pack_id()))
-            .expect("the header draws a remove button");
-        frame(&mut app, &ctx, click(trash.center()));
+        app.sticker_shelf = shelf;
+        native::fixture_event(Event::Media(21, String::new(), 0));
+        media(&mut app, [0., 0., 442., 422.], PickerTab::Stickers);
         assert!(
             app.actions
                 .contains(&Action::ShowDialog(Dialog::ConfirmRemoveStickerPack {
-                    name: "Futebol".to_owned(),
-                    dir: PathBuf::from("/packs/Futebol"),
-                })),
-            "the trash button asks before removing the pack"
+                    name: "Futebol".into(),
+                    dir: PathBuf::from("/packs/Futebol")
+                }))
         );
-    }
-
-    #[test]
-    fn typing_in_search_lists_matching_stickers_instead_of_the_shelf() {
-        let directory = tempfile::tempdir().expect("creates a temporary directory");
-        let (mut app, _events) = App::headless(
-            crate::paths::AppDirs::under(directory.path()),
-            crate::settings::Settings::default(),
-        );
-        let sticker = directory.path().join("duck.webp");
-        std::fs::write(&sticker, b"RIFF0000WEBP").expect("writes");
-        app.stickers_saved = vec![sticker.clone()];
-        app.sticker_emojis = [(sticker.clone(), vec!["🦆".to_owned()])].into();
-        app.sticker_search = "duck".into();
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        frame(&mut app, &ctx, Vec::new());
-        let tile = ctx
-            .data(|data| data.get_temp::<egui::Rect>(first_tile_id()))
-            .expect("a result is drawn");
-        frame(&mut app, &ctx, click(tile.center()));
-        assert!(app.actions.contains(&Action::SendSticker(sticker)));
+        native::withdraw();
     }
 }

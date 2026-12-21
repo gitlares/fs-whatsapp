@@ -8,6 +8,7 @@
 // are taken by a key monitor so a translated Cancel still answers them.
 
 #import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
 #include <dlfcn.h>
 
 typedef void (*FSSNotify)(const uint8_t *json, size_t len);
@@ -15,6 +16,203 @@ typedef void (*FSSNotify)(const uint8_t *json, size_t len);
 static CGFloat const kAccessoryWidth = 330;
 static CGFloat const kPickerWidth = 380;
 static CGFloat const kRowHeight = 48;
+
+// A sheet keeps only a display-sized thumbnail and, for an animated pack,
+// one hovered WebP source. Original files never cross the event callback.
+static NSImage *FSSImage(CGImageSourceRef source, size_t frame, NSInteger pixels) {
+    if (!source) return nil;
+    NSDictionary *options = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(pixels),
+        (__bridge NSString *)kCGImageSourceShouldCache: @NO
+    };
+    CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(source, frame, (__bridge CFDictionaryRef)options);
+    if (!thumb) return nil;
+    NSImage *image = [[NSImage alloc] initWithCGImage:thumb size:NSZeroSize];
+    CGImageRelease(thumb);
+    return image;
+}
+
+static NSImage *FSSStill(NSString *path, NSInteger pixels) {
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+    NSImage *image = FSSImage(source, 0, pixels);
+    if (source) CFRelease(source);
+    return image;
+}
+
+static NSRect FSSFit(NSSize original, NSRect box) {
+    CGFloat scale = MIN(NSWidth(box) / MAX(1, original.width), NSHeight(box) / MAX(1, original.height));
+    CGFloat w = original.width * scale, h = original.height * scale;
+    return NSMakeRect(NSMidX(box) - w / 2, NSMidY(box) - h / 2, w, h);
+}
+
+// Position and side length stay in source pixels regardless of Retina scale.
+@interface FSSCrop : NSView
+@property (nonatomic, strong) NSImage *image;
+@property (nonatomic) NSSize original;
+@property (nonatomic) NSRect crop;
+@property (nonatomic) NSPoint start;
+@property (nonatomic) NSPoint anchor;
+@property (nonatomic, copy) void (^changed)(void);
+@end
+
+@implementation FSSCrop
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor]; }
+- (void)drawRect:(NSRect)dirty {
+    NSRect box = FSSFit(self.original, self.bounds);
+    [self.image drawInRect:box fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+                  fraction:1 respectFlipped:YES hints:nil];
+    CGFloat scale = NSWidth(box) / self.original.width;
+    NSRect crop = NSMakeRect(box.origin.x + scale * self.crop.origin.x, box.origin.y + scale * self.crop.origin.y,
+                             NSWidth(self.crop) * scale, NSHeight(self.crop) * scale);
+    NSBezierPath *shade = [NSBezierPath bezierPathWithRect:box];
+    [shade appendBezierPathWithRect:crop];
+    shade.windingRule = NSWindingRuleEvenOdd;
+    [[NSColor.blackColor colorWithAlphaComponent:0.48] setFill];
+    [shade fill];
+    [NSColor.whiteColor setStroke];
+    [NSBezierPath strokeRect:NSInsetRect(crop, 0.5, 0.5)];
+}
+- (void)moveX:(CGFloat)x y:(CGFloat)y side:(CGFloat)side {
+    CGFloat left = MAX(0, MIN(self.original.width - side, round(x)));
+    CGFloat top = MAX(0, MIN(self.original.height - side, round(y)));
+    NSRect next = NSMakeRect(left, top, side, side);
+    if (NSEqualRects(next, self.crop)) return;
+    self.crop = next;
+    self.needsDisplay = YES;
+    if (self.changed) self.changed();
+}
+- (void)resizeCrop:(NSSlider *)slider {
+    CGFloat side = round(slider.doubleValue);
+    [self moveX:floor(NSMidX(self.crop)) - floor(side / 2)
+              y:floor(NSMidY(self.crop)) - floor(side / 2) side:side];
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    self.start = [self convertPoint:event.locationInWindow fromView:nil];
+    self.anchor = self.crop.origin;
+}
+- (void)mouseDragged:(NSEvent *)event {
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat scale = self.original.width / MAX(1, NSWidth(FSSFit(self.original, self.bounds)));
+    [self moveX:self.anchor.x + (point.x - self.start.x) * scale
+              y:self.anchor.y + (point.y - self.start.y) * scale side:NSWidth(self.crop)];
+}
+- (void)keyDown:(NSEvent *)event {
+    CGFloat step = event.modifierFlags & NSEventModifierFlagShift ? 10 : 1;
+    NSPoint p = self.crop.origin;
+    switch (event.keyCode) {
+        case 123: p.x -= step; break;
+        case 124: p.x += step; break;
+        case 125: p.y += step; break;
+        case 126: p.y -= step; break;
+        default: [super keyDown:event]; return;
+    }
+    [self moveX:p.x y:p.y side:NSWidth(self.crop)];
+}
+@end
+
+@interface FSSStickerGrid : NSView {
+    CGImageSourceRef _animation;
+    size_t _frame;
+    NSInteger _hover;
+}
+@property (nonatomic, copy) NSArray<NSString *> *paths;
+@property (nonatomic, strong) NSCache<NSString *, NSImage *> *thumbnails;
+@property (nonatomic, strong) NSImage *moving;
+@property (nonatomic, strong) NSTimer *timer;
+@end
+
+@implementation FSSStickerGrid
+- (BOOL)isFlipped { return YES; }
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _hover = -1;
+        _thumbnails = [NSCache new];
+        _thumbnails.countLimit = 25;
+        NSTrackingAreaOptions options = NSTrackingInVisibleRect | NSTrackingActiveInKeyWindow |
+            NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved;
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:options owner:self userInfo:nil]];
+    }
+    return self;
+}
+- (void)stopHover {
+    [self.timer invalidate];
+    self.timer = nil;
+    self.moving = nil;
+    if (_animation) { CFRelease(_animation); _animation = NULL; }
+    _hover = -1;
+    _frame = 0;
+    self.needsDisplay = YES;
+}
+- (void)dealloc {
+    [_timer invalidate];
+    if (_animation) CFRelease(_animation);
+}
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    if (!window) [self stopHover];
+    [super viewWillMoveToWindow:window];
+}
+- (NSInteger)underPointer {
+    NSPoint point = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    if (!NSPointInRect(point, self.visibleRect)) return -1;
+    CGFloat cell = NSWidth(self.bounds) / 5;
+    NSInteger i = (NSInteger)(point.y / cell) * 5 + (NSInteger)(point.x / cell);
+    return i >= 0 && i < (NSInteger)self.paths.count ? i : -1;
+}
+- (void)advance {
+    if (!_animation || !self.window.isKeyWindow || [self underPointer] != _hover) {
+        [self stopHover];
+        return;
+    }
+    self.moving = FSSImage(_animation, _frame, 152);
+    NSDictionary *meta = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(_animation, _frame, NULL));
+    NSDictionary *webp = meta[(__bridge NSString *)kCGImagePropertyWebPDictionary];
+    double delay = [webp[(__bridge NSString *)kCGImagePropertyWebPUnclampedDelayTime] doubleValue];
+    _frame = (_frame + 1) % CGImageSourceGetCount(_animation);
+    CGFloat cell = NSWidth(self.bounds) / 5;
+    [self setNeedsDisplayInRect:NSMakeRect((_hover % 5) * cell, (_hover / 5) * cell, cell, cell)];
+    __weak FSSStickerGrid *weak = self;
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:MAX(1.0 / 30, delay) repeats:NO
+        block:^(NSTimer * __unused timer) { [weak advance]; }];
+}
+- (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
+- (void)mouseExited:(NSEvent *)event { [self stopHover]; }
+- (void)mouseMoved:(NSEvent *)event {
+    NSInteger i = [self underPointer];
+    if (i == _hover) return;
+    [self stopHover];
+    if (i < 0) return;
+    _hover = i;
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
+    NSURL *url = [NSURL fileURLWithPath:self.paths[i]];
+    _animation = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (_animation && CGImageSourceGetCount(_animation) > 1) [self advance];
+}
+- (void)drawRect:(NSRect)dirty {
+    CGFloat cell = NSWidth(self.bounds) / 5;
+    NSInteger start = MAX(0, (NSInteger)floor(NSMinY(dirty) / cell) * 5);
+    NSInteger end = MIN((NSInteger)self.paths.count, (NSInteger)ceil(NSMaxY(dirty) / cell) * 5);
+    for (NSInteger i = start; i < end; i++) {
+        NSRect box = NSMakeRect(i % 5 * cell, (i / 5) * cell, cell, cell);
+        if (!NSIntersectsRect(box, self.visibleRect)) continue;
+        NSString *path = self.paths[i];
+        NSImage *image = (i == _hover ? self.moving : nil) ?: [self.thumbnails objectForKey:path];
+        if (!image) {
+            image = FSSStill(path, 152) ?: [NSImage imageWithSystemSymbolName:@"face.smiling" accessibilityDescription:nil];
+            if (image) [self.thumbnails setObject:image forKey:path];
+        }
+        if (i == _hover) {
+            [NSColor.quaternaryLabelColor setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(box, 2, 2) xRadius:8 yRadius:8] fill];
+        }
+        [image drawInRect:FSSFit(image.size, NSInsetRect(box, 6, 6)) fromRect:NSZeroRect
+                operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    }
+}
+@end
 
 // A circle with an initial, for a chat that has no picture.
 @interface FSSAvatar : NSView
@@ -106,6 +304,7 @@ static CGFloat const kRowHeight = 48;
 
 @interface FSSController : NSObject <NSTextFieldDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate>
 @property (nonatomic, strong) NSAlert *alert;
+@property (nonatomic, strong) FSSCrop *crop;
 @property (nonatomic, weak) NSWindow *parent;
 @property (nonatomic, assign) FSSNotify notify;
 @property (nonatomic, copy) NSString *key;
@@ -147,6 +346,10 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     NSMutableDictionary *values = [NSMutableDictionary new];
     for (NSString *k in self.fields) values[k] = self.fields[k].stringValue ?: @"";
     full[@"fields"] = values;
+    if (self.crop) {
+        NSRect crop = self.crop.crop;
+        full[@"crop"] = @[@(llround(crop.origin.x)), @(llround(crop.origin.y)), @(llround(NSWidth(crop)))];
+    }
     NSMutableDictionary *checks = [NSMutableDictionary new];
     for (NSString *k in self.checks) checks[k] = @(self.checks[k].state == NSControlStateValueOn);
     full[@"checks"] = checks;
@@ -196,13 +399,16 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
 - (void)build:(NSDictionary *)spec {
     NSAlert *alert = [NSAlert new];
     self.alert = alert;
+    self.crop = nil;
     self.originalIcon = alert.icon;
     alert.messageText = str(spec[@"title"]);
     NSArray *paragraphs = spec[@"paragraphs"];
     NSArray *fields = spec[@"fields"];
     NSArray *checks = spec[@"checks"];
     NSDictionary *picker = [spec[@"picker"] isKindOfClass:NSDictionary.class] ? spec[@"picker"] : nil;
-    BOOL form = fields.count || checks.count || picker || str(spec[@"error"]).length || str(spec[@"busy"]).length;
+    NSDictionary *maker = spec[@"maker"];
+    NSArray *stickers = spec[@"stickers"];
+    BOOL form = maker || stickers.count || fields.count || checks.count || picker || str(spec[@"error"]).length || str(spec[@"busy"]).length;
     // A confirmation is plain text; a form keeps its paragraphs in the
     // accessory so that the wrapped lines match its width.
     if (!form) alert.informativeText = [paragraphs componentsJoinedByString:@"\n\n"];
@@ -257,6 +463,46 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             label.preferredMaxLayoutWidth = width;
             [stack addArrangedSubview:label];
             [label.widthAnchor constraintEqualToConstant:width].active = YES;
+        }
+        if (maker) {
+            CGFloat h = MIN(300, MAX(96, self.parent.contentView.bounds.size.height - 420));
+            FSSCrop *canvas = [[FSSCrop alloc] initWithFrame:NSMakeRect(0, 0, width, h)];
+            canvas.original = NSMakeSize(MAX(1, [maker[@"width"] doubleValue]), MAX(1, [maker[@"height"] doubleValue]));
+            NSArray *crop = maker[@"crop"];
+            canvas.crop = NSMakeRect([crop[0] doubleValue], [crop[1] doubleValue], [crop[2] doubleValue], [crop[2] doubleValue]);
+            canvas.image = FSSStill(str(maker[@"source"]), ceil(width * self.parent.backingScaleFactor));
+            canvas.accessibilityLabel = alert.messageText;
+            canvas.accessibilityRole = NSAccessibilityImageRole;
+            [canvas setAccessibilityElement:YES];
+            self.crop = canvas;
+            __weak FSSController *weak = self;
+            canvas.changed = ^{ [weak send:@{@"kind": @"change"}]; };
+            [stack addArrangedSubview:canvas];
+            [canvas.widthAnchor constraintEqualToConstant:width].active = YES;
+            [canvas.heightAnchor constraintEqualToConstant:h].active = YES;
+            CGFloat side = MIN(canvas.original.width, canvas.original.height);
+            NSSlider *slider = [NSSlider sliderWithValue:NSWidth(canvas.crop) minValue:MAX(1, floor(side/8))
+                                                maxValue:side target:canvas action:@selector(resizeCrop:)];
+            slider.accessibilityLabel = str(maker[@"size_label"]);
+            NSTextField *label = [NSTextField labelWithString:slider.accessibilityLabel];
+            NSStackView *row = [NSStackView stackViewWithViews:@[label, slider]];
+            [stack addArrangedSubview:row];
+            [row.widthAnchor constraintEqualToConstant:width].active = YES;
+        }
+        if (stickers.count) {
+            CGFloat w = width - 16;
+            CGFloat h = ceil(stickers.count / 5.0) * w / 5;
+            FSSStickerGrid *grid = [[FSSStickerGrid alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+            grid.paths = stickers;
+            grid.accessibilityLabel = alert.messageText;
+            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+            scroll.drawsBackground = NO;
+            scroll.hasVerticalScroller = YES;
+            scroll.documentView = grid;
+            [stack addArrangedSubview:scroll];
+            [scroll.widthAnchor constraintEqualToConstant:width].active = YES;
+            CGFloat limit = MIN(320, MAX(96, self.parent.contentView.bounds.size.height - 320));
+            [scroll.heightAnchor constraintEqualToConstant:MIN(limit, h)].active = YES;
         }
         if (picker) {
             if (str(picker[@"placeholder"]).length) {
@@ -559,6 +805,7 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     self.scroll = nil;
     self.emptyLabel = nil;
     self.rowAction = nil;
+    self.crop = nil;
     self.accessory = nil;
     self.table = nil;
     self.search = nil;

@@ -5,38 +5,18 @@
 //! page reads one list per poster: a ring marks a poster with something new,
 //! and opening one marks their posts viewed here and on WhatsApp.
 
-use egui::{Align, Color32, Frame, Key, Layout, Margin, Rect, RichText, Sense, Vec2, pos2, vec2};
-
+use super::{calls::Empty, native_pages::Page};
 use crate::app::App;
+use crate::backend::Waker;
 use crate::i18n::{Locale, gettext};
+use crate::macos::{WindowHost, chat_list::ListEvent, movie};
 use crate::model::{Action, ChatId, Content, STATUS_LIFE_SECS, StatusUpdate};
-use crate::theme::{self, Icon, Palette};
-use crate::ui::widgets;
-
-thread_local! {
-    /// Only used in the frame that laid out the current post.
-    static VIDEO: std::cell::Cell<Option<(u64, [f32;4])>> = const { std::cell::Cell::new(None) };
-}
-
-pub fn sync_video(app: &App, host: crate::macos::WindowHost<'_>) {
-    let rect = VIDEO.take().and_then(|(serial, rect)| {
-        if app.page != crate::model::Page::Updates
-            || app.window_hidden
-            || app.media_overlay_up()
-            || app.dropping
-            || app.app_lock.is_locked()
-            || app.dialog.is_some()
-            || app.call_screen_up()
-            || app.status_composing
-            || app.video_status.as_deref() != app.video.message()
-            || app.video.inline_pixels()?.0 != serial
-        {
-            return None;
-        }
-        Some(rect)
-    });
-    crate::macos::movie::status_video(app, host, rect);
-}
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    hash::{Hash, Hasher},
+    time::Duration,
+};
 
 /// The backgrounds a text status can be posted on, as 0xAARRGGBB.
 pub const BACKGROUNDS: [u32; 6] = [
@@ -57,24 +37,9 @@ fn background_name(locale: Locale, background: u32) -> std::borrow::Cow<'static,
     }
 }
 
-/// A background as a colour.
-fn background_color(background: u32) -> Color32 {
-    let [alpha, red, green, blue] = background.to_be_bytes();
-    Color32::from_rgba_unmultiplied(red, green, blue, alpha)
-}
-
-/// The room around a pane's contents, the same on every side.
-const PAD: f32 = 20.0;
-/// The gap between a pane's parts.
-const GAP: f32 = 12.0;
-/// The height of the composer's row of controls under its card.
-const CONTROLS: f32 = 36.0;
-/// A post's card's corners.
-const CARD_RADIUS: u8 = 10;
-
 /// Asks for a repaint when the next status reaches its 24 hours, so an open
 /// Updates page drops it without waiting for another event.
-fn schedule_expiry(ctx: &egui::Context, statuses: &[StatusUpdate]) {
+fn schedule_expiry(wake: impl Fn(Duration), statuses: &[StatusUpdate]) {
     let now = crate::util::now();
     if let Some(next) = statuses
         .iter()
@@ -82,7 +47,7 @@ fn schedule_expiry(ctx: &egui::Context, statuses: &[StatusUpdate]) {
         .map(|status| status.timestamp + STATUS_LIFE_SECS)
         .min()
     {
-        ctx.request_repaint_after(std::time::Duration::from_secs((next - now).max(1) as u64));
+        wake(std::time::Duration::from_secs((next - now).max(1) as u64));
     }
 }
 
@@ -155,51 +120,56 @@ pub fn grouped(statuses: &[StatusUpdate]) -> Vec<Group> {
     groups
 }
 
-/// Stable id of a poster's row, for tests.
-pub fn row_id(sender: &str) -> egui::Id {
-    egui::Id::unique(("status-row", sender))
-}
-
-/// The list pane under the header: one row per poster.
-pub fn list(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    schedule_expiry(ui.ctx(), &app.statuses);
+pub(super) fn list(app: &mut App) -> Result<Page, Empty> {
     let groups = grouped(&app.statuses);
-    if !groups.is_empty() {
-        native_list(app, ui, &groups);
-        return;
-    }
-    let (title, body) = if app.statuses_loaded {
-        (
-            gettext(app.locale, "No updates"),
-            gettext(
-                app.locale,
-                "Status updates from your contacts, and the ones you post, appear here for 24 hours.",
-            ),
-        )
-    } else {
-        (
-            gettext(app.locale, "Loading…"),
-            gettext(app.locale, "Reading this account's status updates."),
-        )
-    };
-    Frame::new()
-        .inner_margin(Margin::symmetric(24, 0))
-        .show(ui, |ui| {
-            widgets::empty_state(
-                ui,
-                &palette,
-                Icon::CircleDashed,
-                title.as_ref(),
-                body.as_ref(),
+    if groups.is_empty() {
+        let (title, body) = if app.statuses_loaded {
+            (
+                gettext(app.locale, "No updates"),
+                gettext(
+                    app.locale,
+                    "Status updates from your contacts, and the ones you post, appear here for 24 hours.",
+                ),
             )
+        } else {
+            (
+                gettext(app.locale, "Loading…"),
+                gettext(app.locale, "Reading this account's status updates."),
+            )
+        };
+
+        return Err(Empty {
+            icon: crate::theme::Icon::CircleDashed,
+            title: title.into_owned(),
+            body: body.into_owned(),
         });
+    }
+    let rows: Vec<_> = groups.iter().map(|group| native_row(app, group)).collect();
+    let selected = match &app.status_viewer {
+        Some(sender) if !app.status_composing => sender.clone(),
+        _ => String::new(),
+    };
+    let label = gettext(app.locale, "Updates").into_owned();
+
+    Ok(Page {
+        kind: super::native_pages::UPDATES,
+        rows,
+        selected,
+        label,
+    })
+}
+pub(super) fn activate(page: &Page, event: ListEvent, actions: &mut Vec<Action>) {
+    if let ListEvent::Open(sender) = event
+        && page.rows.iter().any(|r| r.id == sender)
+    {
+        actions.push(Action::OpenStatusSender(sender));
+    }
 }
 /// One poster's row for AppKit: what `row` draws, as data.
 fn native_row(app: &mut App, group: &Group) -> crate::macos::chat_list::Row {
     use crate::macos::chat_list::{Run, extra, flag};
     use crate::ui::native_pages::avatar_row;
-    let rgba = |color: Color32| color.to_srgba_unmultiplied();
+
     let palette = app.palette;
     let locale = app.locale;
     let unseen = group.unseen() > 0;
@@ -222,48 +192,24 @@ fn native_row(app: &mut App, group: &Group) -> crate::macos::chat_list::Row {
     } else {
         (palette.dim, palette.dim)
     };
-    row.stamp_rgba = rgba(stamp_color);
+    row.stamp_rgba = stamp_color.to_srgba_unmultiplied();
     row.extra = extra::RING | if unseen { 0 } else { extra::NAME_MEDIUM };
     if unseen {
         row.flags |= flag::NAME_BOLD;
     }
     // The ring stands clear of the picture, in the accent while something is unseen.
-    row.ring = rgba(if unseen {
+    row.ring = (if unseen {
         palette.accent
     } else {
         palette.outline
-    });
+    })
+    .to_srgba_unmultiplied();
     row.runs.push(Run {
         text: summary,
         weight: 0,
-        rgba: rgba(line_color),
+        rgba: line_color.to_srgba_unmultiplied(),
     });
     row
-}
-
-fn native_list(app: &mut App, ui: &mut egui::Ui, groups: &[Group]) {
-    use crate::macos::chat_list::ListEvent;
-    use crate::ui::native_pages as pages;
-    let rows: Vec<_> = groups.iter().map(|group| native_row(app, group)).collect();
-    let selected = match &app.status_viewer {
-        Some(sender) if !app.status_composing => sender.clone(),
-        _ => String::new(),
-    };
-    let label = gettext(app.locale, "Updates").into_owned();
-
-    let mut page = pages::Page {
-        kind: pages::UPDATES,
-        rows,
-        selected,
-        label,
-    };
-    super::chats::present_page(app, ui, &mut page, |page, event, actions| {
-        if let ListEvent::Open(sender) = event
-            && page.rows.iter().any(|r| r.id == sender)
-        {
-            actions.push(Action::OpenStatusSender(sender));
-        }
-    });
 }
 
 /// What a poster's row says under their name: how many posts, and how many
@@ -283,824 +229,398 @@ fn row_summary(locale: Locale, group: &Group) -> String {
         ),
     }
 }
-/// The pane beside the list: the viewer, the composer, or what Updates is.
-pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    schedule_expiry(ui.ctx(), &app.statuses);
-    // The header and the body meet with no gap: the body keeps its own room.
-    ui.spacing_mut().item_spacing.y = 0.0;
-    if app.status_composing {
-        composer(app, ui);
-    } else if let Some(sender) = app.status_viewer.clone() {
-        viewer(app, ui, &sender);
-    } else {
-        let palette = app.palette;
-        widgets::empty_state(
-            ui,
-            &palette,
-            Icon::CircleDashed,
-            gettext(app.locale, "Updates").as_ref(),
-            gettext(
-                app.locale,
-                "Click a person to see their status. Updates disappear after 24 hours.",
-            )
-            .as_ref(),
-        );
-    }
-}
 
-/// Where the pane's header was last laid out, for layout tests.
-pub(crate) fn header_rect_id() -> egui::Id {
-    egui::Id::unique("updates-header")
+#[derive(Default)]
+struct Pane {
+    owner: Option<Waker>,
+    token: u64,
+    pending: Option<Value>,
+    events: Vec<(i32, f64, String)>,
+    video: Option<String>,
 }
+thread_local! { static PANE:RefCell<Pane>=RefCell::default(); }
 
-/// The pane's header, as tall as the chat header and laid out as it is: a
-/// picture when the pane shows a person's posts, the title with a line
-/// under it, and Close at the right. Returns whether Close was clicked.
-fn header(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    person: Option<(&str, &str)>,
-    title: &str,
-    subtitle: Option<&str>,
-) -> bool {
-    let palette = app.palette;
-    let mut close = false;
-    let rect = Frame::new()
-        .fill(palette.panel)
-        .inner_margin(Margin::symmetric(14, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(super::conversation::HEADER_ROW);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = theme::icon_button(
-                        ui,
-                        Icon::X,
-                        18.0,
-                        palette.secondary,
-                        palette.text,
-                        gettext(app.locale, "Close").as_ref(),
-                    )
-                    .clicked();
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        if let Some((name, id)) = person {
-                            let picture = app.avatar(id);
-                            widgets::avatar(ui, &palette, name, id, 40.0, picture.as_deref());
-                            ui.add_space(4.0);
-                        }
-                        let width = ui.available_width().max(1.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(width, 40.0),
-                            match subtitle {
-                                // The name and the line under it align with
-                                // the picture's edges, as the chat header's.
-                                Some(_) => Layout::top_down(Align::Min),
-                                None => Layout::left_to_right(Align::Center),
-                            },
-                            |ui| match subtitle {
-                                Some(subtitle) => {
-                                    widgets::rich_text(
-                                        ui,
-                                        title,
-                                        theme::semibold(15.0),
-                                        palette.text,
-                                    );
-                                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                                        widgets::rich_text(
-                                            ui,
-                                            subtitle,
-                                            theme::regular(12.5),
-                                            palette.secondary,
-                                        );
-                                    });
-                                }
-                                None => {
-                                    widgets::rich_text(
-                                        ui,
-                                        title,
-                                        theme::semibold(17.0),
-                                        palette.text,
-                                    );
-                                }
-                            },
-                        );
-                    });
-                });
-            });
-        })
-        .response
-        .rect;
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(header_rect_id(), rect));
-    // The hairline sits inside the header, as the chat header's does. A
-    // vibrant chat header has none, so this one has none either.
-    if !palette.vibrant() {
-        ui.painter().rect_filled(
-            Rect::from_x_y_ranges(rect.x_range(), (rect.bottom() - 1.0)..=rect.bottom()),
-            0.0,
-            palette.outline,
-        );
-    }
-    close
-}
-
-/// The pane's body under its header, with [`PAD`] on every side.
-fn body(palette: &Palette, ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    Frame::new()
-        .fill(palette.panel)
-        .inner_margin(Margin::same(PAD as i8))
-        .show(ui, |ui| {
-            let size = ui.available_size();
-            ui.set_min_size(size);
-            ui.set_max_size(size);
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            contents(ui);
-        });
-}
-
-/// Where the shown post's card was last laid out, for layout tests.
-pub(crate) fn card_rect_id() -> egui::Id {
-    egui::Id::unique("updates-card")
-}
-
-/// The poster's run of statuses, one at a time, with a bar for each.
-fn viewer(app: &mut App, ui: &mut egui::Ui, sender: &str) {
-    let palette = app.palette;
-    let locale = app.locale;
-    let groups = grouped(&app.statuses);
-    let Some(group) = groups
-        .into_iter()
-        .find(|group| group.sender == sender && !group.statuses.is_empty())
-    else {
-        // The poster's statuses expired or were revoked: the page closes the
-        // viewer after drawing, as it applies every action.
-        app.actions.push(Action::CloseStatusViewer);
-        return;
-    };
-    // A local clamp keeps the drawing safe; the stored position is
-    // normalized where actions are applied.
-    let index = app.status_index.min(group.statuses.len() - 1);
-    let status = group.statuses[index].clone();
-    // What is drawn is seen: the app marks it, when the window shows it.
-    if !status.viewed {
-        app.actions.push(Action::MarkStatusViewed {
-            id: status.id.clone(),
-            sender: group.sender.clone(),
-        });
-    }
-    let stamp = crate::util::chat_stamp(locale, status.timestamp);
-    let title = group.title(locale);
-    if header(
-        app,
-        ui,
-        Some((&group.name, &group.sender)),
-        &title,
-        Some(&stamp),
-    ) {
-        app.actions.push(Action::CloseStatusViewer);
-    }
-    let mut actions = Vec::new();
-    body(&palette, ui, |ui| {
-        progress(ui, &palette, group.statuses.len(), index);
-        ui.add_space(GAP);
-        let (card, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(card_rect_id(), card));
-        post(app, ui, card, &status, &mut actions);
-        // Previous and Next ride on the card's edges, as on the phone.
-        let arrow = |ui: &mut egui::Ui, center: egui::Pos2, icon: Icon, label: &str| {
-            let rect = Rect::from_center_size(center, Vec2::splat(ARROW));
-            ui.painter()
-                .circle_filled(center, ARROW / 2.0, Color32::from_black_alpha(90));
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(rect)
-                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-            );
-            theme::icon_button(
-                &mut child,
-                icon,
-                18.0,
-                Color32::WHITE,
-                Color32::WHITE,
-                label,
-            )
-            .clicked()
+extern "C" fn notify(token: u64, kind: i32, value: f64, bytes: *const u8, len: usize) {
+    let owner = PANE.with_borrow_mut(|state| {
+        if token != state.token {
+            return None;
+        }
+        let text = if len == 0 || bytes.is_null() {
+            String::new()
+        } else {
+            // SAFETY: Swift lends a UTF-8 buffer for this callback.
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(bytes, len) }).into_owned()
         };
-        let inset = GAP + ARROW / 2.0;
-        if index > 0
-            && arrow(
-                ui,
-                pos2(card.left() + inset, card.center().y),
-                Icon::ChevronLeft,
-                gettext(locale, "Previous").as_ref(),
-            )
-        {
-            actions.push(Action::PreviousStatus);
+        if matches!(kind, 4 | 11) && state.events.last().is_some_and(|e| e.0 == kind) {
+            state.events.pop();
         }
-        if index + 1 < group.statuses.len()
-            && arrow(
-                ui,
-                pos2(card.right() - inset, card.center().y),
-                Icon::ChevronRight,
-                gettext(locale, "Next").as_ref(),
-            )
-        {
-            actions.push(Action::NextStatus);
-        }
+        state.events.push((kind, value, text));
+        state.owner.clone()
     });
-    // Arrow keys step through the run while no field holds the keyboard.
-    if !ui.memory(|memory| memory.focused().is_some()) {
-        if ui.input(|input| input.key_pressed(Key::ArrowRight)) && index + 1 < group.statuses.len()
-        {
-            actions.push(Action::NextStatus);
-        }
-        if ui.input(|input| input.key_pressed(Key::ArrowLeft)) && index > 0 {
-            actions.push(Action::PreviousStatus);
-        }
+    if let Some(owner) = owner {
+        owner.wake();
     }
-    app.actions.extend(actions);
 }
 
-/// The round buttons on a card's edges that step through a run.
-const ARROW: f32 = 36.0;
+fn controls_width(width: f32, room: f32) -> f32 {
+    width.max(240.).min(room)
+}
 
-/// One post on its card filling `card`: text on its background, a picture
-/// or video with its caption, or what WhatsApp sent that this page does not
-/// show.
-fn post(
-    app: &App,
-    ui: &mut egui::Ui,
-    card: Rect,
-    status: &StatusUpdate,
-    actions: &mut Vec<Action>,
-) {
-    let palette = app.palette;
-    let locale = app.locale;
-    let radius = egui::CornerRadius::same(CARD_RADIUS);
-    // Room for the arrows on both sides of whatever the card holds.
-    let inner = card.shrink2(vec2(GAP * 2.0 + ARROW, PAD));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::top_down(Align::Center)),
-    );
-    let ui = &mut child;
-    match &status.content {
-        Content::Text { text, .. } => {
-            ui.painter().rect_filled(
-                card,
-                radius,
-                background_color(status.background.unwrap_or(BACKGROUNDS[0])),
-            );
-            // Laid out as a message body is, so Arabic and Hebrew read
-            // right to left (#1409), with each row centred on the card.
-            let laid = widgets::paragraph(
-                ui,
-                text,
-                theme::semibold(22.0),
-                Color32::WHITE,
-                inner.width(),
-                Align::Center,
-            );
-            let height = laid.size().y;
-            // Long statuses scroll inside the card instead of leaving it.
-            egui::ScrollArea::vertical()
-                .id_salt(("status-text", &status.id))
-                .max_height(inner.height())
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(((inner.height() - height) / 2.0).max(0.0));
-                        laid.show(ui, Color32::WHITE);
-                    });
-                });
-        }
-        Content::Image { caption, media, .. } => {
-            ui.painter().rect_filled(card, radius, palette.surface);
-            let caption_height = caption
-                .as_ref()
-                .map_or(0.0, |caption| caption_height(ui, &palette, inner, caption));
-            let path = media.path.as_deref().filter(|path| path.is_file());
-            let room = vec2(inner.width(), (inner.height() - caption_height).max(0.0));
-            // A picture and its caption sit together in the card's middle;
-            // a picture of unknown size fills the room.
-            let picture = match (path, media.width, media.height) {
-                (Some(_), Some(width), Some(height)) if width > 0 && height > 0 => {
-                    let size = vec2(width as f32, height as f32);
-                    let scale = (room.x / size.x).min(room.y / size.y);
-                    size * scale
+/// Borrow just this poster's live statuses. The active player runs at video
+/// cadence, so do not clone the whole list again on each validate and draw.
+fn selection(app: &App) -> Option<(Vec<&StatusUpdate>, usize)> {
+    if app.status_composing {
+        return None;
+    }
+    let sender = app.status_viewer.as_ref()?;
+    let now = crate::util::now();
+    let mut run: Vec<_> = app
+        .statuses
+        .iter()
+        .filter(|p| &p.sender == sender && p.is_live(now))
+        .collect();
+    let index = app.status_index.min(run.len().checked_sub(1)?);
+    run.sort_by_key(|p| p.timestamp);
+    Some((run, index))
+}
+
+fn identity(app: &App, post: Option<&StatusUpdate>) -> u64 {
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (
+        &app.core.id,
+        app.status_composing,
+        app.status_pick_token,
+        &app.status_image,
+        &app.status_viewer,
+        app.status_index,
+        post.map(|p| &p.id),
+    )
+        .hash(&mut key);
+    key.finish()
+}
+
+fn apply(app: &mut App, post: Option<&StatusUpdate>, events: Vec<(i32, f64, String)>) {
+    for (kind, value, text) in events {
+        if app.status_composing {
+            match kind {
+                1 => {
+                    app.actions.push(Action::ComposeStatus);
+                    break;
                 }
-                _ => room,
-            };
-            let top = inner.top() + ((inner.height() - picture.y - caption_height) / 2.0).max(0.0);
-            let picture_area =
-                Rect::from_center_size(pos2(inner.center().x, top + picture.y / 2.0), picture);
-            match path {
-                Some(path) => {
-                    ui.put(
-                        picture_area,
-                        widgets::file_image(ui, path).fit_to_exact_size(picture_area.size()),
-                    );
+                4 if app.status_image.is_some() => app.status_caption = text,
+                4 => app.status_text = text,
+                5 if BACKGROUNDS.contains(&(value as u32)) => app.status_background = value as u32,
+                6 => app.actions.push(Action::PickStatusImage),
+                7 => {
+                    app.status_image = None;
+                    break;
                 }
-                None => missing(
-                    ui,
-                    &palette,
-                    picture_area,
-                    MissingMedia {
-                        failed: media.path.is_some() || status.download_failed,
-                        downloading: gettext(locale, "Downloading the picture…"),
-                        could_not: gettext(locale, "Could not download the picture"),
-                        try_again: gettext(locale, "Try again"),
-                    },
-                    &status.id,
-                    actions,
-                ),
-            }
-            if let Some(caption) = caption {
-                caption_below(ui, &palette, inner, picture_area, caption);
-            }
-        }
-        Content::Video { caption, media, .. } => {
-            ui.painter().rect_filled(card, radius, palette.surface);
-            let caption_height = caption
-                .as_ref()
-                .map_or(0.0, |caption| caption_height(ui, &palette, inner, caption));
-            let path = media.path.as_deref().filter(|path| path.is_file());
-            let room = vec2(inner.width(), (inner.height() - caption_height).max(0.0));
-            let playing = path.and_then(|_| app.video.status(&status.id));
-            // The decoded frame knows the clip's shape; until then the size
-            // WhatsApp sent, and a clip of unknown size fills the room.
-            let shape = playing
-                .as_ref()
-                .and_then(|playing| playing.frame.as_ref())
-                .map(|frame| vec2(frame[0] as f32, frame[1] as f32))
-                .or_else(|| match (media.width, media.height) {
-                    (Some(width), Some(height)) if width > 0 && height > 0 => {
-                        Some(vec2(width as f32, height as f32))
+                8 if app.status_posting.is_none() => {
+                    let text = text.trim().to_owned();
+                    if let Some(path) = app.status_image.clone() {
+                        app.actions.push(Action::PostStatusImage {
+                            path,
+                            caption: (!text.is_empty()).then_some(text),
+                        });
+                    } else if !text.is_empty() {
+                        let background = app.status_background;
+                        app.actions
+                            .push(Action::PostStatusText { text, background });
                     }
-                    _ => None,
-                })
-                .filter(|shape| shape.x > 0.0 && shape.y > 0.0);
-            let picture = shape.map_or(room, |shape| {
-                shape * (room.x / shape.x).min(room.y / shape.y)
+                    break;
+                }
+                _ => {}
+            }
+        } else if let Some(status) = post {
+            let id = status.id.clone();
+            let action = match kind {
+                1 => Action::CloseStatusViewer,
+                2 => Action::PreviousStatus,
+                3 => Action::NextStatus,
+                9 => Action::RetryStatusMedia { id },
+                10 => {
+                    let Content::Video { media, .. } = &status.content else {
+                        continue;
+                    };
+                    let Some(path) = media.path.clone() else {
+                        continue;
+                    };
+                    Action::PlayVideo { message: id, path }
+                }
+                11 if app.video.message() == Some(&id) => Action::SeekVideo {
+                    message: id,
+                    fraction: value.clamp(0., 1.) as f32,
+                },
+                12 if app.video.message() == Some(&id) => Action::CycleVideoSpeed,
+                13 if app.video.message() == Some(&id) => Action::ToggleVideoSound,
+                _ => continue,
+            };
+            app.actions.push(action);
+        }
+    }
+}
+
+/// The page owns all state and action targets. Swift receives only the current card.
+pub fn show(app: &mut App, rect: [f32; 4], scale: f32, wake: impl Fn(Duration)) {
+    schedule_expiry(wake, &app.statuses);
+    let selected = selection(app).map(|(run, index)| {
+        let title = if run.iter().any(|s| s.from_me) {
+            gettext(app.locale, "My status").into_owned()
+        } else {
+            run[0].display_name()
+        };
+        (run[index].clone(), index, run.len(), title)
+    });
+    let post = selected.as_ref().map(|(status, ..)| status);
+    let token = identity(app, post);
+    let owner = app.process_waker();
+    let events = PANE.with_borrow_mut(|s| {
+        if s.token != token || !s.owner.as_ref().is_some_and(|w| w.same_target(&owner)) {
+            s.events.clear();
+        }
+        s.owner = Some(owner);
+        std::mem::take(&mut s.events)
+    });
+    apply(app, post, events);
+    let token = identity(app, post);
+    let locale = app.locale;
+    let [_, _, width, height] = rect;
+    let top = super::conversation::HEADER_ROW + 16.;
+    let y = top + if app.status_composing { 20. } else { 35. };
+    let room = (width - 40.).max(0.);
+    let h = (height - y - if app.status_composing { 68. } else { 20. }).max(0.);
+    let mut data = json!({
+        "rect": rect,
+        "scale": scale,
+        "header": [0.,0.,width,top],
+        "card": [20.,y,room,h],
+        "close": gettext(locale,"Close"),
+        "accent": app.palette.accent.to_srgba_unmultiplied(),
+        "surface": app.palette.surface.to_srgba_unmultiplied(),
+        "panel": app.palette.panel.to_srgba_unmultiplied(),
+        "ink": app.palette.text.to_srgba_unmultiplied(),
+        "secondary": app.palette.secondary.to_srgba_unmultiplied(),
+    });
+    let mut video = None;
+    if app.status_composing {
+        data["mode"] = json!("compose");
+        data["title"] = json!(gettext(locale, "New status"));
+        data["posting"] = json!(app.status_posting.is_some());
+        data["post"] = json!(gettext(locale, "Post"));
+        if let Some(path) = &app.status_image {
+            data["path"] = json!(path.to_string_lossy());
+            data["text"] = json!(app.status_caption);
+            data["placeholder"] = json!(gettext(locale, "Caption"));
+            data["remove"] = json!(gettext(locale, "Remove the picture"));
+        } else {
+            data["text"] = json!(app.status_text);
+            data["placeholder"] = json!(gettext(locale, "Type a status"));
+            data["colors"] = json!(BACKGROUNDS);
+            data["names"] = json!(BACKGROUNDS.map(|c| background_name(locale, c)));
+            data["color"] = json!(app.status_background);
+            data["add"] = json!(gettext(locale, "Add a picture"));
+        }
+    } else if let Some((status, index, count, title)) = selected.as_ref() {
+        if !status.viewed {
+            app.actions.push(Action::MarkStatusViewed {
+                id: status.id.clone(),
+                sender: status.sender.clone(),
             });
-            let top = inner.top() + ((inner.height() - picture.y - caption_height) / 2.0).max(0.0);
-            let picture_area =
-                Rect::from_center_size(pos2(inner.center().x, top + picture.y / 2.0), picture);
-            match path {
-                Some(path) => clip(
-                    app,
-                    ui,
-                    ClipArea {
-                        picture: picture_area,
-                        controls: controls_area(picture_area, inner),
-                    },
-                    status,
-                    path,
-                    playing,
-                    actions,
-                ),
-                None => {
+        }
+        data["title"] = json!(title);
+        data["avatarColor"] = json!(
+            app.palette
+                .avatar(crate::util::hue(&status.sender))
+                .to_srgba_unmultiplied()
+        );
+        data["avatar"] = json!(
+            app.avatar(&status.sender)
+                .map(|p| p.to_string_lossy().into_owned())
+        );
+        data["stamp"] = json!(crate::util::chat_stamp(locale, status.timestamp));
+        data["count"] = json!(count);
+        data["index"] = json!(index);
+        data["previous"] = json!(gettext(locale, "Previous"));
+        data["next"] = json!(gettext(locale, "Next"));
+        match &status.content {
+            Content::Text { text, .. } => {
+                data["mode"] = json!("text");
+                data["text"] = json!(text);
+                data["color"] = json!(status.background.unwrap_or(BACKGROUNDS[0]));
+            }
+            Content::Image { media, caption, .. } | Content::Video { media, caption, .. } => {
+                let clip = matches!(status.content, Content::Video { .. });
+                data["mode"] = json!(if clip { "video" } else { "image" });
+                data["text"] = json!(caption);
+                if let Some(path) = media.path.as_ref().filter(|p| p.is_file()) {
+                    data["path"] = json!(path.to_string_lossy());
+                    if clip {
+                        if app.video_status.as_deref() != Some(status.id.as_str()) {
+                            app.actions.push(Action::PlayVideo {
+                                message: status.id.clone(),
+                                path: path.clone(),
+                            });
+                        }
+                        app.video.saw(&status.id);
+                        video = Some(status.id.clone());
+                        data["play"] = json!(gettext(locale, "Play or pause the video"));
+                        data["sound"] = json!(if app.video.muted() {
+                            gettext(locale, "Unmute")
+                        } else {
+                            gettext(locale, "Mute")
+                        });
+                        data["speed"] = json!(crate::audio::speed_label(app.video.speed()));
+                        let mut width = room;
+                        if let Some(playing) = app.video.status(&status.id) {
+                            data["time"] = json!(format!(
+                                "{} / {}",
+                                crate::util::duration(playing.position.as_secs() as u32),
+                                crate::util::duration(playing.total.as_secs() as u32)
+                            ));
+                            if let Some([w, hp]) = playing.frame {
+                                width = (h - 40.).max(0.) * w as f32 / hp.max(1) as f32;
+                            }
+                        }
+                        data["controls"] = json!(controls_width(width, (room - 40.).max(0.)));
+                    }
+                } else {
                     let failed = media.path.is_some() || status.download_failed;
-                    // A clip downloads once its post is on screen.
-                    if !failed {
-                        actions.push(Action::FetchStatusVideo {
+                    if !failed && clip {
+                        app.actions.push(Action::FetchStatusVideo {
                             id: status.id.clone(),
                         });
                     }
-                    missing(
-                        ui,
-                        &palette,
-                        picture_area,
-                        MissingMedia {
-                            failed,
-                            downloading: gettext(locale, "Downloading the video…"),
-                            could_not: gettext(locale, "Could not download the video"),
-                            try_again: gettext(locale, "Try again"),
-                        },
-                        &status.id,
-                        actions,
-                    );
+                    data["message"] = json!(match (clip, failed) {
+                        (true, true) => gettext(locale, "Could not download the video"),
+                        (true, false) => gettext(locale, "Downloading the video…"),
+                        (false, true) => gettext(locale, "Could not download the picture"),
+                        (false, false) => gettext(locale, "Downloading the picture…"),
+                    });
+                    if failed {
+                        data["retry"] = json!(gettext(locale, "Try again"));
+                    }
                 }
             }
-            if let Some(caption) = caption {
-                caption_below(ui, &palette, inner, picture_area, caption);
+            other => {
+                data["mode"] = json!("summary");
+                data["message"] = json!(other.summary_in(locale));
             }
         }
-        other => {
-            ui.painter().rect_filled(card, radius, palette.surface);
-            ui.add_space(((inner.height() - 20.0) / 2.0).max(0.0));
-            theme::text(
-                ui,
-                other.summary_in(locale).as_str(),
-                theme::regular(14.0),
-                palette.secondary,
-            );
-        }
-    }
-}
-
-/// A caption laid out as a message body is, so right-to-left text reads in
-/// its order (#1409), each row centred under the picture.
-fn caption_text(ui: &egui::Ui, palette: &Palette, inner: Rect, caption: &str) -> widgets::Line {
-    widgets::paragraph(
-        ui,
-        caption,
-        theme::regular(14.0),
-        palette.text,
-        inner.width(),
-        Align::Center,
-    )
-}
-
-/// The room a caption takes under a post's picture or video.
-fn caption_height(ui: &egui::Ui, palette: &Palette, inner: Rect, caption: &str) -> f32 {
-    GAP + caption_text(ui, palette, inner, caption).size().y
-}
-
-/// A caption under the picture or video it describes.
-fn caption_below(ui: &mut egui::Ui, palette: &Palette, inner: Rect, above: Rect, caption: &str) {
-    let mut below = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                pos2(inner.left(), above.bottom() + GAP),
-                inner.max,
-            ))
-            .layout(Layout::top_down(Align::Center)),
-    );
-    caption_text(&below, palette, inner, caption).show(&mut below, palette.text);
-}
-
-/// What a post says while its picture or video is not here.
-struct MissingMedia<'a> {
-    failed: bool,
-    downloading: std::borrow::Cow<'a, str>,
-    could_not: std::borrow::Cow<'a, str>,
-    try_again: std::borrow::Cow<'a, str>,
-}
-
-/// A picture or video still downloading, or one that could not, with Try
-/// again while the post is live.
-fn missing(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    area: Rect,
-    texts: MissingMedia<'_>,
-    id: &str,
-    actions: &mut Vec<Action>,
-) {
-    let message = if texts.failed {
-        texts.could_not
     } else {
-        texts.downloading
-    };
-    let mut middle = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(area)
-            .layout(Layout::top_down(Align::Center)),
-    );
-    let height = if texts.failed { 64.0 } else { 20.0 };
-    middle.add_space(((area.height() - height) / 2.0).max(0.0));
-    theme::text(
-        &mut middle,
-        message.as_ref(),
-        theme::regular(14.0),
-        palette.secondary,
-    );
-    if texts.failed {
-        middle.add_space(8.0);
+        if app.status_viewer.is_some() {
+            app.actions.push(Action::CloseStatusViewer);
+        }
+        data["mode"] = json!("empty");
+        data["title"] = json!(gettext(locale, "Updates"));
+        data["message"] = json!(gettext(
+            locale,
+            "Click a person to see their status. Updates disappear after 24 hours."
+        ));
     }
-    if texts.failed
-        && theme::icon_button(
-            &mut middle,
-            Icon::Refresh,
-            18.0,
-            palette.secondary,
-            palette.text,
-            texts.try_again.as_ref(),
-        )
-        .clicked()
-    {
-        actions.push(Action::RetryStatusMedia { id: id.to_owned() });
-    }
+    PANE.with_borrow_mut(|s| {
+        s.token = token;
+        s.pending = Some(data);
+        s.video = video;
+    });
 }
 
-/// The narrowest bar that holds the video's play button, time, seek track,
-/// speed and sound without overlapping.
-const CONTROLS_MIN_WIDTH: f32 = 240.0;
-
-/// Where a status clip's controls go: along the clip's foot, but at least
-/// [`CONTROLS_MIN_WIDTH`] wide (as far as the card allows), so a tall clip in
-/// a short window keeps its seek track and buttons apart.
-fn controls_area(picture: Rect, room: Rect) -> Rect {
-    let width = picture
-        .width()
-        .max(CONTROLS_MIN_WIDTH)
-        .min(room.width().max(picture.width()));
-    let left = (picture.center().x - width / 2.0)
-        .max(room.left())
-        .min(room.right() - width);
-    Rect::from_min_max(
-        pos2(left, picture.top()),
-        pos2(left + width, picture.bottom()),
-    )
-}
-
-/// Where a status clip draws: the picture, and the bar under its controls.
-struct ClipArea {
-    picture: Rect,
-    controls: Rect,
-}
-
-/// A downloaded video status, played by the chats' video player: it starts
-/// on its own when its post is reached, a click on it pauses or plays it,
-/// and the chats' controls run along its bottom.
-fn clip(
-    app: &App,
-    ui: &mut egui::Ui,
-    ClipArea {
-        picture: area,
-        controls,
-    }: ClipArea,
-    status: &StatusUpdate,
-    path: &std::path::Path,
-    playing: Option<crate::video::Status>,
-    actions: &mut Vec<Action>,
-) {
-    let palette = app.palette;
-    let play = || Action::PlayVideo {
-        message: status.id.clone(),
-        path: path.to_owned(),
-    };
-    // Once per visit: a clip that ended, or that the system player took,
-    // waits for a click instead of starting over.
-    if app.video_status.as_deref() != Some(status.id.as_str()) {
-        actions.push(play());
+pub fn sync(app: &App, host: WindowHost<'_>, popup: bool) {
+    unsafe extern "C" {
+        fn fs_status(
+            view: *mut std::ffi::c_void,
+            token: u64,
+            data: *const u8,
+            len: usize,
+            frame: *const movie::Movie,
+            notify: extern "C" fn(u64, i32, f64, *const u8, usize),
+        );
     }
-    // The player pauses a clip it is not told is on screen.
-    app.video.saw(&status.id);
-    let frame = playing.as_ref().and_then(|playing| playing.frame);
-    if frame.is_some() {
-        // Keep the native video layer clear of the transport controls below.
-        let rect = Rect::from_min_max(area.min, pos2(area.right(), controls.bottom() - 32.));
-        if rect.is_positive()
-            && ui.is_rect_visible(rect)
-            && !egui::Popup::is_any_open(ui.ctx())
-            && let Some((serial, _)) = app.video.inline_pixels()
+    let Some(view) = host.view() else { return };
+    let (token, bytes, clip) = PANE.with_borrow_mut(|s| {
+        if let Some(snapshot) = s.pending.take()
+            && app.accounts.get(app.active).is_some()
+            && app.page == crate::model::Page::Updates
+            && !popup
+            && !app.window_hidden
+            && !app.media_overlay_up()
+            && !app.dropping
+            && !app.app_lock.is_locked()
+            && app.dialog.is_none()
+            && !app.call_screen_up()
+            && s.owner
+                .as_ref()
+                .is_some_and(|w| w.same_target(&app.process_waker()))
+            && s.token == identity(app, selection(app).map(|(run, i)| run[i]))
         {
-            let points = super::bounds(rect).map(|v| v * ui.ctx().zoom_factor());
-            VIDEO.set(Some((serial, points)));
-        }
-    } else {
-        ui.painter().rect_filled(area, 8.0, palette.shadow);
-    }
-    let response = ui
-        .interact(
-            area,
-            ui.scope_id().with(("status-video", &status.id)),
-            Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let label = gettext(app.locale, "Play or pause the video");
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label.as_ref())
-    });
-    theme::reveal_focus(&response);
-    if response.clicked() {
-        actions.push(play());
-    }
-    let disc = Rect::from_center_size(area.center(), Vec2::splat(64.0));
-    match playing {
-        Some(playing) => {
-            if frame.is_none() {
-                theme::paint_spinner(ui, disc, 28.0, palette.text);
-            }
-            crate::ui::conversation::video_controls(
-                ui,
-                &crate::ui::conversation::VideoControls {
-                    player: &app.video,
-                    locale: app.locale,
-                    accent: palette.accent,
-                    expanded: false,
-                    window: false,
-                },
-                &status.id,
-                path,
-                controls,
-                &playing,
-                actions,
-            );
-        }
-        None => {
-            ui.painter()
-                .circle_filled(disc.center(), 32.0, palette.shadow);
-            theme::paint_icon(ui, Icon::Play, disc, 28.0, palette.text);
-        }
-    }
-}
-
-/// One bar per post in the run: filled for what has been shown.
-fn progress(ui: &mut egui::Ui, palette: &Palette, count: usize, index: usize) {
-    let count = count.max(1);
-    let spacing = 4.0;
-    let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
-    let width = (strip.width() - spacing * (count - 1) as f32) / count as f32;
-    for position in 0..count {
-        let left = strip.left() + position as f32 * (width + spacing);
-        let bar = Rect::from_min_size(pos2(left, strip.top()), vec2(width, strip.height()));
-        let fill = if position <= index {
-            palette.accent
+            let clip = s.video.is_some() && s.video.as_deref() == app.video.message();
+            (
+                s.token,
+                serde_json::to_vec(&snapshot).unwrap_or_default(),
+                clip,
+            )
         } else {
-            palette.outline
-        };
-        ui.painter().rect_filled(bar, 1.5, fill);
-    }
-}
-
-/// Where a new status is written: text on a background, or a picture with a
-/// caption, and the button that posts it.
-fn composer(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let locale = app.locale;
-    if header(app, ui, None, gettext(locale, "New status").as_ref(), None) {
-        app.actions.push(Action::ComposeStatus);
-    }
-    let posting = app.status_posting.is_some();
-    let mut actions = Vec::new();
-    body(&palette, ui, |ui| {
-        let card_height = (ui.available_height() - GAP - CONTROLS).max(0.0);
-        let (card, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), card_height), Sense::hover());
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(card_rect_id(), card));
-        ui.add_space(GAP);
-        let radius = egui::CornerRadius::same(CARD_RADIUS);
-        if let Some(path) = app.status_image.clone() {
-            ui.painter().rect_filled(card, radius, palette.surface);
-            let area = card.shrink(PAD);
-            ui.put(area, widgets::file_image(ui, &path).max_size(area.size()));
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), CONTROLS),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
-                    if theme::icon_button(
-                        ui,
-                        Icon::Trash,
-                        18.0,
-                        palette.secondary,
-                        palette.text,
-                        gettext(locale, "Remove the picture").as_ref(),
-                    )
-                    .clicked()
-                    {
-                        app.status_image = None;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = GAP;
-                        let post = ui.add_enabled_ui(!posting, |ui| {
-                            theme::icon_button(
-                                ui,
-                                Icon::Send,
-                                18.0,
-                                palette.accent,
-                                palette.accent,
-                                gettext(locale, "Post").as_ref(),
-                            )
-                        });
-                        if post.inner.clicked() {
-                            let caption = (!app.status_caption.trim().is_empty())
-                                .then(|| app.status_caption.trim().to_owned());
-                            actions.push(Action::PostStatusImage {
-                                path: path.clone(),
-                                caption,
-                            });
-                        }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.status_caption)
-                                .hint_text(gettext(locale, "Caption").as_ref())
-                                .desired_width(ui.available_width()),
-                        );
-                    });
-                },
-            );
-            return;
+            *s = Pane::default();
+            (0, Vec::new(), false)
         }
-        ui.painter()
-            .rect_filled(card, radius, background_color(app.status_background));
-        let mut field = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink(PAD)));
-        field.add(
-            egui::TextEdit::multiline(&mut app.status_text)
-                .hint_text(
-                    RichText::new(gettext(locale, "Type a status").as_ref())
-                        .color(Color32::from_white_alpha(160)),
-                )
-                .text_color(Color32::WHITE)
-                .font(theme::semibold(18.0))
-                .align(egui::Align2::CENTER_TOP)
-                .min_size(card.shrink(PAD).size())
-                .desired_width(f32::INFINITY)
-                .frame(egui::Frame::NONE),
-        );
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), CONTROLS),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for background in BACKGROUNDS {
-                    swatch(app, ui, background);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
-                    let ready = !posting && !app.status_text.trim().is_empty();
-                    let post = ui.add_enabled_ui(ready, |ui| {
-                        theme::icon_button(
-                            ui,
-                            Icon::Send,
-                            18.0,
-                            palette.accent,
-                            palette.accent,
-                            gettext(locale, "Post").as_ref(),
-                        )
-                    });
-                    if post.inner.clicked() {
-                        actions.push(Action::PostStatusText {
-                            text: app.status_text.trim().to_owned(),
-                            background: app.status_background,
-                        });
-                    }
-                    if theme::icon_button(
-                        ui,
-                        Icon::Image,
-                        18.0,
-                        palette.secondary,
-                        palette.text,
-                        gettext(locale, "Add a picture").as_ref(),
-                    )
-                    .clicked()
-                    {
-                        actions.push(Action::PickStatusImage);
-                    }
-                });
-            },
-        );
     });
-    app.actions.extend(actions);
-}
-
-/// One background to pick for a text status.
-fn swatch(app: &mut App, ui: &mut egui::Ui, background: u32) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let selected = app.status_background == background;
-    let name = background_name(app.locale, background);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::RadioButton,
-            ui.is_enabled(),
-            selected,
-            name.as_ref(),
+    let frame = clip.then(|| movie::frame(app));
+    // SAFETY: AppKit consumes these borrowed bytes and movie pointers before returning.
+    unsafe {
+        fs_status(
+            view,
+            token,
+            bytes.as_ptr(),
+            bytes.len(),
+            frame.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            notify,
         )
-    });
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(name.as_ref());
-    ui.painter()
-        .circle_filled(rect.center(), 11.0, background_color(background));
-    if selected {
-        ui.painter()
-            .circle_stroke(rect.center(), 14.0, (2.0, app.palette.accent));
-    }
-    if response.clicked() {
-        app.status_background = background;
     }
 }
 
 #[cfg(test)]
+pub(crate) fn snapshot() -> Value {
+    PANE.with_borrow(|s| s.pending.clone().expect("Updates snapshot"))
+}
+
+#[cfg(test)]
 mod tests {
-    /// A tall clip in a short window keeps controls wide enough to use,
-    /// centred on it and inside the card; a wide clip keeps its own width.
     #[test]
     fn a_tall_clip_keeps_room_for_its_controls() {
-        use super::{CONTROLS_MIN_WIDTH, controls_area};
-        use egui::{Rect, pos2, vec2};
-        let room = Rect::from_min_size(pos2(10.0, 0.0), vec2(360.0, 240.0));
-        // 9:16 at 240 points tall is 135 wide.
-        let picture = Rect::from_center_size(room.center(), vec2(135.0, 240.0));
-        let controls = controls_area(picture, room);
-        assert_eq!(controls.width(), CONTROLS_MIN_WIDTH);
-        assert_eq!(controls.center().x, picture.center().x);
-        assert_eq!(controls.bottom(), picture.bottom());
-        assert!(room.contains_rect(controls));
-        // A card narrower than the minimum gives the controls all of it.
-        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 240.0));
-        let picture = Rect::from_center_size(narrow.center(), vec2(60.0, 240.0));
-        assert_eq!(controls_area(picture, narrow), narrow);
-        // A wide clip's controls are its own width.
-        let picture = Rect::from_center_size(room.center(), vec2(320.0, 180.0));
-        assert_eq!(controls_area(picture, room), picture);
+        assert_eq!(controls_width(135., 360.), 240.);
+        assert_eq!(controls_width(60., 180.), 180.);
+        assert_eq!(controls_width(320., 360.), 320.);
     }
-
     use super::*;
+
+    #[test]
+    fn native_composer_tracks_the_current_draft_and_posts_only_once() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        app.status_composing = true;
+        let draw = |app: &mut App| show(app, [0., 0., 680., 540.], 1., |_| {});
+        draw(&mut app);
+        let token = identity(&app, None);
+        let text = "  Launch day 🚀  ";
+        notify(token, 4, 0., text.as_ptr(), text.len());
+        notify(token, 5, BACKGROUNDS[3] as f64, std::ptr::null(), 0);
+        notify(token, 8, 0., text.as_ptr(), text.len());
+        notify(token, 8, 0., text.as_ptr(), text.len());
+        draw(&mut app);
+        assert_eq!(app.status_text, text);
+        assert_eq!(app.status_background, BACKGROUNDS[3]);
+        assert_eq!(app.actions.iter().filter(|a| matches!(a, Action::PostStatusText{text:body,background} if body == text.trim() && *background == BACKGROUNDS[3])).count(),1);
+        app.actions.clear();
+        notify(token, 8, 0., text.as_ptr(), text.len());
+        app.status_pick_token += 1;
+        draw(&mut app);
+        assert!(
+            app.actions.is_empty(),
+            "an old callback must not post a new draft"
+        );
+    }
 
     fn status(id: &str, sender: &str, timestamp: i64, viewed: bool) -> StatusUpdate {
         StatusUpdate {

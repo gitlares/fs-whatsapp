@@ -190,6 +190,15 @@ impl CustomImage {
         (!matches!(self.image, Stage::Empty)).then_some(self.generation)
     }
 
+    /// Borrow an existing decode for the AppKit preview before ownership
+    /// passes to the chat renderer. The offline fixture has no backing file.
+    pub(crate) fn preview_pixels(&self) -> Option<&RgbaImage> {
+        match &self.image {
+            Stage::Ready(image) => Some(image),
+            _ => None,
+        }
+    }
+
     /// Called only on a renderer cache miss. Move the only decoded buffer
     /// into the upload. If the window was recreated after that handoff,
     /// schedule a fresh decode on the next sync instead of retaining a copy.

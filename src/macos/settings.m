@@ -1,23 +1,15 @@
 #import <AppKit/AppKit.h>
 
-// Settings sections as native macOS forms: inset grouped cards of rows, each a
-// title and a description on the left and AppKit's own controls on the right
-// (NSSwitch, NSPopUpButton, NSTextField, NSButton, NSStepper), as System
-// Settings lays them out. Rust keeps every value and applies every change
-// through the same actions the egui rows used; this file draws what it is told
-// and reports what the person did. egui lays the page out and scrolls it: it
-// reserves each card's rectangle (the height comes from `fs_settings_measure`)
-// and tells this file where the card is and how much of it the scroll area
-// shows, so a card is clipped to that and never draws over the page's top.
-// The card's fill and lines are the system's own dynamic colours: no opacity or
-// tint is chosen here. The C mirror of these structs lives in settings.rs.
+#import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 
+// Native settings document. All borrowed input expires on return.
 typedef struct {
     const uint8_t *ptr;
     size_t len;
 } FSSStr;
 
-enum { FSSSwitch, FSSPopup, FSSText, FSSButton, FSSStepper };
+enum { FSSSwitch, FSSPopup, FSSText, FSSButton, FSSStepper, FSSPicture, FSSMeter, FSSLogo };
 
 typedef struct {
     uint8_t kind, on, enabled, secure;
@@ -37,11 +29,8 @@ typedef struct {
 } FSSRow;
 
 typedef struct {
-    double rect[4];  // the card, in egui points, in the window
-    double clip[4];  // what the scroll area shows of it
+    FSSStr title;
     uint64_t signature;
-    double ppp;
-    uint8_t hidden;
     const FSSRow *rows;
     size_t count;
 } FSSFrame;
@@ -102,6 +91,8 @@ static NSSize fitted(int kind) {
 
 static CGFloat ctlWidth(const FSSCtl *c) {
     switch (c->kind) {
+    case FSSPicture: case FSSLogo: return 52;
+    case FSSMeter: return 160;
     case FSSSwitch: return fitted(FSSSwitch).width;
     case FSSPopup: return c->width;
     case FSSText: return c->width;
@@ -113,6 +104,8 @@ static CGFloat ctlWidth(const FSSCtl *c) {
 
 static CGFloat ctlHeight(const FSSCtl *c) {
     switch (c->kind) {
+    case FSSPicture: case FSSLogo: return 52;
+    case FSSMeter: return 14;
     case FSSSwitch: return fitted(FSSSwitch).height;
     case FSSStepper: return fitted(FSSStepper).height;
     case FSSPopup: return MAX(fitted(FSSPopup).height, 24);
@@ -121,7 +114,7 @@ static CGFloat ctlHeight(const FSSCtl *c) {
 }
 
 typedef struct {
-    CGFloat height, textW, clusterW, clusterH;
+    CGFloat height, textW, clusterW, clusterH; BOOL stacked,below;
 } FSSGeo;
 
 static FSSGeo geometry(const FSSRow *row, CGFloat cardWidth) {
@@ -132,9 +125,13 @@ static FSSGeo geometry(const FSSRow *row, CGFloat cardWidth) {
         g.height = MAX(textHeight(sstr(row->title), noteFont(), inner) + 2 * kRowPad, kMinRow - 8);
         return g;
     }
+    CGFloat natural=0;
+    for(size_t i=0;i<row->ctl_count;i++) natural+=ctlWidth(&row->ctls[i])+(i?kGap:0);
+    BOOL blank=!row->title.len && !row->desc.len;
+    g.stacked=row->vertical || (row->ctl_count>1 && natural>inner);
     for (size_t i = 0; i < row->ctl_count; i++) {
         CGFloat w = ctlWidth(&row->ctls[i]), h = ctlHeight(&row->ctls[i]);
-        if (row->vertical) {
+        if (g.stacked) {
             g.clusterW = MAX(g.clusterW, w);
             g.clusterH += h + (i ? 6 : 0);
         } else {
@@ -142,13 +139,30 @@ static FSSGeo geometry(const FSSRow *row, CGFloat cardWidth) {
             g.clusterH = MAX(g.clusterH, h);
         }
     }
-    g.clusterW = MIN(g.clusterW, inner * 0.6);
-    g.textW = MAX(inner - g.clusterW - (g.clusterW > 0 ? 16 : 0), 120);
+    g.below=!blank && g.clusterW>inner-140;
+    g.clusterW=MIN(g.clusterW,inner);
+    g.textW = g.below ? inner : MAX(inner - g.clusterW - (g.clusterW > 0 ? 16 : 0), 120);
     NSString *title = sstr(row->title), *desc = sstr(row->desc);
     CGFloat text = textHeight(title, titleFont(), g.textW);
     if (desc.length) text += 2 + textHeight(desc, descFont(), g.textW);
     g.height = MAX(MAX(text + 2 * kRowPad, g.clusterH + 2 * kRowPad - 2), kMinRow);
+    if (g.below) g.height=text + 2*kRowPad + 8 + g.clusterH;
     return g;
+}
+
+static NSImage *settingsThumbnail(NSString *path, NSInteger size) {
+    if (!path.length) return nil;
+    CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path],NULL);
+    if (!source) return nil;
+    NSDictionary *options=@{(__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform:@YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize:@(size)};
+    CGImageRef image=CGImageSourceCreateThumbnailAtIndex(source,0,(__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!image) return nil;
+    NSImage *result=[[NSImage alloc] initWithCGImage:image size:NSZeroSize];
+    CGImageRelease(image);
+    return result;
 }
 
 double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
@@ -182,7 +196,8 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
 @property(nonatomic) CGFloat laidWidth;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSControl *> *controls;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *epochs;
-@property(nonatomic, strong) FSSFill *fill;
+@property(nonatomic,strong) NSMutableDictionary<NSNumber *,NSNumber *> *limits;
+@property(nonatomic,strong) FSSFill *fill;
 @end
 
 @implementation FSSCard
@@ -206,6 +221,14 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
 }
 - (void)controlTextDidChange:(NSNotification *)n {
     NSTextField *f = n.object;
+    NSInteger limit=[self.limits[@(f.tag)] integerValue];
+    if (limit>0 && ![(NSTextView *)f.currentEditor hasMarkedText]) {
+        NSString *text=f.stringValue;
+        NSUInteger end=0;
+        for (NSInteger i=0;i<limit && end<text.length;i++)
+            end=NSMaxRange([text rangeOfComposedCharacterSequenceAtIndex:end]);
+        if(end<text.length) f.stringValue=[text substringToIndex:end];
+    }
     [self report:f kind:2 value:0 text:f.stringValue];
 }
 - (void)controlTextDidEndEditing:(NSNotification *)n {
@@ -213,6 +236,10 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
     [self report:f kind:3 value:0 text:f.stringValue];
 }
 
+- (void)submitted:(NSTextField *)sender {
+    [self report:sender kind:2 value:0 text:sender.stringValue];
+    [self report:sender kind:4 value:0 text:nil];
+}
 - (NSControl *)makeControl:(const FSSCtl *)c {
     NSControl *control = nil;
     switch (c->kind) {
@@ -242,10 +269,19 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
         control = f;
         break;
     }
+    case FSSPicture:
+    case FSSLogo:
     case FSSButton: {
         NSButton *b = [NSButton buttonWithTitle:@"" target:self action:@selector(pressed:)];
         b.bezelStyle = NSBezelStyleRounded;
         control = b;
+        break;
+    }
+    case FSSMeter: {
+        NSLevelIndicator *meter=[NSLevelIndicator new];
+        meter.levelIndicatorStyle=NSLevelIndicatorStyleContinuousCapacity;
+        meter.minValue=0; meter.maxValue=100; meter.editable=NO;
+        control=meter;
         break;
     }
     case FSSStepper: {
@@ -291,6 +327,9 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
     case FSSText: {
         NSTextField *f = (NSTextField *)control;
         f.placeholderString = sstr(c->hint);
+        f.target=c->on?self:nil;
+        f.action=c->on?@selector(submitted:):NULL;
+        self.limits[@(f.tag)]=@(c->selected);
         // A new epoch sets the text even in a secure field, which Rust cannot
         // read back (a cleared code); otherwise what is being typed stays.
         BOOL reset = [self.epochs[key] unsignedIntValue] != c->epoch || !self.epochs[key];
@@ -298,6 +337,19 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
         BOOL typing = f.currentEditor != nil;
         if (reset ? YES : (!typing && !c->secure))
             if (![f.stringValue isEqualToString:sstr(c->text)]) f.stringValue = sstr(c->text);
+        break;
+    }
+    case FSSMeter: control.integerValue=c->selected; break;
+    case FSSPicture: case FSSLogo: {
+        NSButton *button=(NSButton *)control;
+        button.bordered=NO;
+        button.imagePosition=NSImageOnly;
+        button.imageScaling=NSImageScaleProportionallyUpOrDown;
+        button.image=c->kind==FSSLogo ? NSApp.applicationIconImage : (settingsThumbnail(sstr(c->text),128) ?: [NSImage imageWithSystemSymbolName:@"person.crop.circle" accessibilityDescription:nil]);
+        button.wantsLayer=YES;
+        button.layer.cornerRadius=c->kind==FSSPicture?26:0;
+        button.layer.masksToBounds=YES;
+        button.enabled=c->kind==FSSPicture;
         break;
     }
     case FSSButton:
@@ -329,14 +381,15 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
 - (void)rebuild:(const FSSFrame *)f width:(CGFloat)width {
     NSMutableSet<NSString *> *keep = [NSMutableSet new];
     NSMutableArray<NSView *> *old = [self.subviews mutableCopy];
-    for (NSView *v in old) [v removeFromSuperview];
+    for (NSView *v in old) if (![v isKindOfClass:NSControl.class] || ![self.controls.allValues containsObject:(NSControl *)v]) [v removeFromSuperview];
+    self.limits=[NSMutableDictionary new];
     if (!self.fill) {
         self.fill = [FSSFill new];
         self.fill.wantsLayer = YES;
         self.fill.layer.cornerRadius = kRadius;
         self.fill.layer.cornerCurve = kCACornerCurveContinuous;
     }
-    [self addSubview:self.fill];
+    [self addSubview:self.fill positioned:NSWindowBelow relativeTo:nil];
     CGFloat y = 0;
     for (size_t r = 0; r < f->count; r++) {
         const FSSRow *row = &f->rows[r];
@@ -358,7 +411,7 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
         NSString *title = sstr(row->title), *desc = sstr(row->desc);
         CGFloat th = textHeight(title, titleFont(), g.textW), dh = desc.length ? textHeight(desc, descFont(), g.textW) : 0;
         CGFloat block = th + (dh ? 2 + dh : 0);
-        CGFloat top = y + (g.height - block) / 2;
+        CGFloat top = g.below ? y+kRowPad : y + (g.height - block) / 2;
         NSTextField *t = [self label:title font:titleFont() colour:NSColor.labelColor
                                frame:NSMakeRect(kCardPad, top, g.textW, th)];
         t.accessibilityElement = NO;
@@ -370,10 +423,10 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
             [self addSubview:d];
         }
         CGFloat right = width - kCardPad;
-        CGFloat cy = y + (g.height - g.clusterH) / 2;
+        CGFloat cy = g.below ? top+block+8 : y + (g.height - g.clusterH) / 2;
         for (size_t i = row->ctl_count; i-- > 0;) {
             const FSSCtl *c = &row->ctls[i];
-            NSString *key = [NSString stringWithFormat:@"%zu:%zu", r, i];
+            NSString *key = [NSString stringWithFormat:@"%zu:%zu:%d:%d:%@", r, i, c->kind,c->secure, sstr(c->access)];
             [keep addObject:key];
             NSControl *control = self.controls[key];
             if (!control || ![self kindOf:control is:c->kind]) {
@@ -384,9 +437,9 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
             [self update:control with:c key:key];
             if (!control.accessibilityLabel.length) control.accessibilityLabel = title;
             if (desc.length) control.accessibilityHelp = desc;
-            CGFloat w = ctlWidth(c), h = ctlHeight(c);
+            CGFloat w = MIN(ctlWidth(c),width-2*kCardPad), h = ctlHeight(c);
             CGFloat x, yy;
-            if (row->vertical) {
+            if (g.stacked) {
                 // Stacked from the top, each against the right edge.
                 x = right - w;
                 CGFloat above = 0;
@@ -394,7 +447,7 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
                 yy = cy + above;
             } else {
                 x = right - w;
-                yy = y + (g.height - h) / 2;
+                yy = cy+(g.clusterH-h)/2;
                 right -= w + kGap;
             }
             control.frame = NSMakeRect(x, yy, w, h);
@@ -409,12 +462,16 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
                 control.frame = NSMakeRect(x + w - arrows, yy, arrows, h);
                 [self addSubview:value];
             }
-            [self addSubview:control];
+            if (control.superview!=self) [self addSubview:control];
         }
         y += g.height;
     }
     for (NSString *key in self.controls.allKeys)
-        if (![keep containsObject:key]) [self.controls removeObjectForKey:key];
+        if (![keep containsObject:key]) {
+            [self.controls[key] removeFromSuperview];
+            [self.controls removeObjectForKey:key];
+            [self.epochs removeObjectForKey:key];
+        }
     self.fill.frame = NSMakeRect(0, 0, width, y);
     [self.fill setNeedsDisplay:YES];
 }
@@ -424,6 +481,8 @@ double fs_settings_measure(const FSSRow *rows, size_t count, double width) {
     case FSSSwitch: return [control isKindOfClass:NSSwitch.class];
     case FSSPopup: return [control isKindOfClass:NSPopUpButton.class];
     case FSSText: return [control isKindOfClass:NSTextField.class];
+    case FSSMeter: return [control isKindOfClass:NSLevelIndicator.class];
+    case FSSPicture: case FSSLogo:
     case FSSButton: return [control isKindOfClass:NSButton.class] && ![control isKindOfClass:NSPopUpButton.class] && ![control isKindOfClass:NSSwitch.class];
     case FSSStepper: return [control isKindOfClass:NSStepper.class];
     }
@@ -447,60 +506,263 @@ static NSMutableDictionary<NSNumber *, FSSClip *> *clips(void) {
     return d;
 }
 
-// Shows, moves or hides slot's card. A null frame hides it.
-bool fs_settings(void *hostPtr, int slot, const FSSFrame *f, FSSNotify notify) {
-    NSView *host = (__bridge NSView *)hostPtr;
-    FSSClip *clip = clips()[@(slot)];
-    if (!f || f->hidden) {
-        clip.hidden = YES;
-        return clip != nil;
-    }
-    if (!host.window) return false;
-    if (!clip) {
-        clip = [[FSSClip alloc] initWithFrame:NSZeroRect];
-        clip.wantsLayer = YES;
-        clip.layer.masksToBounds = YES;
-        FSSCard *card = [[FSSCard alloc] initWithFrame:NSZeroRect];
-        card.slot = slot;
-        card.controls = [NSMutableDictionary new];
-        card.epochs = [NSMutableDictionary new];
-        clip.card = card;
-        [clip addSubview:card];
-        [host addSubview:clip positioned:NSWindowAbove relativeTo:nil];
-        clips()[@(slot)] = clip;
-    }
-    clip.card.notify = notify;
-    // Everything here is in AppKit's points: egui's, times the zoom they carry.
-    CGFloat scale = f->ppp / host.window.backingScaleFactor;
-    double r[4], c[4];
-    for (int i = 0; i < 4; i++) {
-        r[i] = f->rect[i] * scale;
-        c[i] = f->clip[i] * scale;
-    }
-    CGFloat x0 = MAX(r[0], c[0]), y0 = MAX(r[1], c[1]);
-    CGFloat x1 = MIN(r[0] + r[2], c[0] + c[2]), y1 = MIN(r[1] + r[3], c[1] + c[3]);
-    if (x1 <= x0 || y1 <= y0) {
-        clip.hidden = YES;
-        return true;
-    }
-    NSRect visible = NSMakeRect(x0, y0, x1 - x0, y1 - y0);
-    if (!host.isFlipped) visible.origin.y = NSHeight(host.bounds) - NSMaxY(visible);
-    if (!NSEqualRects(clip.frame, visible)) clip.frame = visible;
-    clip.hidden = NO;
-    NSRect inside = NSMakeRect(r[0] - x0, r[1] - y0, r[2], r[3]);
-    if (!NSEqualRects(clip.card.frame, inside)) clip.card.frame = inside;
-    if (clip.card.signature != f->signature || fabs(clip.card.laidWidth - r[2]) > 0.01) {
-        clip.card.signature = f->signature;
-        clip.card.laidWidth = r[2];
-        [clip.card rebuild:f width:r[2]];
-    }
-    return true;
+@interface FSSDocument : NSView
+@end
+@implementation FSSDocument
+- (BOOL)isFlipped {return YES;}
+@end
+
+static NSColor *pageColor(NSArray *color) {
+    CGFloat a=[color[3] doubleValue];
+    return [NSColor colorWithSRGBRed:[color[0] doubleValue]/MAX(1,a) green:[color[1] doubleValue]/MAX(1,a)
+                               blue:[color[2] doubleValue]/MAX(1,a) alpha:a/255];
 }
+
+@interface FSSPreview : NSView
+@property(nonatomic,strong) NSImage *picture;
+@property(nonatomic,copy) NSString *path;
+@property(nonatomic,copy) NSNumber *generation;
+@property(nonatomic,strong) NSColor *background;
+@property(nonatomic,strong) NSColor *ink;
+@property(nonatomic,strong) NSImage *tile;
+@property(nonatomic) BOOL doodles;
+@end
+@implementation FSSPreview
+- (void)drawRect:(NSRect)dirty {
+    [self.background setFill]; NSRectFill(dirty);
+    if (self.picture) {
+        NSSize size=self.picture.size;
+        CGFloat scale=MAX(NSWidth(self.bounds)/MAX(1,size.width), NSHeight(self.bounds)/MAX(1,size.height));
+        CGFloat w=size.width*scale,h=size.height*scale;
+        [self.picture drawInRect:NSMakeRect(NSMidX(self.bounds)-w/2,NSMidY(self.bounds)-h/2,w,h)];
+    } else if(self.doodles && self.tile) {
+        CGImageRef mask=[self.tile CGImageForProposedRect:NULL context:nil hints:nil];
+        if(!mask) return;
+        CGContextRef context=NSGraphicsContext.currentContext.CGContext;
+        for(CGFloat x=0;x<NSWidth(self.bounds);x+=470) for(CGFloat y=NSHeight(self.bounds)-470;y>-470;y-=470) {
+            CGRect rect=CGRectMake(x,y,470,470);
+            CGContextSaveGState(context);
+            CGContextClipToMask(context,rect,mask);
+            CGContextSetFillColorWithColor(context,self.ink.CGColor);
+            CGContextFillRect(context,rect);
+            CGContextRestoreGState(context);
+        }
+    }
+}
+@end
+
+@interface FSSPage : FSSDocument <NSSearchFieldDelegate>
+@property(nonatomic,strong) NSScrollView *scroll;
+@property(nonatomic,strong) FSSDocument *doc;
+@property(nonatomic,strong) NSSearchField *search;
+@property(nonatomic,strong) NSButton *back;
+@property(nonatomic,strong) NSTextField *title;
+@property(nonatomic,strong) NSTextField *empty;
+@property(nonatomic,strong) NSTextField *previewTitle;
+@property(nonatomic,strong) FSSPreview *preview;
+@property(nonatomic,strong) NSMutableDictionary<NSNumber *,NSTextField *> *headers;
+@property(nonatomic,strong) NSMutableArray<NSButton *> *swatches;
+@property(nonatomic,strong) NSDictionary *meta;
+@property(nonatomic) CGFloat x;
+@property(nonatomic) CGFloat y;
+@property(nonatomic) CGFloat width;
+@property(nonatomic) FSSNotify notify;
+@end
+@implementation FSSPage
+- (void)goBack:(id)sender {self.notify(12,0,0,1,0,NULL,0);}
+- (void)swatch:(NSButton *)sender {self.notify(12,2,0,1,sender.tag,NULL,0);}
+- (void)controlTextDidChange:(NSNotification *)n {[self sendSearch];}
+- (void)sendSearch {
+    NSData *bytes=[self.search.stringValue dataUsingEncoding:NSUTF8StringEncoding];
+    self.notify(12,1,0,2,0,bytes.bytes,bytes.length);
+}
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)command {
+    if(command!=@selector(cancelOperation:)) return NO;
+    if(self.search.stringValue.length) {self.search.stringValue=@"";[self sendSearch];}
+    else [self goBack:nil];
+    return YES;
+}
+@end
+static FSSPage *page;
 
 void fs_settings_remove(void *hostPtr) {
     (void)hostPtr;
-    for (FSSClip *clip in clips().allValues) [clip removeFromSuperview];
+    for(FSSClip *clip in clips().allValues) clip.card.notify=NULL;
     [clips() removeAllObjects];
+    [page removeFromSuperview];
+    page=nil;
+}
+
+static NSTextField *pageHeading(NSView *parent, CGFloat size) {
+    NSTextField *label=[NSTextField labelWithString:@""];
+    label.font=[NSFont boldSystemFontOfSize:size];
+    label.lineBreakMode=NSLineBreakByTruncatingTail;
+    [parent addSubview:label];
+    return label;
+}
+
+void fs_settings_page(void *hostPtr,const double *rect,FSSStr data,FSSStr tile,FSSNotify notify) {
+    NSView *host=(__bridge NSView *)hostPtr;
+    NSDictionary *meta=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:(void *)data.ptr length:data.len freeWhenDone:NO] options:0 error:NULL];
+    NSDictionary *preview=meta[@"preview"];
+    if (page && (page.superview!=host || ![page.meta[@"account"] isEqual:meta[@"account"]] ||
+        (page.meta[@"preview"]!=nil)!=(preview!=nil))) fs_settings_remove(hostPtr);
+    if(!page) {
+        page=[FSSPage new];
+        page.headers=[NSMutableDictionary new];
+        page.swatches=[NSMutableArray new];
+        page.scroll=[NSScrollView new];
+        page.scroll.drawsBackground=NO;
+        page.scroll.hasVerticalScroller=YES;
+        page.scroll.autohidesScrollers=YES;
+        page.doc=[FSSDocument new];
+        page.scroll.documentView=page.doc;
+        [page addSubview:page.scroll];
+        page.back=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"chevron.left" accessibilityDescription:nil] target:page action:@selector(goBack:)];
+        page.back.bordered=NO;
+        [page.doc addSubview:page.back];
+        page.title=pageHeading(page.doc,preview?18:24);
+        page.empty=pageHeading(page.doc,14);
+        page.search=[NSSearchField new];
+        page.search.delegate=page;
+        [page.doc addSubview:page.search];
+        if(preview) {
+            page.preview=[FSSPreview new];
+            page.preview.tile=[[NSImage alloc] initWithData:[NSData dataWithBytes:tile.ptr length:tile.len]];
+            [page addSubview:page.preview];
+            page.previewTitle=pageHeading(page,18);
+        }
+        [host addSubview:page positioned:NSWindowAbove relativeTo:nil];
+    }
+    page.notify=notify;
+    page.meta=meta;
+    CGFloat scale=MAX(host.window.backingScaleFactor,1);
+    NSRect area=NSMakeRect(rect[0]/scale,rect[1]/scale,rect[2]/scale,rect[3]/scale);
+    if(!host.isFlipped) area.origin.y=NSHeight(host.bounds)-NSMaxY(area);
+    page.frame=area;
+    page.hidden=[meta[@"hidden"] boolValue];
+    CGFloat width=NSWidth(area),height=NSHeight(area);
+    CGFloat left=preview ? MIN(MAX(width*.42,220),MAX(width-120,width*.5)) : width;
+    page.scroll.frame=NSMakeRect(0,0,left,height);
+    CGFloat usable=page.scroll.contentSize.width;
+    page.width=preview ? MAX(100,usable-24) : MIN(MAX(0,usable-32),MAX(160,[meta[@"width"] doubleValue]));
+    page.x=(usable-page.width)/2;
+    page.back.frame=NSMakeRect(page.x,20,32,32);
+    page.back.accessibilityLabel=meta[@"back"];
+    page.back.toolTip=meta[@"back"];
+    page.title.stringValue=meta[@"title"];
+    page.title.frame=NSMakeRect(page.x+36,20,MAX(0,page.width-36),32);
+    page.search.hidden=preview!=nil;
+    if(!preview) {
+        page.search.frame=NSMakeRect(page.x,66,page.width,30);
+        page.search.placeholderString=meta[@"hint"];
+        page.search.accessibilityLabel=meta[@"hint"];
+        if(![page.search.stringValue isEqual:meta[@"query"]]) page.search.stringValue=meta[@"query"];
+    } else {
+        page.previewTitle.stringValue=preview[@"title"];
+        page.previewTitle.frame=NSMakeRect(left+12,16,MAX(0,width-left-24),26);
+        page.preview.frame=NSMakeRect(left,52,width-left,MAX(0,height-52));
+        NSString *path=[preview[@"image"] isKindOfClass:NSString.class]?preview[@"image"]:@"";
+        if(![path isEqual:page.preview.path] || ![preview[@"generation"] isEqual:page.preview.generation]){
+            page.preview.path=path;
+            page.preview.generation=preview[@"generation"];
+            page.preview.picture=nil;
+        }
+        page.preview.background=pageColor(preview[@"color"]);
+        page.preview.ink=pageColor(preview[@"ink"]);
+        page.preview.doodles=[preview[@"doodles"] boolValue];
+        [page.preview setNeedsDisplay:YES];
+    }
+    page.y=preview?62:104;
+    for(NSTextField *header in page.headers.allValues) header.hidden=YES;
+}
+
+void fs_settings_preview(const uint32_t *pixels, size_t width, size_t height) {
+    if (!page.preview || page.preview.picture || !width || !height) return;
+    NSBitmapImageRep *bitmap=[[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height bitsPerSample:8
+        samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bytesPerRow:width*4 bitsPerPixel:32];
+    if (!bitmap.bitmapData) return;
+    memcpy(bitmap.bitmapData,pixels,width*height*4);
+    NSImage *image=[[NSImage alloc] initWithSize:NSMakeSize(width,height)];
+    [image addRepresentation:bitmap];
+    page.preview.picture=image;
+}
+
+bool fs_settings(void *hostPtr,int slot,const FSSFrame *f,FSSNotify notify) {
+    (void)hostPtr;
+    FSSClip *clip=clips()[@(slot)];
+    if(!f) {
+        clip.card.notify=NULL;
+        [clip removeFromSuperview];
+        [clips() removeObjectForKey:@(slot)];
+        return false;
+    }
+    if(!clip) {
+        clip=[FSSClip new];
+        FSSCard *card=[FSSCard new];
+        card.slot=slot;
+        card.controls=[NSMutableDictionary new];
+        card.epochs=[NSMutableDictionary new];
+        clip.card=card;
+        [clip addSubview:card];
+        [page.doc addSubview:clip];
+        clips()[@(slot)]=clip;
+    }
+    if(f->title.len) {
+        NSTextField *header=page.headers[@(slot)];
+        if(!header) {header=pageHeading(page.doc,18);page.headers[@(slot)]=header;}
+        header.hidden=NO;
+        header.stringValue=sstr(f->title);
+        header.frame=NSMakeRect(page.x,page.y+12,page.width,24);
+        page.y+=44;
+    }
+    clip.card.notify=notify;
+    CGFloat width=page.width;
+    if(clip.card.signature!=f->signature || fabs(clip.card.laidWidth-width)>.01) {
+        clip.card.signature=f->signature;
+        clip.card.laidWidth=width;
+        CGFloat height=fs_settings_measure(f->rows,f->count,width);
+        clip.card.frame=NSMakeRect(0,0,width,height);
+        [clip.card rebuild:f width:width];
+    }
+    clip.frame=NSMakeRect(page.x,page.y,width,NSHeight(clip.card.frame));
+    page.y+=NSHeight(clip.frame)+8;
+    return true;
+}
+
+void fs_settings_finish(void) {
+    if(page.preview.path.length && !page.preview.picture && [page.preview.generation isKindOfClass:NSNumber.class])
+        page.preview.picture=settingsThumbnail(page.preview.path,1600);
+    NSArray *colors=page.meta[@"preview"][@"colors"];
+    NSInteger cols=MAX(1,(NSInteger)((page.width+8)/88));
+    for(NSUInteger i=0;i<colors.count;i++){
+        NSDictionary *item=colors[i];
+        if(page.swatches.count<=i){
+            NSButton *button=[NSButton buttonWithTitle:@"" target:page action:@selector(swatch:)];
+            button.bordered=NO;button.wantsLayer=YES;button.tag=i;
+            [page.doc addSubview:button];[page.swatches addObject:button];
+        }
+        NSButton *button=page.swatches[i];
+        button.frame=NSMakeRect(page.x+(page.width-(cols*88-8))/2+(i%cols)*88,page.y+(i/cols)*88,80,80);
+        button.layer.backgroundColor=pageColor(item[@"color"]).CGColor;
+        button.layer.borderColor=NSColor.controlAccentColor.CGColor;
+        button.layer.borderWidth=[item[@"selected"] boolValue]?3:0;
+        button.title=[item[@"theme"] boolValue]?item[@"name"]:@"";
+        button.toolTip=item[@"name"];button.accessibilityLabel=item[@"name"];
+        button.accessibilityValue=item[@"selected"];
+    }
+    while(page.swatches.count>colors.count){[page.swatches.lastObject removeFromSuperview];[page.swatches removeLastObject];}
+    page.y+=((colors.count+cols-1)/cols)*88;
+    page.empty.hidden=clips().count>0;
+    page.empty.stringValue=page.meta[@"empty"];
+    page.empty.frame=NSMakeRect(page.x,page.y+20,page.width,24);
+    page.doc.frame=NSMakeRect(0,0,page.scroll.contentSize.width,MAX(page.scroll.contentSize.height,page.y+48));
+    if([page.meta[@"focus"] boolValue]) {
+        [page.doc scrollPoint:NSZeroPoint];
+        [page.window makeFirstResponder:page.search];
+    }
 }
 
 // For the demo's checks: what is on screen, and the controls driven with real
@@ -572,13 +834,13 @@ bool fs_settings_probe(int step, char *out, size_t cap) {
 
 // One card's pixels, premultiplied RGBA, for the demo's screenshots.
 bool fs_settings_snapshot(int slot, uint8_t **rgba, int *width, int *height, int *x, int *y, void *hostPtr) {
-    FSSClip *clip = clips()[@(slot)];
     NSView *host = (__bridge NSView *)hostPtr;
-    if (!clip || clip.hidden || !host.window) return false;
+    if (slot!=0 || !page || page.hidden || !host.window) return false;
+    NSView *capture=page;
     CGFloat scale = host.window.backingScaleFactor;
-    NSRect b = clip.bounds;
-    NSBitmapImageRep *rep = [clip bitmapImageRepForCachingDisplayInRect:b];
-    [clip cacheDisplayInRect:b toBitmapImageRep:rep];
+    NSRect b = capture.bounds;
+    NSBitmapImageRep *rep = [capture bitmapImageRepForCachingDisplayInRect:b];
+    [capture cacheDisplayInRect:b toBitmapImageRep:rep];
     NSBitmapImageRep *out = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:rep.pixelsWide
         pixelsHigh:rep.pixelsHigh bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
         colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:rep.pixelsWide * 4 bitsPerPixel:32];
@@ -591,7 +853,7 @@ bool fs_settings_snapshot(int slot, uint8_t **rgba, int *width, int *height, int
     memcpy(*rgba, out.bitmapData, bytes);
     *width = (int)rep.pixelsWide;
     *height = (int)rep.pixelsHigh;
-    NSRect f = clip.frame;
+    NSRect f = capture.frame;
     CGFloat top = host.isFlipped ? NSMinY(f) : NSHeight(host.bounds) - NSMaxY(f);
     *x = (int)llround(NSMinX(f) * scale);
     *y = (int)llround(top * scale);

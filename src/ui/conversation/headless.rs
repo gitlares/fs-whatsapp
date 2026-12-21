@@ -2,6 +2,47 @@
 //! The app and the interactive demo always present rows through AppKit.
 use super::*;
 
+/// The headless shape assertions need a texture for the displayed frame only.
+pub(crate) enum FixtureFrame {
+    Ready(egui::TextureHandle),
+    Pending,
+    Unavailable,
+}
+
+pub(crate) fn fixture_playback(ctx: &egui::Context) -> std::sync::Arc<animation::Playback> {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<std::sync::Arc<animation::Playback>>(egui::Id::unique(
+            "headless-playback",
+        ))
+        .clone()
+    })
+}
+
+pub(crate) fn fixture_animation(
+    ui: &egui::Ui,
+    path: &std::path::Path,
+    rect: egui::Rect,
+    animate: bool,
+) -> FixtureFrame {
+    let ctx = ui.ctx();
+    let playback = fixture_playback(ctx);
+    match playback.frame(
+        path,
+        ui.is_rect_visible(rect),
+        animate,
+        ctx.cumulative_frame_nr(),
+        |delay| ctx.request_repaint_after(delay),
+    ) {
+        animation::Frame::Ready(image) => FixtureFrame::Ready(ctx.load_texture(
+            "headless-frame",
+            crate::bounded_image::texture_image((*image).clone()),
+            egui::TextureOptions::LINEAR,
+        )),
+        animation::Frame::Pending => FixtureFrame::Pending,
+        animation::Frame::Unavailable => FixtureFrame::Unavailable,
+    }
+}
+
 pub(super) struct View<'a> {
     pub(super) menu: MenuView<'a>,
     pub(super) loaded: &'a [Message],
@@ -6169,7 +6210,7 @@ pub(super) fn picture(
     if let Some(path) = &media.path {
         // Phones often leave a sticker's animated flag out, so a downloaded
         // file that says it moves is played as well.
-        let sticker = sticker.map(|animated| animated || crate::ui::picker::moves(ui.ctx(), path));
+        let sticker = sticker.map(|animated| animated || crate::ui::picker::moves(path));
         if sticker == Some(true) {
             let size = fit_sticker(
                 media.width.unwrap_or(180) as f32,
@@ -6187,8 +6228,8 @@ pub(super) fn picture(
                         view.player.status(&message.id).state,
                     );
                 let moving = view.animate && (sounding || response.hovered());
-                match animation::frame(ui, path, rect, moving) {
-                    animation::Frame::Ready(texture) => {
+                match fixture_animation(ui, path, rect, moving) {
+                    FixtureFrame::Ready(texture) => {
                         ui.painter().image(
                             texture.id(),
                             rect,
@@ -6201,7 +6242,7 @@ pub(super) fn picture(
                         theme::paint_icon(ui, Icon::Sticker, rect, 32.0, palette.secondary);
                         // A file that is gone or does not decode would stay
                         // this placeholder for good (#603).
-                        unreadable = matches!(frame, animation::Frame::Unavailable);
+                        unreadable = matches!(frame, FixtureFrame::Unavailable);
                     }
                 }
             }
@@ -6457,9 +6498,9 @@ fn motion_clip(
         .path
         .as_ref()
         .filter(|_| playing)
-        .map(|path| (path, animation::frame(ui, path, picture, view.animate)));
+        .map(|path| (path, fixture_animation(ui, path, picture, view.animate)));
     let icon = match (&frame, &motion.state) {
-        (Some((_, animation::Frame::Ready(texture))), _) => {
+        (Some((_, FixtureFrame::Ready(texture))), _) => {
             ui.painter().rect_filled(picture, 6.0, Color32::BLACK);
             paint_texture(
                 ui,
@@ -6470,13 +6511,13 @@ fn motion_clip(
             );
             Some(Icon::Pause)
         }
-        (Some((path, animation::Frame::Unavailable)), _) => {
+        (Some((path, FixtureFrame::Unavailable)), _) => {
             // No decoder here plays it: the system player gets the clip.
             actions.push(toggle());
             actions.push(Action::OpenFile((*path).clone()));
             Some(Icon::Play)
         }
-        (Some((_, animation::Frame::Pending)), _) => None,
+        (Some((_, FixtureFrame::Pending)), _) => None,
         (None, MediaState::Downloading) if playing => None,
         (None, MediaState::Failed(_)) => Some(Icon::CircleAlert),
         (None, _) => Some(Icon::Play),
@@ -6582,7 +6623,7 @@ pub(super) fn video(
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let playing = match (&media.path, gif) {
-        (Some(path), true) => Some(animation::frame(
+        (Some(path), true) => Some(fixture_animation(
             ui,
             path,
             rect,
@@ -6590,7 +6631,7 @@ pub(super) fn video(
         )),
         _ => None,
     };
-    if let Some(animation::Frame::Ready(texture)) = &playing {
+    if let Some(FixtureFrame::Ready(texture)) = &playing {
         if ui.is_rect_visible(rect) {
             ui.painter().image(
                 texture.id(),
@@ -6639,9 +6680,7 @@ pub(super) fn video(
                 }
                 (None, Some(path)) => {
                     ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
-                    if let animation::Frame::Ready(texture) =
-                        animation::frame(ui, path, rect, false)
-                    {
+                    if let FixtureFrame::Ready(texture) = fixture_animation(ui, path, rect, false) {
                         paint_texture(
                             ui,
                             fit_within(texture.resolution_vec2(), rect),
@@ -6664,7 +6703,7 @@ pub(super) fn video(
             match (&media.path, &media.state) {
                 (Some(_), _)
                     if state == Some(State::Loading)
-                        || matches!(playing, Some(animation::Frame::Pending)) =>
+                        || matches!(playing, Some(FixtureFrame::Pending)) =>
                 {
                     theme::paint_spinner(ui, disc, 24.0, Color32::WHITE)
                 }

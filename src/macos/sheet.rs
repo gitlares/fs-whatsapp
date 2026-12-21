@@ -1,10 +1,8 @@
 //! The window's dialogs as system sheets (`sheet.m`). `ui::native_dialogs`
 //! describes the open dialog as a [`Spec`]; this module sends it to AppKit as
 //! JSON, once per change, and queues what the person does as [`Event`]s that
-//! `ui::native_dialogs::apply` turns into the same `Action`s the egui dialog
-//! pushed. The sheet is an `NSAlert`, so the system gives it Liquid Glass and
-//! decides the transparency. Headless fixtures and any window that cannot host AppKit keep the egui
-//! dialogs, which stay the reference.
+//! `ui::native_dialogs::apply` turns into `Action`s. The sheet is an `NSAlert`, so the system gives it Liquid Glass and
+//! decides the transparency. Offline visual probes use the same sheet descriptions.
 use crate::macos::WindowHost;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::HashMap, ffi::c_void};
@@ -96,11 +94,25 @@ pub struct Picker {
     pub empty: String,
 }
 
+/// Coordinates are in source pixels. The preview is sampled at display size.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StickerMaker {
+    pub source: String,
+    pub width: u32,
+    pub height: u32,
+    pub crop: [u32; 3],
+    pub size_label: String,
+}
+
 /// Everything one sheet shows. The same `key` keeps the sheet up and updates
 /// what can change (buttons, error and status lines, the list); another key
 /// replaces it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Spec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maker: Option<StickerMaker>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stickers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub key: String,
@@ -125,6 +137,8 @@ pub struct Spec {
 /// `Spec::buttons`), changed a field, searched, toggled a row, or dismissed it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Event {
+    #[serde(default)]
+    pub crop: Option<[u32; 3]>,
     pub kind: String,
     /// The `Spec::key` of the sheet that sent it.
     #[serde(default)]

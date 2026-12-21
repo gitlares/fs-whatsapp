@@ -8,8 +8,8 @@
 // category bar and the Emoji, GIF and Stickers switch. Rust owns the rows, the
 // selection, the recent emoji and every action; this file draws what it is
 // handed and reports picks, typing, keys and clicks. Emoji are drawn by the
-// system's font (Apple Color Emoji) at the size the egui grid used. Lengths are
-// egui points: views scale them by `scale`.
+// system's font (Apple Color Emoji). The GIF and sticker grid recycles
+// visible buttons and renders the current decoded frame for each.
 
 static const CGFloat kMargin = 10, kSearchHeight = 34, kGap = 6, kRow = 40, kScrollbar = 6, kSwitchHeight = 28;
 
@@ -23,6 +23,7 @@ typedef struct {
     FSStr glyph, tip, key;
 } FSEmojiCat;
 
+typedef struct {size_t index; const uint32_t *pixels; size_t w,h;} FSPickerTile;
 typedef struct {
     double x, y, w, h, ppp;
     uint8_t hidden, focus, set_offset;
@@ -40,11 +41,16 @@ typedef struct {
     size_t columns;
     uint8_t reaction;
     FSStr title, summary, close;
+    FSStr media;
+    const FSPickerTile *images;
+    size_t count;
+    uint8_t reset;
 } FSEmojiFrame;
 
 typedef struct {
     double offset;
     uint8_t exists, searching;
+    size_t first,end,hover;
 } FSEmojiState;
 
 // kind: 1 pick (text; a: its place in the grid), 2 query (text), 3 key (a: 1 up, 2 down, 3 left, 4 right,
@@ -61,6 +67,7 @@ static NSColor *col(const uint8_t *c) {
     return [NSColor colorWithSRGBRed:c[0] / 255.0 green:c[1] / 255.0 blue:c[2] / 255.0 alpha:c[3] / 255.0];
 }
 
+@class FSPickerMedia;
 @class FSEmojiController;
 
 @interface FSEmojiItem : NSObject
@@ -101,6 +108,7 @@ static NSColor *col(const uint8_t *c) {
 @property(nonatomic, strong) NSView *root, *body;
 @property(nonatomic, strong) FSEmojiSearch *search;
 @property(nonatomic, strong) NSScrollView *scroll;
+@property(nonatomic, strong) FSPickerMedia *media;
 @property(nonatomic, strong) NSTableView *table;
 @property(nonatomic, strong) FSEmojiCategories *categories;
 @property(nonatomic, strong) NSSegmentedControl *tabs;
@@ -116,6 +124,217 @@ static NSColor *col(const uint8_t *c) {
 @property(nonatomic) NSUInteger signature;
 @property(nonatomic) BOOL building;
 - (void)emit:(int)kind text:(NSString *)text a:(double)a;
+@end
+
+@interface FSPickerCanvas : NSView
+@end
+@implementation FSPickerCanvas
+- (BOOL)isFlipped { return YES; }
+@end
+
+@interface FSPickerMedia : NSScrollView <NSTextFieldDelegate>
+@property(nonatomic,weak) FSEmojiController *owner;
+@property(nonatomic,strong) FSPickerCanvas *canvas;
+@property(nonatomic,strong) NSMutableDictionary<NSNumber *,NSButton *> *tiles;
+@property(nonatomic,strong) NSDictionary *spec;
+@property(nonatomic) CGFloat start,side;
+@property(nonatomic) NSInteger mode;
+@property(nonatomic) NSInteger hovered;
+@end
+
+@implementation FSPickerMedia
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self=[super initWithFrame:frame])) {
+        self.drawsBackground=NO;
+        self.hasVerticalScroller=YES;
+        self.autohidesScrollers=YES;
+        self.canvas=[FSPickerCanvas new];
+        self.documentView=self.canvas;
+        self.tiles=[NSMutableDictionary new];
+        self.contentView.postsBoundsChangedNotifications=YES;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scrolled:)
+            name:NSViewBoundsDidChangeNotification object:self.contentView];
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingInVisibleRect|NSTrackingActiveInKeyWindow owner:self userInfo:nil]];
+    }
+    return self;
+}
+- (void)scrolled:(NSNotification *)n { [self.owner emit:27 text:nil a:0]; }
+- (void)mouseMoved:(NSEvent *)event {
+    NSPoint p=[self.canvas convertPoint:event.locationInWindow fromView:nil];
+    NSInteger hit=0;
+    for (NSButton *b in self.tiles.allValues) if (NSPointInRect(p,b.frame)) hit=b.tag+1;
+    if (hit!=self.hovered) { self.hovered=hit; [self.owner emit:27 text:nil a:0]; }
+}
+- (void)mouseExited:(NSEvent *)e { self.hovered=0; [self.owner emit:27 text:nil a:0]; }
+- (void)controlTextDidChange:(NSNotification *)n {
+    NSTextField *field=n.object;
+    if(field.tag!=10) [self.owner emit:(int)field.tag text:field.stringValue a:0];
+}
+- (void)fieldDone:(NSTextField *)field {
+    [self.owner emit:field.tag==10?13:field.tag==11?19:16 text:field.stringValue a:0];
+}
+- (void)tap:(NSButton *)b {
+    [self.owner emit:(int)b.tag text:nil a:0];
+}
+- (void)choose:(NSButton *)b { [self.owner emit:8 text:nil a:b.tag]; }
+- (void)shelf:(NSButton *)b { [self.owner emit:9 text:nil a:b.tag]; }
+- (void)menuItem:(NSMenuItem *)item {
+    NSArray *args=item.representedObject;
+    [self.owner emit:(int)item.tag text:args.lastObject a:[args.firstObject doubleValue]];
+}
+- (NSButton *)button:(NSString *)name code:(NSInteger)code rect:(NSRect)rect {
+    NSButton *b=[NSButton buttonWithTitle:name target:self action:@selector(tap:)];
+    b.tag=code;
+    b.frame=rect;
+    b.controlSize=NSControlSizeSmall;
+    [self.canvas addSubview:b];
+    return b;
+}
+- (void)field:(NSString *)hint value:(NSString *)value tag:(NSInteger)tag rect:(NSRect)rect {
+    NSTextField *t=tag==10?[NSSecureTextField new]:[NSTextField new];
+    t.frame=rect; t.placeholderString=hint;t.stringValue=value;
+    t.tag=tag;t.target=self;t.delegate=self;t.action=@selector(fieldDone:);
+    t.bezelStyle=NSTextFieldRoundedBezel;
+    [self.canvas addSubview:t];
+}
+- (void)label:(NSString *)name rect:(NSRect)rect {
+    NSTextField *t=[NSTextField wrappingLabelWithString:name];
+    t.frame=rect; t.font=[NSFont systemFontOfSize:12];
+    [self.canvas addSubview:t];
+}
+- (void)build:(NSDictionary *)spec {
+    self.canvas.subviews=@[];
+    [self.tiles removeAllObjects];
+    CGFloat w=self.contentSize.width;
+    CGFloat y=0;
+    NSArray *actions=spec[@"actions"];
+    NSArray *shelves=spec[@"shelves"];
+    if (shelves.count) {
+        NSScrollView *bar=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,w,38)];
+        bar.drawsBackground=NO;
+        NSView *strip=[[NSView alloc] initWithFrame:NSMakeRect(0,0,shelves.count*36,36)];
+        bar.documentView=strip;
+        [self.canvas addSubview:bar];
+        NSArray *icons=@[@"clock",@"star",@"message"];
+        for (NSUInteger i=0;i<shelves.count;i++){
+            NSString *symbol=i<3?icons[i]:i+1==shelves.count?@"plus":@"face.smiling";
+            NSImage *icon=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:shelves[i]];
+            NSButton *b=[NSButton buttonWithImage:icon target:self action:@selector(shelf:)];
+            b.frame=NSMakeRect(i*36,0,34,34); b.toolTip=shelves[i]; b.tag=i;
+            [b setAccessibilityLabel:shelves[i]];
+            b.bordered=NO;
+            if ([spec[@"selected"] isEqual:@(i)]) {
+                b.contentTintColor=self.owner.accent;
+                b.wantsLayer=YES; b.layer.cornerRadius=7;
+                b.layer.backgroundColor=[self.owner.accent colorWithAlphaComponent:0.2].CGColor;
+                [strip scrollRectToVisible:b.frame];
+            }
+            [strip addSubview:b];
+        }
+        y+=40;
+    }
+    if ([spec[@"key"] boolValue]){
+        [self label:@"GIF search needs a valid GIPHY API key." rect:NSMakeRect(0,y,w,22)];
+        [self field:@"GIPHY API key" value:@"" tag:10 rect:NSMakeRect(0,y+24,w-160,24)];
+        [self button:@"developers.giphy.com" code:14 rect:NSMakeRect(w-152,y+24,152,24)];
+        y+=54;
+    }
+    if ([spec[@"add"] boolValue]) {
+        NSArray *f=spec[@"form"];
+        [self label:f[0] rect:NSMakeRect(0,y,w,20)];
+        [self field:f[1] value:f[8] tag:12 rect:NSMakeRect(0,y+22,w-200,25)];
+        [self button:f[2] code:17 rect:NSMakeRect(w-196,y+22,96,25)];
+        [self button:f[3] code:18 rect:NSMakeRect(w-98,y+22,96,25)];
+        [self label:f[4] rect:NSMakeRect(0,y+60,w,20)];
+        [self field:f[5] value:f[9] tag:11 rect:NSMakeRect(0,y+82,w-115,25)];
+        [self button:f[6] code:19 rect:NSMakeRect(w-110,y+82,110,25)];
+        [self button:f[7] code:20 rect:NSMakeRect(0,y+120,w,27)];
+        y+=151;
+    }
+    if ([spec[@"pack"] isKindOfClass:NSString.class]){
+        [self label:spec[@"pack"] rect:NSMakeRect(0,y+5,w-75,24)];
+        for (NSInteger i=0;i<2;i++){
+            if(i&&![spec[@"count"] integerValue])continue;
+            NSButton *b=[self button:@"" code:21+i rect:NSMakeRect(w-34*(i+1),y,32,26)];
+            b.image=[NSImage imageWithSystemSymbolName:i?@"arrowshape.turn.up.right":@"trash" accessibilityDescription:actions[i]];
+            b.toolTip=actions[i];
+        }
+        y+=32;
+    }
+    if ([spec[@"status"] length]) {
+        [self label:spec[@"status"] rect:NSMakeRect(0,y+5,w,48)];
+        y+=55;
+    }
+    self.start=y;
+    NSInteger cols=self.owner.columns;
+    self.side=w/cols;
+    y+=(([spec[@"count"] integerValue]+cols-1)/cols)*self.side;
+    if ([spec[@"more"] length]) {
+        [self button:spec[@"more"] code:15 rect:NSMakeRect(w/2-76,y+4,152,25)];
+        y+=34;
+    }
+    self.canvas.frame=NSMakeRect(0,0,w,MAX(y,self.contentSize.height));
+}
+- (void)refresh:(const FSEmojiFrame *)f state:(FSEmojiState *)out {
+    NSDictionary *spec=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:(void *)f->media.ptr length:f->media.len freeWhenDone:NO] options:0 error:nil];
+    NSMutableDictionary *layout=[spec mutableCopy];
+    [layout removeObjectsForKeys:@[@"menus",@"form"]];
+    if(f->reset||self.mode!=f->tab||![self.spec isEqual:layout]||fabs(NSWidth(self.canvas.frame)-self.contentSize.width)>0.5){
+        self.mode=f->tab;
+        self.spec=layout;
+        [self build:spec];
+    }
+    if(f->set_offset||f->reset)[self.canvas scrollPoint:NSZeroPoint];
+    NSRect visible=self.canvas.visibleRect;
+    size_t cols=self.owner.columns;
+    size_t count=[spec[@"count"] unsignedIntegerValue];
+    CGFloat side=MAX(self.side,1);
+    size_t first=(size_t)floor(MAX(0,NSMinY(visible)-self.start)/side)*cols;
+    size_t end=MIN(count,(size_t)ceil(MAX(0,NSMaxY(visible)-self.start)/side)*cols);
+    if(out){out->first=first;out->end=end;out->hover=self.hovered;}
+    for (NSNumber *key in self.tiles.allKeys) {
+        if(key.unsignedIntegerValue<first||key.unsignedIntegerValue>=end){
+            [self.tiles[key] removeFromSuperview]; [self.tiles removeObjectForKey:key];
+        }
+    }
+    for(size_t i=first;i<end;i++){
+        NSButton *b=self.tiles[@(i)];
+        if(!b) {
+            b=[NSButton buttonWithTitle:@"" target:self action:@selector(choose:)];
+            b.tag=i;b.bordered=NO;b.imagePosition=NSImageOnly;b.imageScaling=NSImageScaleProportionallyUpOrDown;
+            b.frame=NSMakeRect((i%cols)*side+3,self.start+(i/cols)*side+3,side-6,side-6);
+            [b setAccessibilityLabel:[NSString stringWithFormat:@"%@ %zu",str(f->tabs[f->tab]),i+1]];
+            [self.canvas addSubview:b];self.tiles[@(i)]=b;
+        }
+        if(f->tab==2){
+            id members=spec[@"menus"][@(i).stringValue];
+            b.enabled=![members isEqual:@NO];
+            if(b.enabled&&!b.menu){
+                NSMenu *menu=[NSMenu new];
+                NSArray *actions=spec[@"actions"];
+                void (^add)(NSString *,NSInteger,NSString *,BOOL)=^(NSString *name, NSInteger code,NSString *pack,BOOL checked){
+                    NSMenuItem *item=[menu addItemWithTitle:name action:@selector(menuItem:) keyEquivalent:@""];
+                    item.target=self;item.tag=code;item.representedObject=@[@(i),pack];item.state=checked?NSControlStateValueOn:NSControlStateValueOff;
+                };
+                BOOL fav=[spec[@"favorite"] boolValue];
+                add(actions[fav?3:2],fav?24:23,@"",NO);
+                if([spec[@"recent"] boolValue])add(actions[4],25,@"",NO);
+                for(NSArray *p in spec[@"local"])add(p[1],26,[p[0] stringValue],[members containsObject:p[0]]);
+                b.menu=menu;
+            }
+        }
+    }
+    for(size_t j=0;j<f->count;j++){
+        FSPickerTile tile=f->images[j];
+        NSButton *b=self.tiles[@(tile.index)];
+        if(!b||!tile.w||!tile.h)continue;
+        NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:tile.w pixelsHigh:tile.h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:tile.w*4 bitsPerPixel:32];
+        if(!rep.bitmapData)continue;
+        memcpy(rep.bitmapData,tile.pixels,tile.w*tile.h*4);
+        NSImage *image=[[NSImage alloc] initWithSize:NSMakeSize(tile.w,tile.h)];
+        [image addRepresentation:rep];b.image=image;
+    }
+}
 @end
 
 @implementation FSEmojiSearch
@@ -142,6 +361,7 @@ static NSColor *col(const uint8_t *c) {
     else if (command == @selector(insertNewline:)) key = 5;
     else if (command == @selector(cancelOperation:)) key = 6;
     else return NO;
+    if (self.owner.media && key <= 4) return NO;
     [self.owner emit:3 text:nil a:key];
     return YES;
 }
@@ -520,6 +740,8 @@ bool fs_emoji_panel(void *view, const FSEmojiFrame *f, FSEmojiState *out, FSEmoj
             c.search.programmatic = NO;
         }
         c.root.hidden = YES;
+        [c.media removeFromSuperview];
+        c.media = nil;
         c.summary.stringValue = @"";
         if (out) { out->exists = 1; out->offset = c.scroll.contentView.bounds.origin.y / c.scale; }
         return true;
@@ -541,7 +763,7 @@ bool fs_emoji_panel(void *view, const FSEmojiFrame *f, FSEmojiState *out, FSEmoj
     c.root.hidden = NO;
     if (!NSEqualRects(c.root.frame, rect)) c.root.frame = rect;
 
-    // The measures of the egui frame, inside its ten points of margin.
+    // Lay out the content inside a ten-point margin.
     CGFloat W = f->w, H = f->h, inner = W - 2 * kMargin, picker = H - 2 * kMargin;
     // A reaction trades the bottom switch for a two-line heading.
     CGFloat searchTop = kMargin + (f->reaction ? 44 : 0);
@@ -600,6 +822,20 @@ bool fs_emoji_panel(void *view, const FSEmojiFrame *f, FSEmojiState *out, FSEmoj
         if (tabs.selectedSegment != f->tab) tabs.selectedSegment = f->tab;
     }
 
+    c.scroll.hidden = c.categories.hidden = f->tab != 0;
+    if(f->tab){
+        if(!c.media){
+            c.media=[[FSPickerMedia alloc] initWithFrame:NSZeroRect];
+            c.media.owner=c;
+            [c.body addSubview:c.media];
+        }
+        CGFloat h=MAX(0,gridHeight+40);
+        c.media.frame=NSMakeRect(kMargin*s,y(gridTop,h),inner*s,h*s);
+        [c.media refresh:f state:out];
+    }else{
+        [c.media removeFromSuperview];
+        c.media=nil;
+    }
     NSString *hint = str(f->hint);
     if (![c.search.placeholderString isEqualToString:hint]) c.search.placeholderString = hint;
     NSString *label = str(f->label);

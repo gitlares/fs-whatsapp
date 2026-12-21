@@ -8,14 +8,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 
 use egui::ColorImage;
 use egui::load::{Bytes, BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
-use egui_extras::loaders::{
-    file_loader::FileLoader, gif_loader::GifLoader, svg_loader::SvgLoader, webp_loader::WebPLoader,
-};
 use image::ImageFormat;
 mod decode;
 use crate::image_cache::{BUDGET, Registry};
@@ -164,13 +161,14 @@ type Answer = Poll<Result<Arc<ColorImage>, String>>;
 struct Slot {
     request: u64,
     answer: Answer,
+    timing: Option<egui::FrameDurations>,
     // Jobs in the queue hold no pixels. Eviction releases the input at once.
     input: Option<Input>,
 }
 
 enum Input {
     Encoded(Bytes),
-    Frame(Arc<ColorImage>),
+    File(String),
 }
 
 type Cache = Arc<Mutex<HashMap<String, Slot>>>;
@@ -209,6 +207,7 @@ impl Work {
             Slot {
                 request,
                 answer: Poll::Pending,
+                timing: None,
                 input,
             },
         );
@@ -245,8 +244,8 @@ impl Work {
                 Poll::Ready(Err(err)) => err.len(),
                 Poll::Pending => match &slot.input {
                     Some(Input::Encoded(bytes)) => bytes.len(),
-                    // The specialized loader already accounts for the source frame.
-                    Some(Input::Frame(_)) | None => 0,
+                    Some(Input::File(path)) => path.len(),
+                    None => 0,
                 },
             })
             .sum()
@@ -278,7 +277,12 @@ impl Request {
         slot.input.take()
     }
 
+    #[cfg(test)]
     fn finish(self, result: Result<ColorImage, String>) {
+        self.complete(result, None)
+    }
+
+    fn complete(self, result: Result<ColorImage, String>, timing: Option<egui::FrameDurations>) {
         let cost = result
             .as_ref()
             .ok()
@@ -300,6 +304,7 @@ impl Request {
             if let Some(bytes) = cost {
                 self.residency.sized(&self.uri, bytes);
             }
+            slot.timing = timing;
             slot.answer = Poll::Ready(result.map(Arc::new));
         }
         crate::macos::wake_process();
@@ -322,7 +327,7 @@ const SCALE_STEP: u32 = 64;
 /// The texture still reports the picture's own size, so layout is unchanged.
 ///
 /// GIF, WebP and SVG files keep their plain URI: egui animates the first two
-/// by their extension, and only egui_extras' loader draws the third.
+/// by their extension, and vector icons need their original size hint.
 pub fn scaled_uri(path: &std::path::Path, size: egui::Vec2, pixels_per_point: f32) -> String {
     resized_uri(path, size, pixels_per_point, SCALED)
 }
@@ -384,9 +389,6 @@ fn parse_scaled(uri: &str) -> Option<(Resize, &str)> {
 /// Register only the file reader and our dispatcher. In particular there
 /// is no unrestricted still-image loader to fall through to on an error.
 pub fn install(ctx: &egui::Context) {
-    if !ctx.is_loader_installed(FileLoader::ID) {
-        ctx.add_bytes_loader(Arc::new(FileLoader::default()));
-    }
     if !ctx.is_loader_installed(BoundedImageLoader::ID) {
         ctx.add_image_loader(Arc::new(BoundedImageLoader::default()));
     }
@@ -395,46 +397,139 @@ pub fn install(ctx: &egui::Context) {
 #[derive(Default)]
 struct BoundedImageLoader {
     work: Work,
-    // Do not initialize animation caches or an SVG renderer for native views.
-    gif: OnceLock<GifLoader>,
-    webp: OnceLock<WebPLoader>,
-    svg: OnceLock<SvgLoader>,
 }
 
 impl BoundedImageLoader {
     const ID: &'static str = concat!(module_path!(), "::BoundedImageLoader");
+}
 
-    fn delegates(&self) -> impl Iterator<Item = &dyn ImageLoader> {
-        [
-            self.gif.get().map(|v| v as &dyn ImageLoader),
-            self.webp.get().map(|v| v as &dyn ImageLoader),
-            self.svg.get().map(|v| v as &dyn ImageLoader),
-        ]
-        .into_iter()
-        .flatten()
+impl Input {
+    /// Read local files on the same two workers that decode them. The file
+    /// name is literal, including spaces, percent signs and hash marks.
+    fn bytes(self, bound: Bound) -> Result<Bytes, String> {
+        use std::io::Read;
+        let path = match self {
+            Input::Encoded(bytes) => return Ok(bytes),
+            Input::File(path) => path,
+        };
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() > bound.max_alloc {
+            return Err("Unsupported image file or size".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(bound.max_alloc + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > bound.max_alloc {
+            return Err("Image too large".into());
+        }
+        Ok(bytes.into())
     }
+}
 
-    fn queue(
-        &self,
-        ctx: &egui::Context,
-        uri: &str,
-        input: Input,
-        resize: Option<Resize>,
-        side: u32,
-    ) {
-        let bound = bound_for(file_of(uri));
-        let request = self.work.begin(ctx, uri, Some(input));
-        decode_later(Box::new(move |scratch| {
-            let Some(input) = request.take_input() else {
-                return;
-            };
-            let result = match input {
-                Input::Encoded(bytes) => decode_into(&bytes, bound, resize, side, scratch),
-                Input::Frame(frame) => Ok(fit(&frame, side)),
-            };
-            request.finish(result);
-        }));
+fn vector_icon(bytes: &[u8], hint: SizeHint, side: u32) -> Result<ColorImage, String> {
+    let tree =
+        resvg::usvg::Tree::from_data(bytes, &Default::default()).map_err(|e| e.to_string())?;
+    let w = tree.size().width();
+    let h = tree.size().height();
+    let (x, y) = match hint {
+        SizeHint::Scale(s) => (s.0, s.0),
+        SizeHint::Width(n) => (n as f32 / w, n as f32 / w),
+        SizeHint::Height(n) => (n as f32 / h, n as f32 / h),
+        SizeHint::Size {
+            width,
+            height,
+            maintain_aspect_ratio,
+        } => {
+            let (x, y) = (width as f32 / w, height as f32 / h);
+            if maintain_aspect_ratio {
+                (x.min(y), x.min(y))
+            } else {
+                (x, y)
+            }
+        }
+    };
+    let cap = side.min(THUMBNAIL.max_side) as f32;
+    let factor = (cap / (x * w).max(y * h)).min(1.);
+    let width = (x * w * factor).round().max(1.) as u32;
+    let height = (y * h * factor).round().max(1.) as u32;
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(width, height).ok_or("Invalid vector dimensions")?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(width as f32 / w, height as f32 / h),
+        &mut pixmap.as_mut(),
+    );
+    Ok(
+        ColorImage::from_rgba_premultiplied([width as usize, height as usize], pixmap.data())
+            .with_source_size(egui::vec2(w, h)),
+    )
+}
+
+/// Remaining indexed thumbnails need only the requested frame and the
+/// timing table. Full media playback belongs to the native view.
+fn indexed_frame(
+    bytes: &[u8],
+    kind: Route,
+    index: usize,
+    bound: Bound,
+    side: u32,
+    timing: &mut Option<egui::FrameDurations>,
+) -> Result<ColorImage, String> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let input = std::io::Cursor::new(bytes);
+    let limits = decode::limits(bound);
+    let frames = match kind {
+        Route::Gif => {
+            let mut gif = image::codecs::gif::GifDecoder::new(input).map_err(|e| e.to_string())?;
+            gif.set_limits(limits).map_err(|e| e.to_string())?;
+            gif.into_frames()
+        }
+        Route::WebP => {
+            let mut webp =
+                image::codecs::webp::WebPDecoder::new(input).map_err(|e| e.to_string())?;
+            webp.set_limits(limits).map_err(|e| e.to_string())?;
+            if !webp.has_animation() && index == 0 {
+                drop(webp);
+                return decode_into(bytes, bound, None, side, &mut Vec::new());
+            }
+            webp.into_frames()
+        }
+        _ => unreachable!(),
+    };
+    let mut times = Vec::new();
+    let mut chosen = None;
+    let mut total = 0u64;
+    for (n, frame) in frames.take(150).enumerate() {
+        let frame = frame.map_err(|e| e.to_string())?;
+        total = total.saturating_add(frame.buffer().as_raw().len() as u64);
+        if total > bound.max_alloc {
+            break;
+        }
+        times.push(
+            std::time::Duration::from(frame.delay()).max(std::time::Duration::from_millis(10)),
+        );
+        if index == n {
+            let b = frame.buffer();
+            let image = ColorImage::from_rgba_unmultiplied(
+                [b.width() as usize, b.height() as usize],
+                b.as_raw(),
+            );
+            chosen = Some(if b.width().max(b.height()) > side {
+                fit(&image, side)
+            } else {
+                image
+            });
+            if index > 0 {
+                break;
+            }
+        }
     }
+    if index == 0 && times.len() > 1 {
+        *timing = Some(egui::FrameDurations::new(times));
+    }
+    chosen.ok_or_else(|| "Image frame unavailable".into())
 }
 
 /// A decode waiting for a worker, given the worker's scratch buffer.
@@ -627,82 +722,101 @@ impl ImageLoader for BoundedImageLoader {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, hint: SizeHint) -> ImageLoadResult {
+        let indexed = egui::decode_animated_image_uri(uri).ok();
+        let base = indexed.map_or(uri, |(file, _)| file);
         if let Some(result) = self.work.answer(uri) {
+            if indexed.is_some() {
+                let timing = self
+                    .work
+                    .locked()
+                    .get_mut(uri)
+                    .and_then(|slot| slot.timing.take());
+                if let Some(timing) = timing {
+                    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(base), timing));
+                }
+            }
             return result;
         }
-        let base = egui::decode_animated_image_uri(uri).map_or(uri, |(base, _)| base);
-        let (resize, file) = match parse_scaled(base) {
-            Some((resize, file)) => (Some(resize), file),
-            None => (None, base),
+        let (resize, file) = parse_scaled(base).map_or((None, base), |(r, f)| (Some(r), f));
+        let input = match ctx.try_load_bytes(file) {
+            Ok(BytesPoll::Ready { bytes, .. }) => Input::Encoded(bytes),
+            Ok(BytesPoll::Pending { size }) => return Ok(ImagePoll::Pending { size }),
+            Err(err) => match file.strip_prefix("file://") {
+                Some(path) => Input::File(path.to_owned()),
+                None => return Err(err),
+            },
         };
-        let bytes = match ctx.try_load_bytes(file)? {
-            BytesPoll::Ready { bytes, .. } => bytes,
-            BytesPoll::Pending { size } => return Ok(ImagePoll::Pending { size }),
-        };
-        let side = texture_side(ctx);
-        let delegate: Option<&dyn ImageLoader> = match route(&bytes, base != uri) {
-            Route::Gif => Some(self.gif.get_or_init(GifLoader::default)),
-            Route::WebP => Some(self.webp.get_or_init(WebPLoader::default)),
-            Route::Vector if resize.is_none() => Some(self.svg.get_or_init(SvgLoader::default)),
-            Route::Still | Route::Vector => None,
-        };
-        if let Some(loader) = delegate {
-            match loader.load(ctx, uri, hint)? {
-                ImagePoll::Ready { image } if image.width().max(image.height()) > side as usize => {
-                    self.queue(ctx, uri, Input::Frame(image), None, side);
-                }
-                poll => return Ok(poll),
-            }
-        } else {
-            self.queue(ctx, uri, Input::Encoded(bytes), resize, side);
-            if resize.is_some() {
-                // A later full-size view reads its own copy from the file.
-                for loader in ctx.loaders().bytes.lock().iter() {
-                    loader.forget(file);
-                }
+        if resize.is_some() && matches!(input, Input::Encoded(_)) {
+            for loader in ctx.loaders().bytes.lock().iter() {
+                loader.forget(file);
             }
         }
+        let bound = bound_for(file);
+        let side = texture_side(ctx);
+        let index = indexed.map(|(_, i)| i);
+        let vector = resize.is_none() && file.to_ascii_lowercase().ends_with(".svg");
+        // A small embedded icon must be available on its first paint. Returning
+        // Pending draws a spinner and keeps an otherwise idle window awake.
+        if vector
+            && file.starts_with("bytes://")
+            && let Input::Encoded(bytes) = &input
+            && bytes.len() <= 32 * 1024
+            && route(bytes, false) == Route::Vector
+        {
+            let request = self.work.begin(ctx, uri, None);
+            let icon = vector_icon(bytes, hint, side);
+            request.complete(icon, None);
+            return self
+                .work
+                .answer(uri)
+                .unwrap_or(Ok(ImagePoll::Pending { size: None }));
+        }
+        let request = self.work.begin(ctx, uri, Some(input));
+        decode_later(Box::new(move |scratch| {
+            let Some(input) = request.take_input() else {
+                return;
+            };
+            let mut timing = None;
+            let result =
+                input
+                    .bytes(bound)
+                    .and_then(|bytes| match route(&bytes, index.is_some()) {
+                        kind @ (Route::Gif | Route::WebP) => indexed_frame(
+                            &bytes,
+                            kind,
+                            index.unwrap_or_default(),
+                            bound,
+                            side,
+                            &mut timing,
+                        ),
+                        Route::Vector if vector => vector_icon(&bytes, hint, side),
+                        _ => decode_into(&bytes, bound, resize, side, scratch),
+                    });
+            request.complete(result, timing);
+        }));
         Ok(ImagePoll::Pending { size: None })
     }
 
     fn forget(&self, uri: &str) {
         let mut cache = self.work.locked();
         cache.remove(uri);
-        if !cache.is_empty() && (self.gif.get().is_some() || self.webp.get().is_some()) {
+        if uri.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("gif") || ext.eq_ignore_ascii_case("webp")
+        }) {
             cache.retain(|key, _| {
-                !key.strip_prefix(uri)
-                    .is_some_and(|suffix| suffix.starts_with('#'))
+                !egui::decode_animated_image_uri(key).is_ok_and(|(file, _)| file == uri)
             });
-        }
-        drop(cache);
-        for loader in self.delegates() {
-            loader.forget(uri);
         }
     }
 
     fn forget_all(&self) {
         self.work.locked().clear();
-        for loader in self.delegates() {
-            loader.forget_all();
-        }
     }
-
     fn byte_size(&self) -> usize {
         self.work.byte_size()
-            + self
-                .delegates()
-                .map(|loader| loader.byte_size())
-                .sum::<usize>()
     }
-
     fn has_pending(&self) -> bool {
-        self.work.has_pending() || self.delegates().any(|loader| loader.has_pending())
-    }
-
-    fn end_pass(&self, pass: u64) {
-        if let Some(svg) = self.svg.get() {
-            svg.end_pass(pass);
-        }
+        self.work.has_pending()
     }
 }
 
@@ -1013,11 +1127,9 @@ mod tests {
         );
     }
 
-    /// Through every installed loader, as a draw would ask. GIF and WebP are
-    /// deferred to egui_extras' own loaders, which decode a frame at any size,
-    /// so the loader above them is what keeps those inside the texture side.
+    /// Both animation frames and stills respect the reported texture bounds.
     #[test]
-    fn the_installed_loaders_fit_what_egui_extras_decodes_to_the_texture_side() {
+    fn indexed_animations_and_stills_fit_the_texture_side() {
         let ctx = egui::Context::default();
         report(&ctx, NARROW);
         install(&ctx);
@@ -1071,11 +1183,11 @@ mod tests {
     fn dropping_a_window_cancels_queued_pixels_and_encoded_bytes() {
         let ctx = egui::Context::default();
         let loader = BoundedImageLoader::default();
-        let frame = Arc::new(ColorImage::new([1, 1], vec![Color32::RED]));
+        let frame: Arc<[u8]> = vec![0; 64].into();
         let pending = loader.work.begin(
             &ctx,
             "bytes://wide.gif#0",
-            Some(Input::Frame(Arc::clone(&frame))),
+            Some(Input::Encoded(Bytes::Shared(Arc::clone(&frame)))),
         );
         let encoded = loader.work.begin(
             &ctx,
@@ -1090,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn still_thumbnails_do_not_initialize_specialized_loaders() {
+    fn still_thumbnails_and_icons_share_one_loader() {
         let ctx = egui::Context::default();
         let loader = BoundedImageLoader::default();
         ctx.include_bytes("bytes://thumb".to_owned(), gif(16, 8));
@@ -1098,15 +1210,14 @@ mod tests {
             resolve(&loader, &ctx, "bytes://thumb"),
             Ok(ImagePoll::Ready { .. })
         ));
-        assert_eq!(loader.delegates().count(), 0);
+        assert_eq!(loader.byte_size(), 16 * 8 * 4);
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="5"/></svg>"#;
         ctx.include_bytes("bytes://icon.svg".to_owned(), svg.as_slice());
         assert!(matches!(
             resolve(&loader, &ctx, "bytes://icon.svg"),
             Ok(ImagePoll::Ready { .. })
         ));
-        assert_eq!(loader.delegates().count(), 1);
-        assert!(loader.svg.get().is_some());
+        assert_eq!(loader.byte_size(), (16 * 8 + 16 * 16) * 4);
     }
 
     #[test]

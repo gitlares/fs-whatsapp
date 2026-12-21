@@ -51,7 +51,7 @@ pub fn sync_history(app: &mut App, ctx: &egui::Context, host: crate::macos::Wind
     let modal = ctx.graphics(|g| {
         g.get(egui::LayerId::new(
             egui::Order::Foreground,
-            crate::ui::dialogs::modal_id(),
+            egui::Id::unique("dialog"),
         ))
         .is_some_and(|list| list.all_entries().next().is_some())
     });
@@ -1075,7 +1075,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 if super::menu::item(ui, Some(Icon::Search), search_label.as_ref())
                                 {
                                     app.actions.push(
-                                        if super::pane::search_active(app, &more.ctx) {
+                                        if super::right::search_active(app, &more.ctx) {
                                             Action::CloseChatSearch
                                         } else {
                                             Action::OpenChatSearch
@@ -1253,7 +1253,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                             }
                         }
                     }
-                    let searching = super::pane::search_active(app, ui.ctx());
+                    let searching = super::right::search_active(app, ui.ctx());
                     if !folded {
                         let tip = format!(
                             "{} ({})",
@@ -3977,6 +3977,8 @@ mod headless;
 #[cfg(test)]
 use headless::*;
 #[cfg(test)]
+pub(crate) use headless::{FixtureFrame, fixture_animation, fixture_playback};
+#[cfg(test)]
 pub(crate) use headless::{PICTURE_HEIGHT, PICTURE_WIDTH, SelectionLeash};
 
 /// The typing bubble's rect, recorded each frame it is drawn.
@@ -5838,7 +5840,7 @@ pub(crate) fn sound_in_step(
     let was =
         ctx.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default::<bool>(id), playing));
     if playing && !was {
-        animation::restart(ctx, path);
+        headless::fixture_playback(ctx).restart(path);
     }
     playing
 }
@@ -5924,6 +5926,7 @@ fn corner_badge(
 
 /// What "Fill the window" does: the video covers the window, starting it
 /// when it is not the one loaded.
+#[cfg(test)]
 fn expand_video_action(message: &str, path: &Path) -> Action {
     Action::ExpandVideo {
         message: message.to_owned(),
@@ -5933,6 +5936,7 @@ fn expand_video_action(message: &str, path: &Path) -> Action {
 
 /// What the video controls need besides the video: the bubble and the view
 /// covering the window share them.
+#[cfg(test)]
 pub(crate) struct VideoControls<'a> {
     pub player: &'a crate::video::Player,
     pub locale: crate::i18n::Locale,
@@ -5946,6 +5950,7 @@ pub(crate) struct VideoControls<'a> {
 
 /// Play/pause, the time, a seek bar, a sound switch, and the switch between
 /// the message and the whole window, along the bottom of a playing video.
+#[cfg(test)]
 pub(crate) fn video_controls(
     ui: &mut egui::Ui,
     controls: &VideoControls<'_>,

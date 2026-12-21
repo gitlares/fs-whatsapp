@@ -3,9 +3,9 @@
 //! the Emoji, GIF and Stickers switch. Rust still owns the rows, the recent
 //! emoji, the selection and every action: `ui::picker` describes the panel each
 //! frame as plain data and turns what comes back (a pick, typing, keys, a
-//! category, a tab) into the `Action`s the egui picker pushed. Headless
-//! fixtures keep the egui picker,
-//! which stays the reference.
+//! category, a tab) into the same actions. For GIFs and stickers, AppKit
+//! reports the visible range, Rust supplies the decoded frames, and AppKit
+//! copies only those pixels during the call. Offline tests use the same events.
 use crate::macos::WindowHost;
 use std::{
     cell::RefCell,
@@ -28,6 +28,14 @@ struct FfiCat {
     glyph: FfiStr,
     tip: FfiStr,
     key: FfiStr,
+}
+
+#[repr(C)]
+struct Tile {
+    index: usize,
+    pixels: *const u32,
+    w: usize,
+    h: usize,
 }
 
 #[repr(C)]
@@ -60,6 +68,10 @@ struct FfiFrame {
     title: FfiStr,
     summary: FfiStr,
     close: FfiStr,
+    media: FfiStr,
+    images: *const Tile,
+    count: usize,
+    reset: u8,
 }
 
 #[repr(C)]
@@ -68,6 +80,9 @@ struct FfiState {
     offset: f64,
     exists: u8,
     searching: u8,
+    first: usize,
+    end: usize,
+    hover: usize,
 }
 
 type Notify = extern "C" fn(i32, *const u8, usize, f64);
@@ -116,8 +131,10 @@ pub(crate) struct Category {
 
 /// A queued pick belongs to the account, chat and message that drew it.
 /// These identifiers never cross the AppKit boundary.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
+    pub tab: u8,
+    pub revision: u64,
     pub account: crate::model::AccountId,
     pub chat: Option<String>,
     pub message: Option<String>,
@@ -131,10 +148,12 @@ pub(crate) struct Reaction {
 
 /// What one frame asks of the panel.
 pub(crate) struct Frame {
+    pub media: String,
+    pub pictures: Vec<(usize, std::sync::Arc<crate::model::RgbaImage>)>,
     pub target: Target,
     pub columns: usize,
     pub reaction: Option<Reaction>,
-    /// The glass's outer rectangle, in egui points.
+    /// The glass's outer rectangle, in logical points.
     pub rect: [f32; 4],
     pub hidden: bool,
     pub focus: bool,
@@ -163,6 +182,7 @@ pub(crate) enum Event {
     Jump(String),
     Tab(usize),
     Focus(bool),
+    Media(i32, String, usize),
 }
 
 /// A key the search field hands over: the grid's arrows, Enter and Escape.
@@ -181,6 +201,9 @@ struct State {
     events: Vec<Event>,
     pending: Option<Frame>,
     visible: Option<Target>,
+    viewport: Option<(usize, usize, Option<usize>)>,
+    #[cfg(any(test, feature = "demo"))]
+    fixture: Vec<Event>,
     last_hash: Option<u64>,
     exists: bool,
     offset: f32,
@@ -203,15 +226,48 @@ pub(crate) fn offset() -> f32 {
 
 /// Whether the panel's search field has the keyboard.
 pub(crate) fn searching() -> bool {
-    with(|state| state.searching)
+    with(|state| {
+        #[cfg(any(test, feature = "demo"))]
+        if state.host == 0 {
+            return state.pending.as_ref().is_some_and(|p| p.focus);
+        }
+        state.searching
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn media_spec() -> Option<serde_json::Value> {
+    with(|s| serde_json::from_str(&s.pending.as_ref()?.media).ok())
 }
 
 pub(crate) fn submit(frame: Frame) {
     with(|state| state.pending = Some(frame));
 }
 
+pub(crate) fn withdraw() {
+    with(|s| {
+        s.pending = None;
+        s.visible = None;
+        s.events.clear();
+        s.viewport = None;
+        #[cfg(any(test, feature = "demo"))]
+        s.fixture.clear();
+    });
+}
+pub(crate) fn viewport() -> (usize, usize, Option<usize>) {
+    with(|s| s.viewport.unwrap_or((0, 25, None)))
+}
+#[cfg(any(test, feature = "demo"))]
+pub(crate) fn fixture_event(e: Event) {
+    with(|s| s.fixture.push(e));
+}
+
 pub(crate) fn take_events(target: &Target) -> Vec<Event> {
     with(|state| {
+        #[cfg(any(test, feature = "demo"))]
+        if !state.fixture.is_empty() {
+            return std::mem::take(&mut state.fixture);
+        }
         if state.visible.as_ref() != Some(target) {
             state.events.clear();
             return Vec::new();
@@ -244,9 +300,17 @@ extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64) {
         5 => Event::Tab(a.max(0.0) as usize),
         6 => Event::Focus(true),
         7 => Event::Focus(false),
+        8..=26 => Event::Media(kind, text(), a.max(0.) as usize),
+        27 => {
+            super::wake_process();
+            return;
+        }
         _ => return,
     };
     with(|state| {
+        if let Event::Focus(focused) = &event {
+            state.searching = *focused;
+        }
         state.events.push(event);
         super::wake_process();
     });
@@ -315,7 +379,21 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
             key: FfiStr::of(&cat.key),
         })
         .collect();
+    let images: Vec<Tile> = pending
+        .pictures
+        .iter()
+        .map(|(index, image)| Tile {
+            index: *index,
+            pixels: image.words.as_ptr(),
+            w: image.size[0],
+            h: image.size[1],
+        })
+        .collect();
     let call = FfiFrame {
+        media: FfiStr::of(&pending.media),
+        images: images.as_ptr(),
+        count: images.len(),
+        reset: u8::from(with(|s| s.visible.as_ref() != Some(&pending.target))),
         x: f64::from(pending.rect[0]),
         y: f64::from(pending.rect[1]),
         w: f64::from(pending.rect[2]),
@@ -359,6 +437,13 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     let created = with(|state| {
         let created = ok && !state.exists;
         state.exists = ok;
+        let next = if ok && pending.tab != 0 {
+            Some((out.first, out.end, out.hover.checked_sub(1)))
+        } else {
+            None
+        };
+        let changed = state.viewport != next;
+        state.viewport = next;
         state.visible = ok.then_some(pending.target);
         if ok && resend {
             state.last_hash = Some(hash);
@@ -367,7 +452,7 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
             state.offset = out.offset as f32;
             state.searching = out.searching != 0;
         }
-        created
+        created || changed
     });
     if created {
         super::wake_process();
@@ -431,6 +516,8 @@ mod tests {
 
     fn target(message: Option<&str>) -> Target {
         Target {
+            tab: 0,
+            revision: 0,
             account: crate::model::AccountId("demo".into()),
             chat: Some("fixture".into()),
             message: message.map(String::from),
@@ -485,6 +572,8 @@ mod tests {
     fn rows_hash_apart_only_when_their_content_differs() {
         let frame = |text: &str| Frame {
             target: target(None),
+            media: String::new(),
+            pictures: vec![],
             columns: 10,
             reaction: None,
             rect: [0.0; 4],

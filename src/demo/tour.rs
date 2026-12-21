@@ -13,7 +13,7 @@ pub use session::respond;
 
 use crate::{
     app::App,
-    model::{Content, Page, StickerShelf},
+    model::{Content, Page},
     settings::ThemeChoice,
     ui::focus::Stop,
 };
@@ -25,6 +25,60 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Headless tours have no AppKit view tree. Expose the same scripted targets
+/// to their pointer driver and dispatch through the actual inspector commands.
+pub(crate) fn chat_search_fixture(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
+    let origin = ui.available_rect_before_wrap().min;
+    let title = crate::i18n::gettext(app.locale, "Search messages");
+    ui.painter().text(
+        origin + vec2(58.0, 20.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        crate::theme::semibold(16.0),
+        app.palette.text,
+    );
+    let mut click = None;
+    if app.chat_search_calendar {
+        let month = app.chat_search_month.first_of_month();
+        let lead = i32::from(month.weekday().to_monday_zero_offset());
+        for day in 1..=month.days_in_month() {
+            let i = lead + i32::from(day) - 1;
+            let id = egui::Id::unique(("chat-search-day", month.year(), month.month(), day));
+            let rect = Rect::from_min_size(
+                origin + vec2(14.0 + (i % 7) as f32 * 30.0, 144.0 + (i / 7) as f32 * 30.0),
+                vec2(30.0, 30.0),
+            );
+            if ui.interact(rect, id, egui::Sense::click()).clicked() {
+                click = Some(100 + i32::from(day));
+            }
+        }
+    } else {
+        for (index, hit) in app.chat_search_hits.iter().enumerate() {
+            let id = egui::Id::unique(("chat-search-hit", &hit.id));
+            let rect = Rect::from_min_size(
+                origin + vec2(14.0, 144.0 + index as f32 * 60.0),
+                vec2(ui.available_width() - 28.0, 60.0),
+            );
+            let line = hit
+                .text_matching(app.chat_search.trim())
+                .unwrap_or_else(|| hit.summary());
+            ui.painter().text(
+                rect.left_center(),
+                egui::Align2::LEFT_CENTER,
+                line,
+                crate::theme::regular(13.5),
+                app.palette.text,
+            );
+            if ui.interact(rect, id, egui::Sense::click()).clicked() {
+                click = Some(1000 + index as i32);
+            }
+        }
+    }
+    if let Some(code) = click {
+        crate::ui::pane::command(app, code, overlay);
+    }
+}
 
 const PHOTO_CAPTION: &str = "Launch day ⚡";
 /// Length of the input-driven launch tour, excluding its optional start delay.
@@ -334,6 +388,7 @@ fn script() -> Vec<Cue> {
     add(17.4, Click(left));
     add(18.0, Move(Sticker));
     add(18.5, Click(left));
+    add(19.4, Press(egui::Key::Escape, Modifiers::NONE));
     add(
         20.2,
         Key(egui::Key::ArrowDown, Modifiers::ALT, "Alt + ↓ · Next chat"),
@@ -448,6 +503,8 @@ pub struct Tour {
     previous: f32,
     pointer: Pos2,
     motion: Option<(f32, Pos2, Pos2)>,
+    settings_target: Option<&'static str>,
+    settings_menu: bool,
     labels: HashMap<String, Pos2>,
     trace: Vec<Trace>,
     trace_path: Option<PathBuf>,
@@ -497,6 +554,8 @@ impl Tour {
             previous: 0.0,
             pointer: pos2(680.0, 440.0),
             motion: None,
+            settings_target: None,
+            settings_menu: false,
             labels: HashMap::new(),
             trace: Vec::new(),
             trace_path,
@@ -539,6 +598,8 @@ impl Tour {
             self.next = 0;
             self.previous = 0.0;
             self.motion = None;
+            self.settings_target = None;
+            self.settings_menu = false;
             self.trace.clear();
             self.saved = false;
             self.failed = false;
@@ -552,6 +613,25 @@ impl Tour {
 
     fn target(&self, target: Target, app: &App, ctx: &egui::Context) -> Option<Pos2> {
         match target {
+            Target::Label(label @ ("GIF" | "Stickers" | "Emoji")) if app.picker.is_some() => {
+                let [x, y, w, h] = crate::ui::picker::bounds()?;
+                let dx = match label {
+                    "GIF" => 0.,
+                    "Stickers" => 76.,
+                    _ => -76.,
+                };
+                Some(pos2(x + w / 2. + dx, y + h - 22.))
+            }
+            Target::Label("Load more" | "Retry")
+                if app.picker == Some(crate::model::PickerTab::Gifs) =>
+            {
+                let [x, y, w, h] = crate::ui::picker::bounds()?;
+                Some(pos2(x + w / 2., y + h - 57.))
+            }
+            Target::Widget("gif-search" | "sticker-search" | "emoji-search") => {
+                let [x, y, ..] = crate::ui::picker::bounds()?;
+                Some(pos2(x + 60., y + 25.))
+            }
             Target::Label(label) => self.labels.get(label).copied(),
             Target::Widget(id) => ctx
                 .read_response(egui::Id::unique(id))
@@ -562,12 +642,14 @@ impl Tour {
                 Some(rect.right_bottom() - vec2(5.0, 2.0))
             }
             Target::Picker => app.picker_anchor.map(|rect| rect.center()),
-            Target::Gif => ctx
-                .read_response(egui::Id::unique("gif-search"))
-                .map(|r| r.rect.left_bottom() + vec2(60.0, 55.0)),
-            Target::Sticker => ctx
-                .data(|d| d.get_temp::<Rect>(crate::ui::picker::first_tile_id()))
-                .map(|rect| rect.center()),
+            Target::Gif | Target::Sticker => {
+                let [x, y, ..] = crate::ui::picker::bounds()?;
+                Some(if matches!(target, Target::Gif) {
+                    pos2(x + 80., y + 120.)
+                } else {
+                    pos2(x + 52., y + 132.)
+                })
+            }
             Target::Stop(stop) => ctx
                 .read_response(crate::ui::focus::control(ctx, stop)?)
                 .map(|r| r.rect.center()),
@@ -579,18 +661,13 @@ impl Tour {
             // The pane's row for the oldest result, by where it was drawn
             // rather than by its text, which another font may lay out apart.
             Target::OldestHit => {
-                let key = crate::ui::pane::hit_row_id(&app.chat_search_hits.last()?.id);
-                let row = ctx.data(|data| data.get_temp::<egui::Id>(key))?;
+                let row = egui::Id::unique(("chat-search-hit", &app.chat_search_hits.last()?.id));
                 ctx.read_response(row).map(|r| r.rect.center())
             }
             Target::Shelf(index) => {
-                let shelf = match index {
-                    0 => StickerShelf::Recent,
-                    1 => StickerShelf::Favorites,
-                    pack => StickerShelf::Pack(app.sticker_packs.get(pack - 2)?.dir.clone()),
-                };
-                ctx.data(|d| d.get_temp::<Rect>(crate::ui::picker::shelf_tab_id(&shelf)))
-                    .map(|rect| rect.center())
+                let [x, y, ..] = crate::ui::picker::bounds()?;
+                let slot = if index < 2 { index } else { index + 1 };
+                Some(pos2(x + 28. + 36. * slot as f32, y + 67.))
             }
             Target::Button(tooltip) => ctx
                 .read_response(crate::ui::focus::named_button(ctx, tooltip)?)
@@ -640,6 +717,34 @@ impl Tour {
         }
         while self.next < self.cues.len() && at >= self.cues[self.next].at {
             match self.cues[self.next].gesture {
+                Gesture::Move(Target::Label(label)) if app.page == Page::Settings => {
+                    if !crate::ui::settings::menu_choice(app, label, false) {
+                        self.failed = true;
+                        return;
+                    }
+                    self.settings_target = Some(label);
+                }
+                Gesture::Click(PointerButton::Primary)
+                    if app.page == Page::Settings && self.settings_target.is_some() =>
+                {
+                    let label = self.settings_target.take().unwrap();
+                    if !crate::ui::settings::menu_choice(app, label, self.settings_menu) {
+                        self.failed = true;
+                        return;
+                    }
+                    self.settings_menu = !self.settings_menu;
+                }
+                Gesture::Key(Key::Escape, _, label) if self.settings_menu => {
+                    self.settings_menu = false;
+                    self.settings_target = None;
+                    self.caption(at, label);
+                }
+                Gesture::Text(character) if app.page == Page::Settings => {
+                    let mut value = app.settings_search.clone();
+                    value.push(character);
+                    app.actions
+                        .push(crate::model::Action::SearchSettings(value));
+                }
                 Gesture::Move(target) => {
                     let Some(end) = self.target(target, app, ctx) else {
                         self.failed = true;
@@ -860,6 +965,7 @@ fn press(input: &mut egui::RawInput, key: Key, modifiers: Modifiers) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::StickerShelf;
     use crate::model::{Dialog, Page, PickerTab};
 
     fn frame(app: &mut App, tour: &mut Tour, ctx: &egui::Context, events: Vec<Event>) {
@@ -1676,6 +1782,21 @@ mod tests {
         }
     }
 
+    fn settings_labels() -> Vec<String> {
+        crate::macos::settings::inspect(|_, cards| {
+            let mut labels = Vec::new();
+            for card in cards.iter().flatten() {
+                labels.push(card.title.clone());
+                labels.extend(card.rows.iter().map(|row| row.title.clone()));
+            }
+            labels
+        })
+    }
+
+    fn has_setting(title: &str) -> bool {
+        settings_labels().iter().any(|label| label == title)
+    }
+
     #[test]
     fn the_settings_search_finds_account_privacy_rows() {
         let mut app = super::super::tests::app();
@@ -1687,16 +1808,16 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
         }
-        assert!(tour.labels.contains_key("Profile photo"));
-        assert!(!tour.labels.contains_key("Last seen"));
-        assert!(!tour.labels.contains_key("Enter sends"));
+        assert!(has_setting("Profile photo"));
+        assert!(!has_setting("Last seen"));
+        assert!(!has_setting("Enter sends"));
         // The section title keeps every row in it.
         app.settings_search = "privacy".into();
         for _ in 0..3 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
         }
-        assert!(tour.labels.contains_key("Last seen"));
-        assert!(tour.labels.contains_key("Send read receipts"));
+        assert!(has_setting("Last seen"));
+        assert!(has_setting("Send read receipts"));
     }
 
     #[test]
@@ -1713,61 +1834,14 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
         }
-        // Privacy sits below the fold. How far below depends on the platform's
-        // own rows, so scroll until the section is on screen instead of by a
-        // fixed distance: a few points too far and the heading leaves the top
-        // of the view again, and `labels` only holds what a frame painted.
-        let wheel = |delta: f32| {
-            vec![
-                Event::PointerMoved(pos2(590.0, 400.0)),
-                Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, delta),
-                    modifiers: Modifiers::NONE,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                },
-            ]
-        };
-        // The heading and the first category it writes, with both switches
-        // between them, have to share one frame for the order to mean
-        // anything.
-        let on_screen = |tour: &Tour| {
-            [
-                "Privacy",
-                "Send read receipts",
-                "Show when you are typing",
-                "Last seen",
-            ]
-            .iter()
-            .all(|label| tour.labels.contains_key(*label))
-        };
-        let mut frames = 0;
-        while !on_screen(&tour) && frames < 40 {
-            frame(&mut app, &mut tour, &ctx, wheel(-160.0));
-            frames += 1;
-        }
-        assert!(
-            on_screen(&tour),
-            "the Privacy section and its switches are on screen"
-        );
-        let privacy = *tour.labels.get("Privacy").expect("Privacy section");
-        let last_seen = *tour.labels.get("Last seen").expect("account last seen");
-        let receipts = *tour
-            .labels
-            .get("Send read receipts")
-            .expect("read receipts");
-        let typing = *tour.labels.get("Show when you are typing").expect("typing");
-        // Both switches belong to the account, so they sit inside the Privacy
-        // section, between its heading and the first category it writes.
-        assert!(
-            privacy.y < receipts.y && receipts.y < last_seen.y,
-            "receipts at {receipts:?} should sit between Privacy {privacy:?} and Last seen {last_seen:?}"
-        );
-        assert!(
-            privacy.y < typing.y && typing.y < last_seen.y,
-            "typing at {typing:?} should sit between Privacy {privacy:?} and Last seen {last_seen:?}"
-        );
+        let labels = settings_labels();
+        let pos = |name: &str| labels.iter().position(|label| label == name).unwrap();
+        let privacy = pos("Privacy");
+        let last_seen = pos("Last seen");
+        let receipts = pos("Send read receipts");
+        let typing = pos("Show when you are typing");
+        assert!(privacy < receipts && receipts < last_seen);
+        assert!(privacy < typing && typing < last_seen);
     }
 
     #[test]
@@ -1784,9 +1858,6 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &mut tour, &ctx, Vec::new());
         }
-        click(&mut app, &mut tour, &ctx, "Dark");
-        // Light sits at the top of the menu, above every palette.
-        let menu_pos = tour.labels["Light"];
         for name in [
             "Follow system",
             "Light",
@@ -1802,56 +1873,19 @@ mod tests {
             "Rose Pine Moon",
             "Rose Pine Dawn",
         ] {
-            // The bundled choices now exceed the popup's visible height.
-            // Scroll over the menu, as a user would, to reveal later entries.
-            for _ in 0..20 {
-                if tour.labels.contains_key(name) {
-                    break;
-                }
-                frame(
-                    &mut app,
-                    &mut tour,
-                    &ctx,
-                    vec![
-                        Event::PointerMoved(menu_pos),
-                        Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: vec2(0.0, -30.0),
-                            modifiers: Modifiers::NONE,
-                            phase: egui::TouchPhase::Move,
-                            source: egui::MouseWheelSource::Unknown,
-                        },
-                    ],
-                );
-            }
             assert!(
-                tour.labels.contains_key(name),
+                crate::ui::settings::menu_choice(&mut app, name, false),
                 "missing theme choice {name}"
             );
         }
-        for _ in 0..20 {
-            if tour.labels.contains_key("Follow system") {
-                break;
-            }
-            frame(
-                &mut app,
-                &mut tour,
-                &ctx,
-                vec![
-                    Event::PointerMoved(menu_pos),
-                    Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: vec2(0.0, 30.0),
-                        modifiers: Modifiers::NONE,
-                        phase: egui::TouchPhase::Move,
-                        source: egui::MouseWheelSource::Unknown,
-                    },
-                ],
-            );
+        assert!(crate::ui::settings::menu_choice(
+            &mut app,
+            "Catppuccin",
+            true
+        ));
+        for _ in 0..3 {
+            frame(&mut app, &mut tour, &ctx, Vec::new());
         }
-        // Back at the top, Catppuccin is in full view (Nord can sit at the
-        // menu's cut edge now that it lists more palettes).
-        click(&mut app, &mut tour, &ctx, "Catppuccin");
         assert_eq!(
             app.settings.custom_theme.as_deref(),
             Some("Catppuccin.json")
@@ -1860,8 +1894,14 @@ mod tests {
             app.palette.window,
             egui::Color32::from_rgb(0x1e, 0x1e, 0x2e)
         );
-        click(&mut app, &mut tour, &ctx, "Catppuccin");
-        click(&mut app, &mut tour, &ctx, "Follow system");
+        assert!(crate::ui::settings::menu_choice(
+            &mut app,
+            "Follow system",
+            true
+        ));
+        for _ in 0..3 {
+            frame(&mut app, &mut tour, &ctx, Vec::new());
+        }
         assert!(app.settings.custom_theme.is_none());
         assert_eq!(app.settings.theme, ThemeChoice::System);
     }
@@ -1957,8 +1997,9 @@ mod tests {
                         .as_ref()
                         .is_some_and(|(_, selected)| selected.len() >= 2),
                     matches!(app.dialog, Some(Dialog::Forward { .. })),
-                    app.page == Page::Settings && tour.labels.contains_key("Русский"),
-                    app.settings_search == "privacy" && tour.labels.contains_key("Last seen"),
+                    app.page == Page::Settings
+                        && crate::ui::settings::menu_choice(&mut app, "Русский", false),
+                    app.settings_search == "privacy" && has_setting("Last seen"),
                     app.settings.theme == ThemeChoice::Light,
                 ];
                 for (seen, check) in seen.iter_mut().zip(checks) {

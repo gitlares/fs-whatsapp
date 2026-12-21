@@ -7723,9 +7723,7 @@ impl App {
             if crate::macos::take_memory_warning() || just_minimized {
                 crate::bounded_image::trim(ctx, 0);
                 crate::markup::clear_cache(ctx);
-                if minimized {
-                    crate::animation::release(ctx, egui::Id::unique("default"));
-                }
+                crate::animation::release();
                 if minimized || !self.video.is_active() {
                     self.video.park();
                 }
@@ -13389,10 +13387,14 @@ impl EventHost for egui::Context {
         crate::bounded_image::forget(self, uri);
     }
     fn forget_animation(&self, path: &std::path::Path) {
-        crate::animation::forget(self, path);
+        #[cfg(test)]
+        crate::ui::conversation::fixture_playback(self).forget(path);
+        crate::animation::forget(path);
     }
     fn restart_animation(&self, path: &std::path::Path) {
-        crate::animation::restart(self, path);
+        #[cfg(test)]
+        crate::ui::conversation::fixture_playback(self).restart(path);
+        crate::animation::restart(path);
     }
     fn forget_wallpaper(&self) {
         crate::ui::forget_wallpaper(self);

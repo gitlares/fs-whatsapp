@@ -48,19 +48,19 @@ Ejecutar `scripts/egui-status --list` desde el repositorio. La base fija es `17c
 
 Dentro de `scripts/with-build`, después de compilar sin `demo`, usar `scripts/egui-status --dep-info "$CARGO_TARGET_DIR/debug/fs-whats.d"` para contrastar el conjunto de archivos con Cargo. Verificar las dependencias del ejecutable por separado.
 
-El 21 de diciembre, al comparar con `7e1167d` mediante `scripts/egui-status --base 7e1167d --list`, el host pasó de 66 de 108 archivos a 19 de 106. Las líneas con referencias directas bajaron de 3347 a 2786. Se eliminaron dos módulos, el filtro gráfico de desenfoque y la conversión intermedia de imágenes. Parte del trabajo concentró adaptadores en la ventana y los controles compartidos. El informe también cuenta líneas con referencias para distinguir ese trabajo de la eliminación de código. Las referencias de demo y pruebas quedaron en 16 de 19 archivos frente a 10 de 13, incluidas seis referencias gráficas aisladas para comprobar la paridad.
+El 21 de diciembre, al comparar con `7e1167d` mediante `scripts/egui-status --base 7e1167d --list`, el host pasó de 66 de 108 archivos a 13 de 106. Se eliminaron dos módulos, el filtro gráfico de desenfoque y la conversión intermedia de imágenes. Parte del trabajo concentró adaptadores en la ventana y los controles compartidos. El informe también cuenta líneas con referencias para distinguir ese trabajo de la eliminación de código. La demo y las pruebas pasaron de 10 de 13 a 17 de 20. Incluyen un adaptador de diálogos que permite comprobar la entrada de teclado sin ventana.
 
 ## Estado del host de macOS
 
 | Zona | Ya funciona con AppKit | Qué depende todavía de egui |
 | --- | --- | --- |
 | Conversación | Historial, selección, teclado, menús, burbujas, medios, chat vacío y aviso de arrastre sobre los mensajes | Reserva de espacio, foco de teclado y coordinación con los demás paneles |
-| Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host, recorte de stickers y traducción de algunos atajos |
+| Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host y traducción de algunos atajos |
 | Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas |
 | Lista y navegación | Tabla de chats, menú contextual con submenús, barra de navegación, campos de búsqueda, controles del encabezado y divisor de la lista, vista de comunidad, selector e inspector | Distribución interna de cada columna, resultados, destacados y carpeta bloqueada |
-| Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes, divisor derecho de búsqueda e información, emojis y reacciones | Animación y contenido de los paneles flotantes, disposición, GIF y controles pendientes |
+| Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes, resultados y calendario de búsqueda, ajustes de fondo, emojis, reacciones, GIF y stickers | Animación de los paneles, reserva de espacio y coordinación del foco |
 | Acceso y cuentas | Vinculación, QR, selector de cuenta y contraseña con `NSSecureTextField` | Coordinación del foco y bloqueo de acciones |
-| Medios y diálogos | Cámara, barra de voz, adjuntos, edición, notas, grupos, encuestas, ubicación, exportación, atajos, invitaciones, listas interactivas y fotogramas de vídeo | Distribución de los controles de estados, selector y recorte de stickers |
+| Medios y diálogos | Cámara, barra de voz, adjuntos, edición, notas, grupos, encuestas, ubicación, exportación, atajos, invitaciones, listas interactivas y fotogramas de vídeo, editor de stickers y estados | Marco de la llamada y vídeo de participantes |
 | Ventana | Espera sin ventana, menú, material del sistema, semáforos, arrastre, nuevo chat y tres columnas de `NSSplitView` | Entrada por `eframe::run_native`, zonas de arrastre, foco y composición de las vistas restantes |
 
 La verificación del núcleo y la del ejecutable son independientes. Eliminar una vista significa retirar su implementación antigua y comprobar sus interacciones en el reemplazo. Una línea que menciona egui puede corresponder a una prueba, una conversión de geometría o una vista entera.
@@ -75,7 +75,7 @@ El proceso conserva las cuentas al cerrar y volver a abrir la ventana. `src/resi
 
 El menú de aplicación, los buscadores, la tabla, el selector de emojis, las etiquetas, la galería y las hojas de AppKit ya no guardan el contexto de egui. El botón de nuevo chat se implementa en `swift/NewChat.swift`. La interfaz todavía reserva el espacio y coordina el foco mediante egui. La demo sigue el mismo camino que la aplicación para estos controles.
 
-Se retiraron `fastframe-shell`, `fastframe-scroll`, `fastframe-text` y la ruta OpenGL. `cargo tree --locked -p fs-whats -e normal` sigue mostrando egui y eframe. El criterio de cierre sigue siendo compilar y probar la aplicación completa sin esas dependencias.
+Se retiraron `fastframe-shell`, `fastframe-scroll`, `fastframe-text`, `egui_extras` y la ruta OpenGL. Los iconos usan el rasterizador SVG existente. Los archivos de imagen se leen en el mismo grupo de dos hilos que los decodifica. `cargo tree --locked -p fs-whats -e normal` sigue mostrando egui y eframe. El criterio de cierre sigue siendo compilar y probar la aplicación completa sin esas dependencias.
 
 `scripts/check` incluye `tests/WorkspaceTests.swift`. Cubre los dos gestos de regresión de #239 con eventos de AppKit, la recuperación de pantalla, el zoom, ambos divisores, la separación de los anchos de búsqueda e información y el bloqueo de controles bajo el visor. Revisar las escenas `history-rich`, `chat-search`, `info` y `preview` con datos ficticios.
 
@@ -86,19 +86,19 @@ Comparación del 21 de diciembre de 2026, anterior `c4da7dd` y compilación de d
 
 ## Próximos pasos para retirar egui
 
-Los 19 archivos pendientes se agrupan por el trabajo que debe asumir AppKit. El recuento incluye pruebas internas. Por ejemplo, `ui/menu.rs` ya no nombra tipos de egui pero todavía utiliza `fastframe-ui`. Hay que retirar también estas dependencias indirectas.
+Los 13 archivos pendientes se agrupan por el trabajo que debe asumir AppKit. El recuento incluye pruebas internas. Por ejemplo, `ui/menu.rs` ya no nombra tipos de egui pero todavía utiliza `fastframe-ui`. Hay que retirar también estas dependencias indirectas.
 
 | Bloque | Archivos de `src/` con referencias directas | Comprobación de salida |
 | --- | --- | --- |
 | Controles compartidos y texto (5) | `ui/widgets.rs`, `ui/look.rs`, `ui/keys.rs`, `theme.rs`, `markup.rs` | Foco, teclado, menús, estilos de texto y accesibilidad con controles nativos |
-| Imágenes y animaciones (2) | `animation.rs`, `bounded_image.rs` | Miniaturas, GIF y stickers sin registrar texturas en egui |
-| Columnas y conversación (4) | `ui/chats.rs`, `ui/conversation.rs`, `ui/info.rs`, `ui/pane.rs` | Búsqueda, escritura, desplazamiento, redimensionado y apertura y cierre de paneles |
-| Vistas secundarias (5) | `ui/call.rs`, `ui/dialogs.rs`, `ui/picker.rs`, `ui/settings.rs`, `ui/updates.rs` | Paridad de las acciones en la aplicación y la demo |
+| Imágenes (1) | `bounded_image.rs` | Retirar la última carga de texturas al migrar los controles que las consumen |
+| Columnas y conversación (3) | `ui/chats.rs`, `ui/conversation.rs`, `ui/info.rs` | Búsqueda, escritura, desplazamiento, redimensionado y apertura y cierre de paneles |
+| Llamadas (1) | `ui/call.rs` | Presentación nativa de participantes, cámara y llamadas entrantes |
 | Ventana y eventos (3) | `app.rs`, `main.rs`, `ui/mod.rs` | Arranque, cierre y reapertura desde AppKit, sin eframe ni winit |
 
 1. Llevar a las pruebas AppKit los casos que aún usan coordenadas de egui para la selección, la accesibilidad, los menús y los saltos desde búsqueda. Borrar la referencia de pruebas `src/ui/conversation/headless.rs` y las estructuras de geometría que conserva `test-support` al cubrir esos casos.
 2. Pasar a AppKit la distribución interna de cada columna, sus atajos y el foco. Retirar la reserva de espacio en Rust cuando los controles dejen de recibir rectángulos de egui. La lista de chats permanece visible y redimensionable.
-3. Completar los selectores, los diálogos pendientes, el recorte de stickers, las llamadas y los ajustes. Cambiar el punto de entrada y verificar el árbol de dependencias del ejecutable.
+3. Completar las llamadas, los controles compartidos y la gestión de imágenes y texto. Cambiar el punto de entrada y verificar el árbol de dependencias del ejecutable.
 
 Para comparar versiones, ejecutar dos binarios de revisiones distintas. Las variables de selección de historial, visor y etiquetas de los ensayos históricos ya no tienen efecto. La opción de Cargo `swift` se acepta por compatibilidad y no cambia el ejecutable.
 

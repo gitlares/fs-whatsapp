@@ -1108,7 +1108,7 @@ use crate::macos::chat_search::{self, Field};
 fn search_id(field: Field) -> egui::Id {
     match field {
         Field::List => egui::Id::unique("chat-search"),
-        Field::Conversation => super::pane::field_id(),
+        Field::Conversation => super::right::field_id(),
     }
 }
 
@@ -2057,10 +2057,9 @@ impl super::overlay::Host for egui::Context {
     ) -> super::overlay::Entry<egui::Id> {
         use super::overlay::{Entry, Layer, Media};
         let area = match layer {
-            Layer::Dialog => super::dialogs::modal_id(),
+            Layer::Dialog => egui::Id::unique("dialog"),
             Layer::Media(owner) => media_id(owner),
-            Layer::Reactions => super::picker::reaction_area_id(),
-            Layer::Picker => super::picker::area_id(),
+            Layer::Reactions | Layer::Picker => return Entry::default(),
         };
         let preferred = if layer == Layer::Media(Media::Editor) {
             self.data(|data| data.get_temp::<egui::Id>(keep_note_id()))

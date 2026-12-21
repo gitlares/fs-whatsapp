@@ -1,710 +1,134 @@
-//! The search pane beside the open chat: a query, an optional day, and the
-//! chat's matching messages, newest first. It docks at the right when the
-//! window has room for it and a readable conversation, and lies over the
-//! conversation otherwise.
-
+//! In-chat search, native result rows and calendar. The window provides
+//! the common inspector transition and the native query field.
+use crate::app::App;
+use crate::i18n::gettext;
+use crate::macos::WindowHost;
+use crate::model::{Action, ChatKind, Delivery, Message};
+use crate::util;
+use jiff::civil::Date;
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
-use egui::{Align, Align2, Frame, Key, Layout, Margin, Modifiers, Rect, Sense, Stroke, Vec2};
-use egui::{pos2, vec2};
-use jiff::civil::Date;
-
-use crate::app::App;
-use crate::macos::split::{Inspector, InspectorKind};
-use crate::model::{Action, ChatKind, Message};
-use crate::theme::{self, Icon, Palette};
-use crate::util;
-
-use super::focus::{Stop, TabStop};
-use super::widgets;
-
-const CELL: f32 = 30.0;
-const MIN_WIDTH: f32 = 300.0;
-const MAX_WIDTH: f32 = 520.0;
-/// The narrowest conversation a docked pane leaves beside it. Below this the
-/// pane lies over the conversation instead of squeezing it.
-const CONVERSATION_MIN: f32 = 360.0;
-/// The info panel takes a column of its own whenever it fits, so it may be
-/// narrower than the search pane, and the conversation beside it too.
-pub(super) const INFO_MIN: f32 = 260.0;
-pub(super) const INFO_CONVERSATION_MIN: f32 = 280.0;
-const ROW_HEIGHT: f32 = 60.0;
-/// Characters of context kept before a match deep in a long line.
 const LEAD: usize = 18;
 
-/// Only explicit dismissals animate. Never keep a snapshot or delay a change
-/// of account, lock, navigation, or the model clearing a pane for privacy.
-fn closing_id() -> egui::Id {
-    egui::Id::unique("right-pane-dismissal")
+struct Placement {
+    rect: [f32; 4],
+    clip: [f32; 4],
+    revision: u64,
 }
 
-fn identity(app: &App) -> egui::Id {
-    egui::Id::unique((
+thread_local! {
+    static PLACE: Cell<Option<Placement>> = const { Cell::new(None) };
+    static CLICK: Cell<Option<(u64, i32)>> = const { Cell::new(None) };
+    static MOUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+// Do not resolve a deferred row click against another search or account.
+fn revision(app: &App) -> u64 {
+    let mut h = DefaultHasher::new();
+    (
         &app.account().id,
         &app.open_chat,
-        app.info.as_ref().map(|info| &info.chat),
-    ))
-}
-
-fn opening(ctx: &egui::Context, visible: bool) -> f32 {
-    let closing = ctx.data(|data| data.get_temp::<egui::Id>(closing_id()).is_some());
-    let seconds = if visible && !super::reduce_motion() {
-        0.16
-    } else {
-        0.0
-    };
-    ctx.animate_bool_with_time_and_easing(
-        egui::Id::unique("right-pane-entrance"),
-        visible && !closing,
-        seconds,
-        egui::emath::easing::quadratic_in_out,
+        &app.chat_search,
+        app.chat_search_day,
+        app.chat_search_calendar,
+        app.chat_search_month,
     )
-}
-
-/// A closing pane is still drawn at full layout width behind a shrinking clip.
-/// Return the normal close action once the strip has gone. Reopening reverses
-/// the same animation, without resetting the panel's current position.
-pub(super) fn finish(app: &mut App, ctx: &egui::Context) {
-    let key = closing_id();
-    let pending = ctx.data(|data| data.get_temp::<egui::Id>(key));
-    let info = app.info_visible();
-    let search = app.chat_search_visible();
-    let dismiss = |a: &Action| {
-        matches!(a, Action::CloseInfo) && info || matches!(a, Action::CloseChatSearch) && search
-    };
-    if let Some(owner) = pending {
-        if (!info && !search)
-            || owner != identity(app)
-            || app.actions.iter().any(|a| {
-                matches!(
-                    a,
-                    Action::OpenInfo(_) | Action::OpenChatSearch | Action::ShowInfo(_)
-                )
-            })
-        {
-            ctx.data_mut(|data| data.remove::<egui::Id>(key));
-            ctx.request_repaint();
-        } else if opening(ctx, true) <= 0.0 {
-            ctx.data_mut(|data| data.remove::<egui::Id>(key));
-            app.actions.push(if info {
-                Action::CloseInfo
-            } else {
-                Action::CloseChatSearch
-            });
-            ctx.request_repaint();
-        }
-    } else if app.actions.len() == 1 && dismiss(&app.actions[0]) && !super::reduce_motion() {
-        app.actions.pop();
-        ctx.data_mut(|data| data.insert_temp(key, identity(app)));
-        ctx.request_repaint();
+        .hash(&mut h);
+    for hit in &app.chat_search_hits {
+        hit.id.hash(&mut h);
     }
+    h.finish()
 }
 
-pub(super) fn search_active(app: &App, ctx: &egui::Context) -> bool {
-    app.chat_search_open && ctx.data(|data| data.get_temp::<egui::Id>(closing_id()).is_none())
-}
-
-pub(crate) fn field_id() -> egui::Id {
-    egui::Id::unique("chat-message-search")
-}
-
-/// Docks the pane when there is room, before the conversation is laid out.
-/// Otherwise returns the conversation's rect for [`show_overlay`], drawn
-/// after the conversation so it lies on top.
-pub fn show(app: &mut App, ui: &mut egui::Ui) -> Option<Rect> {
-    if !app.chat_search_visible() {
-        if !app.info_visible() {
-            opening(ui.ctx(), false);
-        }
-        return None;
-    }
-    let wanted = app.settings.search_pane_width;
-    match dock(app, ui, wanted, |app, ui| search(app, ui, false)) {
-        Docking::Docked => None,
-        Docking::Overlay(region) => Some(region),
-    }
-}
-
-/// The pane over the right of a conversation too narrow to share.
-pub fn show_overlay(app: &mut App, ctx: &egui::Context, region: Rect) {
-    let width = app.settings.search_pane_width.clamp(MIN_WIDTH, MAX_WIDTH);
-    overlay(app, ctx, "chat-search-overlay", width, region, |app, ui| {
-        search(app, ui, true)
-    });
-}
-
-/// Floating panels leave the entire conversation region available.
-pub(super) enum Docking {
-    Docked,
-    Overlay(Rect),
-}
-
-/// Docks a right-hand pane beside the conversation when the window has room
-/// for both, drawing `contents` in it. The info panel shares this with the
-/// search pane, so the two dock and float the same way.
-pub(super) fn dock(
+pub(super) fn prepare(
     app: &mut App,
-    ui: &mut egui::Ui,
-    wanted: f32,
-    contents: impl FnOnce(&mut App, &mut egui::Ui),
-) -> Docking {
-    let region = ui.available_rect_before_wrap();
-    if region.width() < MIN_WIDTH + CONVERSATION_MIN {
-        return Docking::Overlay(region);
-    }
-    docked(
-        app,
-        ui,
-        InspectorKind::Search,
-        wanted,
-        MIN_WIDTH,
-        CONVERSATION_MIN,
-        contents,
-    )
-}
-
-/// Docks a right-hand pane whatever the room, narrowing the conversation
-/// down to `conversation_min` and the pane down to `min`.
-pub(super) fn docked(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    kind: InspectorKind,
-    wanted: f32,
-    min: f32,
-    conversation_min: f32,
-    contents: impl FnOnce(&mut App, &mut egui::Ui),
-) -> Docking {
-    let region = ui.available_rect_before_wrap();
-    let palette = app.palette;
-    let max = (region.width() - conversation_min).clamp(min, MAX_WIDTH);
-    let wanted = wanted.clamp(min, max);
-    let progress = opening(ui.ctx(), true);
-    let width = wanted * progress;
-    let (chat, strip) = region.split_left_right_at_x(region.right() - width);
-    app.inspector = Inspector {
-        kind: kind as i32,
-        width,
-        min: if progress < 1.0 { 0.0 } else { min },
-        max,
-    };
-    // Keep text at its final width while only the visible strip slides in.
-    let rect = Rect::from_min_size(strip.min, vec2(wanted, strip.height()));
-    ui.painter().rect_filled(strip, 0.0, palette.panel);
-    let mut content = ui.new_child(egui::UiBuilder::new().id_salt(kind).max_rect(rect));
-    content.shrink_clip_rect(strip);
-    contents(app, &mut content);
-    ui.painter().vline(
-        strip.left(),
-        strip.y_range(),
-        Stroke::new(1.0, palette.outline),
-    );
-    ui.set_max_width(chat.width());
-    ui.shrink_clip_rect(chat);
-    Docking::Docked
-}
-
-/// A pane over the right of a conversation too narrow to share.
-pub(super) fn overlay(
-    app: &mut App,
-    ctx: &egui::Context,
-    id: &str,
-    width: f32,
-    region: Rect,
-    contents: impl FnOnce(&mut App, &mut egui::Ui),
+    rect: [f32; 4],
+    clip: [f32; 4],
+    overlay: bool,
+    [up, down, enter]: [bool; 3],
 ) {
-    let palette = app.palette;
-    let width = width.max(MIN_WIDTH).min(region.width());
-    let progress = opening(ctx, true);
-    let rect = Rect::from_min_max(pos2(region.right() - width, region.top()), region.max)
-        .translate(vec2(width * (1.0 - progress), 0.0));
-    // Above the conversation's header too, which a vibrant window draws on
-    // a layer of its own over the messages, so the header keeps its glass.
-    egui::Area::new(egui::Id::unique(id))
-        .order(egui::Order::Foreground)
-        .fixed_pos(rect.min)
-        .constrain(false)
-        .show(ctx, |ui| {
-            ui.set_clip_rect(rect.expand2(vec2(24.0, 0.0)));
-            Frame::new()
-                .fill(palette.panel)
-                .shadow(egui::epaint::Shadow {
-                    offset: [-4, 0],
-                    blur: 16,
-                    spread: 0,
-                    color: palette.shadow,
-                })
-                .show(ui, |ui| {
-                    ui.set_min_size(rect.size());
-                    ui.set_max_size(rect.size());
-                    contents(app, ui);
-                });
-            ui.painter().vline(
-                rect.left(),
-                rect.y_range(),
-                Stroke::new(1.0, palette.outline),
-            );
-        });
-}
-
-/// The pane's contents. Over a narrow conversation (`overlay`) a picked
-/// result folds the pane away, so the message it jumps to can be seen;
-/// the search comes back as it was with the header's Search.
-fn search(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
-    let palette = app.palette;
-    let (scroll_to, mut picked) = keyboard(app, ui);
-    let mut calendar_button = Rect::NOTHING;
-    Frame::new()
-        .inner_margin(Margin {
-            left: 14,
-            right: 14,
-            top: 8,
-            bottom: 10,
-        })
-        .show(ui, |ui| {
-            // The title's row is the chat header's, so the two titles line up.
-            ui.horizontal(|ui| {
-                ui.set_min_height(super::conversation::HEADER_ROW);
-                let close = crate::i18n::gettext(app.locale, "Close search");
-                if theme::icon_button(ui, Icon::X, 18.0, palette.secondary, palette.text, &close)
-                    .tab_stop(Stop::ChatSearchClose)
-                    .clicked()
-                {
-                    app.actions.push(Action::CloseChatSearch);
-                }
-                ui.add_space(6.0);
-                theme::text(
-                    ui,
-                    crate::i18n::gettext(app.locale, "Search messages"),
-                    theme::semibold(16.0),
-                    palette.text,
-                );
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.set_min_height(36.0);
-                let calendar = theme::icon_button(
-                    ui,
-                    Icon::Calendar,
-                    18.0,
-                    if app.chat_search_day.is_some() || app.chat_search_calendar {
-                        palette.accent
-                    } else {
-                        palette.secondary
-                    },
-                    palette.text,
-                    &crate::i18n::gettext(app.locale, "Filter by date"),
-                )
-                .tab_stop(Stop::ChatSearchDate);
-                calendar_button = calendar.rect;
-                if calendar.clicked() {
-                    app.chat_search_calendar = !app.chat_search_calendar;
-                    if app.chat_search_calendar {
-                        app.chat_search_month = app.chat_search_day.unwrap_or_else(util::today);
-                    }
-                }
-                ui.add_space(6.0);
-                let width = ui.available_width();
-                let field = crate::macos::chat_search::Field::Conversation;
-                let mut text = crate::macos::chat_search::take_query(app, field)
-                    .unwrap_or_else(|| app.chat_search.clone());
-                let response = widgets::chat_search_field(ui, app, field, &mut text, width)
-                    .tab_stop(Stop::ChatSearchField);
-                if text != app.chat_search {
-                    app.actions.push(Action::ChatSearch(text));
-                }
-                if app.focus_chat_search {
-                    app.focus_chat_search = false;
-                    response.request_focus();
-                }
-            });
-            if let Some(day) = app.chat_search_day {
-                ui.add_space(8.0);
-                day_chip(app, ui, &palette, day);
-            }
-        });
-    if app.chat_search_calendar {
-        calendar_popup(app, ui, &palette, calendar_button);
+    if let Some((owner, code)) = CLICK.take()
+        && owner == revision(app)
+    {
+        command(app, code, overlay);
     }
-    ui.painter().hline(
-        ui.max_rect().x_range(),
-        ui.cursor().top(),
-        Stroke::new(1.0, palette.outline),
-    );
-    if app.chat_search.trim().is_empty() && app.chat_search_day.is_none() {
-        ui.add_space(24.0);
-        ui.vertical_centered(|ui| {
-            // The whole sentence is translated, with the chat's name filled
-            // in: word order differs between languages.
-            let title = app
-                .current_chat()
-                .map(|chat| app.chat_title(chat))
-                .unwrap_or_default();
-            let hint =
-                crate::i18n::gettext(app.locale, "Search messages with {}").replace("{}", &title);
-            let line = widgets::line(
-                ui,
-                &hint,
-                theme::regular(13.5),
-                palette.dim,
-                ui.available_width() - 28.0,
-                2,
-            );
-            let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
-            line.paint(ui, rect.min, palette.dim);
-        });
-        return;
-    }
-    if app.chat_search_hits.is_empty() {
-        if app.chat_search_pending {
-            ui.add_space(32.0);
-            ui.vertical_centered(|ui| theme::spinner(ui, 22.0, palette.secondary));
-        } else {
-            widgets::empty_state(
-                ui,
-                &palette,
-                Icon::Search,
-                &crate::i18n::gettext(app.locale, "No messages found"),
-                &crate::i18n::gettext(app.locale, "Try another word or pick a different day."),
-            );
-        }
-        return;
-    }
-    // Taken for the frame rather than cloned: the rows only push actions.
-    let hits = std::mem::take(&mut app.chat_search_hits);
-    let query = app.chat_search.trim().to_owned();
-    egui::ScrollArea::vertical()
-        .id_salt("chat-search-hits")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (index, hit) in hits.iter().enumerate() {
-                let selected = app.chat_search_selected == Some(index);
-                if hit_row(app, ui, hit, &query, selected, scroll_to == Some(index)) {
-                    app.chat_search_selected = Some(index);
-                    picked = true;
-                }
-            }
-            if app.chat_search_truncated {
-                // The list is capped, so say so rather than dropping the rest
-                // without a word.
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    let notice = crate::i18n::gettext(
-                        app.locale,
-                        "Only the newest {} matches are listed. Narrow the search or pick a day.",
-                    )
-                    .replace("{}", &hits.len().to_string());
-                    let line = widgets::line(
-                        ui,
-                        &notice,
-                        theme::regular(12.0),
-                        palette.dim,
-                        ui.available_width() - 14.0,
-                        3,
-                    );
-                    let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
-                    line.paint(ui, rect.min, palette.dim);
-                });
-            }
-            ui.add_space(8.0);
-        });
-    app.chat_search_hits = hits;
-    if picked && overlay {
-        // Folded, not closed: the query, day and results wait for the
-        // header's Search or Ctrl+F.
-        app.chat_search_open = false;
-        app.chat_search_calendar = false;
-    }
-}
-
-/// Walks the results from the search field: the arrows move through them
-/// and Enter opens the one reached, or the newest. Returns the row to bring
-/// into view, and whether one was opened.
-fn keyboard(app: &mut App, ui: &egui::Ui) -> (Option<usize>, bool) {
-    let focused = ui.memory(|memory| memory.has_focus(field_id()));
-    if !focused || app.chat_search_calendar {
-        return (None, false);
-    }
-    // Taken before the field sees them: a single-line field would give up
-    // its focus on Enter.
-    let (down, up, enter) = ui.input_mut(|input| {
-        (
-            input.consume_key(Modifiers::NONE, Key::ArrowDown),
-            input.consume_key(Modifiers::NONE, Key::ArrowUp),
-            input.consume_key(Modifiers::NONE, Key::Enter),
-        )
-    });
     let count = app.chat_search_hits.len();
-    if count == 0 {
-        return (None, false);
-    }
-    let before = app.chat_search_selected;
-    let mut selected = before;
-    if down {
-        selected = Some(selected.map_or(0, |index| (index + 1).min(count - 1)));
-    }
-    if up {
-        selected = selected.map(|index| index.saturating_sub(1));
-    }
-    if enter {
-        let index = selected.unwrap_or(0).min(count - 1);
-        selected = Some(index);
-        let hit = &app.chat_search_hits[index];
-        app.actions.push(Action::OpenMessage {
-            chat: hit.chat.clone(),
-            message: hit.id.clone(),
-        });
-    }
-    app.chat_search_selected = selected;
-    (selected.filter(|_| selected != before), enter)
-}
-
-/// The picked day: clicking it opens the calendar on it, and the cross
-/// beside it clears it.
-fn day_chip(app: &mut App, ui: &mut egui::Ui, palette: &Palette, day: Date) {
-    ui.horizontal(|ui| {
-        let label = util::short_date(app.locale, day);
-        let chip = widgets::filter_chip(ui, palette, &label, 0, true);
-        let change = crate::i18n::gettext(app.locale, "Filter by date");
-        chip.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                true,
-                format!("{change}: {}", util::long_date(app.locale, day)),
-            )
-        });
-        if chip
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            app.chat_search_month = day;
-            app.chat_search_calendar = true;
-        }
-        let clear = crate::i18n::gettext(app.locale, "Clear the day filter");
-        if theme::icon_button(ui, Icon::X, 14.0, palette.secondary, palette.text, &clear)
-            .tab_stop(Stop::ChatSearchDay)
-            .clicked()
-        {
-            app.actions.push(Action::SetChatSearchDay(None));
-        }
-    });
-}
-
-/// The day filter floats under its icon and closes on a click elsewhere.
-fn calendar_popup(app: &mut App, ui: &egui::Ui, palette: &Palette, button: Rect) {
-    let id = egui::Id::unique("chat-search-calendar");
-    let width = CELL * 7.0 + 24.0;
-    let screen = ui.ctx().content_rect();
-    let x = button
-        .left()
-        .min(screen.right() - width - 8.0)
-        .max(screen.left() + 8.0);
-    let area = egui::Area::new(id)
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos2(x, button.bottom() + 4.0))
-        .show(ui.ctx(), |ui| {
-            widgets::menu_frame(palette)
-                .fill(palette.surface)
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width(CELL * 7.0);
-                    month_header(app, ui, palette);
-                    ui.add_space(6.0);
-                    month_grid(app, ui, palette);
-                });
-        });
-    let popup = area.response.rect;
-    let clicked_outside = ui.ctx().input(|input| {
-        input.pointer.button_clicked(egui::PointerButton::Primary)
-            && input
-                .pointer
-                .interact_pos()
-                .or(input.pointer.latest_pos())
-                .is_some_and(|pos| !popup.contains(pos) && !button.contains(pos))
-    });
-    if clicked_outside {
-        app.chat_search_calendar = false;
-    }
-}
-
-fn month_header(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let month = app.chat_search_month;
-    let current = util::today();
-    let latest = (month.year(), month.month()) >= (current.year(), current.month());
-    ui.horizontal(|ui| {
-        theme::text(
-            ui,
-            util::month_heading(app.locale, month),
-            theme::medium(14.5),
-            palette.text,
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Nothing has been said in a month still to come.
-            if !latest
-                && theme::icon_button(
-                    ui,
-                    Icon::ChevronRight,
-                    16.0,
-                    palette.secondary,
-                    palette.text,
-                    &crate::i18n::gettext(app.locale, "Next month"),
-                )
-                .clicked()
-            {
-                app.chat_search_month = month_step(month, 1);
-            }
-            if theme::icon_button(
-                ui,
-                Icon::ChevronLeft,
-                16.0,
-                palette.secondary,
-                palette.text,
-                &crate::i18n::gettext(app.locale, "Previous month"),
-            )
-            .clicked()
-            {
-                app.chat_search_month = month_step(month, -1);
-            }
-        });
-    });
-}
-
-fn month_grid(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    let month = app.chat_search_month;
-    let today = util::today();
-    let block = CELL * 7.0;
-    let head = 18.0;
-    let height = head + 4.0 + CELL * 6.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(block, height), Sense::hover());
-    let left = rect.left();
-    let top = rect.top() + head + 4.0;
-    for (offset, name) in util::weekday_headings(app.locale).iter().enumerate() {
-        ui.painter().text(
-            pos2(
-                left + CELL * offset as f32 + CELL / 2.0,
-                rect.top() + head / 2.0,
-            ),
-            Align2::CENTER_CENTER,
-            name,
-            theme::regular(11.0),
-            palette.dim,
-        );
-    }
-    let first = month.first_of_month();
-    let lead = usize::try_from(first.weekday().to_monday_zero_offset()).unwrap_or(0);
-    for day in 1..=first.days_in_month() {
-        let Ok(date) = Date::new(month.year(), month.month(), day) else {
-            continue;
-        };
-        let index = lead + usize::try_from(day - 1).unwrap_or(0);
-        let cell = Rect::from_center_size(
-            pos2(
-                left + CELL * (index % 7) as f32 + CELL / 2.0,
-                top + CELL * (index / 7) as f32 + CELL / 2.0,
-            ),
-            Vec2::splat(CELL),
-        );
-        let future = date > today;
-        let response = ui.interact(
-            cell,
-            egui::Id::unique(("chat-search-day", month.year(), month.month(), day)),
-            if future {
-                Sense::hover()
-            } else {
-                Sense::click()
-            },
-        );
-        let selected = app.chat_search_day == Some(date);
-        // Reachable and announced like every other button: the keyboard walks
-        // to each day and a screen reader reads the date it picks.
-        theme::reveal_focus(&response);
-        theme::focus_outline(ui, response.id, cell.shrink(1.0), CELL / 2.0);
-        let label = util::long_date(app.locale, date);
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Button, !future, selected, &label)
-        });
-        let radius = CELL / 2.0 - 1.0;
-        if selected {
-            ui.painter()
-                .circle_filled(cell.center(), radius, palette.accent);
-        } else if response.hovered() && !future {
-            ui.painter()
-                .circle_filled(cell.center(), radius, palette.surface_hover);
-        } else if date == today {
-            ui.painter().circle_stroke(
-                cell.center(),
-                radius,
-                Stroke::new(1.0, palette.surface_active),
+    if count > 0 && !app.chat_search_calendar {
+        if down {
+            app.chat_search_selected = Some(
+                app.chat_search_selected
+                    .map_or(0, |i| (i + 1).min(count - 1)),
             );
         }
-        let colour = if selected {
-            palette.on_accent
-        } else if future {
-            palette.dim
-        } else {
-            palette.text
-        };
-        ui.painter().text(
-            cell.center(),
-            Align2::CENTER_CENTER,
-            day.to_string(),
-            theme::regular(13.0),
-            colour,
-        );
-        if response.clicked() {
-            // A second click on the picked day clears it.
-            let next = if selected { None } else { Some(date) };
-            app.actions.push(Action::SetChatSearchDay(next));
+        if up {
+            app.chat_search_selected = app.chat_search_selected.map(|i| i.saturating_sub(1));
         }
-        if !future {
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if enter {
+            command(
+                app,
+                1000 + app.chat_search_selected.unwrap_or(0).min(count - 1) as i32,
+                overlay,
+            );
         }
+    }
+    if app.window_attached {
+        PLACE.set(Some(Placement {
+            rect,
+            clip,
+            revision: revision(app),
+        }));
     }
 }
 
-fn month_step(month: Date, direction: i32) -> Date {
-    let (year, number) = if direction < 0 {
-        if month.month() == 1 {
-            (month.year() - 1, 12)
-        } else {
-            (month.year(), month.month() - 1)
+pub(crate) fn command(app: &mut App, code: i32, overlay: bool) {
+    match code {
+        1 => app.actions.push(Action::CloseChatSearch),
+        2 | 4 => {
+            app.chat_search_calendar = code == 4 || !app.chat_search_calendar;
+            if app.chat_search_calendar {
+                app.chat_search_month = app.chat_search_day.unwrap_or_else(util::today);
+            }
         }
-    } else if month.month() == 12 {
-        (month.year() + 1, 1)
-    } else {
-        (month.year(), month.month() + 1)
-    };
-    Date::new(year, number, 1).unwrap_or(month)
-}
-
-/// Where a search result's row keeps its widget id, by its message, for
-/// scripted demos.
-#[cfg(any(test, feature = "demo"))]
-pub(crate) fn hit_row_id(message: &str) -> egui::Id {
-    egui::Id::unique(("chat-search-hit", message))
-}
-
-/// One result: when it was said, and the line that matched, with who said
-/// it in a group. Returns whether it was clicked.
-fn hit_row(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    hit: &Message,
-    query: &str,
-    selected: bool,
-    scroll_to: bool,
-) -> bool {
-    let palette = app.palette;
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    #[cfg(any(test, feature = "demo"))]
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(hit_row_id(&hit.id), response.id));
-    if scroll_to {
-        response.scroll_to_me(None);
+        3 => app.actions.push(Action::SetChatSearchDay(None)),
+        5 => app.chat_search_calendar = false,
+        6 | 7 if app.chat_search_calendar => {
+            let next = month_step(app.chat_search_month, if code == 6 { -1 } else { 1 });
+            if next <= util::today() {
+                app.chat_search_month = next;
+            }
+        }
+        101..=131 if app.chat_search_calendar => {
+            let m = app.chat_search_month;
+            if let Ok(date) = Date::new(m.year(), m.month(), (code - 100) as i8)
+                && date <= util::today()
+            {
+                let next = (app.chat_search_day != Some(date)).then_some(date);
+                app.actions.push(Action::SetChatSearchDay(next));
+            }
+        }
+        1000.. => {
+            let index = (code - 1000) as usize;
+            if let Some(hit) = app.chat_search_hits.get(index) {
+                app.actions.push(Action::OpenMessage {
+                    chat: hit.chat.clone(),
+                    message: hit.id.clone(),
+                });
+                app.chat_search_selected = Some(index);
+                if overlay {
+                    app.chat_search_open = false;
+                    app.chat_search_calendar = false;
+                }
+            }
+        }
+        _ => {}
     }
-    theme::reveal_focus(&response);
-    theme::focus_outline(ui, response.id, rect.shrink(2.0), 6.0);
+}
+
+fn result(app: &App, hit: &Message) -> Value {
+    let query = app.chat_search.trim();
     let stamp = util::chat_stamp(app.locale, hit.timestamp);
     // The preview comes from the line the query matched: the archive searches
     // the whole text, so a hit on a later line would otherwise preview a first
@@ -728,66 +152,178 @@ fn hit_row(
     } else {
         None
     };
-    response.widget_info(|| {
-        let text = match &who {
-            Some(who) => format!("{stamp}, {who}: {line}"),
-            None => format!("{stamp}, {line}"),
-        };
-        egui::WidgetInfo::selected(egui::Role::Button, true, selected, text)
+
+    let prefix = if hit.from_me {
+        match hit.status {
+            Delivery::Pending => "◷ ",
+            Delivery::Sent => "✓ ",
+            Delivery::Delivered | Delivery::Read | Delivery::Played => "✓✓ ",
+            Delivery::Failed => "⚠ ",
+            Delivery::None => "",
+        }
+        .to_owned()
+    } else {
+        who.map(|name| format!("{name}: ")).unwrap_or_default()
+    };
+    let matched = found.map(|r| {
+        [
+            prefix.encode_utf16().count() + snippet[..r.start].encode_utf16().count(),
+            snippet[r].encode_utf16().count(),
+        ]
     });
-    if ui.is_rect_visible(rect) {
-        // Highlighted like a chat-list row; the cards keep hits apart, so
-        // no rule runs between them.
-        if selected {
-            super::widgets::row_highlight(ui, &palette, rect, palette.surface_active);
-        } else if response.hovered() {
-            super::widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
+    json!({
+        "stamp": stamp,
+        "text": format!("{prefix}{snippet}"),
+        "range": matched,
+        "read": hit.from_me && matches!(hit.status, Delivery::Read | Delivery::Played)
+    })
+}
+
+fn calendar(app: &App) -> Value {
+    let month = app.chat_search_month.first_of_month();
+    let today = util::today();
+    let days = (1..=month.days_in_month())
+        .filter_map(|day| {
+            let date = Date::new(month.year(), month.month(), day).ok()?;
+            Some(json!({
+                "name": util::long_date(app.locale, date),
+                "future": date > today,
+                "today": date == today,
+                "selected": Some(date) == app.chat_search_day
+            }))
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "title": util::month_heading(app.locale, month),
+        "prev": gettext(app.locale, "Previous month"),
+        "next": gettext(app.locale, "Next month"),
+        "latest": month >= today.first_of_month(),
+        "headings": util::weekday_headings(app.locale),
+        "lead": month.weekday().to_monday_zero_offset(),
+        "days": days
+    })
+}
+
+fn snapshot(app: &App, revision: u64) -> Value {
+    let locale = app.locale;
+    let blank = app.chat_search.trim().is_empty() && app.chat_search_day.is_none();
+    let rows = app
+        .chat_search_hits
+        .iter()
+        .filter(|_| !blank)
+        .map(|hit| result(app, hit))
+        .collect::<Vec<_>>();
+    let hint = if blank {
+        let title = app
+            .current_chat()
+            .map(|chat| app.chat_title(chat))
+            .unwrap_or_default();
+        gettext(locale, "Search messages with {}").replace("{}", &title)
+    } else if rows.is_empty() && !app.chat_search_pending {
+        format!(
+            "{}\n{}",
+            gettext(locale, "No messages found"),
+            gettext(locale, "Try another word or pick a different day.")
+        )
+    } else {
+        String::new()
+    };
+    let footer = app.chat_search_truncated.then(|| {
+        gettext(
+            locale,
+            "Only the newest {} matches are listed. Narrow the search or pick a day.",
+        )
+        .replace("{}", &rows.len().to_string())
+    });
+    json!({
+        "revision": revision.to_string(),
+        "title": gettext(locale, "Search messages"),
+        "close": gettext(locale, "Close search"),
+        "filter": gettext(locale, "Filter by date"),
+        "clear": gettext(locale, "Clear the day filter"),
+        "day": app.chat_search_day.map(|day| util::short_date(locale, day)),
+        "calendar": app.chat_search_calendar.then(|| calendar(app)),
+        "hint": hint,
+        "loading": !blank && rows.is_empty() && app.chat_search_pending,
+        "footer": footer,
+        "rows": rows,
+        "selection": app.chat_search_selected
+    })
+}
+
+unsafe extern "C" {
+    fn fs_chat_results(
+        host: *mut std::ffi::c_void,
+        ppp: f32,
+        rect: *const f32,
+        clip: *const f32,
+        data: *const u8,
+        len: usize,
+        wake: extern "C" fn(),
+    ) -> i32;
+}
+
+pub fn sync(app: &mut App, ppp: f32, popup: bool, host: WindowHost<'_>) {
+    let place = PLACE.take();
+    let Some(view) = host.view() else { return };
+    let page = place.filter(|p| {
+        app.accounts.get(app.active).is_some()
+            && !popup
+            && !app.app_lock.is_locked()
+            && !app.media_overlay_up()
+            && !app.call_screen_up()
+            && app.dialog.is_none()
+            && !app.dropping
+            && app.chat_search_visible()
+            && revision(app) == p.revision
+    });
+    if page.is_none() {
+        CLICK.set(None);
+        if !MOUNTED.get() {
+            return;
         }
-        let left = rect.left() + 16.0;
-        let right = rect.right() - 16.0;
-        ui.painter().text(
-            pos2(left, rect.top() + 10.0),
-            Align2::LEFT_TOP,
-            &stamp,
-            theme::regular(11.5),
-            palette.dim,
-        );
-        let line_y = rect.top() + 30.0;
-        let mut x = left;
-        if hit.from_me {
-            let ticks = Rect::from_center_size(pos2(x + 8.0, line_y + 9.0), Vec2::splat(16.0));
-            widgets::ticks(ui, &palette, ticks, hit.status);
-            x += 20.0;
-        } else if let Some(who) = &who {
-            let name = widgets::line(
-                ui,
-                &format!("{who}: "),
-                theme::regular(13.5),
-                palette.dim,
-                (right - x) * 0.5,
-                1,
-            );
-            name.paint(ui, pos2(x, line_y), palette.dim);
-            x += name.size().x;
+    }
+    MOUNTED.set(page.is_some());
+    let bytes = page
+        .as_ref()
+        .and_then(|p| serde_json::to_vec(&snapshot(app, p.revision)).ok())
+        .unwrap_or_default();
+    let rect = page.as_ref().map_or([0.; 4], |p| p.rect);
+    let clip = page.as_ref().map_or([0.; 4], |p| p.clip);
+    // SAFETY: Swift copies borrowed data before returning. Only the static wake
+    // callback outlives the call. Handle clicks during the next inspector layout.
+    let code = unsafe {
+        fs_chat_results(
+            view,
+            ppp,
+            rect.as_ptr(),
+            clip.as_ptr(),
+            bytes.as_ptr(),
+            bytes.len(),
+            crate::macos::wake_process,
+        )
+    };
+    if code > 0
+        && let Some(p) = page
+    {
+        CLICK.set(Some((p.revision, code)));
+        crate::macos::wake_process();
+    }
+}
+
+fn month_step(month: Date, direction: i32) -> Date {
+    let (year, number) = if direction < 0 {
+        if month.month() == 1 {
+            (month.year() - 1, 12)
+        } else {
+            (month.year(), month.month() - 1)
         }
-        paint_snippet(
-            ui,
-            pos2(x, line_y),
-            (right - x).max(0.0),
-            &snippet,
-            found,
-            &palette,
-        );
-    }
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked() {
-        app.actions.push(Action::OpenMessage {
-            chat: hit.chat.clone(),
-            message: hit.id.clone(),
-        });
-        return true;
-    }
-    false
+    } else if month.month() == 12 {
+        (month.year() + 1, 1)
+    } else {
+        (month.year(), month.month() + 1)
+    };
+    Date::new(year, number, 1).unwrap_or(month)
 }
 
 /// The part of `line` a one-line preview shows, and where `query` sits in
@@ -858,108 +394,32 @@ fn find_ignoring_case(text: &str, needle: &str) -> Option<Range<usize>> {
     Some(origin[found]..end)
 }
 
-/// One line of preview with the match in bold, colour emoji, and
-/// right-to-left runs in reading order.
-fn paint_snippet(
-    ui: &egui::Ui,
-    pos: egui::Pos2,
-    width: f32,
-    text: &str,
-    found: Option<Range<usize>>,
-    palette: &Palette,
-) {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = width;
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let plain = egui::TextFormat::simple(theme::regular(13.5), palette.secondary);
-    let strong = egui::TextFormat::simple(theme::semibold(13.5), palette.text);
-    let mut placements = Vec::new();
-    match found {
-        Some(found) => {
-            for (part, format) in [
-                (&text[..found.start], &plain),
-                (&text[found.clone()], &strong),
-                (&text[found.end..], &plain),
-            ] {
-                if !part.is_empty() {
-                    crate::markup::append_emoji(ui, &mut job, &mut placements, part, format);
-                }
-            }
-        }
-        None => {
-            crate::markup::append_emoji(ui, &mut job, &mut placements, text, &plain);
-        }
-    }
-    let galley = fastframe_ui::bidi::layout_job(ui, job);
-    ui.painter().galley(pos, galley.clone(), palette.secondary);
-    fastframe_emoji::paint(ui, &galley, pos, &placements);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn right_pane_slides_without_saving_intermediate_widths() {
-        let root = tempfile::tempdir().unwrap();
-        let (mut app, _) = App::headless(
-            crate::paths::AppDirs::under(root.path()),
+    fn calendar_rejects_a_stale_click_and_clears_an_already_selected_day() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
             crate::settings::Settings::default(),
         );
-        let ctx = egui::Context::default();
-        let mut frame = |time: f64, visible: bool| {
-            let mut occupied = 0.0;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(time),
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))),
-                    ..Default::default()
-                },
-                |ui| {
-                    if !visible {
-                        opening(ui.ctx(), false);
-                        return;
-                    }
-                    let before = ui.available_width();
-                    let saved = app.settings.search_pane_width;
-                    let result = dock(&mut app, ui, 360.0, |_, ui| {
-                        assert!((ui.available_width() - 360.0).abs() < 1.0);
-                    });
-                    let Docking::Docked = result else { panic!() };
-                    assert_eq!(app.settings.search_pane_width, saved);
-                    occupied = before - ui.available_width();
-                },
-            );
-            output.textures_delta.clear();
-            occupied
-        };
-        frame(0.0, false);
-        let start = frame(0.016, true);
-        let middle = frame(0.032, true);
-        assert!(
-            start > 0.0 && start < middle && middle < 360.0,
-            "{start} -> {middle}"
-        );
-        for i in 3..14 {
-            frame(i as f64 * 0.016, true);
-        }
-        assert_eq!(frame(0.24, true), 360.0);
-        ctx.data_mut(|data| data.insert_temp(closing_id(), egui::Id::unique("test")));
-        let first = frame(0.256, true);
-        let second = frame(0.272, true);
-        let third = frame(0.288, true);
-        assert!(first < 360.0 && first > second && second > third && third > 0.0);
-        assert!(first - second < second - third);
-        ctx.data_mut(|data| data.remove::<egui::Id>(closing_id()));
-        let reversed = frame(0.304, true);
-        assert!(reversed > third && reversed < 360.0);
-        ctx.data_mut(|data| data.insert_temp(closing_id(), egui::Id::unique("test")));
-        for i in 20..32 {
-            frame(i as f64 * 0.016, true);
-        }
-        assert_eq!(frame(0.52, true), 0.0);
+        let day = Date::new(2024, 2, 29).unwrap();
+        app.chat_search_day = Some(day);
+        command(&mut app, 4, false);
+        assert_eq!(calendar(&app)["days"][28]["selected"], true);
+
+        CLICK.set(Some((revision(&app), 129)));
+        app.chat_search = "another query".into();
+        let before = app.actions.len();
+        prepare(&mut app, [0.; 4], [0.; 4], false, [false; 3]);
+        command(&mut app, 130, false);
+        assert_eq!(app.actions.len(), before);
+        command(&mut app, 129, false);
+        assert!(matches!(
+            app.actions.last(),
+            Some(Action::SetChatSearchDay(None))
+        ));
     }
 
     #[test]
