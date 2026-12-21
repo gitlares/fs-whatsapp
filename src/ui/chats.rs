@@ -37,10 +37,68 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     } else if app.page == Page::Updates {
         super::updates::list(app, ui);
     } else if app.page == Page::Communities {
-        super::communities::list(app, ui);
+        match super::communities::list(app) {
+            Ok((mut page, actions)) => present_page(app, ui, &mut page, |page, event, out| {
+                if let crate::macos::chat_list::ListEvent::Open(id) = event
+                    && let Some(index) = page.rows.iter().position(|r| r.id == id)
+                    && let Some(action) = actions[index].clone()
+                {
+                    out.push(action);
+                }
+            }),
+            Err(empty) => page_empty(app, ui, empty),
+        }
     } else {
         list(app, ui);
     }
+}
+
+/// Paints a chat row's community badge: a small pill of `color` with the
+/// community's name (or Announcements), at most `max_width` wide, ending at
+/// `right` and centred on `center_y`. Returns its width, or 0 when there is
+/// no room for it.
+fn paint_card_badge(
+    ui: &egui::Ui,
+    palette: &Palette,
+    name: &str,
+    color: egui::Color32,
+    max_width: f32,
+    right: f32,
+    center_y: f32,
+) -> f32 {
+    const PILL_HEIGHT: f32 = 18.0;
+    const PAD: f32 = 7.0;
+    let max_text_width = max_width - 2.0 * PAD;
+    if name.is_empty() || max_text_width < 24.0 {
+        return 0.0;
+    }
+    let text = widgets::line(
+        ui,
+        name,
+        theme::medium(10.5),
+        palette.text,
+        max_text_width,
+        1,
+    );
+    let width = text.size().x + 2.0 * PAD;
+    let pill = Rect::from_min_max(
+        pos2(right - width, center_y - PILL_HEIGHT / 2.0),
+        pos2(right, center_y + PILL_HEIGHT / 2.0),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(pill, PILL_HEIGHT / 2.0, color.gamma_multiply(0.16));
+    painter.rect_stroke(
+        pill,
+        PILL_HEIGHT / 2.0,
+        egui::Stroke::new(1.0, color.gamma_multiply(0.38)),
+        egui::StrokeKind::Inside,
+    );
+    text.paint(
+        ui,
+        pos2(pill.left() + PAD, pill.center().y - text.size().y / 2.0),
+        palette.text,
+    );
+    width
 }
 
 pub(crate) fn call_row_id(chat: &str, message: &str) -> egui::Id {
@@ -52,14 +110,16 @@ fn call_list(app: &mut App, ui: &mut egui::Ui) {
         Ok(mut page) => {
             present_page(app, ui, &mut page, super::calls::activate);
         }
-        Err(empty) => {
-            Frame::new()
-                .inner_margin(Margin::symmetric(24, 0))
-                .show(ui, |ui| {
-                    widgets::empty_state(ui, &app.palette, empty.icon, &empty.title, &empty.body);
-                });
-        }
+        Err(empty) => page_empty(app, ui, empty),
     }
+}
+
+fn page_empty(app: &App, ui: &mut egui::Ui, empty: super::calls::Empty) {
+    Frame::new()
+        .inner_margin(Margin::symmetric(24, 0))
+        .show(ui, |ui| {
+            widgets::empty_state(ui, &app.palette, empty.icon, &empty.title, &empty.body);
+        });
 }
 
 /// The host alone owns layout and keyboard focus. Both native and fixture
@@ -173,7 +233,7 @@ pub(super) fn page_row(
         return None;
     }
     let (chat, id) = if let Some(community) = row.id.strip_prefix("c:") {
-        (community, super::communities::community_row_id(community))
+        (community, egui::Id::unique(("community-row", community)))
     } else if stop.is_some() {
         (
             row.id.rsplit(':').next().unwrap_or_default(),
@@ -2049,7 +2109,7 @@ fn native_row(app: &mut App, chat: &Chat, now: i64) -> crate::macos::chat_list::
     if let Some((name, color)) = community {
         flags |= flag::COMMUNITY;
         row.community = name;
-        row.community_rgba = rgba(color);
+        row.community_rgba = color;
     }
     let run = |text: String, weight: u8, color: egui::Color32| Run {
         text,
@@ -2513,6 +2573,7 @@ pub(super) fn revealed_row_id() -> egui::Id {
 /// A row that starts something, drawn like a person's: an icon on the
 /// accent colour where the photo would be. New chat's New group and Add
 /// contact.
+#[cfg(any(test, feature = "demo"))]
 pub(super) fn action_row(app: &App, ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     let palette = app.palette;
     let (rect, response) = ui.allocate_exact_size(
@@ -2675,9 +2736,12 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 marked_unread: chat.marked_unread,
                 // A mention calls even in a muted chat, as on WhatsApp.
                 mention: chat.unread > 0 && chat.unread_mention.is_some(),
-                community: community
-                    .as_ref()
-                    .map(|(name, color)| (name.as_str(), *color)),
+                community: community.as_ref().map(|(name, [r, g, b, a])| {
+                    (
+                        name.as_str(),
+                        egui::Color32::from_rgba_unmultiplied(*r, *g, *b, *a),
+                    )
+                }),
                 muted,
                 pinned: chat.pinned,
                 dots: label_dots(app, chat)
@@ -2902,7 +2966,7 @@ fn paint_row_head(
             .size()
             .y;
         // At most half the room, so the chat's own name stays readable.
-        let width = super::communities::paint_card_badge(
+        let width = paint_card_badge(
             ui,
             palette,
             badge,
@@ -3012,9 +3076,8 @@ pub(crate) mod row_layout {
     /// The top of the name, and of the line under it.
     pub const NAME_TOP: f32 = 14.0;
     pub const LINE_TOP: f32 = 38.0;
-    /// The name's and the line's sizes, and the time's.
+    /// Font sizes for the name and time.
     pub const NAME_SIZE: f32 = 13.5;
-    pub const LINE_SIZE: f32 = 12.5;
     pub const STAMP_SIZE: f32 = 11.5;
 }
 

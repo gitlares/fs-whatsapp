@@ -2566,7 +2566,6 @@ impl App {
                 *texture = None;
             }
         }
-        self.video.attach(ctx);
         #[cfg(any(test, feature = "demo"))]
         for account in &self.accounts {
             let worker = self.waker.clone();
@@ -13215,6 +13214,8 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64, reading: bool) 
 mod calls;
 mod event_host;
 pub use calls::CallPerson;
+#[cfg(test)]
+pub(crate) use event_host::Background;
 pub use event_host::EventHost;
 
 // The visible window owns the editor state, viewport and renderer resources.
@@ -13412,7 +13413,7 @@ impl EventHost for egui::Context {
         expanded: bool,
     ) -> Option<crate::video::Notice> {
         player.set_expanded(expanded);
-        player.poll(self)
+        player.poll(|delay| self.request_repaint_after(delay))
     }
 
     fn minimized(&self) -> bool {

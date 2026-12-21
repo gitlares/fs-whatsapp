@@ -1339,6 +1339,7 @@ pub fn credit(ui: &mut Ui, palette: &Palette, locale: crate::i18n::Locale) -> bo
 }
 
 /// Labeled settings row.
+#[cfg(any(test, feature = "demo"))]
 pub fn setting_row(
     ui: &mut Ui,
     palette: &Palette,

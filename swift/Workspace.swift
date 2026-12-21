@@ -1,5 +1,22 @@
 import AppKit
 
+/// Coordinates in the flipped detail pane. Match the chat header at every
+/// zoom level and keep the content inside even a temporarily collapsed pane.
+struct CommunityLayout {
+    let header: NSRect
+    let body: NSRect
+
+    init(bounds: NSRect, scale: CGFloat = 1) {
+        let height = min(bounds.height, 60 * scale)
+        header = NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: height)
+        let padding = 20 * scale
+        body = NSRect(x: bounds.minX + min(padding, bounds.width / 2),
+                      y: header.maxY + min(padding, (bounds.height - height) / 2),
+                      width: max(0, bounds.width - 2 * padding),
+                      height: max(0, bounds.height - height - 2 * padding))
+    }
+}
+
 // The window owns one split view. Empty space must continue to accept events
 // in the underlying window (e.g. title dragging and the remaining controls).
 class WorkspacePane: NSView {

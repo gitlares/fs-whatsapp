@@ -80,7 +80,7 @@ pub trait EventHost {
 
 /// No context, render pass or window resources survive into this host.
 #[derive(Default)]
-pub(super) struct Background {
+pub(crate) struct Background {
     pub(super) deadline: Cell<Option<std::time::Instant>>,
 }
 

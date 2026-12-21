@@ -1256,12 +1256,7 @@ mod native {
 
     /// Index the chat before layout. Dragging blocks input but keeps its rows
     /// visible. Full-window presentations take the transcript off screen.
-    pub fn decide(app: &App, wake: impl Fn(Duration)) -> bool {
-        plan_history(app, wake);
-        (covering() && !app.media_overlay_up()) || crate::macos::photo_viewer::owns_video(app)
-    }
-
-    fn plan_history(app: &App, wake: impl Fn(Duration)) {
+    pub fn decide(app: &App, wake: impl Fn(Duration)) {
         COVERING.set(false);
         PLAN.with_borrow_mut(|plan| *plan = None);
         if objc2::MainThreadMarker::new().is_none()

@@ -1,49 +1,21 @@
-//! A size-bounded replacement for egui_extras' still-image loader.
-//!
-//! egui_extras' `ImageCrateLoader` decodes a raster image with no size limit:
-//! it hands the bytes straight to `image::DynamicImage::from_decoder`, which
-//! does not enforce even the `image` crate's own default 512 MiB allocation
-//! ceiling (that ceiling is only applied by `ImageReader::decode`, a path the
-//! loader never takes). A received message carries an inline `jpeg_thumbnail`
-//! whose bytes the sender fully controls, and the tile draws it through this
-//! loader the moment the chat opens. A few dozen bytes declaring, say, a
-//! 50000x50000 image make the loader reserve gigabytes and abort the process,
-//! with no action from the reader beyond opening the chat: a zero-click denial
-//! of service. The downloaded full image, shown as a tile through the same
-//! loader, has the same exposure.
-//!
-//! This loader mirrors `ImageCrateLoader` (same background decode and cache)
-//! but decodes through `image::Limits`, rejecting a source that would allocate
-//! past a ceiling before any pixel buffer is reserved, exactly as
-//! [`crate::animation`] already does for downloaded posters. It is installed on
-//! top of egui_extras' loaders. egui tries image loaders in reverse insertion
-//! order, so the last one added wins: this one takes over the still-raster path
-//! (JPEG, PNG, ...).
-//!
-//! Routing is decided by the bytes' own format, never by the URI extension or
-//! the MIME, so a bomb cannot be smuggled past the limit by mislabelling it:
-//! only genuine GIF and WebP content, and content the `image` crate does not
-//! recognise at all (SVG), is deferred to egui_extras' own GifLoader,
-//! WebPLoader and SvgLoader, which keep rendering those unchanged.
-//! Those three stay as exposed to a pixel bomb of their own kind as before;
-//! FS Whats draws animated GIF/WebP through [`crate::animation`] (already
-//! bounded), so in practice only still JPEG/PNG reach this path.
-//!
-//! Decoding within a bound is not the whole of it. The GPU takes no texture
-//! with a side past the limit the backend reports, and egui_glow asserts on a
-//! larger one, which ends the process: a 6400x2160 screenshot picked to send
-//! took FS Whats down on a GPU that takes 4096 (#1087). So nothing decoded here
-//! is uploaded past that side. `BoundedImageLoader` scales its own decodes down
-//! to it on the decode thread; `FittedImageLoader` sits above every loader and
-//! does the same for what the others decode, GIF and WebP among them.
+//! Remaining texture-backed controls use one bounded still-image decoder.
+//! Native views load their own media and never need a texture registered here.
+//! Route by signature, not extension. A received thumbnail is untrusted even
+//! when disguised as an icon or animation. Still photos (including unindexed
+//! GIF and WebP) go through the pixel and allocation checks in `decode`.
+//! Only indexed animated frames and vector icons use specialized loaders.
+//! All oversized results share the same worker limit and cache invalidation.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 
 use egui::ColorImage;
 use egui::load::{Bytes, BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
+use egui_extras::loaders::{
+    file_loader::FileLoader, gif_loader::GifLoader, svg_loader::SvgLoader, webp_loader::WebPLoader,
+};
 use image::ImageFormat;
 mod decode;
 use crate::image_cache::{BUDGET, Registry};
@@ -127,7 +99,7 @@ pub(crate) fn report_memory(ctx: &egui::Context, app: &crate::app::App) {
     }
     // SAFETY: reads only the current task's counters, taking no pointers.
     let footprint = unsafe { fs_physical_footprint() };
-    let metal = crate::video::metal_bytes(ctx).unwrap_or_default();
+    let metal = crate::video::metal_bytes().unwrap_or_default();
     let mut rows = 0;
     let mut row_bytes = 0;
     for chat in app.accounts.iter().flat_map(|a| a.conversations.values()) {
@@ -177,7 +149,7 @@ fn bound_for(uri: &str) -> Bound {
 }
 
 /// The largest side of a texture the GPU takes, as the backend reports it
-/// with each frame. This is what egui_glow asserts on.
+/// with each frame.
 fn texture_side(ctx: &egui::Context) -> u32 {
     let side = ctx.input(|input| input.max_texture_side);
     u32::try_from(side).unwrap_or(u32::MAX)
@@ -189,12 +161,16 @@ type Answer = Poll<Result<Arc<ColorImage>, String>>;
 /// is, so that a worker whose request was forgotten and asked for again in
 /// the meantime stores nothing over the newer one. A file's URI stays the
 /// same when the file is replaced, so that would show the old picture.
-#[derive(Clone)]
 struct Slot {
     request: u64,
     answer: Answer,
-    // Forgetting a queued photo immediately releases its compressed bytes.
-    input: Option<Bytes>,
+    // Jobs in the queue hold no pixels. Eviction releases the input at once.
+    input: Option<Input>,
+}
+
+enum Input {
+    Encoded(Bytes),
+    Frame(Arc<ColorImage>),
 }
 
 type Cache = Arc<Mutex<HashMap<String, Slot>>>;
@@ -208,8 +184,8 @@ struct Work {
 }
 
 impl Work {
-    /// Starts `work` on a thread of its own; the URI answers `Pending` until
-    /// it is done. The thread's handle is handed back.
+    /// Control completion order in the stale-result race tests.
+    #[cfg(test)]
     fn start(
         &self,
         ctx: &egui::Context,
@@ -226,7 +202,7 @@ impl Work {
 
     /// Takes a place for a new request for the URI, which answers `Pending`
     /// until the request is finished.
-    fn begin(&self, ctx: &egui::Context, uri: &str, input: Option<Bytes>) -> Request {
+    fn begin(&self, ctx: &egui::Context, uri: &str, input: Option<Input>) -> Request {
         let request = self.next_request.fetch_add(1, Ordering::Relaxed);
         self.locked().insert(
             uri.to_owned(),
@@ -238,8 +214,7 @@ impl Work {
         );
         Request {
             residency: registry(ctx),
-            ctx: ctx.clone(),
-            cache: Arc::clone(&self.cache),
+            cache: Arc::downgrade(&self.cache),
             uri: uri.to_owned(),
             request,
         }
@@ -247,14 +222,13 @@ impl Work {
 
     /// What the URI answers now, if its work has been started.
     fn answer(&self, uri: &str) -> Option<ImageLoadResult> {
-        self.locked()
-            .get(uri)
-            .cloned()
-            .map(|slot| match slot.answer {
-                Poll::Ready(Ok(image)) => Ok(ImagePoll::Ready { image }),
-                Poll::Ready(Err(err)) => Err(LoadError::Loading(err)),
-                Poll::Pending => Ok(ImagePoll::Pending { size: None }),
-            })
+        self.locked().get(uri).map(|slot| match &slot.answer {
+            Poll::Ready(Ok(image)) => Ok(ImagePoll::Ready {
+                image: Arc::clone(image),
+            }),
+            Poll::Ready(Err(err)) => Err(LoadError::Loading(err.clone())),
+            Poll::Pending => Ok(ImagePoll::Pending { size: None }),
+        })
     }
 
     fn locked(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
@@ -269,7 +243,11 @@ impl Work {
             .map(|slot| match &slot.answer {
                 Poll::Ready(Ok(image)) => std::mem::size_of_val(image.pixels()),
                 Poll::Ready(Err(err)) => err.len(),
-                Poll::Pending => slot.input.as_ref().map_or(0, |bytes| bytes.len()),
+                Poll::Pending => match &slot.input {
+                    Some(Input::Encoded(bytes)) => bytes.len(),
+                    // The specialized loader already accounts for the source frame.
+                    Some(Input::Frame(_)) | None => 0,
+                },
             })
             .sum()
     }
@@ -283,15 +261,16 @@ impl Work {
 /// thread does the work.
 struct Request {
     residency: Registry,
-    ctx: egui::Context,
-    cache: Cache,
+    // A queued request must not keep a closed window or its textures alive.
+    cache: std::sync::Weak<Mutex<HashMap<String, Slot>>>,
     uri: String,
     request: u64,
 }
 
 impl Request {
-    fn take_input(&self) -> Option<Bytes> {
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+    fn take_input(&self) -> Option<Input> {
+        let owner = self.cache.upgrade()?;
+        let mut cache = owner.lock().unwrap_or_else(|p| p.into_inner());
         let slot = cache.get_mut(&self.uri)?;
         if slot.request != self.request {
             return None;
@@ -305,7 +284,10 @@ impl Request {
             .ok()
             .map(|image| std::mem::size_of_val(image.pixels()));
         {
-            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(owner) = self.cache.upgrade() else {
+                return;
+            };
+            let mut cache = owner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(slot) = cache.get_mut(&self.uri) else {
                 return;
             };
@@ -320,7 +302,7 @@ impl Request {
             }
             slot.answer = Poll::Ready(result.map(Arc::new));
         }
-        self.ctx.request_repaint();
+        crate::macos::wake_process();
     }
 }
 
@@ -399,50 +381,57 @@ fn parse_scaled(uri: &str) -> Option<(Resize, &str)> {
     ))
 }
 
-/// Installs egui_extras' loaders, the bounded loader on top of them, and a
-/// loader on top of both that keeps what they decode inside the largest
-/// texture the backend takes.
-///
-/// Call this in place of [`egui_extras::install_image_loaders`].
+/// Register only the file reader and our dispatcher. In particular there
+/// is no unrestricted still-image loader to fall through to on an error.
 pub fn install(ctx: &egui::Context) {
-    egui_extras::install_image_loaders(ctx);
+    if !ctx.is_loader_installed(FileLoader::ID) {
+        ctx.add_bytes_loader(Arc::new(FileLoader::default()));
+    }
     if !ctx.is_loader_installed(BoundedImageLoader::ID) {
         ctx.add_image_loader(Arc::new(BoundedImageLoader::default()));
-    }
-    if !ctx.is_loader_installed(FittedImageLoader::ID) {
-        // egui tries the loader added last first, so this one answers first
-        // and sees what each of the others decodes.
-        let below = ctx.loaders().image.lock().clone();
-        ctx.add_image_loader(Arc::new(FittedImageLoader {
-            below,
-            work: Work::default(),
-        }));
     }
 }
 
 #[derive(Default)]
 struct BoundedImageLoader {
     work: Work,
+    // Do not initialize animation caches or an SVG renderer for native views.
+    gif: OnceLock<GifLoader>,
+    webp: OnceLock<WebPLoader>,
+    svg: OnceLock<SvgLoader>,
 }
 
 impl BoundedImageLoader {
     const ID: &'static str = concat!(module_path!(), "::BoundedImageLoader");
 
-    fn spawn_decode(
+    fn delegates(&self) -> impl Iterator<Item = &dyn ImageLoader> {
+        [
+            self.gif.get().map(|v| v as &dyn ImageLoader),
+            self.webp.get().map(|v| v as &dyn ImageLoader),
+            self.svg.get().map(|v| v as &dyn ImageLoader),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn queue(
         &self,
         ctx: &egui::Context,
         uri: &str,
-        bound: Bound,
-        cover: Option<Resize>,
-        bytes: &Bytes,
+        input: Input,
+        resize: Option<Resize>,
         side: u32,
     ) {
-        let request = self.work.begin(ctx, uri, Some(bytes.clone()));
+        let bound = bound_for(file_of(uri));
+        let request = self.work.begin(ctx, uri, Some(input));
         decode_later(Box::new(move |scratch| {
-            let Some(bytes) = request.take_input() else {
+            let Some(input) = request.take_input() else {
                 return;
             };
-            let result = decode_into(&bytes, bound, cover, side, scratch);
+            let result = match input {
+                Input::Encoded(bytes) => decode_into(&bytes, bound, resize, side, scratch),
+                Input::Frame(frame) => Ok(fit(&frame, side)),
+            };
             request.finish(result);
         }));
     }
@@ -451,11 +440,7 @@ impl BoundedImageLoader {
 /// A decode waiting for a worker, given the worker's scratch buffer.
 type Job = Box<dyn FnOnce(&mut Vec<u8>) + Send>;
 
-/// Threads that decode pictures. A thread per picture gave each picture its
-/// own short-lived buffers of full-size pixels, which glibc's heap kept once
-/// freed: 200 photos scrolled past left 35 MB of free heap held. Two
-/// long-lived workers decode into a buffer each that they reuse while
-/// pictures keep coming, and let go once none is waiting.
+/// A burst of photos or oversized frames shares these two scratch buffers.
 const DECODERS: usize = 2;
 
 /// Keep up to 8 MiB per worker during a burst. A full-resolution photo
@@ -616,20 +601,24 @@ fn decode_bounded(
     )
 }
 
-/// Whether to leave these bytes to egui_extras' own loaders, decided by the
-/// content's signature alone so a mislabelled extension or MIME cannot route a
-/// bomb around the limit. Every raster the `image` crate recognises is bounded
-/// here, except genuine GIF and WebP, which go to the animated loaders.
-/// Anything it does not recognise (SVG, which only egui_extras' SVG loader
-/// reads, and only under a `.svg` name) is deferred too: the unbounded
-/// `ImageCrateLoader` guesses formats the same way, so it cannot decode those
-/// either. Sniffing the text for `<svg` instead would let a PNG carrying that
-/// text in a chunk slip past to `ImageCrateLoader`.
-fn deferred(bytes: &[u8]) -> bool {
-    !matches!(
-        image::guess_format(bytes),
-        Ok(format) if !matches!(format, ImageFormat::Gif | ImageFormat::WebP)
-    )
+/// Only an indexed animation should retain multiple decoded frames.
+/// A plain GIF or WebP thumbnail is a bounded still, even with no extension.
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Still,
+    Gif,
+    WebP,
+    Vector,
+}
+
+fn route(bytes: &[u8], indexed: bool) -> Route {
+    match image::guess_format(bytes) {
+        Ok(ImageFormat::Gif) if indexed => Route::Gif,
+        Ok(ImageFormat::WebP) if indexed => Route::WebP,
+        Ok(_) => Route::Still,
+        // The SVG loader checks the URI and validates the document.
+        Err(_) => Route::Vector,
+    }
 }
 
 impl ImageLoader for BoundedImageLoader {
@@ -637,142 +626,83 @@ impl ImageLoader for BoundedImageLoader {
         Self::ID
     }
 
-    fn load(&self, ctx: &egui::Context, uri: &str, _: SizeHint) -> ImageLoadResult {
-        // egui appends a frame index to animated URIs; strip it as the
-        // original loader does so the base URI matches the cache.
-        let uri = egui::decode_animated_image_uri(uri).map_or(uri, |(uri, _frame)| uri);
-
+    fn load(&self, ctx: &egui::Context, uri: &str, hint: SizeHint) -> ImageLoadResult {
         if let Some(result) = self.work.answer(uri) {
             return result;
         }
-
-        let (cover, file) = match parse_scaled(uri) {
-            Some((cover, file)) => (Some(cover), file),
-            None => (None, uri),
+        let base = egui::decode_animated_image_uri(uri).map_or(uri, |(base, _)| base);
+        let (resize, file) = match parse_scaled(base) {
+            Some((resize, file)) => (Some(resize), file),
+            None => (None, base),
         };
-        match ctx.try_load_bytes(file) {
-            Ok(BytesPoll::Ready { bytes, .. }) => {
-                // Only this loader reads a scaled URI, and the image crate
-                // decodes a still frame of any format it recognises.
-                if cover.is_none() && deferred(&bytes) {
-                    return Err(LoadError::NotSupported);
-                }
-                self.spawn_decode(ctx, uri, bound_for(file), cover, &bytes, texture_side(ctx));
-                if cover.is_some() {
-                    // The file's bytes are read for this decode alone: the
-                    // texture is made from the scaled pixels, and a full-size
-                    // view reads the file again under its own URI.
-                    for loader in ctx.loaders().bytes.lock().iter() {
-                        loader.forget(file);
-                    }
-                }
-                Ok(ImagePoll::Pending { size: None })
-            }
-            Ok(BytesPoll::Pending { size }) => Ok(ImagePoll::Pending { size }),
-            Err(err) => Err(err),
-        }
-    }
-
-    fn forget(&self, uri: &str) {
-        self.work.locked().remove(uri);
-    }
-
-    fn forget_all(&self) {
-        self.work.locked().clear();
-    }
-
-    fn byte_size(&self) -> usize {
-        self.work.byte_size()
-    }
-
-    fn has_pending(&self) -> bool {
-        self.work.has_pending()
-    }
-}
-
-/// Sits above the loaders installed before it and scales down what any of
-/// them decodes past the largest texture side the backend takes.
-///
-/// [`BoundedImageLoader`] fits what it decodes itself. GIF and WebP are
-/// deferred to egui_extras' own loaders, which decode a frame at any size, so
-/// a wide WebP picked to send would meet the same assertion; those are fitted
-/// here, on a thread as well.
-#[derive(Default)]
-struct FittedImageLoader {
-    /// The loaders installed before this one, in egui's order: the last is
-    /// asked first.
-    below: Vec<Arc<dyn ImageLoader + Send + Sync>>,
-    work: Work,
-}
-
-impl FittedImageLoader {
-    const ID: &'static str = concat!(module_path!(), "::FittedImageLoader");
-}
-
-/// Whether the GPU can take `image` as one texture.
-fn exceeds(image: &ColorImage, side: u32) -> bool {
-    image.width() > side as usize || image.height() > side as usize
-}
-
-impl ImageLoader for FittedImageLoader {
-    fn id(&self) -> &str {
-        Self::ID
-    }
-
-    fn load(&self, ctx: &egui::Context, uri: &str, size_hint: SizeHint) -> ImageLoadResult {
-        if let Some(result) = self.work.answer(uri) {
-            return result;
-        }
+        let bytes = match ctx.try_load_bytes(file)? {
+            BytesPoll::Ready { bytes, .. } => bytes,
+            BytesPoll::Pending { size } => return Ok(ImagePoll::Pending { size }),
+        };
         let side = texture_side(ctx);
-        // As egui asks them in `Context::try_load_image`, which cannot be
-        // called here: it would ask this loader again. The loader added last
-        // is asked first, and one that does not support the image steps aside.
-        let mut format = None;
-        for loader in self.below.iter().rev() {
-            let result = loader.load(ctx, uri, size_hint);
-            if let Ok(ImagePoll::Ready { image }) = &result
-                && exceeds(image, side)
-            {
-                let image = Arc::clone(image);
-                self.work.start(
-                    ctx,
-                    uri,
-                    format!("fs_whats::bounded_image::fit({uri:?})"),
-                    move || Ok(fit(&image, side)),
-                );
-                return Ok(ImagePoll::Pending { size: None });
-            }
-            match result {
-                Err(LoadError::NotSupported) => {}
-                Err(LoadError::FormatNotSupported { detected_format }) => {
-                    format = format.or(detected_format);
+        let delegate: Option<&dyn ImageLoader> = match route(&bytes, base != uri) {
+            Route::Gif => Some(self.gif.get_or_init(GifLoader::default)),
+            Route::WebP => Some(self.webp.get_or_init(WebPLoader::default)),
+            Route::Vector if resize.is_none() => Some(self.svg.get_or_init(SvgLoader::default)),
+            Route::Still | Route::Vector => None,
+        };
+        if let Some(loader) = delegate {
+            match loader.load(ctx, uri, hint)? {
+                ImagePoll::Ready { image } if image.width().max(image.height()) > side as usize => {
+                    self.queue(ctx, uri, Input::Frame(image), None, side);
                 }
-                result => return result,
+                poll => return Ok(poll),
+            }
+        } else {
+            self.queue(ctx, uri, Input::Encoded(bytes), resize, side);
+            if resize.is_some() {
+                // A later full-size view reads its own copy from the file.
+                for loader in ctx.loaders().bytes.lock().iter() {
+                    loader.forget(file);
+                }
             }
         }
-        Err(LoadError::NoMatchingImageLoader {
-            detected_format: format,
-        })
+        Ok(ImagePoll::Pending { size: None })
     }
 
     fn forget(&self, uri: &str) {
-        // A frame is asked for under `uri` with its index appended.
-        let frame = format!("{uri}#");
-        self.work
-            .locked()
-            .retain(|key, _| key != uri && !key.starts_with(&frame));
+        let mut cache = self.work.locked();
+        cache.remove(uri);
+        if !cache.is_empty() && (self.gif.get().is_some() || self.webp.get().is_some()) {
+            cache.retain(|key, _| {
+                !key.strip_prefix(uri)
+                    .is_some_and(|suffix| suffix.starts_with('#'))
+            });
+        }
+        drop(cache);
+        for loader in self.delegates() {
+            loader.forget(uri);
+        }
     }
 
     fn forget_all(&self) {
         self.work.locked().clear();
+        for loader in self.delegates() {
+            loader.forget_all();
+        }
     }
 
     fn byte_size(&self) -> usize {
         self.work.byte_size()
+            + self
+                .delegates()
+                .map(|loader| loader.byte_size())
+                .sum::<usize>()
     }
 
     fn has_pending(&self) -> bool {
-        self.work.has_pending()
+        self.work.has_pending() || self.delegates().any(|loader| loader.has_pending())
+    }
+
+    fn end_pass(&self, pass: u64) {
+        if let Some(svg) = self.svg.get() {
+            svg.end_pass(pass);
+        }
     }
 }
 
@@ -1016,7 +946,7 @@ mod tests {
     fn the_loaders_fit_a_picture_to_the_texture_side_the_backend_reports() {
         let ctx = egui::Context::default();
         report(&ctx, NARROW);
-        egui_extras::install_image_loaders(&ctx);
+        install(&ctx);
         let loader = BoundedImageLoader::default();
 
         let wide = encode_png(1280, 432);
@@ -1093,8 +1023,7 @@ mod tests {
         install(&ctx);
         let wide = gif(1280, 432);
 
-        // Without a frame index in its name, as a received thumbnail's URI is,
-        // a GIF is decoded by egui_extras' own image loader.
+        // Without a frame index the bounded loader decodes only the still.
         ctx.include_bytes("bytes://wide-still".to_owned(), wide.clone());
         let image = loaded(&ctx, "bytes://wide-still");
         assert_eq!(image.resolution(), FITTED);
@@ -1127,7 +1056,7 @@ mod tests {
             .lock()
             .clone()
             .into_iter()
-            .find(|loader| loader.id() == FittedImageLoader::ID)
+            .find(|loader| loader.id() == BoundedImageLoader::ID)
             .unwrap();
         assert!(fitted.byte_size() > 0, "the fitted frame is kept");
         fitted.forget("bytes://wide.gif");
@@ -1139,17 +1068,65 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_window_cancels_queued_pixels_and_encoded_bytes() {
+        let ctx = egui::Context::default();
+        let loader = BoundedImageLoader::default();
+        let frame = Arc::new(ColorImage::new([1, 1], vec![Color32::RED]));
+        let pending = loader.work.begin(
+            &ctx,
+            "bytes://wide.gif#0",
+            Some(Input::Frame(Arc::clone(&frame))),
+        );
+        let encoded = loader.work.begin(
+            &ctx,
+            "bytes://photo",
+            Some(Input::Encoded(Bytes::Static(b"input"))),
+        );
+        assert_eq!(Arc::strong_count(&frame), 2);
+        drop(loader);
+        assert_eq!(Arc::strong_count(&frame), 1);
+        assert!(pending.take_input().is_none());
+        assert!(encoded.take_input().is_none());
+    }
+
+    #[test]
+    fn still_thumbnails_do_not_initialize_specialized_loaders() {
+        let ctx = egui::Context::default();
+        let loader = BoundedImageLoader::default();
+        ctx.include_bytes("bytes://thumb".to_owned(), gif(16, 8));
+        assert!(matches!(
+            resolve(&loader, &ctx, "bytes://thumb"),
+            Ok(ImagePoll::Ready { .. })
+        ));
+        assert_eq!(loader.delegates().count(), 0);
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="5"/></svg>"#;
+        ctx.include_bytes("bytes://icon.svg".to_owned(), svg.as_slice());
+        assert!(matches!(
+            resolve(&loader, &ctx, "bytes://icon.svg"),
+            Ok(ImagePoll::Ready { .. })
+        ));
+        assert_eq!(loader.delegates().count(), 1);
+        assert!(loader.svg.get().is_some());
+    }
+
+    #[test]
     fn forgotten_queued_photos_release_bytes_and_skip_decode() {
         let ctx = egui::Context::default();
         let loader = BoundedImageLoader::default();
         let uri = "bytes://avatar.jpg";
-        let old = loader.work.begin(&ctx, uri, Some(Bytes::Static(b"old")));
+        let old = loader
+            .work
+            .begin(&ctx, uri, Some(Input::Encoded(Bytes::Static(b"old"))));
         assert_eq!(loader.work.byte_size(), 3);
         ImageLoader::forget(&loader, uri);
         assert_eq!(loader.work.byte_size(), 0);
-        let new = loader.work.begin(&ctx, uri, Some(Bytes::Static(b"new")));
+        let new = loader
+            .work
+            .begin(&ctx, uri, Some(Input::Encoded(Bytes::Static(b"new"))));
         assert!(old.take_input().is_none());
-        assert_eq!(new.take_input().unwrap().as_ref(), b"new");
+        assert!(
+            matches!(new.take_input(), Some(Input::Encoded(bytes)) if bytes.as_ref() == b"new")
+        );
         assert!(new.take_input().is_none());
     }
 
@@ -1157,7 +1134,7 @@ mod tests {
     #[test]
     fn a_result_from_a_forgotten_request_is_not_kept() {
         let ctx = egui::Context::default();
-        let loader = FittedImageLoader::default();
+        let loader = BoundedImageLoader::default();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let worker = loader.work.start(
             &ctx,
@@ -1184,7 +1161,7 @@ mod tests {
     #[test]
     fn a_result_from_a_replaced_request_stores_nothing_over_the_newer_one() {
         let ctx = egui::Context::default();
-        let loader = FittedImageLoader::default();
+        let loader = BoundedImageLoader::default();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         touch(&ctx, "bytes://same.png");
         let slow = loader
@@ -1222,7 +1199,7 @@ mod tests {
         // extension or MIME might claim, so they cannot reach an unbounded
         // loader. Only genuine GIF/WebP/SVG are deferred.
         assert!(
-            !deferred(&pixel_bomb_png(50_000)),
+            route(&pixel_bomb_png(50_000), true) == Route::Still,
             "a PNG is always bounded here"
         );
 
@@ -1233,24 +1210,30 @@ mod tests {
                 .encode(&[10, 20, 30, 255], 1, 1, image::ExtendedColorType::Rgba8)
                 .unwrap();
         }
-        assert!(deferred(&gif), "a real GIF is deferred to the GIF loader");
+        assert!(
+            route(&gif, true) == Route::Gif,
+            "a real GIF is deferred to the GIF loader"
+        );
 
         let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
         webp.extend_from_slice(&[0_u8; 16]);
         assert!(
-            deferred(&webp),
+            route(&webp, true) == Route::WebP,
             "a real WebP is deferred to the WebP loader"
         );
 
         assert!(
-            deferred(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
-            "an SVG is deferred to the SVG loader"
+            route(&gif, false) == Route::Still && route(&webp, false) == Route::Still,
+            "unindexed thumbnails use the bounded still decoder"
         );
 
         // A PNG that carries SVG-looking text near its start is still a PNG.
         let mut tagged = pixel_bomb_png(50_000);
         tagged.extend_from_slice(b"<?xml <svg");
-        assert!(!deferred(&tagged), "text inside a PNG does not defer it");
+        assert!(
+            route(&tagged, true) == Route::Still,
+            "text inside a PNG does not defer it"
+        );
     }
 
     /// Use only a locally generated JPEG, never a user's attachment.
@@ -1624,7 +1607,7 @@ mod residency_tests {
 
     fn context() -> egui::Context {
         let ctx = egui::Context::default();
-        egui_extras::install_image_loaders(&ctx);
+        install(&ctx);
         ctx
     }
 

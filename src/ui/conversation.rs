@@ -39,8 +39,7 @@ use super::widgets;
 
 /// Playback still uses the window clock. AppKit decides which surface owns it.
 pub fn plan_history(app: &mut App, ctx: &egui::Context) {
-    let native = crate::macos::history::decide(app, |delay| ctx.request_repaint_after(delay));
-    app.video.route_inline(native, ctx);
+    crate::macos::history::decide(app, |delay| ctx.request_repaint_after(delay));
 }
 
 pub fn sync_history(app: &mut App, ctx: &egui::Context, host: crate::macos::WindowHost<'_>) {
@@ -1310,14 +1309,14 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                     glass_button(&palette, comm_button.response.rect),
                                 );
                             }
-                            comm_button.toggle_menu();
-                            let comm_btn = comm_button.response;
-                            egui::Popup::menu(&comm_btn)
-                                .width(290.0)
-                                .frame(widgets::menu_frame(&palette))
-                                .show(|ui| {
-                                    super::communities::switcher_popup(app, ui, comm, &chat.id);
-                                });
+                            if comm_button.clicked() {
+                                super::communities::switcher_popup(
+                                    app,
+                                    comm,
+                                    &chat.id,
+                                    super::bounds(comm_button.response.rect),
+                                );
+                            }
                         }
                     }
                     if show_media {

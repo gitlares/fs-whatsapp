@@ -81,7 +81,7 @@ struct Clip {
     /// Whether the pass being decoded has given a frame yet.
     decoded: bool,
     /// The decoded frame due next, by its time in its pass.
-    next: Option<(Duration, ColorImage)>,
+    next: Option<(Duration, crate::model::RgbaImage)>,
     shown: Option<Arc<ColorImage>>,
     failed: bool,
 }
@@ -113,7 +113,7 @@ impl Clip {
                     break;
                 }
                 if let Some((_, image)) = self.next.take() {
-                    self.shown = Some(Arc::new(image));
+                    self.shown = Some(Arc::new(crate::bounded_image::texture_image(image)));
                 }
             }
             if self.failed {

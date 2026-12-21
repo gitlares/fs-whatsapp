@@ -6617,7 +6617,10 @@ pub(super) fn video(
         if status.is_some() {
             view.video.saw(&message.id);
         }
-        match status.as_ref().and_then(|status| status.frame.as_ref()) {
+        match status
+            .as_ref()
+            .and_then(|_| fixture_video_frame(ui, view.video))
+        {
             Some(frame) => {
                 ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
                 paint_texture(
@@ -6803,6 +6806,16 @@ fn video_clicked(
     }
 }
 
+/// The offscreen reference painter has no AppKit host. Only materialize
+/// a frame here when a test actually paints the active, visible video.
+fn fixture_video_frame(ui: &egui::Ui, video: &crate::video::Player) -> Option<egui::TextureHandle> {
+    Some(ui.ctx().load_texture(
+        "fixture-video",
+        crate::bounded_image::texture_image(video.fixture_frame()?),
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
 /// Draws a round video message (PTV) as a circle that plays in place when
 /// clicked, with a ring for the progress. Returns its width.
 fn video_note(
@@ -6827,9 +6840,11 @@ fn video_note(
         let center = rect.center();
         // Leave room around the picture for the progress ring.
         let picture = rect.shrink(5.0);
-        let frame = status
+        let rendered = status
             .as_ref()
-            .and_then(|status| status.frame.as_ref())
+            .and_then(|_| fixture_video_frame(ui, view.video));
+        let frame = rendered
+            .as_ref()
             .map(|frame| (frame.id(), frame.resolution_vec2()));
         let poster = || {
             let bytes = message.thumbnail.as_deref()?;
@@ -6844,7 +6859,10 @@ fn video_note(
                 ui,
                 picture,
                 texture,
-                crate::video::square_uv(size.x, size.y),
+                {
+                    let [min, max] = crate::video::square_uv(size.x, size.y);
+                    Rect::from_min_max(min.into(), max.into())
+                },
                 picture.width() / 2.0,
             ),
             None => {
@@ -6861,7 +6879,10 @@ fn video_note(
                 Stroke::new(3.0, palette.secondary.gamma_multiply(0.35)),
             );
             ui.painter().add(egui::Shape::line(
-                crate::video::arc(center, ring, status.fraction()),
+                crate::video::arc(center.into(), ring, status.fraction())
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
                 Stroke::new(3.0, palette.accent),
             ));
         }

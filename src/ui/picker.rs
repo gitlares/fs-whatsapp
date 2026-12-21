@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use egui::{
-    Align, Align2, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Rect, Sense, Stroke, Vec2,
-    pos2, vec2,
+    Align, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Rect, Sense, Stroke, Vec2, pos2,
+    vec2,
 };
 
 use crate::app::App;
 use crate::emoji;
 use crate::i18n::gettext;
+use crate::macos::emoji_panel::Move;
 use crate::model::{Action, Dialog, PickerTab, StickerPack, StickerShelf};
 use crate::theme::{self, Icon, Palette};
 
@@ -104,7 +105,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .map_or(anchor.top(), |bar| bar.top().min(anchor.top()));
     let rect = composer_picker_rect(ctx.content_rect(), anchor.left(), top);
     let height = rect.height() - FRAME_INSET * 2.0;
-    if tab == PickerTab::Emoji && native_emoji(app, ctx, rect, anchor) {
+    if tab == PickerTab::Emoji && app.window_attached {
+        if !egui::Popup::is_any_open(ctx) && app.dialog.is_none() && !app.app_lock.is_locked() {
+            native_emoji(app, rect, None);
+            close_on_outside(app, ctx, rect, anchor);
+        }
         return;
     }
     let area = egui::Area::new(area_id())
@@ -126,7 +131,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         vec2(WIDTH, body_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| match tab {
-                            PickerTab::Emoji => emoji_tab(app, ui, &palette),
+                            PickerTab::Emoji => {
+                                #[cfg(any(test, feature = "demo"))]
+                                emoji_tab(app, ui, &palette);
+                            }
                             PickerTab::Gifs => gif_tab(app, ui, &palette),
                             PickerTab::Stickers => sticker_tab(app, ui, &palette),
                         },
@@ -145,25 +153,37 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 /// Emoji across the grid: the egui picker's width in whole cells.
 const COLUMNS: usize = 10;
 
-/// The emoji tab drawn by AppKit's panel, over the glass the system gives it.
-/// Returns whether the panel took the picker: otherwise egui draws it, as
-/// headless fixtures do. The GIF and Sticker tabs
-/// stay in egui (their tiles stream animated textures), and the picker made for
-/// reacting to a message does too.
-fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) -> bool {
+/// Both the composer and reactions use one AppKit panel. A reaction
+/// replaces the tab switch with a heading and a message summary.
+fn native_emoji(app: &mut App, rect: Rect, summary: Option<String>) {
     use crate::macos::emoji_panel as native;
-    use native::{Event, Move};
-    if !app.window_attached
-        || egui::Popup::is_any_open(ctx)
-        || app.dialog.is_some()
-        || app.app_lock.is_locked()
-    {
-        return false;
-    }
+    use native::Event;
+    let reacting = summary.is_some();
+    let recent_label = if reacting {
+        "Frequently Used"
+    } else {
+        "Recent"
+    };
+    let columns = if reacting {
+        ((rect.width() - 2.0 * FRAME_INSET - 6.0) / CELL)
+            .floor()
+            .max(1.0) as usize
+    } else {
+        COLUMNS
+    };
+    let target = native::Target {
+        account: app.account().id.clone(),
+        chat: app
+            .reaction_target
+            .as_ref()
+            .map(|(chat, _)| chat.clone())
+            .or_else(|| app.open_chat.clone()),
+        message: app.reaction_target.as_ref().map(|(_, id)| id.clone()),
+    };
     let palette = app.palette;
     let locale = app.locale;
     let newly_opened = app.picker_focus;
-    let events = native::take_events();
+    let events = native::take_events(&target);
     let mut query_changed = false;
     for event in &events {
         match event {
@@ -175,11 +195,11 @@ fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) ->
             Event::Jump(label) => {
                 app.picker_search.clear();
                 app.emoji_selected = 0;
-                app.emoji_jump = category_entries(true, "Recent")
+                app.emoji_jump = category_entries(true, recent_label)
                     .map(|(_, _, key)| key)
                     .find(|key| key == label);
             }
-            Event::Tab(index) => {
+            Event::Tab(index) if !reacting => {
                 let tab = [PickerTab::Emoji, PickerTab::Gifs, PickerTab::Stickers]
                     .get(*index)
                     .copied();
@@ -190,58 +210,89 @@ fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) ->
             _ => {}
         }
     }
-    let recent = app
-        .picker_recent
-        .clone()
-        .unwrap_or_else(|| app.settings.recent_emoji.clone());
-    let rows = rows_for(&app.picker_search, &recent, COLUMNS, "Recent");
-    let flat: Vec<&'static str> = rows
+    let frequent: Vec<_>;
+    let recent = if reacting {
+        frequent = app
+            .settings
+            .reaction_emoji
+            .iter()
+            .map(|(e, _)| e.clone())
+            .collect();
+        &frequent
+    } else {
+        app.picker_recent
+            .as_ref()
+            .unwrap_or(&app.settings.recent_emoji)
+    };
+    let rows = rows_for(&app.picker_search, recent, columns, recent_label);
+    let has_recent = header_row(&rows, recent_label).is_some()
+        || (!app.picker_search.trim().is_empty()
+            && recent
+                .iter()
+                .any(|emoji| emoji::lookup_pickable(emoji).is_some()));
+    // Look up only actual selections rather than duplicating every cell.
+    let count = rows
         .iter()
-        .flat_map(|row| match row {
-            Row::Header(_) => &[][..],
-            Row::Emoji { values, .. } => values.as_slice(),
+        .rev()
+        .find_map(|row| match row {
+            Row::Emoji { first, values } => Some(*first + values.len()),
+            Row::Header(_) => None,
         })
-        .copied()
-        .collect();
+        .unwrap_or(0);
+    let cell = |index: usize| {
+        rows.iter().find_map(|row| match row {
+            Row::Emoji { first, values } => values.get(index.checked_sub(*first)?).copied(),
+            Row::Header(_) => None,
+        })
+    };
+    let mut choice = None;
     let mut movement = false;
     for event in &events {
         match event {
+            Event::Key(Move::Enter) => {
+                choice = cell(app.emoji_selected);
+                break;
+            }
+            Event::Key(Move::Escape) => {
+                app.actions.push(Action::ClosePicker);
+                return;
+            }
             Event::Key(key) => {
-                let arrow = match key {
-                    Move::Up => Some(Key::ArrowUp),
-                    Move::Down => Some(Key::ArrowDown),
-                    Move::Left => Some(Key::ArrowLeft),
-                    Move::Right => Some(Key::ArrowRight),
-                    Move::Enter => {
-                        if let Some(emoji) = flat.get(app.emoji_selected) {
-                            app.actions.push(Action::InsertEmoji((*emoji).to_owned()));
-                        }
-                        None
-                    }
-                    Move::Escape => {
-                        app.actions.push(Action::ClosePicker);
-                        None
-                    }
-                };
-                if let Some(arrow) = arrow {
-                    app.emoji_selected =
-                        move_emoji_selection(app.emoji_selected, flat.len(), COLUMNS, arrow);
-                    movement = true;
-                }
+                app.emoji_selected = move_emoji_selection(app.emoji_selected, count, columns, *key);
+                movement = true;
             }
             Event::Pick(emoji, index) => {
-                app.emoji_selected = (*index).min(flat.len().saturating_sub(1));
-                app.actions.push(Action::InsertEmoji(emoji.clone()));
+                if let Some(value) = cell(*index).filter(|value| *value == emoji.as_str()) {
+                    app.emoji_selected = *index;
+                    choice = Some(value);
+                    break;
+                }
             }
             _ => {}
         }
     }
-    app.emoji_selected = app.emoji_selected.min(flat.len().saturating_sub(1));
+    if let Some(emoji) = choice {
+        if let Some((chat, message)) = &app.reaction_target {
+            let Some(row) = app.conversations.get(chat).and_then(|c| c.message(message)) else {
+                app.actions.push(Action::ClosePicker);
+                return;
+            };
+            let action = Action::React {
+                chat: chat.clone(),
+                message: message.clone(),
+                emoji: conversation::reaction_choice(conversation::own_reaction(row), emoji),
+            };
+            app.actions.push(action);
+            return;
+        }
+        app.actions.push(Action::InsertEmoji(emoji.to_owned()));
+    }
+    app.emoji_selected = app.emoji_selected.min(count.saturating_sub(1));
     // The grid's scroll: a category's jump, a new query, or the selection's row.
     let grid_height = (rect.height() - FRAME_INSET * 2.0 - 44.0 - 40.0 - 34.0 - 6.0).max(0.0);
     let offset = native::offset();
     let jump = resolve_jump(app.emoji_jump.take(), &rows);
-    let target = if let Some(row) = jump.and_then(|label| header_row(&rows, label)) {
+    let scroll_target = if let Some(row) = jump.and_then(|label| header_row(&rows, label)) {
         Some(row as f32 * CELL)
     } else if newly_opened || query_changed {
         Some(0.0)
@@ -265,8 +316,7 @@ fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) ->
     } else {
         None
     };
-    let has_recent = recent.iter().any(|emoji| emoji::lookup(emoji).is_some());
-    let categories: Vec<_> = category_entries(has_recent, "Recent").collect();
+    let categories: Vec<_> = category_entries(has_recent, recent_label).collect();
     let visible = visible_label_at(&rows, offset, &app.picker_search);
     let current = visible
         .filter(|label| categories.iter().any(|&(_, _, tab)| tab == *label))
@@ -285,10 +335,17 @@ fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) ->
     let focus = (app.picker_focus || native::searching()) && !app.focus_composer;
     app.picker_focus = false;
     native::submit(native::Frame {
+        target,
+        columns,
+        reaction: summary.map(|summary| native::Reaction {
+            title: gettext(locale, "React to message").into_owned(),
+            summary,
+            close: gettext(locale, "Close reactions").into_owned(),
+        }),
         rect: crate::ui::bounds(rect),
         hidden: false,
         focus,
-        offset: target,
+        offset: scroll_target,
         rows: rows
             .iter()
             .map(|row| match row {
@@ -327,8 +384,6 @@ fn native_emoji(app: &mut App, ctx: &egui::Context, rect: Rect, anchor: Rect) ->
         secondary: palette.secondary.to_srgba_unmultiplied(),
         accent: palette.accent.to_srgba_unmultiplied(),
     });
-    close_on_outside(app, ctx, rect, anchor);
-    true
 }
 
 /// The heading the grid has scrolled to, as `emoji_grid` reads it off its rows.
@@ -451,10 +506,12 @@ fn usable_recent(recent: &[String]) -> Vec<&'static str> {
 
 /// About as many emoji as an opening picker shows: ten columns of eight
 /// rows, with a row to spare.
+#[cfg(any(test, feature = "demo"))]
 const FIRST_PAGE: usize = 90;
 
 /// Reuse the exact rows the fallback grid will draw. Native panels
 /// never need to allocate these textures.
+#[cfg(any(test, feature = "demo"))]
 fn first_page(rows: &[Row]) -> impl Iterator<Item = &'static str> + '_ {
     let cells = rows.iter().flat_map(|row| match row {
         Row::Header(_) => [].iter().copied(),
@@ -637,6 +694,7 @@ fn resolve_jump(jump: Option<&'static str>, rows: &[Row]) -> Option<&'static str
         .find(|name| header_row(rows, name).is_some())
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn take_plain_key(ui: &mut egui::Ui, key: Key) -> bool {
     ui.input_mut(|input| {
         let mut taken = false;
@@ -660,20 +718,21 @@ fn take_plain_key(ui: &mut egui::Ui, key: Key) -> bool {
     })
 }
 
-fn move_emoji_selection(selected: usize, count: usize, columns: usize, key: Key) -> usize {
+fn move_emoji_selection(selected: usize, count: usize, columns: usize, key: Move) -> usize {
     if count == 0 {
         return 0;
     }
     let selected = selected.min(count - 1);
     match key {
-        Key::ArrowLeft => selected.saturating_sub(1),
-        Key::ArrowRight => (selected + 1).min(count - 1),
-        Key::ArrowUp if selected >= columns => selected - columns,
-        Key::ArrowDown if selected + columns < count => selected + columns,
+        Move::Left => selected.saturating_sub(1),
+        Move::Right => (selected + 1).min(count - 1),
+        Move::Up if selected >= columns => selected - columns,
+        Move::Down if selected + columns < count => selected + columns,
         _ => selected,
     }
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn emoji_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     let width = ui.available_width();
     let grid_height = (ui.available_height() - 40.0).max(0.0);
@@ -701,7 +760,6 @@ fn reaction_picker(app: &mut App, ctx: &egui::Context) {
     let Some((chat, message)) = app.reaction_target.clone() else {
         return;
     };
-    let palette = app.palette;
     let screen = ctx.content_rect();
     let anchor = app.reaction_anchor.map(|[left, top, right, bottom]| {
         Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
@@ -740,108 +798,141 @@ fn reaction_picker(app: &mut App, ctx: &egui::Context) {
                 message.content.summary_in(app.locale),
             )
         });
-    let area = egui::Area::new(reaction_area_id())
-        .fixed_pos(pos)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            // Picker chrome stays LTR even in RTL chats, matching WhatsApp.
-            ui.allocate_ui_with_layout(
-                vec2(outer_width, outer_height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    Frame::new()
-                        .fill(palette.overlay)
-                        .stroke(Stroke::new(1.0, palette.outline))
-                        .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-                        .inner_margin(Margin::same(FRAME_MARGIN))
-                        .shadow(palette.float_shadow())
-                        .show(ui, |ui| {
-                            ui.set_width(width);
-                            ui.set_height(HEIGHT);
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui.horizontal(|ui| {
-                                theme::text(
-                                    ui,
-                                    gettext(app.locale, "React to message"),
-                                    theme::semibold(13.0),
-                                    palette.text,
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if theme::icon_button(
-                                        ui,
-                                        Icon::X,
-                                        14.0,
-                                        palette.secondary,
-                                        palette.text,
-                                        &gettext(app.locale, "Close reactions"),
-                                    )
-                                    .clicked()
-                                    {
-                                        app.actions.push(Action::ClosePicker);
+    if app.window_attached {
+        if app.dialog.is_some()
+            || app.app_lock.is_locked()
+            || (egui::Popup::is_any_open(ctx) && !app.reaction_beside_menu)
+        {
+            return;
+        }
+        let Some((name, summary)) = preview else {
+            app.actions.push(Action::ClosePicker);
+            return;
+        };
+        let rect = Rect::from_min_size(pos, vec2(outer_width, outer_height));
+        let summary: String = summary.chars().take(180).collect();
+        native_emoji(app, rect, Some(format!("{name}: {summary}")));
+        reaction_outside(app, ctx, rect, menu);
+    } else {
+        #[cfg(any(test, feature = "demo"))]
+        {
+            let palette = app.palette;
+            let area = egui::Area::new(reaction_area_id())
+                .fixed_pos(pos)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    // Picker chrome stays LTR even in RTL chats, matching WhatsApp.
+                    ui.allocate_ui_with_layout(
+                        vec2(outer_width, outer_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            Frame::new()
+                                .fill(palette.overlay)
+                                .stroke(Stroke::new(1.0, palette.outline))
+                                .corner_radius(CornerRadius::same(theme::RADIUS + 4))
+                                .inner_margin(Margin::same(FRAME_MARGIN))
+                                .shadow(palette.float_shadow())
+                                .show(ui, |ui| {
+                                    ui.set_width(width);
+                                    ui.set_height(HEIGHT);
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.horizontal(|ui| {
+                                        theme::text(
+                                            ui,
+                                            gettext(app.locale, "React to message"),
+                                            theme::semibold(13.0),
+                                            palette.text,
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if theme::icon_button(
+                                                    ui,
+                                                    Icon::X,
+                                                    14.0,
+                                                    palette.secondary,
+                                                    palette.text,
+                                                    &gettext(app.locale, "Close reactions"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    app.actions.push(Action::ClosePicker);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if let Some((name, summary)) = &preview {
+                                        let line = widgets::line(
+                                            ui,
+                                            &format!("{name}: {summary}"),
+                                            theme::regular(12.0),
+                                            palette.secondary,
+                                            width,
+                                            1,
+                                        );
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            vec2(width, line.size().y),
+                                            Sense::hover(),
+                                        );
+                                        line.paint(ui, rect.min, palette.secondary);
                                     }
+                                    let body_height = HEIGHT - 100.0;
+                                    ui.allocate_ui_with_layout(
+                                        vec2(width, body_height),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            if let Some(emoji) = emoji_grid(
+                                                app,
+                                                ui,
+                                                &palette,
+                                                "reaction-emoji-search",
+                                                "reaction-emoji-grid",
+                                                "Frequently Used",
+                                            ) {
+                                                let current = app
+                                                    .conversations
+                                                    .get(&chat)
+                                                    .and_then(|conversation| {
+                                                        conversation.message(&message)
+                                                    })
+                                                    .and_then(conversation::own_reaction);
+                                                app.actions.push(Action::React {
+                                                    chat: chat.clone(),
+                                                    message: message.clone(),
+                                                    emoji: conversation::reaction_choice(
+                                                        current, &emoji,
+                                                    ),
+                                                });
+                                            }
+                                        },
+                                    );
+                                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                        let has_recent = app
+                                            .settings
+                                            .reaction_emoji
+                                            .iter()
+                                            .any(|(emoji, _)| emoji::lookup(emoji).is_some());
+                                        category_tabs(
+                                            app,
+                                            ui,
+                                            &palette,
+                                            "reaction-emoji-grid",
+                                            "Frequently Used",
+                                            has_recent,
+                                        );
+                                    });
                                 });
-                            });
-                            if let Some((name, summary)) = &preview {
-                                let line = widgets::line(
-                                    ui,
-                                    &format!("{name}: {summary}"),
-                                    theme::regular(12.0),
-                                    palette.secondary,
-                                    width,
-                                    1,
-                                );
-                                let (rect, _) = ui.allocate_exact_size(
-                                    vec2(width, line.size().y),
-                                    Sense::hover(),
-                                );
-                                line.paint(ui, rect.min, palette.secondary);
-                            }
-                            let body_height = HEIGHT - 100.0;
-                            ui.allocate_ui_with_layout(
-                                vec2(width, body_height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    if let Some(emoji) = emoji_grid(
-                                        app,
-                                        ui,
-                                        &palette,
-                                        "reaction-emoji-search",
-                                        "reaction-emoji-grid",
-                                        "Frequently Used",
-                                    ) {
-                                        let current = app
-                                            .conversations
-                                            .get(&chat)
-                                            .and_then(|conversation| conversation.message(&message))
-                                            .and_then(conversation::own_reaction);
-                                        app.actions.push(Action::React {
-                                            chat: chat.clone(),
-                                            message: message.clone(),
-                                            emoji: conversation::reaction_choice(current, &emoji),
-                                        });
-                                    }
-                                },
-                            );
-                            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                                let has_recent = app
-                                    .settings
-                                    .reaction_emoji
-                                    .iter()
-                                    .any(|(emoji, _)| emoji::lookup(emoji).is_some());
-                                category_tabs(
-                                    app,
-                                    ui,
-                                    &palette,
-                                    "reaction-emoji-grid",
-                                    "Frequently Used",
-                                    has_recent,
-                                );
-                            });
-                        });
-                },
-            );
-        });
-    let rect = area.response.rect;
+                        },
+                    );
+                });
+            let rect = area.response.rect;
+            reaction_outside(app, ctx, rect, menu);
+        }
+    }
+}
+
+fn reaction_outside(app: &mut App, ctx: &egui::Context, rect: Rect, menu: Option<Rect>) {
+    #[cfg(test)]
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique("reaction-picker-rect"), rect));
     let clicked_outside = ctx.input(|input| {
         input.pointer.any_pressed()
@@ -854,6 +945,7 @@ fn reaction_picker(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn category_tabs(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -916,6 +1008,7 @@ fn category_tabs(
     );
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn visible_category(ui: &egui::Ui, scroll_salt: &str, query: &str) -> Option<&'static str> {
     if !query.trim().is_empty() {
         return None;
@@ -927,6 +1020,7 @@ fn visible_category(ui: &egui::Ui, scroll_salt: &str, query: &str) -> Option<&'s
         .flatten()
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn emoji_grid(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -941,13 +1035,13 @@ fn emoji_grid(
     let movement = search_active
         .then(|| {
             [
-                Key::ArrowLeft,
-                Key::ArrowRight,
-                Key::ArrowUp,
-                Key::ArrowDown,
+                (Key::ArrowLeft, Move::Left),
+                (Key::ArrowRight, Move::Right),
+                (Key::ArrowUp, Move::Up),
+                (Key::ArrowDown, Move::Down),
             ]
             .into_iter()
-            .find(|key| take_plain_key(ui, *key))
+            .find_map(|(key, movement)| take_plain_key(ui, key).then_some(movement))
         })
         .flatten();
     let submit = search_active && take_plain_key(ui, Key::Enter);
@@ -1080,7 +1174,7 @@ fn emoji_grid(
                     );
                     ui.painter().text(
                         pos2(rect.left() + 4.0, rect.bottom() - 8.0),
-                        Align2::LEFT_BOTTOM,
+                        egui::Align2::LEFT_BOTTOM,
                         section_name(app.locale, label).as_ref(),
                         theme::semibold(12.5),
                         palette.secondary,
@@ -1182,12 +1276,12 @@ mod emoji_tests {
 
     #[test]
     fn arrows_move_through_the_emoji_grid() {
-        assert_eq!(move_emoji_selection(0, 25, 10, Key::ArrowRight), 1);
-        assert_eq!(move_emoji_selection(1, 25, 10, Key::ArrowDown), 11);
-        assert_eq!(move_emoji_selection(11, 25, 10, Key::ArrowLeft), 10);
-        assert_eq!(move_emoji_selection(10, 25, 10, Key::ArrowUp), 0);
-        assert_eq!(move_emoji_selection(20, 25, 10, Key::ArrowDown), 20);
-        assert_eq!(move_emoji_selection(24, 25, 10, Key::ArrowRight), 24);
+        assert_eq!(move_emoji_selection(0, 25, 10, Move::Right), 1);
+        assert_eq!(move_emoji_selection(1, 25, 10, Move::Down), 11);
+        assert_eq!(move_emoji_selection(11, 25, 10, Move::Left), 10);
+        assert_eq!(move_emoji_selection(10, 25, 10, Move::Up), 0);
+        assert_eq!(move_emoji_selection(20, 25, 10, Move::Down), 20);
+        assert_eq!(move_emoji_selection(24, 25, 10, Move::Right), 24);
     }
 
     fn found(query: &str) -> Vec<&'static str> {

@@ -55,7 +55,11 @@ struct FfiFrame {
     text: [u8; 4],
     secondary: [u8; 4],
     accent: [u8; 4],
-    material: u8,
+    columns: usize,
+    reaction: u8,
+    title: FfiStr,
+    summary: FfiStr,
+    close: FfiStr,
 }
 
 #[repr(C)]
@@ -110,8 +114,26 @@ pub(crate) struct Category {
     pub key: String,
 }
 
+/// A queued pick belongs to the account, chat and message that drew it.
+/// These identifiers never cross the AppKit boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub account: crate::model::AccountId,
+    pub chat: Option<String>,
+    pub message: Option<String>,
+}
+
+pub(crate) struct Reaction {
+    pub title: String,
+    pub summary: String,
+    pub close: String,
+}
+
 /// What one frame asks of the panel.
 pub(crate) struct Frame {
+    pub target: Target,
+    pub columns: usize,
+    pub reaction: Option<Reaction>,
     /// The glass's outer rectangle, in egui points.
     pub rect: [f32; 4],
     pub hidden: bool,
@@ -158,6 +180,7 @@ pub(crate) enum Move {
 struct State {
     events: Vec<Event>,
     pending: Option<Frame>,
+    visible: Option<Target>,
     last_hash: Option<u64>,
     exists: bool,
     offset: f32,
@@ -187,8 +210,14 @@ pub(crate) fn submit(frame: Frame) {
     with(|state| state.pending = Some(frame));
 }
 
-pub(crate) fn take_events() -> Vec<Event> {
-    with(|state| std::mem::take(&mut state.events))
+pub(crate) fn take_events(target: &Target) -> Vec<Event> {
+    with(|state| {
+        if state.visible.as_ref() != Some(target) {
+            state.events.clear();
+            return Vec::new();
+        }
+        std::mem::take(&mut state.events)
+    })
 }
 
 extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64) {
@@ -248,6 +277,10 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     });
     let mut out = FfiState::default();
     let Some(pending) = pending else {
+        with(|state| {
+            state.visible = None;
+            state.events.clear();
+        });
         if with(|state| state.exists) {
             // SAFETY: a null frame only hides the panel.
             unsafe { fs_emoji_panel(view, std::ptr::null(), &raw mut out, notify) };
@@ -314,7 +347,11 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
         text: pending.text,
         secondary: pending.secondary,
         accent: pending.accent,
-        material: 0,
+        columns: pending.columns,
+        reaction: u8::from(pending.reaction.is_some()),
+        title: FfiStr::of(pending.reaction.as_ref().map_or("", |r| r.title.as_str())),
+        summary: FfiStr::of(pending.reaction.as_ref().map_or("", |r| r.summary.as_str())),
+        close: FfiStr::of(pending.reaction.as_ref().map_or("", |r| r.close.as_str())),
     };
     // SAFETY: host borrows the main-thread NSView. AppKit copies every string
     // and row during the call and retains only the static callback.
@@ -322,6 +359,7 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     let created = with(|state| {
         let created = ok && !state.exists;
         state.exists = ok;
+        state.visible = ok.then_some(pending.target);
         if ok && resend {
             state.last_hash = Some(hash);
         }
@@ -391,9 +429,32 @@ pub fn snapshot() -> Option<(image::RgbaImage, i64, i64)> {
 mod tests {
     use super::*;
 
+    fn target(message: Option<&str>) -> Target {
+        Target {
+            account: crate::model::AccountId("demo".into()),
+            chat: Some("fixture".into()),
+            message: message.map(String::from),
+        }
+    }
+
+    #[test]
+    fn picks_cannot_cross_message_or_account_boundaries() {
+        close();
+        with(|state| state.visible = Some(target(Some("m1"))));
+        let mut other = target(Some("m1"));
+        other.account.0 = "other".into();
+        for next in [target(Some("m2")), target(None), other] {
+            notify(1, "🦀".as_ptr(), "🦀".len(), 0.0);
+            assert!(take_events(&next).is_empty());
+            assert!(take_events(&target(Some("m1"))).is_empty());
+        }
+        close();
+    }
+
     #[test]
     fn what_the_panel_sends_arrives_as_events_in_order() {
         close();
+        with(|state| state.visible = Some(target(None)));
         notify(2, "co".as_ptr(), 2, 0.0);
         notify(3, std::ptr::null(), 0, 4.0);
         notify(3, std::ptr::null(), 0, 6.0);
@@ -404,7 +465,7 @@ mod tests {
         notify(6, std::ptr::null(), 0, 0.0);
         notify(7, std::ptr::null(), 0, 0.0);
         assert_eq!(
-            take_events(),
+            take_events(&target(None)),
             vec![
                 Event::Query("co".into()),
                 Event::Key(Move::Right),
@@ -416,13 +477,16 @@ mod tests {
                 Event::Focus(false),
             ]
         );
-        assert!(take_events().is_empty());
+        assert!(take_events(&target(None)).is_empty());
         close();
     }
 
     #[test]
     fn rows_hash_apart_only_when_their_content_differs() {
         let frame = |text: &str| Frame {
+            target: target(None),
+            columns: 10,
+            reaction: None,
             rect: [0.0; 4],
             hidden: false,
             focus: false,

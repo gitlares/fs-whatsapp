@@ -73,9 +73,7 @@ pub enum Stop {
     /// chats, Enter and typing go to the message field.
     ChatList,
     /// Interactive controls inside the Communities list and overview pane.
-    CommunityBack,
     CommunityList(u16),
-    CommunityOverview(u16),
 }
 
 #[derive(Clone, Copy, Debug)]

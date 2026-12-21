@@ -2,9 +2,8 @@
 //!
 //! One video plays at a time. A thread demuxes the MP4 with `mp4`, decodes
 //! its H.264 track with AVFoundation or OpenH264, and hands
-//! over frames tagged with their presentation time. The interface imports
-//! display-sized IOSurfaces directly into Metal. Resized or software frames
-//! reuse one uploaded RGBA texture. `mp4` also reads the AAC track, symphonia's AAC decoder decodes
+//! over frames tagged with their presentation time. All AppKit surfaces borrow
+//! the same current CVPixelBuffer or scaled RGBA pixels. `mp4` also reads the AAC track, symphonia's AAC decoder decodes
 //! it, and rodio plays it; its position steers the clock while it lasts. Other codecs
 //! are reported so the video can open in the system player instead.
 
@@ -12,11 +11,8 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
-
-use egui::{ColorImage, TextureHandle, TextureOptions};
 
 use crate::backend::Waker;
 use crate::model::RgbaImage;
@@ -26,88 +22,24 @@ use fs_whats_core::video::{Planes, convert};
 pub use fs_whats_core::video::{orientation_turns, rgb_image};
 
 mod native;
-use eframe::egui_wgpu::RenderState;
 
-// Only legacy surfaces such as a status card need a renderer registration.
-// AppKit's video layer takes the CVPixelBuffer directly.
-struct Imported {
-    renderer: std::sync::Weak<RenderState>,
-    id: egui::TextureId,
-    pixels: Arc<native::Surface>,
-}
-
-impl Imported {
-    fn register(ctx: &egui::Context, pixels: &Arc<native::Surface>) -> Option<Self> {
-        let state = renderer(ctx)?;
-        let view = pixels.texture(&state.device)?;
-        let id = state.renderer.write().register_native_texture(
-            &state.device,
-            &view,
-            wgpu::FilterMode::Linear,
-        );
-        Some(Self {
-            renderer: Arc::downgrade(&state),
-            id,
-            pixels: Arc::clone(pixels),
-        })
-    }
-}
-impl Drop for Imported {
-    fn drop(&mut self) {
-        if let Some(state) = self.renderer.upgrade() {
-            state.renderer.write().free_texture(&self.id)
-        }
-    }
-}
-fn renderer_id() -> egui::Id {
-    egui::Id::unique("video-metal")
-}
-pub fn install(ctx: &egui::Context, state: &RenderState) {
-    ctx.data_mut(|d| d.insert_temp(renderer_id(), Arc::new(state.clone())));
-}
-fn renderer(ctx: &egui::Context) -> Option<Arc<RenderState>> {
-    ctx.data(|d| d.get_temp(renderer_id()))
-}
-pub(crate) fn metal_bytes(ctx: &egui::Context) -> Option<usize> {
-    use objc2_metal::MTLDevice;
-    let state = renderer(ctx)?;
-    // SAFETY: the device guard covers the read of currentAllocatedSize.
-    unsafe {
-        let metal = state.device.as_hal::<wgpu::hal::api::Metal>()?;
-        Some(metal.raw_device().currentAllocatedSize())
-    }
+pub(crate) fn metal_bytes() -> Option<usize> {
+    use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+    Some(MTLCreateSystemDefaultDevice()?.currentAllocatedSize())
 }
 
 enum Picture {
     Cpu(RgbaImage),
-    Native(Arc<native::Surface>),
+    Native(native::Surface),
 }
 
 impl Picture {
+    #[cfg(any(test, feature = "demo"))]
     fn image(self) -> Option<RgbaImage> {
         match self {
             Self::Cpu(image) => Some(image),
             Self::Native(surface) => surface.image(surface.size()),
         }
-    }
-}
-
-/// The player owns the texture. Views need only its binding and size.
-#[derive(Clone)]
-pub struct Frame {
-    id: egui::TextureId,
-    size: [usize; 2],
-}
-
-impl Frame {
-    pub fn id(&self) -> egui::TextureId {
-        self.id
-    }
-    pub fn resolution(&self) -> [usize; 2] {
-        self.size
-    }
-    pub fn resolution_vec2(&self) -> egui::Vec2 {
-        egui::vec2(self.size[0] as f32, self.size[1] as f32)
     }
 }
 
@@ -150,8 +82,8 @@ pub struct Status {
     pub position: Duration,
     /// Length of the video, or zero until the file has been read.
     pub total: Duration,
-    /// The frame to draw, once one has been decoded.
-    pub frame: Option<Frame>,
+    /// Current frame dimensions, without extending its lifetime.
+    pub frame: Option<[usize; 2]>,
 }
 
 impl Status {
@@ -263,33 +195,31 @@ pub fn take_due<T>(queue: &mut VecDeque<(Duration, T)>, position: Duration) -> O
     due
 }
 
-/// The part of a `width` by `height` picture that fills a circle: its
-/// centred square, in texture coordinates.
-pub fn square_uv(width: f32, height: f32) -> egui::Rect {
+#[cfg(test)]
+pub fn square_uv(width: f32, height: f32) -> [[f32; 2]; 2] {
     if width <= 0.0 || height <= 0.0 {
-        return egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        return [[0., 0.], [1., 1.]];
     }
     let side = width.min(height);
     let (u, v) = (side / width, side / height);
-    egui::Rect::from_min_max(
-        egui::pos2((1.0 - u) / 2.0, (1.0 - v) / 2.0),
-        egui::pos2((1.0 + u) / 2.0, (1.0 + v) / 2.0),
-    )
+    [
+        [(1.0 - u) / 2.0, (1.0 - v) / 2.0],
+        [(1.0 + u) / 2.0, (1.0 + v) / 2.0],
+    ]
 }
 
-/// Points along a circle from twelve o'clock clockwise, covering `fraction`
-/// of it: the progress ring around a video note.
-pub fn arc(center: egui::Pos2, radius: f32, fraction: f32) -> Vec<egui::Pos2> {
+/// Clockwise offsets for the reference transcript's video note.
+#[cfg(test)]
+pub fn arc(center: [f32; 2], radius: f32, fraction: f32) -> Vec<[f32; 2]> {
     let fraction = fraction.clamp(0.0, 1.0);
-    // About one point every three degrees.
     let steps = ((fraction * 120.0).ceil() as usize).max(1);
     (0..=steps)
         .map(|step| {
             let angle = std::f32::consts::TAU * fraction * step as f32 / steps as f32;
-            egui::pos2(
-                center.x + radius * angle.sin(),
-                center.y - radius * angle.cos(),
-            )
+            [
+                center[0] + radius * angle.sin(),
+                center[1] - radius * angle.cos(),
+            ]
         })
         .collect()
 }
@@ -660,11 +590,9 @@ struct Session {
     queue: VecDeque<(Duration, Picture)>,
     /// Every frame of the current decode has arrived.
     decoded: bool,
-    inline: Option<Inline>,
-    texture: Option<TextureHandle>,
-    imported: Option<Imported>,
-    /// The last frame can be uploaded again if the window is replaced.
-    last_frame: Option<Arc<ColorImage>>,
+    /// Retain only the current frame in addition to the bounded decode queue.
+    current: Option<Picture>,
+    serial: u64,
     clock: Clock,
     sound: Option<Sound>,
     /// When to open the sound again after its output failed (#507), and how
@@ -748,62 +676,20 @@ impl Session {
         self.sound_retry = Some((now + wait, wait));
     }
 
-    fn frame(&self) -> Option<Frame> {
-        if let Some(frame) = &self.imported {
-            return Some(Frame {
-                id: frame.id,
-                size: frame.pixels.size(),
-            });
-        }
-        self.texture.as_ref().map(|t| Frame {
-            id: t.id(),
-            size: t.resolution(),
+    fn frame(&self) -> Option<[usize; 2]> {
+        Some(match self.current.as_ref()? {
+            Picture::Cpu(image) => image.size,
+            Picture::Native(surface) => surface.size(),
         })
     }
 
-    fn show(&mut self, ctx: &egui::Context, frame: Picture) {
-        if let Some(inline) = &mut self.inline {
-            self.last_frame = None;
-            inline.picture = Some(frame);
-            inline.serial = inline.serial.wrapping_add(1);
-            return;
-        }
-        if let Picture::Native(pixels) = &frame
-            && let Some(imported) = Imported::register(ctx, pixels)
-        {
-            self.imported = Some(imported);
-            self.texture = None;
-            self.last_frame = None;
-            return;
-        }
-        let Some(image) = frame.image() else {
-            return;
-        };
-        self.upload(ctx, Arc::new(crate::bounded_image::texture_image(image)));
+    fn show(&mut self, frame: Picture) {
+        // A seek or replacement session must not repeat a frame identifier
+        // still shown by the same view. Zero identifies a missing frame.
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.current = Some(frame);
     }
-
-    fn upload(&mut self, ctx: &egui::Context, image: Arc<ColorImage>) {
-        self.imported = None;
-        match &mut self.texture {
-            Some(texture) => texture.set(Arc::clone(&image), TextureOptions::LINEAR),
-            None => {
-                self.texture = Some(ctx.load_texture(
-                    "video-frame",
-                    Arc::clone(&image),
-                    TextureOptions::LINEAR,
-                ))
-            }
-        }
-        self.last_frame = Some(image);
-    }
-}
-
-// The decoder and clock have a single owner. TextKit borrows the last due
-// frame directly, without also registering a texture in the egui renderer.
-#[derive(Default)]
-struct Inline {
-    picture: Option<Picture>,
-    serial: u64,
 }
 
 pub(crate) enum InlinePixels<'a> {
@@ -812,46 +698,26 @@ pub(crate) enum InlinePixels<'a> {
 }
 
 impl Player {
-    pub(crate) fn route_inline(&mut self, enabled: bool, ctx: &egui::Context) {
-        let Some(s) = &mut self.session else { return };
-        if enabled && s.inline.is_none() {
-            let picture = s
-                .imported
-                .take()
-                .map(|frame| Picture::Native(frame.pixels.clone()));
-            // A paused CPU frame may still be shared by the renderer. Borrow
-            // its pixels in place until a new decoder frame supersedes it.
-            s.texture = None;
-            s.inline = Some(Inline { picture, serial: 1 });
-        } else if !enabled && let Some(inline) = s.inline.take() {
-            if let Some(picture) = inline.picture {
-                s.show(ctx, picture);
-            } else if let Some(image) = s.last_frame.take() {
-                s.upload(ctx, image);
-            }
-        }
-    }
-
+    /// Borrow until the next change in playback. AppKit retains the buffer
+    /// or copies the bounded software frame before returning.
     pub(crate) fn inline_pixels(&self) -> Option<(u64, InlinePixels<'_>)> {
         let session = self.session.as_ref()?;
-        let inline = session.inline.as_ref()?;
-        let pixels = match inline.picture.as_ref() {
-            Some(Picture::Native(surface)) => {
-                InlinePixels::Surface(surface.borrowed_pixel_buffer())
-            }
-            Some(Picture::Cpu(image)) => InlinePixels::Image {
+        let pixels = match session.current.as_ref()? {
+            Picture::Native(surface) => InlinePixels::Surface(surface.borrowed_pixel_buffer()),
+            Picture::Cpu(image) => InlinePixels::Image {
                 size: image.size,
                 rgba: image.pixels().as_flattened(),
             },
-            None => {
-                let image = session.last_frame.as_ref()?;
-                InlinePixels::Image {
-                    size: image.resolution(),
-                    rgba: image.as_raw(),
-                }
-            }
         };
-        Some((inline.serial, pixels))
+        Some((session.serial, pixels))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_frame(&self) -> Option<RgbaImage> {
+        match self.session.as_ref()?.current.as_ref()? {
+            Picture::Native(surface) => surface.image(surface.size()),
+            Picture::Cpu(image) => Some(image.clone()),
+        }
     }
 }
 
@@ -873,22 +739,6 @@ pub struct Player {
 }
 
 impl Player {
-    /// Re-upload the current frame when the player moves to a new window.
-    pub fn attach(&mut self, ctx: &egui::Context) {
-        if let Some(session) = &mut self.session {
-            if session.inline.is_some() {
-                return;
-            }
-            if let Some(frame) = session.imported.take() {
-                session.show(ctx, Picture::Native(frame.pixels.clone()));
-                return;
-            }
-            session.texture = None;
-            if let Some(image) = session.last_frame.take() {
-                session.upload(ctx, image)
-            }
-        }
-    }
     pub fn new(waker: Waker) -> Self {
         Self {
             waker,
@@ -1061,7 +911,7 @@ impl Player {
         }
     }
 
-    /// Stops playback and releases the decoder, the texture, and the device.
+    /// Stops playback and releases the decoder, the frame and the sound device.
     pub fn stop(&mut self) {
         self.session = None;
     }
@@ -1179,10 +1029,8 @@ impl Player {
             frames: Some(spawn_decoder(path, from, self.side, self.waker.clone())),
             queue: VecDeque::new(),
             decoded: false,
-            inline: None,
-            texture: None,
-            imported: None,
-            last_frame: None,
+            current: None,
+            serial: 0,
             clock,
             sound: self
                 .audible
@@ -1197,7 +1045,7 @@ impl Player {
 
     /// Takes decoded frames, shows the one that is due, and schedules the
     /// next repaint while the video plays.
-    pub fn poll(&mut self, ctx: &egui::Context) -> Option<Notice> {
+    pub fn poll(&mut self, wake: impl Fn(Duration)) -> Option<Notice> {
         let session = self.session.as_mut()?;
         let now = Instant::now();
         if now.saturating_duration_since(self.seen.get()) > UNSEEN {
@@ -1252,7 +1100,7 @@ impl Player {
         }
         if session.state == State::Loading {
             if let Some((_, image)) = session.queue.pop_front() {
-                session.show(ctx, image);
+                session.show(image);
                 session.state = State::Paused;
                 if session.resume {
                     session.play(now);
@@ -1288,7 +1136,7 @@ impl Player {
             session.decoded = false;
         }
         if let Some(image) = take_due(&mut session.queue, position) {
-            session.show(ctx, image);
+            session.show(image);
         }
         let finished = session.decoded
             && session.queue.is_empty()
@@ -1297,14 +1145,14 @@ impl Player {
         if finished {
             // Back to the poster, ready to play again.
             self.session = None;
-            ctx.request_repaint();
+            wake(Duration::ZERO);
             return None;
         }
         let next = session
             .queue
             .front()
             .map_or(TICK, |(at, _)| at.saturating_sub(position));
-        ctx.request_repaint_after(next.clamp(Duration::from_millis(4), TICK));
+        wake(next.clamp(Duration::from_millis(4), TICK));
         None
     }
 }
@@ -1359,14 +1207,14 @@ impl Frames {
 
 #[cfg(any(test, feature = "demo"))]
 impl Iterator for Frames {
-    type Item = (Duration, ColorImage);
+    type Item = (Duration, RgbaImage);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             match self.receiver.recv().ok()? {
                 Delivery::Length(length) => self.length = Some(length),
                 Delivery::Frame(at, image) => {
-                    return Some((at, crate::bounded_image::texture_image(image.image()?)));
+                    return Some((at, image.image()?));
                 }
                 Delivery::End => return None,
                 Delivery::Unsupported(reason) => {
@@ -1671,8 +1519,8 @@ mod tests {
     use super::*;
 
     /// The conversion as the interface draws it, for the assertions below.
-    fn colors(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
-        crate::bounded_image::texture_image(convert(planes, out, turns))
+    fn colors(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> RgbaImage {
+        convert(planes, out, turns)
     }
 
     const SAMPLE: &str = concat!(
@@ -1741,7 +1589,6 @@ mod tests {
 
     #[test]
     fn parking_frees_both_queues_and_resumes_at_the_same_position() {
-        let ctx = egui::Context::default();
         let mut player = Player::new(Waker::default());
         player.silence();
         let path = Path::new(SAMPLE);
@@ -1750,7 +1597,7 @@ mod tests {
             let start = Instant::now();
             while p.status("clip").unwrap().state == State::Loading {
                 assert!(start.elapsed() < Duration::from_secs(5));
-                p.poll(&ctx);
+                p.poll(|_| {});
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -1764,8 +1611,8 @@ mod tests {
         assert_eq!(paused.state, State::Paused);
         let s = player.session.as_ref().unwrap();
         assert!(s.frames.is_none() && s.queue.is_empty() && s.resize.is_none());
-        assert!(s.last_frame.is_some());
-        player.poll(&ctx);
+        assert!(s.current.is_some());
+        player.poll(|_| {});
         player.toggle("clip", path);
         wait(&mut player);
         let playing = player.status("clip").unwrap();
@@ -1774,81 +1621,45 @@ mod tests {
     }
 
     #[test]
-    fn inline_player_hands_a_paused_frame_back_without_a_second_texture() {
-        let ctx = egui::Context::default();
+    fn a_paused_frame_is_borrowed_across_views_without_a_second_buffer() {
         let mut player = Player::new(Waker::default());
         player.silence();
         player.toggle("clip", Path::new(SAMPLE));
-        player.route_inline(true, &ctx);
         let pixels = RgbaImage::filled([4, 3], [32, 64, 96, 255]);
-        player
-            .session
-            .as_mut()
-            .unwrap()
-            .show(&ctx, Picture::Cpu(pixels.clone()));
+        let original = pixels.words.as_ptr().cast::<u8>();
+        player.session.as_mut().unwrap().show(Picture::Cpu(pixels));
         player.pause();
-        assert!(player.status("clip").unwrap().frame.is_none());
-        let (_, InlinePixels::Image { size, rgba }) = player.inline_pixels().unwrap() else {
+        assert_eq!(player.status("clip").unwrap().frame, Some([4, 3]));
+        let serial = player.inline_pixels().unwrap().0;
+        player.park();
+        let (again, InlinePixels::Image { size, rgba }) = player.inline_pixels().unwrap() else {
             panic!()
         };
-        assert_eq!(size, pixels.size);
-        assert_eq!(rgba, pixels.pixels().as_flattened());
-        player.route_inline(false, &ctx);
-        assert!(player.inline_pixels().is_none());
-        assert_eq!(
-            player.status("clip").unwrap().frame.unwrap().resolution(),
-            [4, 3]
-        );
-        let retained = player.session.as_ref().unwrap().last_frame.clone().unwrap();
-        player.route_inline(true, &ctx);
-        player.attach(&ctx);
-        assert!(player.session.as_ref().unwrap().texture.is_none());
-        let (_, InlinePixels::Image { rgba, .. }) = player.inline_pixels().unwrap() else {
-            panic!()
-        };
-        assert_eq!(
-            rgba.as_ptr(),
-            retained.as_raw().as_ptr(),
-            "no copy on native handoff"
-        );
-        player.route_inline(false, &ctx);
-        assert!(Arc::ptr_eq(
-            &retained,
-            player
-                .session
-                .as_ref()
-                .unwrap()
-                .last_frame
-                .as_ref()
-                .unwrap()
-        ));
+        assert_eq!(serial, again);
+        assert_eq!(size, [4, 3]);
+        assert_eq!(rgba.as_ptr(), original);
+        assert_eq!(rgba, [32, 64, 96, 255].repeat(12));
     }
 
     #[test]
-    fn attaching_a_window_reuploads_the_current_video_frame() {
-        let old_ctx = egui::Context::default();
+    fn starting_a_new_session_cannot_reuse_a_stale_frame_serial() {
         let mut player = Player::new(Waker::default());
         player.silence();
-        player.toggle("clip", Path::new(SAMPLE));
-        let pixels = RgbaImage::filled([4, 3], [32, 64, 96, 255]);
-        let image = crate::bounded_image::texture_image(pixels.clone());
-        player
-            .session
-            .as_mut()
-            .unwrap()
-            .show(&old_ctx, Picture::Cpu(pixels));
-        let new_ctx = egui::Context::default();
-        player.attach(&new_ctx);
-        let session = player.session.as_ref().unwrap();
-        let texture = session.texture.as_ref().expect("frame reuploaded");
-        assert_eq!(texture.resolution(), image.resolution());
-        assert_eq!(session.last_frame.as_deref(), Some(&image));
-        assert!(new_ctx.tex_manager().read().meta(texture.id()).is_some());
+        let mut present = || {
+            player.start("clip", Path::new(SAMPLE), Duration::ZERO);
+            assert!(player.inline_pixels().is_none());
+            player
+                .session
+                .as_mut()
+                .unwrap()
+                .show(Picture::Cpu(RgbaImage::filled([2, 1], [255; 4])));
+            player.inline_pixels().unwrap().0
+        };
+        assert_ne!(present(), present());
     }
 
     #[test]
     fn a_video_plays_to_the_end_and_returns_to_its_poster() {
-        let ctx = egui::Context::default();
         let mut player = Player::new(Waker::default());
         player.silence();
         let path = Path::new(SAMPLE);
@@ -1863,7 +1674,7 @@ mod tests {
                 "never finished"
             );
             player.saw("clip");
-            assert_eq!(player.poll(&ctx), None);
+            assert_eq!(player.poll(|_| {}), None);
             if let Some(status) = player.status("clip")
                 && status.state == State::Playing
             {
@@ -1881,7 +1692,6 @@ mod tests {
 
     #[test]
     fn pausing_holds_the_position_and_an_unseen_video_pauses() {
-        let ctx = egui::Context::default();
         let mut player = Player::new(Waker::default());
         player.silence();
         let path = Path::new(SAMPLE);
@@ -1891,7 +1701,7 @@ mod tests {
             while player.status("clip").unwrap().state != state {
                 assert!(started.elapsed() < Duration::from_secs(5));
                 player.saw("clip");
-                player.poll(&ctx);
+                player.poll(|_| {});
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -1901,7 +1711,7 @@ mod tests {
         let paused = player.status("clip").unwrap();
         assert_eq!(paused.state, State::Paused);
         std::thread::sleep(Duration::from_millis(100));
-        player.poll(&ctx);
+        player.poll(|_| {});
         assert_eq!(player.status("clip").unwrap().position, paused.position);
         // Seeking while paused shows the new place and stays paused.
         player.seek("clip", 0.5);
@@ -1916,7 +1726,7 @@ mod tests {
         player
             .seen
             .set(Instant::now() - UNSEEN - Duration::from_millis(1));
-        player.poll(&ctx);
+        player.poll(|_| {});
         assert_eq!(player.status("clip").unwrap().state, State::Paused);
         let session = player.session.as_ref().unwrap();
         assert!(session.frames.is_none() && session.resize.is_none());
@@ -1932,7 +1742,6 @@ mod tests {
     /// A clip of another file plays on.
     #[test]
     fn a_clip_handed_over_pauses_and_keeps_its_place() {
-        let ctx = egui::Context::default();
         let mut player = Player::new(Waker::default());
         player.silence();
         let path = Path::new(SAMPLE);
@@ -1943,7 +1752,7 @@ mod tests {
         player.toggle("clip", path);
         let step = |player: &mut Player| {
             player.saw("clip");
-            player.poll(&ctx);
+            player.poll(|_| {});
             std::thread::sleep(Duration::from_millis(10));
         };
         let started = Instant::now();
@@ -1960,7 +1769,7 @@ mod tests {
         assert_eq!(paused.state, State::Paused);
         assert!(paused.position > Duration::ZERO);
         std::thread::sleep(Duration::from_millis(100));
-        player.poll(&ctx);
+        player.poll(|_| {});
         assert_eq!(player.status("clip").unwrap().position, paused.position);
         // Handed over again, a paused clip keeps its place.
         player.hand_over(path);
@@ -1977,14 +1786,13 @@ mod tests {
     /// decoder takes over on its own.
     #[test]
     fn changing_size_does_not_interrupt_a_playing_video() {
-        let ctx = egui::Context::default();
         let mut player = Player::new(Waker::default());
         player.silence();
         let path = Path::new(SAMPLE);
         player.toggle("clip", path);
         let step = |player: &mut Player| {
             player.saw("clip");
-            player.poll(&ctx);
+            player.poll(|_| {});
             std::thread::sleep(Duration::from_millis(10));
         };
         let started = Instant::now();
@@ -2038,14 +1846,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clip.mp4");
         std::fs::write(&path, b"not really a video").unwrap();
-        let ctx = egui::Context::default();
         let mut player = Player::new(Waker::default());
         player.silence();
         player.toggle("clip", &path);
         let started = Instant::now();
         let notice = loop {
             assert!(started.elapsed() < Duration::from_secs(5));
-            if let Some(notice) = player.poll(&ctx) {
+            if let Some(notice) = player.poll(|_| {}) {
                 break notice;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -2177,34 +1984,32 @@ mod tests {
     #[test]
     fn square_uv_crops_the_middle() {
         let wide = square_uv(1280.0, 720.0);
-        assert!((wide.min.x - 0.21875).abs() < 1e-5);
-        assert!((wide.max.x - 0.78125).abs() < 1e-5);
-        assert_eq!((wide.min.y, wide.max.y), (0.0, 1.0));
+        assert!((wide[0][0] - 0.21875).abs() < 1e-5);
+        assert!((wide[1][0] - 0.78125).abs() < 1e-5);
+        assert_eq!((wide[0][1], wide[1][1]), (0.0, 1.0));
         let tall = square_uv(480.0, 640.0);
-        assert_eq!((tall.min.x, tall.max.x), (0.0, 1.0));
-        assert!((tall.min.y - 0.125).abs() < 1e-5);
+        assert_eq!((tall[0][0], tall[1][0]), (0.0, 1.0));
+        assert!((tall[0][1] - 0.125).abs() < 1e-5);
         let square = square_uv(400.0, 400.0);
-        assert_eq!(
-            square,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0))
-        );
+        assert_eq!(square, [[0., 0.], [1., 1.]]);
     }
 
     #[test]
     fn arc_runs_clockwise_from_the_top() {
-        let center = egui::pos2(100.0, 100.0);
+        let center = [100.0, 100.0];
+        let distance = |[x, y]: [f32; 2], [a, b]: [f32; 2]| (x - a).hypot(y - b);
         let quarter = arc(center, 50.0, 0.25);
         let first = quarter[0];
         let last = *quarter.last().unwrap();
-        assert!((first - egui::pos2(100.0, 50.0)).length() < 1e-3);
-        assert!((last - egui::pos2(150.0, 100.0)).length() < 1e-3);
+        assert!(distance(first, [100., 50.]) < 1e-3);
+        assert!(distance(last, [150., 100.]) < 1e-3);
         assert!(
             quarter
                 .iter()
-                .all(|point| ((*point - center).length() - 50.0).abs() < 1e-3)
+                .all(|point| (distance(*point, center) - 50.0).abs() < 1e-3)
         );
         let full = arc(center, 50.0, 1.0);
-        assert!((*full.last().unwrap() - full[0]).length() < 1e-3);
+        assert!(distance(*full.last().unwrap(), full[0]) < 1e-3);
     }
 
     #[test]
@@ -2318,16 +2123,16 @@ mod tests {
             strides: (4, 2, 2),
             size: (4, 2),
         };
-        let black = egui::Color32::from_rgb(0, 0, 0);
-        let white = egui::Color32::from_rgb(255, 255, 255);
+        let black = [0, 0, 0, 255];
+        let white = [255; 4];
         let full = colors(&planes, (4, 2), 0);
-        assert_eq!(full.resolution(), [4, 2]);
+        assert_eq!(full.size, [4, 2]);
         assert_eq!(full.pixels()[..4], [black, black, white, white]);
         let half = colors(&planes, (2, 1), 0);
         assert_eq!(half.pixels(), [black, white]);
         // A quarter turn clockwise puts the left half on top.
         let turned = colors(&planes, (2, 1), 1);
-        assert_eq!(turned.resolution(), [1, 2]);
+        assert_eq!(turned.size, [1, 2]);
         assert_eq!(turned.pixels(), [black, white]);
         let upside_down = colors(&planes, (2, 1), 2);
         assert_eq!(upside_down.pixels(), [white, black]);
@@ -2357,11 +2162,11 @@ mod tests {
             strides: (4, 2, 2),
             size: (4, 2),
         };
-        let black = egui::Color32::from_rgb(0, 0, 0);
-        let white = egui::Color32::from_rgb(255, 255, 255);
+        let black = [0, 0, 0, 255];
+        let white = [255; 4];
         let upright = colors(&planes, (4, 2), orientation_turns(1));
         assert_eq!(
-            upright.resolution(),
+            upright.size,
             [2, 4],
             "the sides swap, so a portrait stays portrait"
         );
@@ -2371,10 +2176,10 @@ mod tests {
         );
         // An upright frame is left alone, and a half turn swaps the halves without reshaping.
         let alone = colors(&planes, (4, 2), orientation_turns(0));
-        assert_eq!(alone.resolution(), [4, 2]);
+        assert_eq!(alone.size, [4, 2]);
         assert_eq!(alone.pixels()[..4], [black, black, white, white]);
         let halves = colors(&planes, (4, 2), orientation_turns(2));
-        assert_eq!(halves.resolution(), [4, 2]);
+        assert_eq!(halves.size, [4, 2]);
         assert_eq!(halves.pixels()[..4], [white, white, black, black]);
     }
 
@@ -2515,7 +2320,7 @@ fn native_reader_scales_and_seeks_without_software_fallback() {
     assert_eq!(image.size, [160, 90]);
     assert!(image.pixels().iter().all(|p| p[3] == 255));
 
-    // The reader has closed before the first texture is imported. Its
+    // The reader has closed before the first frame is displayed. Its
     // buffer must still be readable, including in a headless context.
     output.side = MAX_SIDE;
     output.last = None;
@@ -2525,7 +2330,7 @@ fn native_reader_scales_and_seeks_without_software_fallback() {
     };
     assert_eq!(time, from);
     assert_eq!(surface.size(), [320, 180]);
-    assert!(Imported::register(&egui::Context::default(), &surface).is_none());
+    assert!(!surface.borrowed_pixel_buffer().is_null());
     let image = surface.image(surface.size()).unwrap();
     assert!(image.pixels().iter().all(|p| p[3] == 255));
 }

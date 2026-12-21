@@ -833,7 +833,10 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
         && let Some(community) = app.community_of_chat(&chat_snapshot).cloned()
     {
         let is_announcements = app.is_community_announcements(&chat_snapshot);
-        super::communities::info_section(app, ui, &community, id, is_announcements);
+        let width = ui.available_width();
+        let height = super::communities::info_height(app, &community, id, is_announcements, width);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        super::communities::info_section(super::bounds(rect), super::bounds(ui.clip_rect()));
     }
     if app.info_media_allowed() {
         ui.add_space(8.0);

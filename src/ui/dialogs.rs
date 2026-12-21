@@ -16,14 +16,52 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
-    // The sheets draw their dialogs from the first frame.
-    if super::native_dialogs::drawn_natively(app) {
+    if (dialog == Dialog::JoinGroup && app.invite.is_none())
+        || (matches!(dialog, Dialog::AddGroupMembers(_)) && app.new_group.is_none())
+    {
+        app.actions.push(Action::CloseDialog);
         return;
     }
-    // The Swift sheet owns the fields and focus from the first frame.
-    if matches!(dialog, Dialog::Labels) {
+    if super::native_dialogs::drawn_natively(app) || dialog == Dialog::Labels {
         return;
     }
+    // The two picture dialogs still require the animated grid / cropper.
+    // Every other live dialog belongs to a native sheet from its first pass.
+    if !matches!(dialog, Dialog::StickerPack | Dialog::StickerMaker) {
+        #[cfg(any(test, feature = "demo"))]
+        if !app.window_attached {
+            fixture(app, ctx, dialog);
+        }
+        return;
+    }
+    let palette = app.palette;
+    let frame = Frame::new()
+        .fill(palette.overlay)
+        .stroke(Stroke::new(1.0, palette.outline))
+        .corner_radius(CornerRadius::same(theme::RADIUS + 4))
+        .inner_margin(Margin::same(22))
+        .shadow(palette.modal_shadow());
+    let response = egui::Modal::new(modal_id())
+        .frame(frame)
+        .backdrop_color(palette.shadow)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if dialog == Dialog::StickerPack {
+                ui.set_width(420.0);
+                sticker_pack(app, ui);
+            } else {
+                ui.set_width(400.0);
+                sticker_maker(app, ui);
+            }
+        });
+    if response.should_close() {
+        app.actions.push(Action::CloseDialog);
+    }
+}
+
+/// Offline keyboard, layout, and focus probes run without an NSWindow.
+#[cfg(any(test, feature = "demo"))]
+fn fixture(app: &mut App, ctx: &egui::Context, dialog: Dialog) {
     let palette = app.palette;
     let frame = Frame::new()
         .fill(palette.overlay)
@@ -39,109 +77,48 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .frame(frame)
         .backdrop_color(palette.shadow)
         .show(ctx, |ui| {
+            let width = ui.ctx().content_rect().width();
             ui.set_width(match dialog {
-                Dialog::Shortcuts => shortcuts_width(ui.ctx().content_rect().width()),
-                Dialog::About => 380.0,
-                Dialog::ConfirmUnlink => 380.0,
-                Dialog::ConfirmRemoveAccount(_) => 380.0,
-                Dialog::ConfirmClearMediaCache(_) => 380.0,
-                Dialog::ConfirmLeaveGroup(_) => 380.0,
-                Dialog::PairWithPhone => 380.0,
-                Dialog::NewContact => 380.0,
+                Dialog::Shortcuts => shortcuts_width(width),
                 Dialog::NewChat | Dialog::AddGroupMembers(_) if app.new_group.is_some() => {
-                    420.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(1.0))
+                    420.0_f32.min((width - 48.0).max(1.0))
                 }
-                Dialog::NewChat => 420.0,
-                Dialog::UnlockLockedChats | Dialog::ConfirmLockChat(_) => 380.0,
-                Dialog::ConfirmDeleteChat(_) | Dialog::JoinGroup | Dialog::ConfirmStartOver => {
-                    380.0
-                }
-                Dialog::ConfirmClearChat(_) => 380.0,
-                Dialog::ExportChat { .. } => {
-                    380.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(180.0))
-                }
-                Dialog::ConfirmBlock { .. } => 380.0,
-                Dialog::BlockedContacts => {
-                    420.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(180.0))
-                }
-                Dialog::ConfirmDeleteMessage { .. } | Dialog::ConfirmDeleteSelection { .. } => {
-                    380.0
-                }
-                Dialog::ConfirmRemoveStickerPack { .. } => 380.0,
-                Dialog::StickerPack => 420.0,
-                Dialog::StickerMaker => 400.0,
-                Dialog::Forward { .. } => {
-                    let width = ui.ctx().content_rect().width();
-                    (width * 0.6)
-                        .clamp(420.0, 760.0)
-                        .min((width - 48.0).max(1.0))
-                }
-                Dialog::CreatePoll(_) => 420.0,
-                Dialog::SendLocation(_) => 420.0,
+                Dialog::NewChat | Dialog::CreatePoll(_) | Dialog::SendLocation(_) => 420.0,
+                Dialog::ExportChat { .. } => 380.0_f32.min((width - 48.0).max(180.0)),
+                Dialog::BlockedContacts => 420.0_f32.min((width - 48.0).max(180.0)),
+                Dialog::Forward { .. } => (width * 0.6)
+                    .clamp(420.0, 760.0)
+                    .min((width - 48.0).max(1.0)),
                 Dialog::PollResults { .. }
                 | Dialog::InteractiveList { .. }
-                | Dialog::MessageInfo { .. } => {
-                    420.0_f32.min((ui.ctx().content_rect().width() - 64.0).max(180.0))
-                }
-                Dialog::Labels => unreachable!(),
-                Dialog::AddGroupMembers(_) => 420.0,
-                Dialog::ConfirmResetInviteLink(_)
-                | Dialog::ConfirmRemoveMember { .. }
-                | Dialog::ConfirmJoinCallLink { .. } => 380.0,
+                | Dialog::MessageInfo { .. } => 420.0_f32.min((width - 64.0).max(180.0)),
+                _ => 380.0,
             });
             ui.spacing_mut().item_spacing.y = 8.0;
             match dialog {
-                Dialog::CreatePoll(_)
-                | Dialog::PollResults { .. }
-                | Dialog::SendLocation(_)
-                | Dialog::ExportChat { .. }
-                | Dialog::BlockedContacts
-                | Dialog::MessageInfo { .. } => {
-                    #[cfg(any(test, feature = "demo"))]
-                    sheet_fixture(app, ui, &dialog);
-                }
                 Dialog::InteractiveList {
                     chat,
                     message,
                     button,
                 } => interactive_list(app, ui, &chat, &message, button),
-                Dialog::Labels => unreachable!(),
                 Dialog::Shortcuts => shortcuts(app, ui),
                 Dialog::About => about(app, ui),
                 Dialog::ConfirmLeaveGroup(id) => confirm_leave_group(app, ui, &id),
                 Dialog::PairWithPhone => pair_with_phone(app, ui),
                 Dialog::NewContact => new_contact(app, ui),
+                Dialog::NewChat | Dialog::AddGroupMembers(_) if app.new_group.is_some() => {
+                    #[cfg(test)]
+                    super::new_group::show(app, ui);
+                    #[cfg(not(test))]
+                    sheet_fixture(app, ui, &dialog);
+                }
                 Dialog::NewChat => new_chat(app, ui),
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
                 Dialog::ConfirmLockChat(id) => confirm_lock_chat(app, ui, &id),
                 Dialog::Forward { messages, .. } => forward(app, ui, &messages),
-                Dialog::JoinGroup => join_group(app, ui),
-                Dialog::ConfirmUnlink
-                | Dialog::ConfirmRemoveAccount(_)
-                | Dialog::ConfirmClearMediaCache(_)
-                | Dialog::ConfirmDeleteChat(_)
-                | Dialog::ConfirmClearChat(_)
-                | Dialog::ConfirmBlock { .. }
-                | Dialog::ConfirmDeleteMessage { .. }
-                | Dialog::ConfirmDeleteSelection { .. }
-                | Dialog::ConfirmRemoveStickerPack { .. }
-                | Dialog::ConfirmStartOver
-                | Dialog::ConfirmResetInviteLink(_)
-                | Dialog::ConfirmRemoveMember { .. }
-                | Dialog::ConfirmJoinCallLink { .. } => confirm_dialog(app, ui),
-                Dialog::StickerPack => sticker_pack(app, ui),
-                Dialog::StickerMaker => sticker_maker(app, ui),
-                Dialog::AddGroupMembers(_) => {
-                    if app.new_group.is_some() {
-                        #[cfg(test)]
-                        super::new_group::show(app, ui);
-                    } else {
-                        app.actions.push(Action::CloseDialog);
-                    }
-                }
+                _ => sheet_fixture(app, ui, &dialog),
             }
         });
-    #[cfg(any(test, feature = "demo"))]
     if matches!(app.dialog, Some(Dialog::Forward { .. })) {
         ctx.data_mut(|data| {
             data.insert_temp(
@@ -287,6 +264,7 @@ fn sheet_fixture(app: &mut App, ui: &mut egui::Ui, dialog: &Dialog) {
     }
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn interactive_list(app: &mut App, ui: &mut egui::Ui, chat: &str, message: &str, button: usize) {
     use super::widgets;
     use crate::model::{Content, InteractiveAction};
@@ -401,6 +379,7 @@ fn interactive_list(app: &mut App, ui: &mut egui::Ui, chat: &str, message: &str,
 }
 
 /// List choices preserve emoji and wrap their descriptions without clipping.
+#[cfg(any(test, feature = "demo"))]
 fn interactive_option(
     ui: &mut egui::Ui,
     palette: &crate::theme::Palette,
@@ -471,6 +450,7 @@ fn interactive_option(
     }
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn unlock_locked_chats(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let setup = app.settings.chat_lock_code_hash.is_none();
@@ -563,6 +543,7 @@ fn unlock_locked_chats(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn confirm_lock_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let palette = app.palette;
     title(
@@ -607,13 +588,8 @@ fn confirm_lock_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
     });
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn new_chat(app: &mut App, ui: &mut egui::Ui) {
-    // Making a group turns the same dialog into its steps.
-    if app.new_group.is_some() {
-        #[cfg(test)]
-        super::new_group::show(app, ui);
-        return;
-    }
     let palette = app.palette;
     title(ui, app, &crate::i18n::gettext(app.locale, "New chat"));
     let width = ui.available_width();
@@ -740,6 +716,7 @@ pub(super) fn contact_choices(app: &App, needle: &str) -> Vec<crate::model::Cont
 
 /// Draws recipient selection or, for two or more recipients, their
 /// confirmation. A single recipient is forwarded to without one.
+#[cfg(any(test, feature = "demo"))]
 fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     let palette = app.palette;
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -940,6 +917,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     let _ = list;
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn forward_footer(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     if app.forward_reviewing {
@@ -1090,13 +1068,17 @@ fn title(ui: &mut egui::Ui, app: &mut App, label: &str) {
 }
 
 /// The shortcuts dialog's width with its two columns, and with one.
+#[cfg(any(test, feature = "demo"))]
 const SHORTCUTS_WIDE: f32 = 920.0;
+#[cfg(any(test, feature = "demo"))]
 const SHORTCUTS_NARROW: f32 = 540.0;
 /// The space between the two columns.
+#[cfg(any(test, feature = "demo"))]
 const SHORTCUTS_GUTTER: f32 = 32.0;
 
 /// How wide the shortcuts dialog is in a window `window` wide: two columns
 /// where they fit, one otherwise, and never wider than the window.
+#[cfg(any(test, feature = "demo"))]
 fn shortcuts_width(window: f32) -> f32 {
     let room = window - 64.0;
     if room >= SHORTCUTS_WIDE {
@@ -1108,6 +1090,7 @@ fn shortcuts_width(window: f32) -> f32 {
 
 /// One shortcut: its keys in a column `keys_width` wide, then what it does,
 /// wrapped in the room that is left.
+#[cfg(any(test, feature = "demo"))]
 fn shortcut_row(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
@@ -1133,6 +1116,7 @@ fn shortcut_row(
     });
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
@@ -1205,6 +1189,7 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn about(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     title(ui, app, &crate::i18n::gettext(app.locale, "About"));
@@ -1278,93 +1263,6 @@ fn selected_message_count(locale: crate::i18n::Locale, count: usize) -> String {
         count as u32,
     )
     .replace("{count}", &count.to_string())
-}
-
-fn join_group(app: &mut App, ui: &mut egui::Ui) {
-    use crate::model::InviteState;
-    let palette = app.palette;
-    let Some(invite) = app.invite.clone() else {
-        app.actions.push(Action::CloseDialog);
-        return;
-    };
-    let (info, joining) = match &invite.state {
-        InviteState::Loading => {
-            title(ui, app, &crate::i18n::gettext(app.locale, "Group invite"));
-            ui.horizontal(|ui| {
-                theme::spinner(ui, 16.0, palette.accent);
-                ui.label(
-                    egui::RichText::new(crate::i18n::gettext(app.locale, "Looking up the group…"))
-                        .color(palette.secondary),
-                );
-            });
-            cancel_row(app, ui);
-            return;
-        }
-        InviteState::Failed(error) => {
-            title(ui, app, &crate::i18n::gettext(app.locale, "Group invite"));
-            theme::paragraph(ui, error, theme::regular(13.5), palette.text);
-            cancel_row(app, ui);
-            return;
-        }
-        InviteState::Ready(info) => (info, false),
-        InviteState::Joining(info) => (info, true),
-    };
-    super::widgets::rich_text(ui, &info.subject, theme::semibold(17.0), palette.text);
-    let members = crate::i18n::ngettext(app.locale, "{} member", "{} members", info.members as u32)
-        .replace("{}", &info.members.to_string());
-    ui.label(egui::RichText::new(members).color(palette.secondary));
-    if let Some(description) = &info.description {
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .max_height(140.0)
-            .show(ui, |ui| {
-                super::widgets::rich_text(ui, description, theme::regular(13.5), palette.text);
-            });
-    }
-    let member = app.chats.iter().any(|chat| chat.id == info.id);
-    if info.approval && !member {
-        ui.add_space(4.0);
-        theme::paragraph(
-            ui,
-            crate::i18n::gettext(
-                app.locale,
-                "An admin must approve your request before you join.",
-            ),
-            theme::regular(13.0),
-            palette.secondary,
-        );
-    }
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = match (member, info.approval) {
-                (true, _) => crate::i18n::gettext(app.locale, "Open chat"),
-                (false, true) => crate::i18n::gettext(app.locale, "Request to join"),
-                (false, false) => crate::i18n::gettext(app.locale, "Join group"),
-            };
-            let button_text = if joining {
-                crate::i18n::gettext(app.locale, "Joining…")
-            } else {
-                label
-            };
-            let join = ui.add_enabled_ui(!joining, |ui| {
-                theme::pill_button(ui, &palette, &button_text, true)
-            });
-            if join.inner.clicked() {
-                app.actions.push(Action::JoinGroup);
-            }
-            if theme::pill_button(
-                ui,
-                &palette,
-                &crate::i18n::gettext(app.locale, "Cancel"),
-                false,
-            )
-            .clicked()
-            {
-                app.actions.push(Action::CloseDialog);
-            }
-        });
-    });
 }
 
 fn cancel_row(app: &mut App, ui: &mut egui::Ui) {
@@ -1823,52 +1721,13 @@ fn delete_confirm(
     )
 }
 
-/// Draws a plain confirmation in egui. Enter is deliberately not bound.
-fn confirm_dialog(app: &mut App, ui: &mut egui::Ui) {
-    let Some(dialog) = app.dialog.clone() else {
-        return;
-    };
-    let Some(confirm) = confirm_of(app, &dialog) else {
-        return;
-    };
-    let palette = app.palette;
-    title(ui, app, &confirm.heading);
-    for (index, paragraph) in confirm.body.iter().enumerate() {
-        let (font, colour) = if index == 0 {
-            (theme::regular(13.5), palette.text)
-        } else {
-            (theme::regular(13.0), palette.secondary)
-        };
-        theme::paragraph(ui, paragraph, font, colour);
-    }
-    ui.add_space(10.0);
-    let cancel = crate::i18n::gettext(app.locale, "Cancel");
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let enabled = confirm_enabled(app, &dialog);
-            if ui
-                .add_enabled_ui(enabled, |ui| danger_button(ui, app, &confirm.button))
-                .inner
-                .clicked()
-            {
-                app.actions.extend(confirm.actions.iter().cloned());
-                if confirm.close {
-                    app.actions.push(Action::CloseDialog);
-                }
-            }
-            if theme::pill_button(ui, &palette, &cancel, false).clicked() {
-                app.actions.push(Action::CloseDialog);
-            }
-        });
-    });
-}
-
 /// Whether the confirming button works: blocking waits for the phone.
 pub(crate) fn confirm_enabled(app: &App, dialog: &Dialog) -> bool {
     !matches!(dialog, Dialog::ConfirmBlock { .. })
         || (app.is_connected() && app.blocklist.editable())
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn confirm_leave_group(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let palette = app.palette;
     let chat = app.chat(id);
@@ -1933,6 +1792,7 @@ fn confirm_leave_group(app: &mut App, ui: &mut egui::Ui, id: &str) {
     });
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn pair_with_phone(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     title(
@@ -2024,6 +1884,7 @@ fn pair_with_phone(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+#[cfg(any(test, feature = "demo"))]
 fn new_contact(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     title(ui, app, &crate::i18n::gettext(app.locale, "New contact"));

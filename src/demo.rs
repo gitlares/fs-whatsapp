@@ -12748,38 +12748,7 @@ mod tests {
         (ctx, drawn)
     }
 
-    /// The community overview's header is the chat header's height, and its
-    /// contents keep the same room on the left and the right.
-    #[test]
-    fn the_community_overview_lines_up_with_the_chat_header() {
-        let header_of = |page: &str| {
-            let mut app = app();
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            apply_flags(&mut app, Some(page));
-            render(&mut app, &ctx);
-            ctx
-        };
-        let chat = header_of("chat")
-            .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::header_rect_id()))
-            .expect("the chat header");
-        for page in ["communities", "communities,light"] {
-            let ctx = header_of(page);
-            let header = ctx
-                .data(|data| data.get_temp::<egui::Rect>(crate::ui::communities::header_rect_id()))
-                .expect("the community header");
-            assert_eq!(header.top(), chat.top(), "{page}");
-            assert_eq!(header.height(), chat.height(), "{page}");
-            let body = ctx
-                .data(|data| data.get_temp::<egui::Rect>(crate::ui::communities::body_rect_id()))
-                .expect("the overview's contents");
-            let left = body.left() - header.left();
-            let right = header.right() - body.right();
-            assert_eq!(left, right, "{page}");
-            assert_eq!(body.top() - header.bottom(), left, "{page}");
-        }
-    }
-
+    // The native overview geometry is exercised in tests/WorkspaceTests.swift.
     /// The Communities list lays its rows out as chat rows: name and the
     /// line under it at the chat row's places, the name clear of the line.
     #[test]
@@ -12794,7 +12763,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{text} is drawn"))
         };
         let row = ctx
-            .read_response(crate::ui::communities::community_row_id(COMMUNITY))
+            .read_response(egui::Id::unique(("community-row", COMMUNITY)))
             .expect("the community's row")
             .rect;
         assert_eq!(row.height(), crate::theme::ROW_HEIGHT);

@@ -16,7 +16,7 @@ pub mod info_column;
 pub mod label_manager;
 pub mod labels;
 pub(crate) mod markup;
-mod movie;
+pub(crate) mod movie;
 pub mod new_chat;
 pub mod photo_viewer;
 pub mod rail;

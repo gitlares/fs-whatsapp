@@ -1,7 +1,6 @@
 // Owned by a single decoder thread. Never hold a sample while waiting for the UI.
 #import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
-#import <Metal/Metal.h>
 #import <mach/mach.h>
 
 uint64_t fs_physical_footprint(void) {
@@ -49,7 +48,7 @@ void *fs_video_open(const char *path, size_t length, int32_t trackID, int64_t st
     }
 }
 
-// Scale directly into egui's upload buffer, respecting the decoder's row padding.
+// Scale directly into the bounded RGBA frame, respecting the decoder's row padding.
 bool fs_video_convert(CVPixelBufferRef pixels, uint8_t *rgba, size_t w, size_t h) {
     if (!pixels || CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA ||
         CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
@@ -94,27 +93,5 @@ void fs_video_close(void *handle) {
     @autoreleasepool {
         FSVideoReader *state = CFBridgingRelease(handle);
         [state.reader cancelReading];
-    }
-}
-
-// A view of the decoder's storage. The wgpu drop callback holds the pixel
-// buffer until the GPU is done so AVFoundation cannot recycle it early.
-void *fs_video_texture(CVPixelBufferRef pixels, void *device) {
-    @autoreleasepool {
-        IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
-        if (!surface) return NULL;
-        @try {
-            MTLTextureDescriptor *desc = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                width:CVPixelBufferGetWidth(pixels) height:CVPixelBufferGetHeight(pixels)
-                mipmapped:NO];
-            desc.usage = MTLTextureUsageShaderRead;
-            desc.storageMode = MTLStorageModeShared;
-            id<MTLTexture> texture = [(__bridge id<MTLDevice>)device
-                newTextureWithDescriptor:desc iosurface:surface plane:0];
-            return (__bridge_retained void *)texture;
-        } @catch (NSException *exception) {
-            return NULL;
-        }
     }
 }

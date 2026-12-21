@@ -37,7 +37,9 @@ typedef struct {
     FSStr tabs[3];
     int64_t tab;
     uint8_t text[4], secondary[4], accent[4];
-    uint8_t material;
+    size_t columns;
+    uint8_t reaction;
+    FSStr title, summary, close;
 } FSEmojiFrame;
 
 typedef struct {
@@ -102,6 +104,9 @@ static NSColor *col(const uint8_t *c) {
 @property(nonatomic, strong) NSTableView *table;
 @property(nonatomic, strong) FSEmojiCategories *categories;
 @property(nonatomic, strong) NSSegmentedControl *tabs;
+@property(nonatomic, strong) NSTextField *title, *summary;
+@property(nonatomic, strong) NSButton *dismiss;
+@property(nonatomic) NSInteger columns;
 @property(nonatomic, copy) NSArray<FSEmojiItem *> *items;
 @property(nonatomic) NSInteger selected;
 @property(nonatomic) CGFloat scale;
@@ -150,7 +155,7 @@ static NSColor *col(const uint8_t *c) {
 
 - (CGFloat)cell {
     CGFloat s = self.owner.scale ?: 1;
-    NSInteger columns = MAX(10, 1);
+    NSInteger columns = MAX(self.owner.columns, 1);
     return ((NSWidth(self.bounds) / s) - kScrollbar) / columns;
 }
 
@@ -216,7 +221,6 @@ static NSColor *col(const uint8_t *c) {
     CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
     CGContextSaveGState(cg);
     CGContextScaleCTM(cg, s, s);
-    CGFloat W = NSWidth(self.bounds) / s;
     if (item.header) {
         NSFont *f = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
         NSDictionary *a = @{NSFontAttributeName : f, NSForegroundColorAttributeName : o.secondary};
@@ -226,7 +230,7 @@ static NSColor *col(const uint8_t *c) {
         CGContextRestoreGState(cg);
         return;
     }
-    CGFloat cell = (W - kScrollbar) / 10;
+    CGFloat cell = [self cell];
     NSFont *font = [NSFont systemFontOfSize:24];
     for (NSUInteger i = 0; i < item.emoji.count; i++) {
         CGRect rect = CGRectMake(i * cell, 0, cell, kRow);
@@ -238,7 +242,9 @@ static NSColor *col(const uint8_t *c) {
             CGContextFillPath(cg);
             CGContextSetStrokeColorWithColor(cg, o.accent.CGColor);
             CGContextSetLineWidth(cg, 1);
-            CGContextAddPath(cg, CGPathCreateWithRoundedRect(CGRectInset(chip, 0.5, 0.5), 5.5, 5.5, NULL));
+            CGPathRef ring = CGPathCreateWithRoundedRect(CGRectInset(chip, 0.5, 0.5), 5.5, 5.5, NULL);
+            CGContextAddPath(cg, ring);
+            CGPathRelease(ring);
             CGContextStrokePath(cg);
         } else if ((NSInteger)i == self.hovered) {
             CGContextSetFillColorWithColor(cg, NSColor.quaternarySystemFillColor.CGColor);
@@ -391,6 +397,10 @@ static NSColor *col(const uint8_t *c) {
 
 - (void)searchAction:(id)sender {}
 
+- (void)closeReaction:(id)sender {
+    [self emit:3 text:nil a:6];
+}
+
 - (void)tabChanged:(NSSegmentedControl *)sender {
     [self emit:5 text:nil a:sender.selectedSegment];
 }
@@ -510,26 +520,34 @@ bool fs_emoji_panel(void *view, const FSEmojiFrame *f, FSEmojiState *out, FSEmoj
             c.search.programmatic = NO;
         }
         c.root.hidden = YES;
+        c.summary.stringValue = @"";
         if (out) { out->exists = 1; out->offset = c.scroll.contentView.bounds.origin.y / c.scale; }
         return true;
     }
     c.building = YES;
     CGFloat backing = window.backingScaleFactor, s = f->ppp / backing;
-    BOOL rescaled = fabs(s - c.scale) > 1e-6;
+    BOOL rescaled = fabs(s - c.scale) > 1e-6 || c.columns != (NSInteger)f->columns;
+    c.columns = (NSInteger)f->columns;
     c.scale = s;
     c.ink = col(f->text);
     c.secondary = col(f->secondary);
     c.accent = col(f->accent);
     NSRect rect = NSMakeRect(f->x * s, f->y * s, f->w * s, f->h * s);
     if (!host.isFlipped) rect.origin.y = NSHeight(host.bounds) - NSMaxY(rect);
+    // Reused panels must stay above a newly mounted transcript or composer.
+    // The Rust host withdraws the frame when a sheet or viewer covers it.
+    if (host.subviews.lastObject != c.root)
+        [host addSubview:c.root positioned:NSWindowAbove relativeTo:nil];
     c.root.hidden = NO;
     if (!NSEqualRects(c.root.frame, rect)) c.root.frame = rect;
 
     // The measures of the egui frame, inside its ten points of margin.
     CGFloat W = f->w, H = f->h, inner = W - 2 * kMargin, picker = H - 2 * kMargin;
-    CGFloat gridTop = kMargin + kSearchHeight + kGap;
+    // A reaction trades the bottom switch for a two-line heading.
+    CGFloat searchTop = kMargin + (f->reaction ? 44 : 0);
+    CGFloat gridTop = searchTop + kSearchHeight + kGap;
     CGFloat gridHeight = picker - 44 - 40 - kSearchHeight - kGap;
-    CGFloat catTop = kMargin + (picker - 44 - 40) + kGap;
+    CGFloat catTop = gridTop + gridHeight + kGap;
     CGFloat cell = MIN(MAX((inner - 4) / MAX((CGFloat)f->cat_count, 1), 24), 36);
     c.body.frame = NSMakeRect(0, 0, W * s, H * s);
     // The body is not flipped: lay out from the top.
@@ -537,19 +555,50 @@ bool fs_emoji_panel(void *view, const FSEmojiFrame *f, FSEmojiState *out, FSEmoj
     CGFloat (^y)(CGFloat top, CGFloat height) = ^CGFloat(CGFloat top, CGFloat height) {
         return bodyFlipped ? top * s : (H - top - height) * s;
     };
-    NSRect searchFrame = NSMakeRect(kMargin * s, y(kMargin, kSearchHeight), inner * s, kSearchHeight * s);
+    NSRect searchFrame = NSMakeRect(kMargin * s, y(searchTop, kSearchHeight), inner * s, kSearchHeight * s);
     if (!NSEqualRects(c.search.frame, searchFrame)) c.search.frame = searchFrame;
     NSRect scrollFrame = NSMakeRect(kMargin * s, y(gridTop, gridHeight), inner * s, gridHeight * s);
     if (!NSEqualRects(c.scroll.frame, scrollFrame)) c.scroll.frame = scrollFrame;
     NSRect catFrame = NSMakeRect(kMargin * s, y(catTop, cell), inner * s, cell * s);
     if (!NSEqualRects(c.categories.frame, catFrame)) c.categories.frame = catFrame;
-    NSSegmentedControl *tabs = c.tabs;
-    for (int i = 0; i < 3; i++) [tabs setLabel:str(f->tabs[i]) forSegment:i];
-    [tabs sizeToFit];
-    CGFloat tabsWidth = NSWidth(tabs.frame);
-    tabs.frame = NSMakeRect(MAX((W * s - tabsWidth) / 2, 0), y(kMargin + picker - kSwitchHeight, kSwitchHeight),
-                            tabsWidth, kSwitchHeight * s);
-    if (tabs.selectedSegment != f->tab) tabs.selectedSegment = f->tab;
+    if (f->reaction && !c.title) {
+        c.title = [NSTextField labelWithString:@""];
+        c.summary = [NSTextField labelWithString:@""];
+        for (NSTextField *line in @[c.title, c.summary]) {
+            line.lineBreakMode = NSLineBreakByTruncatingTail;
+            line.maximumNumberOfLines = 1;
+            [c.body addSubview:line];
+        }
+        NSImage *cross = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:nil];
+        c.dismiss = [NSButton buttonWithImage:cross target:c action:@selector(closeReaction:)];
+        c.dismiss.bordered = NO;
+        [c.body addSubview:c.dismiss];
+    }
+    c.title.hidden = c.summary.hidden = c.dismiss.hidden = !f->reaction;
+    c.tabs.hidden = f->reaction;
+    if (f->reaction) {
+        c.title.stringValue = str(f->title);
+        c.title.font = [NSFont systemFontOfSize:13 * s weight:NSFontWeightSemibold];
+        c.title.textColor = c.ink;
+        c.title.frame = NSMakeRect(kMargin * s, y(kMargin, 20), (inner - 32) * s, 20 * s);
+        c.summary.stringValue = str(f->summary);
+        c.summary.font = [NSFont systemFontOfSize:12 * s];
+        c.summary.textColor = c.secondary;
+        c.summary.frame = NSMakeRect(kMargin * s, y(kMargin + 21, 17), (inner - 32) * s, 17 * s);
+        c.dismiss.frame = NSMakeRect((W - kMargin - 28) * s, y(kMargin, 28), 28 * s, 28 * s);
+        c.dismiss.contentTintColor = c.secondary;
+        c.dismiss.toolTip = str(f->close);
+        [c.dismiss setAccessibilityLabel:c.dismiss.toolTip];
+    } else {
+        c.summary.stringValue = @"";
+        NSSegmentedControl *tabs = c.tabs;
+        for (int i = 0; i < 3; i++) [tabs setLabel:str(f->tabs[i]) forSegment:i];
+        [tabs sizeToFit];
+        CGFloat tabsWidth = NSWidth(tabs.frame);
+        tabs.frame = NSMakeRect(MAX((W * s - tabsWidth) / 2, 0), y(kMargin + picker - kSwitchHeight, kSwitchHeight),
+                                tabsWidth, kSwitchHeight * s);
+        if (tabs.selectedSegment != f->tab) tabs.selectedSegment = f->tab;
+    }
 
     NSString *hint = str(f->hint);
     if (![c.search.placeholderString isEqualToString:hint]) c.search.placeholderString = hint;

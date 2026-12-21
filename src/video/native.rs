@@ -1,15 +1,13 @@
-//! Import display-sized AVFoundation buffers directly on the renderer's device.
+//! Keep display-sized AVFoundation buffers available for AppKit.
 //! Downscaled clips and headless windows use the Accelerate conversion path.
 use super::{Duration, FRAME, Output, Path, Picture, RgbaImage, fitted};
-use objc2::rc::Retained;
-use std::{ffi::c_void, os::unix::ffi::OsStrExt, ptr::NonNull, sync::Arc};
+use std::{ffi::c_void, os::unix::ffi::OsStrExt, ptr::NonNull};
 
 unsafe extern "C" {
     fn fs_video_open(path: *const u8, length: usize, track: i32, start: i64) -> *mut c_void;
     fn fs_video_next(reader: *mut c_void, pixels: *mut *mut c_void, time: *mut i64) -> i32;
     fn fs_video_close(reader: *mut c_void);
     fn fs_video_convert(pixels: *mut c_void, rgba: *mut u8, w: usize, h: usize) -> bool;
-    fn fs_video_texture(pixels: *mut c_void, device: *const c_void) -> *mut c_void;
     fn CVPixelBufferGetWidth(pixels: *mut c_void) -> usize;
     fn CVPixelBufferGetHeight(pixels: *mut c_void) -> usize;
     fn CVPixelBufferRelease(pixels: *mut c_void);
@@ -61,54 +59,6 @@ impl Surface {
         }
         .then_some(image)
     }
-
-    /// A view of the existing IOSurface, on the caller's device. The caller
-    /// decides how to present it and how long to keep it registered.
-    pub(super) fn texture(self: &Arc<Self>, device: &wgpu::Device) -> Option<wgpu::TextureView> {
-        let [w, h] = self.size();
-        let size = wgpu::Extent3d {
-            width: w as u32,
-            height: h as u32,
-            depth_or_array_layers: 1,
-        };
-        let format = wgpu::TextureFormat::Bgra8Unorm;
-        let keep = self.clone();
-        // SAFETY: the native helper creates a retained, single-plane 2D BGRA
-        // texture on this exact device. Both descriptors match the actual
-        // pixel dimensions, usage and format. The drop guard protects the
-        // IOSurface through submission even after the renderer drops the binding.
-        let texture = unsafe {
-            let metal = device.as_hal::<wgpu::hal::api::Metal>()?;
-            let raw =
-                fs_video_texture(self.0.as_ptr(), Retained::as_ptr(metal.raw_device()).cast());
-            let raw = Retained::from_raw(raw.cast())?;
-            drop(metal);
-            let handle = wgpu::hal::metal::Device::texture_from_raw(
-                raw,
-                format,
-                objc2_metal::MTLTextureType::Type2D,
-                1,
-                1,
-                size.into(),
-                Some(Box::new(move || drop(keep))),
-            );
-            device.create_texture_from_hal::<wgpu::hal::api::Metal>(
-                handle,
-                &wgpu::TextureDescriptor {
-                    label: Some("video-iosurface"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::TextureUses::RESOURCE,
-            )
-        };
-        Some(texture.create_view(&Default::default()))
-    }
 }
 
 /// None requests software decoding. Resume after the last delivered timestamp
@@ -141,7 +91,7 @@ pub(super) fn play(path: &Path, track: &mp4::Mp4Track, output: &mut Output<'_>) 
             1 => {
                 let surface = Surface(NonNull::new(pixels)?);
                 let frame = if surface.size() == size {
-                    Picture::Native(Arc::new(surface))
+                    Picture::Native(surface)
                 } else {
                     Picture::Cpu(surface.image(size)?)
                 };

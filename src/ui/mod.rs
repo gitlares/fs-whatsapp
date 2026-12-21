@@ -542,7 +542,9 @@ fn main_view(app: &mut App, ui: &mut egui::Ui) {
             Page::Communities if app.current_chat().is_some() => conversation::show(app, ui),
             Page::Communities => {
                 banner(app, ui);
-                communities::show(app, ui);
+                let rect = ui.available_rect_before_wrap();
+                communities::show(app, bounds(rect));
+                ui.advance_cursor_after_rect(rect);
             }
             Page::Wallpaper => settings::wallpaper_show(app, ui),
         }

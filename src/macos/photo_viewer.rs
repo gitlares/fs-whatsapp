@@ -352,13 +352,6 @@ fn handle_events(app: &mut App, events: Vec<(u64, i32, u64, f64)>) {
     }
 }
 
-pub(super) fn owns_video(app: &App) -> bool {
-    app.image_preview
-        .as_ref()
-        .is_some_and(|p| playing_item(app, p))
-        && available(app)
-}
-
 fn available(app: &App) -> bool {
     identity(app).is_some() && STATE.with_borrow(|s| s.belongs_to(&app.process_waker()))
 }

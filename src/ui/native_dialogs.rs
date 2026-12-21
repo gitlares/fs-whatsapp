@@ -1,8 +1,5 @@
-//! The dialogs `macos::sheet` draws as system sheets: what each one says
-//! (`spec`) and what its answers do (`apply`). The words and actions come from
-//! the same builders as the egui dialogs (`dialogs::confirm_of`, the forward
-//! rules), so the two cannot drift apart; the egui versions stay the reference
-//! in headless fixtures.
+//! AppKit sheet snapshots and responses. Live windows use the same actions
+//! and account state as the headless keyboard and layout fixtures.
 //!
 //! The group steps share New chat's dialog. Their stage and the poll's
 //! answer count are part of the sheet identity, so stale rows cannot act
@@ -12,13 +9,18 @@ use super::dialogs::{self, Confirm};
 use crate::app::App;
 use crate::i18n::{gettext, ngettext};
 use crate::macos::sheet::{self, Button, Check, Event, Field, Picker, Role, Row, Spec};
-use crate::model::{Action, Dialog};
+use crate::model::{Action, Content, Dialog, InteractiveAction, InviteState};
 
 /// Whether `dialog` is one the sheet draws.
 pub(crate) fn native(dialog: &Dialog) -> bool {
     matches!(
         dialog,
-        Dialog::ConfirmUnlink
+        Dialog::NewChat
+            | Dialog::About
+            | Dialog::Shortcuts
+            | Dialog::JoinGroup
+            | Dialog::InteractiveList { .. }
+            | Dialog::ConfirmUnlink
             | Dialog::ConfirmRemoveAccount(_)
             | Dialog::ConfirmClearMediaCache(_)
             | Dialog::ConfirmDeleteChat(_)
@@ -46,7 +48,7 @@ pub(crate) fn native(dialog: &Dialog) -> bool {
     )
 }
 
-/// Whether the egui dialog should leave `app.dialog` to the sheet this frame.
+/// Whether AppKit owns this dialog in the current window.
 pub fn drawn_natively(app: &App) -> bool {
     app.window_attached
         && app
@@ -81,7 +83,26 @@ fn sheet_key(app: &App, dialog: &Dialog) -> String {
     if let Dialog::ExportChat { chat, .. } = dialog {
         return format!("export:{chat}");
     }
+    // The invite changes controls when it finishes loading. Never send the
+    // invitation code to the sheet. A stale click must not join another group.
+    if matches!(dialog, Dialog::JoinGroup) {
+        let invite = app
+            .invite
+            .as_ref()
+            .map(|i| (&i.code, std::mem::discriminant(&i.state)));
+        return format!("join:{}", fingerprint((&app.core.id, invite)));
+    }
+    if matches!(dialog, Dialog::NewChat | Dialog::InteractiveList { .. }) {
+        return format!("{}:{dialog:?}", fingerprint(&app.core.id));
+    }
     format!("{dialog:?}")
+}
+
+fn fingerprint(value: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hash);
+    hash.finish()
 }
 
 fn spec(app: &mut App) -> Option<Spec> {
@@ -109,6 +130,46 @@ fn spec(app: &mut App) -> Option<Spec> {
         return super::new_group::spec(app, key);
     }
     Some(match dialog {
+        Dialog::NewChat => new_chat(app, key),
+        Dialog::JoinGroup => invite(app, key)?,
+        Dialog::InteractiveList { chat, message, button } => choices(app, key, &chat, &message, button),
+        Dialog::Shortcuts => Spec {
+            key,
+            title: gettext(locale, "Keyboard shortcuts").into_owned(),
+            checks: vec![Check {
+                id: "hints".into(),
+                title: gettext(locale, "Show shortcut hints under the message box").into_owned(),
+                value: app.settings.show_shortcut_hints,
+                enabled: true,
+            }],
+            picker: Some(Picker {
+                rows: super::keys::SHORTCUTS.iter().map(|(keys, what)| Row {
+                    title: super::keys::label(keys),
+                    subtitle: super::keys::does(locale, what).into_owned(),
+                    ..Row::default()
+                }).collect(),
+                ..Picker::default()
+            }),
+            buttons: vec![Button::new(gettext(locale, "Close"), Role::Cancel)],
+            ..Spec::default()
+        },
+        Dialog::About => Spec {
+            key,
+            title: "FS Whats".into(),
+            paragraphs: vec![
+                gettext(locale, "Version {version}").replace("{version}", env!("CARGO_PKG_VERSION")),
+                gettext(locale, "A native WhatsApp client built with Rust, egui, fastframe and whatsapp-rust. Messages are end-to-end encrypted on this device.").into_owned(),
+                gettext(locale, "This is an unofficial client. Using it may be against WhatsApp's terms of service and could get an account suspended.").into_owned(),
+            ],
+            buttons: vec![
+                Button::new(gettext(locale, "Close"), Role::Cancel),
+                Button::new(gettext(locale, "Source code"), Role::Normal),
+                Button::new("fastframe", Role::Normal),
+                Button::new("whatsapp-rust", Role::Normal),
+                Button::new(gettext(locale, "Built with love by {name}").replace("{name}", "Carmine Paolino"), Role::Normal),
+            ],
+            ..Spec::default()
+        },
         Dialog::CreatePoll(_) => super::polls::create(app, key),
         Dialog::PollResults { chat, message } => super::polls::results(app, key, &chat, &message),
         Dialog::SendLocation(_) => super::locations::spec(app, key),
@@ -308,6 +369,187 @@ fn spec(app: &mut App) -> Option<Spec> {
     })
 }
 
+fn invite(app: &App, key: String) -> Option<Spec> {
+    let locale = app.locale;
+    let mut sheet = Spec {
+        key,
+        title: gettext(locale, "Group invite").into_owned(),
+        buttons: vec![cancel(locale)],
+        ..Spec::default()
+    };
+    let state = &app.invite.as_ref()?.state;
+    match state {
+        InviteState::Loading => {
+            sheet.busy = Some(gettext(locale, "Looking up the group…").into_owned())
+        }
+        InviteState::Failed(error) => sheet.error = Some(error.clone()),
+        InviteState::Ready(info) | InviteState::Joining(info) => {
+            let member = app.chat(&info.id).is_some();
+            let joining = matches!(state, InviteState::Joining(_));
+            sheet.title = info.subject.clone();
+            sheet.paragraphs.push(
+                ngettext(locale, "{} member", "{} members", info.members as u32)
+                    .replace("{}", &info.members.to_string()),
+            );
+            if let Some(description) = &info.description {
+                sheet.paragraphs.push(description.clone());
+            }
+            if info.approval && !member {
+                sheet.paragraphs.push(
+                    gettext(
+                        locale,
+                        "An admin must approve your request before you join.",
+                    )
+                    .into_owned(),
+                );
+            }
+            let title = match (joining, member, info.approval) {
+                (true, _, _) => gettext(locale, "Joining…"),
+                (_, true, _) => gettext(locale, "Open chat"),
+                (_, false, true) => gettext(locale, "Request to join"),
+                _ => gettext(locale, "Join group"),
+            };
+            sheet
+                .buttons
+                .insert(0, Button::new(title, Role::Primary).enabled(!joining));
+        }
+    }
+    Some(sheet)
+}
+
+fn new_chat(app: &App, key: String) -> Spec {
+    let locale = app.locale;
+    let needle = crate::util::search_key(app.new_chat_search.trim());
+    let contacts = dialogs::contact_choices(app, &needle);
+    let first = !needle.is_empty() && !contacts.is_empty();
+    let mut rows = Vec::with_capacity(contacts.len() + 1);
+    let mut append = |id: String, title: String, subtitle: String, checked| {
+        rows.push(Row {
+            avatar: app
+                .avatars
+                .get(&id)
+                .and_then(Option::as_ref)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            seed: id.clone(),
+            id,
+            title,
+            subtitle,
+            enabled: true,
+            checked,
+        });
+    };
+    if let Some(me) = app.me.as_ref().filter(|_| app.offers_self(&needle)) {
+        append(
+            me.clone(),
+            app.self_title(),
+            gettext(locale, "Message yourself").into_owned(),
+            false,
+        );
+    }
+    for (i, contact) in contacts.into_iter().enumerate() {
+        let name = app.display_name(&contact.id);
+        let phone = crate::model::phone_of(&contact.id)
+            .map(crate::util::phone)
+            .unwrap_or_default();
+        append(contact.id, name, phone, first && i == 0);
+    }
+    Spec {
+        key,
+        title: gettext(locale, "New chat").into_owned(),
+        picker: Some(Picker {
+            placeholder: gettext(locale, "Search contacts").into_owned(),
+            search: app.new_chat_search.clone(),
+            empty: gettext(locale, "No matching contacts").into_owned(),
+            rows,
+            ..Picker::default()
+        }),
+        buttons: vec![
+            Button::new(gettext(locale, "Open chat"), Role::Primary).enabled(first),
+            Button::new(gettext(locale, "New group"), Role::Normal),
+            Button::new(gettext(locale, "Add contact"), Role::Normal),
+            cancel(locale),
+        ],
+        ..Spec::default()
+    }
+}
+
+/// Resolve against the current, unlocked contacts even if the list changed
+/// between presenting the row and receiving the click.
+fn start_chat(app: &mut App, selected: Option<&str>) {
+    let needle = crate::util::search_key(app.new_chat_search.trim());
+    if selected.is_some() && selected == app.me.as_deref() && app.offers_self(&needle) {
+        app.actions.push(Action::MessageYourself);
+    } else if (selected.is_some() || !needle.is_empty())
+        && let Some(c) = dialogs::contact_choices(app, &needle)
+            .into_iter()
+            .find(|c| selected.is_none_or(|id| id == c.id))
+    {
+        app.actions.push(Action::StartChat {
+            name: app.display_name(&c.id),
+            id: c.id,
+            dismiss_dialog: true,
+        });
+    }
+}
+
+fn choices(app: &App, key: String, chat: &str, message: &str, button: usize) -> Spec {
+    let locale = app.locale;
+    let mut sheet = Spec {
+        key,
+        title: gettext(locale, "Choose an option").into_owned(),
+        buttons: vec![Button::new(gettext(locale, "Close"), Role::Cancel)],
+        ..Spec::default()
+    };
+    let source = app.conversations.get(chat).and_then(|c| c.message(message));
+    let selected = source.and_then(|row| match &row.content {
+        Content::Interactive {
+            card: Some(card), ..
+        } => card.buttons.get(button),
+        _ => None,
+    });
+    let Some((label, InteractiveAction::Select(options))) = selected.map(|b| (&b.label, &b.action))
+    else {
+        sheet.error = Some(gettext(locale, "This list is no longer available.").into_owned());
+        return sheet;
+    };
+    sheet.title = label.clone();
+    let available = source.is_some_and(|row| !row.from_me && !row.edited)
+        && app.chat(chat).is_some_and(|c| c.can_send());
+    if !available {
+        sheet.error =
+            Some(gettext(locale, "This list can no longer receive replies.").into_owned());
+    } else if app
+        .interactive_sending
+        .contains(&(chat.to_owned(), message.to_owned()))
+    {
+        sheet.busy = Some(gettext(locale, "Sending reply…").into_owned());
+    } else if !app.link.is_connected() {
+        sheet.error = Some(gettext(locale, "Connect to WhatsApp to reply").into_owned());
+    }
+    let enabled = sheet.error.is_none() && sheet.busy.is_none();
+    sheet.picker = Some(Picker {
+        action: gettext(locale, "Select").into_owned(),
+        rows: options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| Row {
+                id: format!("{i}:{}", fingerprint(o)),
+                title: if o.section.is_empty() {
+                    o.title.clone()
+                } else {
+                    format!("{} · {}", o.section, o.title)
+                },
+                subtitle: o.description.clone(),
+                enabled,
+                ..Row::default()
+            })
+            .collect(),
+        ..Picker::default()
+    });
+    sheet
+}
+
 fn lock_ready(app: &App, setup: bool) -> bool {
     !app.chat_lock_entry.trim().is_empty()
         && (!setup || app.chat_lock_entry.trim() == app.chat_lock_confirm.trim())
@@ -459,9 +701,12 @@ fn forward_label(app: &App) -> (String, Action) {
     }
 }
 
-/// Applies what the sheet reported, as the egui dialog's clicks would have.
+/// Resolve sheet events against the dialog that is still open.
 pub fn apply(app: &mut App) {
     for event in sheet::take_events() {
+        if app.app_lock.is_locked() {
+            return;
+        }
         let Some(dialog) = app.dialog.clone() else {
             continue;
         };
@@ -478,8 +723,7 @@ pub fn apply(app: &mut App) {
     }
 }
 
-/// Copies what the person typed into the fields the egui dialog edits, so
-/// that the actions and the egui fallback read the same state.
+/// Keep the draft in Rust in sync with the current sheet.
 fn mirror(app: &mut App, dialog: &Dialog, event: &Event) {
     let field = |id: &str| event.fields.get(id).cloned();
     match dialog {
@@ -515,6 +759,7 @@ fn mirror(app: &mut App, dialog: &Dialog, event: &Event) {
                 app.new_contact_to_phone = to_phone;
             }
         }
+        Dialog::NewChat => app.new_chat_search = event.search.clone(),
         Dialog::Forward { .. } => app.forward_search = event.search.clone(),
         _ => {}
     }
@@ -555,12 +800,47 @@ pub(super) fn answer(app: &mut App, dialog: &Dialog, event: &Event) {
         }
         return;
     }
+    if matches!(dialog, Dialog::Shortcuts)
+        && event.kind == "change"
+        && let Some(&enabled) = event.checks.get("hints")
+    {
+        app.actions.push(Action::SetShortcutHints(enabled));
+        return;
+    }
     mirror(app, dialog, event);
     match event.kind.as_str() {
         // Escape, Command+. and a sheet closed from outside.
         "cancel" | "close" => app.actions.push(Action::CloseDialog),
         "toggle" => {
-            if matches!(dialog, Dialog::BlockedContacts)
+            if let Dialog::InteractiveList {
+                chat,
+                message,
+                button,
+            } = dialog
+            {
+                // The option might have changed, been withdrawn or become
+                // unavailable while AppKit was handling the click.
+                let sheet = choices(app, String::new(), chat, message, *button);
+                if let Some(index) = sheet
+                    .picker
+                    .as_ref()
+                    .and_then(|p| p.rows.iter().position(|r| r.enabled && r.id == event.row))
+                    && !app
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, Action::ReplyInteractive { .. }))
+                {
+                    app.actions.push(Action::ReplyInteractive {
+                        chat: chat.clone(),
+                        message: message.clone(),
+                        button: *button,
+                        choice: Some(index),
+                    });
+                    app.actions.push(Action::CloseDialog);
+                }
+            } else if matches!(dialog, Dialog::NewChat) {
+                start_chat(app, Some(&event.row));
+            } else if matches!(dialog, Dialog::BlockedContacts)
                 && app.is_connected()
                 && app.blocklist.editable()
                 && app.blocklist.contains(&event.row)
@@ -584,6 +864,31 @@ fn press(app: &mut App, dialog: &Dialog, index: usize) {
         return;
     }
     match dialog {
+        Dialog::About if (1..=4).contains(&index) => {
+            let urls = [
+                env!("CARGO_PKG_REPOSITORY"),
+                "https://fastframe.dev",
+                "https://github.com/oxidezap/whatsapp-rust",
+                super::widgets::AUTHOR_URL,
+            ];
+            app.actions
+                .push(Action::OpenUrl(urls[index - 1].to_owned()));
+        }
+        Dialog::JoinGroup
+            if index == 0
+                && app
+                    .invite
+                    .as_ref()
+                    .is_some_and(|i| matches!(i.state, InviteState::Ready(_))) =>
+        {
+            app.actions.push(Action::JoinGroup);
+        }
+        Dialog::NewChat => match index {
+            0 => start_chat(app, None),
+            1 => app.actions.push(Action::StartNewGroup),
+            2 => app.actions.push(Action::ShowDialog(Dialog::NewContact)),
+            _ => app.actions.push(Action::CloseDialog),
+        },
         Dialog::SendLocation(chat) => super::locations::press(app, chat, index),
         Dialog::BlockedContacts if index == 1 => {
             if app.blocklist.failed && app.is_connected() {
@@ -1059,21 +1364,95 @@ mod tests {
     }
 
     #[test]
-    fn the_dialogs_that_stay_in_egui_have_no_sheet() {
+    fn sticker_dialogs_keep_their_image_controls_and_only_live_windows_have_sheets() {
         let (mut app, _dir) = app();
-        for dialog in [
-            Dialog::Shortcuts,
-            Dialog::About,
-            Dialog::NewChat,
-            Dialog::StickerPack,
-            Dialog::JoinGroup,
-        ] {
+        for dialog in [Dialog::StickerPack, Dialog::StickerMaker, Dialog::Labels] {
             assert!(!native(&dialog), "{dialog:?}");
             app.dialog = Some(dialog);
             assert!(spec(&mut app).is_none());
         }
-        // Headless fixtures cannot host a sheet at all.
-        app.dialog = Some(Dialog::ConfirmUnlink);
-        assert!(!drawn_natively(&app));
+        for dialog in [
+            Dialog::Shortcuts,
+            Dialog::About,
+            Dialog::NewChat,
+            Dialog::InteractiveList {
+                chat: "c".into(),
+                message: "m".into(),
+                button: 0,
+            },
+        ] {
+            assert!(native(&dialog));
+            app.dialog = Some(dialog);
+            assert!(spec(&mut app).is_some());
+            assert!(!drawn_natively(&app));
+        }
+    }
+
+    #[test]
+    fn shortcut_sheet_updates_the_hint_and_about_keeps_its_links() {
+        let (mut app, _dir) = app();
+        app.dialog = Some(Dialog::Shortcuts);
+        let shortcuts = spec(&mut app).unwrap();
+        assert_eq!(
+            shortcuts.picker.unwrap().rows.len(),
+            crate::ui::keys::SHORTCUTS.len()
+        );
+        let enabled = !app.settings.show_shortcut_hints;
+        let mut toggle = event(&shortcuts.key, "change");
+        toggle.checks.insert("hints".into(), enabled);
+        sheet::inject(toggle);
+        apply(&mut app);
+        assert_eq!(app.actions, [Action::SetShortcutHints(enabled)]);
+        app.actions.clear();
+        app.dialog = Some(Dialog::About);
+        let mut source = event(&spec(&mut app).unwrap().key, "button");
+        source.index = 1;
+        sheet::inject(source);
+        apply(&mut app);
+        assert_eq!(
+            app.actions,
+            [Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned())]
+        );
+    }
+
+    #[test]
+    fn stale_invite_and_new_chat_rows_do_not_act_on_other_targets() {
+        let (mut app, _dir) = app();
+        app.dialog = Some(Dialog::JoinGroup);
+        app.invite = Some(crate::model::GroupInvite {
+            code: "demo-code".into(),
+            state: InviteState::Loading,
+        });
+        let loading = spec(&mut app).unwrap();
+        assert!(loading.busy.is_some());
+        assert!(!loading.key.contains("demo-code"));
+        app.invite.as_mut().unwrap().state = InviteState::Ready(crate::model::InviteInfo {
+            id: "group@g.us".into(),
+            subject: "Book club".into(),
+            members: 4,
+            approval: true,
+            description: None,
+        });
+        let ready = spec(&mut app).unwrap();
+        assert_ne!(loading.key, ready.key);
+        sheet::inject(event(&loading.key, "button"));
+        apply(&mut app);
+        assert!(app.actions.is_empty());
+        sheet::inject(event(&ready.key, "button"));
+        apply(&mut app);
+        assert_eq!(app.actions, [Action::JoinGroup]);
+        app.actions.clear();
+        app.dialog = Some(Dialog::NewChat);
+        let new_chat = spec(&mut app).unwrap();
+        let mut stale = event(&new_chat.key, "toggle");
+        stale.row = "missing@s.whatsapp.net".into();
+        sheet::inject(stale);
+        apply(&mut app);
+        assert!(app.actions.is_empty());
+        let mut group = event(&new_chat.key, "button");
+        group.index = 1;
+        sheet::inject(group);
+        apply(&mut app);
+        assert_eq!(app.actions, [Action::StartNewGroup]);
     }
 }

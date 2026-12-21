@@ -48,3 +48,21 @@ pub(super) fn frame(app: &App) -> Movie {
     }
     movie
 }
+
+/// A null rectangle detaches the status layer on the first frame outside Updates.
+pub(crate) fn status_video(app: &App, host: super::WindowHost<'_>, rect: Option<[f32; 4]>) {
+    unsafe extern "C" {
+        fn fs_status_movie(view: *mut std::ffi::c_void, movie: *const Movie, rect: *const f32);
+    }
+    let Some(view) = host.view() else { return };
+    let image = rect.map(|_| frame(app));
+    // SAFETY: the AppKit host and current frame remain valid during this call.
+    // Swift retains its pixel buffer or copies the software raster synchronously.
+    unsafe {
+        fs_status_movie(
+            view,
+            image.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            rect.as_ref().map_or(std::ptr::null(), |r| r.as_ptr()),
+        )
+    }
+}

@@ -437,7 +437,6 @@ fn run() -> eframe::Result<()> {
                 repaint.attach(move |delay| ctx.request_repaint_after(delay));
                 if let Some(state) = &cc.wgpu_render_state {
                     log::info!("FS Whats renderer: {:?}", state.adapter.get_info().backend);
-                    fs_whats::video::install(&cc.egui_ctx, state);
                 }
                 app.attach(&cc.egui_ctx);
                 Ok(Box::new(Shell {
@@ -906,6 +905,13 @@ impl eframe::App for Shell<'_> {
             media_overlay,
         );
         fs_whats::macos::emoji_panel::sync(ui.ctx().pixels_per_point(), host, media_overlay);
+        fs_whats::ui::communities::sync(
+            self.app,
+            ui.ctx().pixels_per_point(),
+            media_overlay || egui::Popup::is_any_open(ui.ctx()),
+            host,
+        );
+        fs_whats::ui::updates::sync_video(self.app, host);
         fs_whats::macos::photo_viewer::sync(self.app, host);
         fs_whats::ui::sync_playback(
             self.app,

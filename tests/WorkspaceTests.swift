@@ -13,6 +13,17 @@ private func wake() { repaints += 1 }
 @main
 struct WorkspaceTests {
     static func main() {
+        for scale: CGFloat in [1, 1.25, 2] {
+            let bounds = NSRect(x: 12, y: 16, width: 720, height: 600)
+            let layout = CommunityLayout(bounds: bounds, scale: scale)
+            precondition(layout.header.minY == bounds.minY)
+            precondition(layout.header.height == 60 * scale)
+            precondition(layout.body.minX - bounds.minX == 20 * scale)
+            precondition(layout.body.minX - bounds.minX == bounds.maxX - layout.body.maxX)
+            precondition(layout.body.minY - layout.header.maxY == 20 * scale)
+            let small = CommunityLayout(bounds: NSRect(x: 0, y: 0, width: 5, height: 10), scale: scale)
+            precondition(small.body.isEmpty && small.header.height == 10)
+        }
         let primary = NSRect(x: 0, y: 40, width: 1400, height: 900)
         let secondary = NSRect(x: -1100, y: 100, width: 1100, height: 800)
         let saved = NSRect(x: -920, y: 150, width: 810, height: 620)
@@ -26,6 +37,36 @@ struct WorkspaceTests {
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         let root = window.contentView!
         let raw = Unmanaged.passUnretained(root).toOpaque()
+        // Exercise the actual AppKit surface, including stale clicks and
+        // removal under a full-window overlay. Use only synthetic snapshots.
+        do {
+            let initialCount = root.subviews.count
+            let rect: [Float] = [12, 24, 490, 420]
+            let clip: [Float] = [12, 60, 490, 360]
+            let scale = Float(window.backingScaleFactor)
+            func community(_ owner: String?) -> Int32 {
+                let json = owner.map {
+                    #"{"subject":"\#($0)","title":"Community","end":{"tag":1,"title":"Back"},"rows":[{"title":"News","tag":2}]}"#
+                } ?? ""
+                let bytes = Array(json.utf8CString).map { UInt8(bitPattern: $0) }
+                return fsCommunitySync(raw, 0, scale, rect, clip, bytes, bytes.count - 1, wake)
+            }
+            precondition(community("first") == 0)
+            precondition(root.subviews.count == initialCount + 1)
+            let surface = root.subviews.last!
+            precondition(surface.frame.size == NSSize(width: 490, height: 360))
+            let content = surface.subviews.first!
+            let scroll = content.subviews.compactMap { $0 as? NSScrollView }.first!
+            precondition(scroll.frame == CommunityLayout(bounds: content.bounds).body)
+            let close = content.subviews.compactMap { $0 as? NSButton }.first!
+            close.performClick(nil)
+            precondition(community("first") == 1)
+            precondition(community("first") == 0)
+            close.performClick(nil)
+            precondition(community("second") == 0)
+            precondition(community(nil) == 0 && root.subviews.count == initialCount)
+            repaints = 0
+        }
         var sidebar: UnsafeMutableRawPointer?
         var detail: UnsafeMutableRawPointer?
         var inspector: UnsafeMutableRawPointer?

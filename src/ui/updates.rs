@@ -13,6 +13,31 @@ use crate::model::{Action, ChatId, Content, STATUS_LIFE_SECS, StatusUpdate};
 use crate::theme::{self, Icon, Palette};
 use crate::ui::widgets;
 
+thread_local! {
+    /// Only used in the frame that laid out the current post.
+    static VIDEO: std::cell::Cell<Option<(u64, [f32;4])>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn sync_video(app: &App, host: crate::macos::WindowHost<'_>) {
+    let rect = VIDEO.take().and_then(|(serial, rect)| {
+        if app.page != crate::model::Page::Updates
+            || app.window_hidden
+            || app.media_overlay_up()
+            || app.dropping
+            || app.app_lock.is_locked()
+            || app.dialog.is_some()
+            || app.call_screen_up()
+            || app.status_composing
+            || app.video_status.as_deref() != app.video.message()
+            || app.video.inline_pixels()?.0 != serial
+        {
+            return None;
+        }
+        Some(rect)
+    });
+    crate::macos::movie::status_video(app, host, rect);
+}
+
 /// The backgrounds a text status can be posted on, as 0xAARRGGBB.
 pub const BACKGROUNDS: [u32; 6] = [
     0xFF1E6E4F, 0xFF1F3A5F, 0xFF5B2A6E, 0xFF7A2E1D, 0xFF2E4A2E, 0xFF3A3A3A,
@@ -608,7 +633,7 @@ fn post(
             let shape = playing
                 .as_ref()
                 .and_then(|playing| playing.frame.as_ref())
-                .map(|frame| frame.resolution_vec2())
+                .map(|frame| vec2(frame[0] as f32, frame[1] as f32))
                 .or_else(|| match (media.width, media.height) {
                     (Some(width), Some(height)) if width > 0 && height > 0 => {
                         Some(vec2(width as f32, height as f32))
@@ -814,19 +839,20 @@ fn clip(
     }
     // The player pauses a clip it is not told is on screen.
     app.video.saw(&status.id);
-    let frame = playing.as_ref().and_then(|playing| playing.frame.clone());
-    match &frame {
-        Some(frame) => {
-            ui.painter().image(
-                frame.id(),
-                area,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+    let frame = playing.as_ref().and_then(|playing| playing.frame);
+    if frame.is_some() {
+        // Keep the native video layer clear of the transport controls below.
+        let rect = Rect::from_min_max(area.min, pos2(area.right(), controls.bottom() - 32.));
+        if rect.is_positive()
+            && ui.is_rect_visible(rect)
+            && !egui::Popup::is_any_open(ui.ctx())
+            && let Some((serial, _)) = app.video.inline_pixels()
+        {
+            let points = super::bounds(rect).map(|v| v * ui.ctx().zoom_factor());
+            VIDEO.set(Some((serial, points)));
         }
-        None => {
-            ui.painter().rect_filled(area, 8.0, palette.shadow);
-        }
+    } else {
+        ui.painter().rect_filled(area, 8.0, palette.shadow);
     }
     let response = ui
         .interact(
