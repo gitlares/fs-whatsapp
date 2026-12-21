@@ -136,6 +136,43 @@ pub fn label_menu_emit(token: u64, choice: Option<labels::LabelMenuChoice>) {
     labels::finish_menu(token, choice);
 }
 
+/// The row's index identifies its action. Children refer to the index of
+/// an earlier parent. A blank title is a separator, even inside a submenu.
+#[derive(uniffi::Record, Default)]
+pub struct ChatMenuItem {
+    pub title: String,
+    pub symbol: String,
+    pub enabled: bool,
+    pub checked: bool,
+    pub rgba: Option<u32>,
+    pub parent: Option<u32>,
+}
+
+#[uniffi::export(with_foreign)]
+pub trait ChatMenuHost: Send + Sync {
+    fn present(&self, token: u64, items: Vec<ChatMenuItem>, x: f64, y: f64);
+}
+
+static CHAT_MENU: std::sync::OnceLock<Arc<dyn ChatMenuHost>> = std::sync::OnceLock::new();
+
+#[uniffi::export]
+pub fn register_chat_menu(host: Arc<dyn ChatMenuHost>) {
+    let _ = CHAT_MENU.set(host);
+}
+
+pub(crate) fn chat_menu_host() -> &'static dyn ChatMenuHost {
+    install();
+    CHAT_MENU
+        .get()
+        .expect("Swift registers the chat menu")
+        .as_ref()
+}
+
+#[uniffi::export]
+pub fn chat_menu_emit(token: u64, index: Option<u32>) {
+    crate::macos::chat_list::finish_menu(token, index);
+}
+
 /// The actions, message body and identifiers stay in Rust. An empty title
 /// represents a separator and still occupies its slot in the action list.
 #[derive(uniffi::Record)]

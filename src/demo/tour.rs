@@ -1228,11 +1228,14 @@ mod tests {
         assert_eq!(shown(&app), Some(mira.to_owned()), "a sender opens theirs");
         assert_eq!(app.open_chat.as_deref(), Some(group.as_str()));
         // The chat list's Info opens that chat and its panel together.
-        app.open_chat_menu = Some(ada.clone());
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        click(&mut app, &mut tour, &ctx, "Info");
+        let menu = crate::ui::chats::chat_menu(&app, app.chat(&ada).unwrap());
+        let info = menu
+            .items
+            .iter()
+            .position(|item| item.title == "Info")
+            .unwrap();
+        menu.apply(&mut app, info);
+        frame(&mut app, &mut tour, &ctx, Vec::new());
         assert_eq!(app.open_chat.as_deref(), Some(ada.as_str()));
         assert_eq!(shown(&app), Some(ada), "the chat list's Info opens both");
     }
@@ -1883,7 +1886,7 @@ mod tests {
             "message info with receipts",
             "favorites chip",
             "label chip",
-            "chat menu with labels",
+            "follow-up filter",
             "voice recorder",
             "sent voice message",
             "playback speed",
@@ -1940,9 +1943,7 @@ mod tests {
                         && app.message_receipts.is_some(),
                     app.chat_filter == crate::model::ChatFilter::Favorites,
                     app.label_filter.as_deref() == Some("label-work"),
-                    tour.labels.contains_key("Mark as unread")
-                        && tour.labels.contains_key("Follow up")
-                        && egui::Popup::is_any_open(&ctx),
+                    app.label_filter.as_deref() == Some("label-follow-up"),
                     app.recording.is_some(),
                     app.conversations[group].message("tour-voice").is_some(),
                     app.player.speed() == 1.75,

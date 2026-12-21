@@ -7,6 +7,9 @@ use crate::macos::labels as native;
 use crate::model::{Action, Chat, ChatActivity, ChatFilter, Contact, Dialog, Message, Page};
 use crate::theme::{self, Icon, Palette};
 
+mod menu;
+pub(crate) use menu::{ChatMenu, chat_menu};
+
 use super::conversation;
 use super::focus::{Stop, TabStop};
 use super::labels;
@@ -504,12 +507,6 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
 /// Stable main-list row id used by interaction tests.
 pub fn chat_row_id(chat: &str) -> egui::Id {
     egui::Id::unique(("chat-row", chat))
-}
-
-/// Stable id of a row's context menu, shared by `App::open_chat_menu` and the
-/// native list's right click.
-pub fn chat_menu_id(chat: &str) -> egui::Id {
-    egui::Id::unique(("chat-menu", chat))
 }
 
 /// Stable filter-chip id used by interaction tests.
@@ -1244,7 +1241,13 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
     let total = order.len();
     // The archive and the locked folder have no Unread chip to keep a chat in.
     let keeps_unread = !app.show_archived && !app.locked_folder_open();
-    let mut menu_asked = false;
+    #[cfg(feature = "demo")]
+    if native::ready()
+        && let Some(chat) = app.open_chat_menu.take()
+        && let Some(row) = app.chat(&chat)
+    {
+        native::present_menu(&ctx, chat_menu(app, row), rect.left_top() + vec2(12.0, 8.0));
+    }
     for event in native::take_events() {
         use native::ListEvent;
         match event {
@@ -1255,8 +1258,11 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
                 }
             }
             ListEvent::Menu(chat, at) => {
-                native::request_menu(&chat, at);
-                menu_asked = true;
+                if let Some(row) = app.chat(&chat)
+                    && (!row.locked || app.locked_folder_open())
+                {
+                    native::present_menu(&ctx, chat_menu(app, row), at);
+                }
             }
             ListEvent::Enter => app.actions.push(Action::FocusComposer),
             ListEvent::Text(text) => {
@@ -1296,8 +1302,8 @@ fn native_list(app: &mut App, ui: &mut egui::Ui, order: &[usize], to_top: bool) 
         }
     }
     let popup = egui::Popup::is_any_open(&ctx);
-    let live = native::ready() && !popup && !menu_asked && !app.call_screen_up();
-    if popup || menu_asked {
+    let live = native::ready() && !popup && !app.call_screen_up();
+    if popup {
         return false;
     }
     let row_height = theme::ROW_HEIGHT;
@@ -2225,36 +2231,13 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     if response.clicked() {
         app.actions.push(Action::OpenChat(chat.id.clone()));
     }
-    // fastframe's menu measures its rows in the reader's language, so it is
-    // as wide as its longest label there (#1162).
-    let menu = fastframe_ui::Menu::new()
-        .id(response.id.with("popup"))
-        .min_width(MENU_MIN_WIDTH);
-    #[cfg(any(test, feature = "demo"))]
-    let menu = if app.open_chat_menu.as_deref() == Some(chat.id.as_str()) {
-        let id = chat_menu_id(&chat.id);
-        if !egui::Popup::is_id_open(ui.ctx(), id) {
-            fastframe_ui::Menu::open_at(ui.ctx(), id, response.rect.left_top() + vec2(12.0, 8.0));
-        }
-        menu.id(id)
-    } else {
-        menu
-    };
-    // A right click on AppKit's row opens the same menu where it was made.
-    let menu = {
-        let id = chat_menu_id(&chat.id);
-        let open = egui::Popup::is_id_open(ui.ctx(), id);
-        match crate::macos::chat_list::menu_for(&chat.id, open) {
-            Some(request) => {
-                if !request.opened && !open {
-                    fastframe_ui::Menu::open_at(ui.ctx(), id, request.at);
-                }
-                menu.id(id)
-            }
-            None => menu,
-        }
-    };
-    menu.show_context(&response, |menu| context_menu(app, menu, chat));
+    // Search results and the first frame can still use a Rust row.
+    if response.secondary_clicked() && crate::macos::chat_list::hosted(ui.ctx()) {
+        let at = response
+            .interact_pointer_pos()
+            .unwrap_or_else(|| response.rect.center());
+        crate::macos::chat_list::present_menu(ui.ctx(), chat_menu(app, chat), at);
+    }
     response
 }
 
@@ -2443,9 +2426,6 @@ fn row_avatar(rect: Rect) -> Rect {
     )
 }
 
-/// The narrowest the chat list's context menu draws.
-const MENU_MIN_WIDTH: f32 = 190.0;
-
 /// Where a chat row puts its parts, from the row's left and top edges. Other
 /// lists beside the rail (Updates) lay their rows out the same way, so their
 /// avatars and lines sit where the chats' do.
@@ -2491,7 +2471,10 @@ fn full_preview_tooltip(
     full: &str,
 ) {
     let hover = ui.interact(area, preview_id(chat), Sense::hover());
-    if egui::Popup::is_any_open(ui.ctx()) || ui.ctx().dragged_id().is_some() {
+    if crate::macos::chat_list::tracking_menu()
+        || egui::Popup::is_any_open(ui.ctx())
+        || ui.ctx().dragged_id().is_some()
+    {
         return;
     }
     egui::Tooltip::for_enabled(&hover)
@@ -2514,152 +2497,6 @@ fn full_preview_tooltip(
             let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
             line.paint(ui, rect.min, color);
         });
-}
-
-fn context_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
-    let locale = app.locale;
-    if chat.looks_unread()
-        && super::menu::item(
-            ui,
-            Some(Icon::CheckCheck),
-            &crate::i18n::gettext(locale, "Mark as read"),
-        )
-    {
-        app.actions.push(Action::MarkRead(chat.id.clone()));
-    }
-    if !chat.looks_unread()
-        && super::menu::item(
-            ui,
-            Some(Icon::MessageCircle),
-            &crate::i18n::gettext(locale, "Mark as unread"),
-        )
-    {
-        app.actions.push(Action::MarkUnread(chat.id.clone()));
-    }
-    let pin_label = if chat.pinned {
-        crate::i18n::gettext(locale, "Unpin")
-    } else {
-        crate::i18n::gettext(locale, "Pin to top")
-    };
-    if super::menu::item(
-        ui,
-        Some(if chat.pinned { Icon::PinOff } else { Icon::Pin }),
-        pin_label.as_ref(),
-    ) {
-        app.actions
-            .push(Action::SetPinned(chat.id.clone(), !chat.pinned));
-    }
-    // Channels cannot be favorites, as on the phone.
-    if !chat.is_channel() {
-        // Bound before the call so the translated text outlives the borrow.
-        let favorite_label = if chat.favorite {
-            crate::i18n::gettext(locale, "Remove from favorites")
-        } else {
-            crate::i18n::gettext(locale, "Add to favorites")
-        };
-        if super::menu::item(ui, Some(Icon::Heart), favorite_label.as_ref()) {
-            app.actions
-                .push(Action::SetFavorite(chat.id.clone(), !chat.favorite));
-        }
-    }
-    let archive_label = if chat.archived {
-        crate::i18n::gettext(locale, "Unarchive")
-    } else {
-        crate::i18n::gettext(locale, "Archive")
-    };
-    if super::menu::item(ui, Some(Icon::Archive), archive_label.as_ref()) {
-        app.actions
-            .push(Action::SetArchived(chat.id.clone(), !chat.archived));
-    }
-    // Bound before the call so the translated text outlives the borrow.
-    let leave_label = if chat.is_channel() {
-        crate::i18n::gettext(locale, "Leave channel")
-    } else {
-        crate::i18n::gettext(locale, "Leave group")
-    };
-    if chat.can_leave(&app.our_ids())
-        && super::menu::item(ui, Some(Icon::LogOut), leave_label.as_ref())
-    {
-        app.actions
-            .push(Action::ShowDialog(Dialog::ConfirmLeaveGroup(
-                chat.id.clone(),
-            )));
-    }
-    let now = crate::util::now();
-    if chat.muted(now) {
-        if super::menu::item(
-            ui,
-            Some(Icon::Bell),
-            &crate::i18n::gettext(locale, "Unmute"),
-        ) {
-            app.actions.push(Action::SetMuted(chat.id.clone(), None));
-        }
-    } else {
-        mute_menu(app, ui, chat, now);
-    }
-    sound_menu(app, ui, chat);
-    voice_speed_menu(app, ui, chat);
-    labels::chat_menu(app, ui, chat);
-    let lock_label = if chat.locked {
-        crate::i18n::gettext(locale, "Unlock chat")
-    } else {
-        crate::i18n::gettext(locale, "Lock chat")
-    };
-    if super::menu::item(
-        ui,
-        Some(if chat.locked {
-            Icon::LockOpen
-        } else {
-            Icon::Lock
-        }),
-        lock_label.as_ref(),
-    ) {
-        app.actions.push(if chat.locked {
-            Action::SetLocked(chat.id.clone(), false)
-        } else {
-            Action::ShowDialog(Dialog::ConfirmLockChat(chat.id.clone()))
-        });
-    }
-    ui.separator();
-    if let Some(phone) = chat.phone()
-        && super::menu::item(
-            ui,
-            Some(Icon::Copy),
-            &crate::i18n::gettext(locale, "Copy number"),
-        )
-    {
-        app.actions.push(Action::CopyText(format!("+{phone}")));
-    }
-    if super::menu::item(ui, Some(Icon::Info), &crate::i18n::gettext(locale, "Info")) {
-        // The panel sits beside the conversation, so the chat opens first.
-        app.actions.push(Action::OpenChat(chat.id.clone()));
-        app.actions.push(Action::OpenInfo(chat.id.clone()));
-    }
-    // Blocking, clearing and deleting reach WhatsApp and need a connection.
-    let connected = app.is_connected();
-    super::blocking::menu(app, ui, &chat.id);
-    if super::menu::item_enabled(
-        ui,
-        Some(Icon::Eraser),
-        &crate::i18n::gettext(locale, "Clear chat"),
-        connected,
-    ) {
-        app.actions
-            .push(Action::ShowDialog(Dialog::ConfirmClearChat(
-                chat.id.clone(),
-            )));
-    }
-    if super::menu::item_enabled(
-        ui,
-        Some(Icon::Trash),
-        &crate::i18n::gettext(locale, "Delete chat"),
-        connected,
-    ) {
-        app.actions
-            .push(Action::ShowDialog(Dialog::ConfirmDeleteChat(
-                chat.id.clone(),
-            )));
-    }
 }
 
 /// What a screen reader reads out for a chat's unread state. A chat marked
@@ -2688,104 +2525,6 @@ fn unread_announcement(locale: crate::i18n::Locale, title: &str, chat: &Chat) ->
 }
 
 /// A chat's own notification sound, overriding Settings for this chat.
-fn sound_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
-    use crate::settings::NotificationSound;
-    let locale = app.locale;
-    let current = chat.notification_sound.clone();
-    let default_label = crate::i18n::gettext(locale, "Default");
-    let system_label = crate::i18n::gettext(locale, "System sound");
-    let none_label = crate::i18n::gettext(locale, "No sound");
-    let sounds: [(Option<NotificationSound>, std::borrow::Cow<'static, str>); 5] = [
-        (None, default_label),
-        (Some(NotificationSound::Receive), "Pidgin".into()),
-        (Some(NotificationSound::Alert), "Pidgin alert".into()),
-        (Some(NotificationSound::System), system_label),
-        (Some(NotificationSound::None), none_label),
-    ];
-    let custom = match &current {
-        Some(NotificationSound::Custom(path)) => Some(path.file_name().map_or_else(
-            || crate::i18n::gettext(locale, "Custom").into_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        )),
-        _ => None,
-    };
-    let choose = crate::i18n::gettext(locale, "Choose a file…");
-    let menu_label = crate::i18n::gettext(locale, "Notification sound");
-    super::menu::submenu(ui, Icon::Volume2, &menu_label, |ui| {
-        for (sound, label) in &sounds {
-            let checked = current == *sound;
-            if super::menu::item(ui, checked.then_some(Icon::Check), label.as_ref()) {
-                app.actions.push(Action::SetChatSound {
-                    chat: chat.id.clone(),
-                    sound: sound.clone(),
-                });
-                ui.close();
-            }
-        }
-        if let Some(name) = &custom {
-            super::menu::item(ui, Some(Icon::Check), name);
-        }
-        if super::menu::item(ui, None, choose.as_ref()) {
-            app.actions.push(Action::PickChatSound(chat.id.clone()));
-            ui.close();
-        }
-    });
-}
-
-/// Mute, with WhatsApp's choices of how long, in a submenu of its own.
-fn mute_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat, now: i64) {
-    let locale = app.locale;
-    let options = [
-        (
-            crate::i18n::gettext(locale, "8 hours"),
-            Some(now + 8 * 3600),
-        ),
-        (
-            crate::i18n::gettext(locale, "1 week"),
-            Some(now + 7 * 86_400),
-        ),
-        (crate::i18n::gettext(locale, "Always"), Some(0)),
-    ];
-    let label = crate::i18n::gettext(locale, "Mute");
-    super::menu::submenu(ui, Icon::BellOff, &label, |ui| {
-        for (label, until) in &options {
-            if super::menu::item(ui, None, label.as_ref()) {
-                app.actions.push(Action::SetMuted(chat.id.clone(), *until));
-                ui.close();
-            }
-        }
-    });
-}
-
-/// A chat's own voice message speed, overriding Settings for this chat.
-fn voice_speed_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
-    let options: Vec<(Option<f32>, String)> = std::iter::once((
-        None,
-        crate::i18n::gettext(app.locale, "Default ({})")
-            .replace("{}", &crate::audio::speed_label(app.settings.voice_speed)),
-    ))
-    .chain(
-        crate::audio::SPEEDS
-            .into_iter()
-            .map(|speed| (Some(speed), crate::audio::speed_label(speed))),
-    )
-    .collect();
-    let label = crate::i18n::gettext(app.locale, "Voice message speed");
-    super::menu::submenu(ui, Icon::Play, &label, |ui| {
-        for (speed, label) in &options {
-            let speed = *speed;
-            let checked = chat.voice_speed == speed;
-            if super::menu::item(ui, checked.then_some(Icon::Check), label) {
-                app.actions.push(Action::SetChatVoiceSpeed {
-                    chat: chat.id.clone(),
-                    speed,
-                });
-                ui.close();
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2869,184 +2608,17 @@ mod tests {
     use crate::paths::AppDirs;
     use crate::settings::Settings;
 
-    #[test]
-    fn chat_context_menu_stays_compact_in_wide_windows() {
-        for width in [360.0, 1180.0, 2000.0] {
-            let directory = tempfile::tempdir().unwrap();
-            let (mut app, _events) =
-                App::headless(AppDirs::under(directory.path()), Settings::default());
-            let chat = Chat::new("fixture@g.us".into(), "Fixture group".into());
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            let mut frame = |events| {
-                let mut response = None;
-                let mut output = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            vec2(width, 800.0),
-                        )),
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| response = Some(row(&mut app, ui, &chat)),
-                );
-                output.textures_delta.clear();
-                response.unwrap()
-            };
-            let response = frame(vec![]);
-            let position = response.rect.left_center() + vec2(20.0, 0.0);
-            for pressed in [true, false] {
-                frame(vec![
-                    egui::Event::PointerMoved(position),
-                    egui::Event::PointerButton {
-                        pos: position,
-                        button: egui::PointerButton::Secondary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]);
-            }
-            for _ in 0..3 {
-                frame(vec![]);
-            }
-            let popup = response.id.with("popup");
-            assert!(egui::Popup::is_id_open(&ctx, popup));
-            let rect = fastframe_ui::Menu::rect(&ctx, popup).expect("chat context menu");
-            assert!(
-                (190.0..=240.0).contains(&rect.width()),
-                "a {width}-point window produced a {}-point menu",
-                rect.width()
-            );
-        }
-    }
-
     fn click_clear_chat_in_the_list_menu(app: &mut App, chat: &Chat) {
-        let label = crate::i18n::gettext(app.locale, "Clear chat");
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut frame = |events| {
-            let mut response = None;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ui| response = Some(row(app, ui, chat)),
-            );
-            output.textures_delta.clear();
-            (response.unwrap(), output.shapes)
-        };
-        let (response, _) = frame(vec![]);
-        let position = response.rect.left_center() + vec2(20.0, 0.0);
-        for pressed in [true, false] {
-            frame(vec![
-                egui::Event::PointerMoved(position),
-                egui::Event::PointerButton {
-                    pos: position,
-                    button: egui::PointerButton::Secondary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-        }
-        // A popup's first frame measures its contents before its final placement.
-        let mut shapes = Vec::new();
-        for _ in 0..3 {
-            shapes = frame(vec![]).1;
-        }
-        let popup = response.id.with("popup");
-        assert!(egui::Popup::is_id_open(&ctx, popup));
-        let menu = fastframe_ui::Menu::rect(&ctx, popup).expect("chat context menu");
-        // Click the label the reader sees, rather than guessing its row offset.
-        let position = shapes
+        app.chats.push(chat.clone());
+        let menu = chat_menu(app, chat);
+        let title = crate::i18n::gettext(app.locale, "Clear chat");
+        let index = menu
+            .items
             .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == label.as_ref() => {
-                    let position = text.visual_bounding_rect().center();
-                    (clipped.clip_rect.contains(position) && menu.contains(position))
-                        .then_some(position)
-                }
-                _ => None,
-            })
-            .expect("the translated Clear chat item is visible in the chat menu");
-        for pressed in [true, false] {
-            frame(vec![
-                egui::Event::PointerMoved(position),
-                egui::Event::PointerButton {
-                    pos: position,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-        }
-    }
-
-    /// fastframe's menu brings FS Whats's type-ahead to the chat list's
-    /// menu: a letter moves to the next row starting with it, the same
-    /// letter again to the one after, and Enter chooses it.
-    #[test]
-    fn typed_letters_move_through_the_chat_menu() {
-        let directory = tempfile::tempdir().unwrap();
-        let (mut app, _) = App::headless(AppDirs::under(directory.path()), Settings::default());
-        let chat = Chat::new("typed@g.us".into(), "Typed group".into());
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let frame = |app: &mut App, events| {
-            let mut response = None;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ui| response = Some(row(app, ui, &chat)),
-            );
-            output.textures_delta.clear();
-            response.unwrap()
-        };
-        let response = frame(&mut app, vec![]);
-        let position = response.rect.left_center() + vec2(20.0, 0.0);
-        for pressed in [true, false] {
-            frame(
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(position),
-                    egui::Event::PointerButton {
-                        pos: position,
-                        button: egui::PointerButton::Secondary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
-        }
-        for _ in 0..3 {
-            frame(&mut app, vec![]);
-        }
-        // "Add to favorites", then "Archive".
-        for _ in 0..2 {
-            frame(&mut app, vec![egui::Event::Text("a".into())]);
-        }
-        for pressed in [true, false] {
-            frame(
-                &mut app,
-                vec![egui::Event::Key {
-                    key: egui::Key::Enter,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-            );
-        }
-        assert_eq!(
-            app.actions,
-            [Action::SetArchived(chat.id.clone(), true)],
-            "the second A row is chosen"
-        );
+            .position(|item| item.title == title)
+            .unwrap();
+        assert_eq!(menu.items[index].enabled, app.is_connected());
+        menu.apply(app, index);
     }
 
     #[test]

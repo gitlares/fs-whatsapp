@@ -264,12 +264,7 @@ pub fn apply_native(app: &mut App) {
     if let Some((chat, choice)) = native::take_choice(&app.core.id) {
         match choice {
             native::LabelMenuChoice::Toggle { label } => {
-                if let Some(row) = app.chat(&chat)
-                    && app.labels.iter().any(|item| item.id == label)
-                {
-                    let labels = toggled(&row.labels, &label);
-                    queue(app, Edit::Assign { chat, labels });
-                }
+                toggle_label(app, chat, &label);
             }
             native::LabelMenuChoice::New | native::LabelMenuChoice::Manage => {
                 app.actions.push(Action::ShowDialog(Dialog::Labels));
@@ -321,19 +316,14 @@ fn toggled(worn: &[String], label: &str) -> Vec<String> {
     next
 }
 
-/// The labels a chat wears, as a submenu of the chat's context menu. In a
-/// live window the row opens AppKit's own menu at the pointer: each label with
-/// its colour dot, a check on the ones the chat wears, and New label.
-pub fn chat_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
-    let locale = app.locale;
-    if native_menu_available(ui.ui().ctx()) {
-        let title = gettext(locale, "Labels…");
-        if super::menu::item(ui, Some(Icon::Tag), &title) {
-            open_native_menu(app, chat);
-        }
-        return;
+/// Re-read membership on selection so concurrent changes to other labels survive.
+pub(super) fn toggle_label(app: &mut App, chat: String, label: &str) {
+    if let Some(row) = app.chat(&chat)
+        && app.labels.iter().any(|item| item.id == label)
+    {
+        let labels = toggled(&row.labels, label);
+        queue(app, Edit::Assign { chat, labels });
     }
-    legacy_menu(app, ui, chat);
 }
 
 /// Whether the chat's labels can open as AppKit's menu.
@@ -341,10 +331,8 @@ pub fn native_menu_available(ctx: &egui::Context) -> bool {
     native::hosted(ctx) && native::ready(native::Row::Labels)
 }
 
-/// Pops AppKit's labels menu for `chat` at the pointer.
-pub fn open_native_menu(app: &App, chat: &Chat) {
-    let labels = app
-        .labels
+pub(super) fn menu_items(app: &App, chat: &Chat) -> Vec<native::LabelMenuItem> {
+    app.labels
         .iter()
         .map(|label| native::LabelMenuItem {
             id: label.id.clone(),
@@ -354,7 +342,12 @@ pub fn open_native_menu(app: &App, chat: &Chat) {
             ),
             worn: app.chat_wears(chat, &label.id),
         })
-        .collect();
+        .collect()
+}
+
+/// Direct access from the label chips in the conversation header.
+pub fn open_native_menu(app: &App, chat: &Chat) {
+    let labels = menu_items(app, chat);
     native::open_menu(
         &app.core.id,
         &chat.id,
@@ -362,43 +355,6 @@ pub fn open_native_menu(app: &App, chat: &Chat) {
         gettext(app.locale, "New label…").into_owned(),
         gettext(app.locale, "Manage labels…").into_owned(),
     );
-}
-
-/// egui's own submenu, for windows that cannot host AppKit's.
-fn legacy_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
-    let locale = app.locale;
-    let manage = gettext(locale, "Manage labels…");
-    super::menu::submenu(ui, Icon::Tag, &gettext(locale, "Labels"), |ui| {
-        let labels: Vec<(String, String, bool)> = app
-            .labels
-            .iter()
-            .map(|label| {
-                (
-                    label.id.clone(),
-                    label.name.clone(),
-                    app.chat_wears(chat, &label.id),
-                )
-            })
-            .collect();
-        for (id, name, worn) in labels {
-            let icon = if worn { Some(Icon::Check) } else { None };
-            if super::menu::item(ui, icon, &name) {
-                queue(
-                    app,
-                    Edit::Assign {
-                        chat: chat.id.clone(),
-                        labels: toggled(&chat.labels, &id),
-                    },
-                );
-            }
-        }
-        if !app.labels.is_empty() {
-            ui.separator();
-        }
-        if super::menu::item(ui, Some(Icon::Pencil), &manage) {
-            app.actions.push(Action::ShowDialog(Dialog::Labels));
-        }
-    });
 }
 
 /// The header's status line after `subtitle`: the chat's labels as a colour dot

@@ -86,7 +86,7 @@ To look at the interface without a WhatsApp account:
 scripts/with-build cargo run --features demo -- --demo
 ```
 
-To test the Swift label manager with sample chats and temporary, in-memory edits, run the command below. Close the sheet to try the Swift chat filters and label chips. Click the coloured dots under the chat name to change its labels. To open the menu on launch, replace `labels-dialog` with `label-menu`.
+To test the Swift label manager with sample chats and temporary, in-memory edits, run the command below. Close the sheet to try the Swift chat filters and label chips. Right-click any chat and hover over **Labels** to assign or remove a label without switching chats. A checkmark shows each assigned label. Clicking the coloured dots under the chat name opens the same choices directly. To open the header menu on launch, replace `labels-dialog` with `label-menu`.
 
 ```sh
 scripts/with-build sh -ec 'cargo build --locked --features demo --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page labels-dialog'

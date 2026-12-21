@@ -4,6 +4,7 @@
 //! reused row views and scrolls them. Clicks and keys come back as events that
 //! `ui::chats` turns into the same `Action`s the egui rows pushed.
 use crate::app::App;
+use crate::ui::chats::ChatMenu;
 use egui::{Context, Event, Id, Key, Modifiers, Pos2, RawInput, Rect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -323,12 +324,10 @@ struct Typed {
     waited: u8,
 }
 
-/// A context menu asked for by a right click on a native row.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct MenuRequest {
-    pub chat: String,
-    pub at: Pos2,
-    pub opened: bool,
+struct MenuRequest {
+    token: u64,
+    menu: ChatMenu,
+    selection: Option<usize>,
 }
 
 thread_local! {
@@ -448,31 +447,77 @@ pub(crate) fn mark_native() {
     with(|state| state.handoff = true);
 }
 
-pub(crate) fn request_menu(chat: &str, at: Pos2) {
+pub(crate) fn begin_menu(menu: ChatMenu) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
     with(|state| {
         state.menu = Some(MenuRequest {
-            chat: chat.to_owned(),
-            at,
-            opened: false,
+            token,
+            menu,
+            selection: None,
         })
+    });
+    token
+}
+
+pub(crate) fn present_menu(ctx: &Context, mut menu: ChatMenu, at: Pos2) {
+    if objc2::MainThreadMarker::new().is_none() || tracking_menu() {
+        return;
+    }
+    let items = std::mem::take(&mut menu.items);
+    let token = begin_menu(menu);
+    let scale = ctx.zoom_factor();
+    crate::swift_bridge::chat_menu_host().present(
+        token,
+        items,
+        (at.x * scale).into(),
+        (at.y * scale).into(),
+    );
+}
+
+pub(crate) fn tracking_menu() -> bool {
+    with(|state| state.menu.is_some())
+}
+
+pub(crate) fn finish_menu(token: u64, index: Option<u32>) {
+    with(|state| {
+        let Some(request) = state.menu.as_mut() else {
+            return;
+        };
+        if request.token != token || request.selection.is_some() {
+            return;
+        }
+        if let Some(index) = index {
+            request.selection = Some(index as usize);
+        } else {
+            state.menu = None;
+        }
+        if let Some(ctx) = &state.ctx {
+            ctx.request_repaint();
+        }
     });
 }
 
-/// The pending menu for `chat`, marking it opened. `None` once it closed.
-pub(crate) fn menu_for(chat: &str, open: bool) -> Option<MenuRequest> {
-    with(|state| {
-        let request = state.menu.as_mut()?;
-        if request.chat != chat {
-            return None;
-        }
-        if request.opened && !open {
+pub(crate) fn apply_menu(app: &mut App) {
+    let ready = with(|state| {
+        let request = state.menu.as_ref()?;
+        if app.accounts.get(app.active).is_none()
+            || !request.menu.belongs_to(&app.core.id)
+            || app.app_lock.is_locked()
+            || app.dialog.is_some()
+            || app.call_screen_up()
+            || app.media_overlay_up()
+        {
             state.menu = None;
             return None;
         }
-        let copy = request.clone();
-        request.opened = true;
-        Some(copy)
-    })
+        let index = request.selection?;
+        Some((state.menu.take()?.menu, index))
+    });
+    if let Some((menu, index)) = ready {
+        menu.apply(app, index);
+    }
 }
 
 /// A letter is on its way from the list to the message field.
@@ -957,18 +1002,38 @@ mod tests {
     }
 
     #[test]
-    fn a_context_menu_request_lives_until_its_menu_closes() {
+    fn a_chat_menu_selection_is_bound_to_one_request_and_account() {
         close();
-        request_menu("chat-1", Pos2::new(10.0, 20.0));
-        assert!(menu_for("chat-2", false).is_none());
-        let first = menu_for("chat-1", false).unwrap();
-        assert!(!first.opened);
-        assert_eq!(first.at, Pos2::new(10.0, 20.0));
-        // Open on later frames: it stays.
-        assert!(menu_for("chat-1", true).unwrap().opened);
-        // Closed: the request is spent.
-        assert!(menu_for("chat-1", false).is_none());
-        assert!(menu_for("chat-1", false).is_none());
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        let chat = crate::model::Chat::new("fixture@g.us".into(), "Fixture".into());
+        app.chats.push(chat.clone());
+        let request = |app: &App| begin_menu(crate::ui::chats::chat_menu(app, &chat));
+        let old = request(&app);
+        let current = request(&app);
+        finish_menu(old, Some(0));
+        apply_menu(&mut app);
+        assert!(app.actions.is_empty());
+        finish_menu(current, None);
+        finish_menu(current, Some(0));
+        apply_menu(&mut app);
+        assert!(!tracking_menu());
+        assert!(app.actions.is_empty());
+        let other = request(&app);
+        app.core.id = crate::model::AccountId("other".into());
+        finish_menu(other, Some(0));
+        apply_menu(&mut app);
+        assert!(app.actions.is_empty());
+        let token = request(&app);
+        crate::swift_bridge::chat_menu_emit(token, Some(0));
+        finish_menu(token, Some(1));
+        apply_menu(&mut app);
+        apply_menu(&mut app);
+        assert_eq!(app.actions, [crate::model::Action::MarkUnread(chat.id)]);
+        close();
     }
 
     #[test]

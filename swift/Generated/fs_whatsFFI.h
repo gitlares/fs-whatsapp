@@ -243,6 +243,13 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureRes
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHAT_MENU_HOST_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHAT_MENU_HOST_METHOD0
+typedef void (*UniffiCallbackInterfaceChatMenuHostMethod0)(uint64_t, uint64_t, RustBuffer, double, double, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_FILTER_ROW_HOST_METHOD0
 typedef void (*UniffiCallbackInterfaceFilterRowHostMethod0)(uint64_t, uint64_t, RustBuffer, int8_t* _Nonnull,
@@ -306,6 +313,15 @@ typedef void (*UniffiCallbackInterfaceLabelMenuHostMethod0)(uint64_t, uint64_t, 
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_CHAT_MENU_HOST
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_CHAT_MENU_HOST
+typedef struct UniffiVTableCallbackInterfaceChatMenuHost {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceChatMenuHostMethod0 _Nonnull present;
+} UniffiVTableCallbackInterfaceChatMenuHost;
+
+#endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FILTER_ROW_HOST
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_FILTER_ROW_HOST
 typedef struct UniffiVTableCallbackInterfaceFilterRowHost {
@@ -346,6 +362,26 @@ typedef struct UniffiVTableCallbackInterfaceLabelMenuHost {
     UniffiCallbackInterfaceLabelMenuHostMethod0 _Nonnull present;
 } UniffiVTableCallbackInterfaceLabelMenuHost;
 
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_CHATMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_CHATMENUHOST
+uint64_t uniffi_fs_whats_fn_clone_chatmenuhost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FREE_CHATMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FREE_CHATMENUHOST
+void uniffi_fs_whats_fn_free_chatmenuhost(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_INIT_CALLBACK_VTABLE_CHATMENUHOST
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_INIT_CALLBACK_VTABLE_CHATMENUHOST
+void uniffi_fs_whats_fn_init_callback_vtable_chatmenuhost(const UniffiVTableCallbackInterfaceChatMenuHost* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_CHATMENUHOST_PRESENT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_METHOD_CHATMENUHOST_PRESENT
+void uniffi_fs_whats_fn_method_chatmenuhost_present(uint64_t ptr, uint64_t token, RustBuffer items, double x, double y, RustCallStatus *_Nonnull out_status
+);
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_FILTERROWHOST
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_CLONE_FILTERROWHOST
@@ -452,6 +488,11 @@ void uniffi_fs_whats_fn_init_callback_vtable_labelmenuhost(const UniffiVTableCal
 void uniffi_fs_whats_fn_method_labelmenuhost_present(uint64_t ptr, uint64_t token, RustBuffer items, RustBuffer new_title, RustBuffer manage_title, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_CHAT_MENU_EMIT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_CHAT_MENU_EMIT
+void uniffi_fs_whats_fn_func_chat_menu_emit(uint64_t token, RustBuffer index, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_FILTER_ROW_SELECT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_FILTER_ROW_SELECT
 void uniffi_fs_whats_fn_func_filter_row_select(RustBuffer id, RustCallStatus *_Nonnull out_status
@@ -470,6 +511,11 @@ void uniffi_fs_whats_fn_func_label_menu_emit(uint64_t token, RustBuffer choice, 
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_ROW_SELECT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_LABEL_ROW_SELECT
 void uniffi_fs_whats_fn_func_label_row_select(RustBuffer id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_CHAT_MENU
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_CHAT_MENU
+void uniffi_fs_whats_fn_func_register_chat_menu(uint64_t host, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_FN_FUNC_REGISTER_FILTER_ROWS
@@ -752,6 +798,12 @@ void ffi_fs_whats_rust_future_free_void(uint64_t handle
 void ffi_fs_whats_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_CHAT_MENU_EMIT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_CHAT_MENU_EMIT
+uint16_t uniffi_fs_whats_checksum_func_chat_menu_emit(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_FILTER_ROW_SELECT
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_FILTER_ROW_SELECT
 uint16_t uniffi_fs_whats_checksum_func_filter_row_select(void
@@ -776,6 +828,12 @@ uint16_t uniffi_fs_whats_checksum_func_label_row_select(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_CHAT_MENU
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_CHAT_MENU
+uint16_t uniffi_fs_whats_checksum_func_register_chat_menu(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_FILTER_ROWS
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_FILTER_ROWS
 uint16_t uniffi_fs_whats_checksum_func_register_filter_rows(void
@@ -797,6 +855,12 @@ uint16_t uniffi_fs_whats_checksum_func_register_label_manager(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MENU
 #define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_FUNC_REGISTER_LABEL_MENU
 uint16_t uniffi_fs_whats_checksum_func_register_label_menu(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_CHATMENUHOST_PRESENT
+#define UNIFFI_FFIDEF_UNIFFI_FS_WHATS_CHECKSUM_METHOD_CHATMENUHOST_PRESENT
+uint16_t uniffi_fs_whats_checksum_method_chatmenuhost_present(void
 
 );
 #endif

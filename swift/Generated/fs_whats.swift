@@ -645,6 +645,215 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
+public protocol ChatMenuHost: AnyObject, Sendable {
+
+    func present(token: UInt64, items: [ChatMenuItem], x: Double, y: Double)
+
+}
+open class ChatMenuHostImpl: ChatMenuHost, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_fs_whats_fn_clone_chatmenuhost(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_fs_whats_fn_free_chatmenuhost(handle, $0) }
+    }
+
+
+
+
+open func present(token: UInt64, items: [ChatMenuItem], x: Double, y: Double)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_method_chatmenuhost_present(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(token),
+        FfiConverterSequenceTypeChatMenuItem.lower(items),
+        FfiConverterDouble.lower(x),
+        FfiConverterDouble.lower(y),uniffiCallStatus
+    )
+}
+}
+
+
+
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceChatMenuHost {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceChatMenuHost = UniffiVTableCallbackInterfaceChatMenuHost(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeChatMenuHost.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface ChatMenuHost: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeChatMenuHost.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface ChatMenuHost: handle missing in uniffiClone")
+            }
+        },
+        present: { (
+            uniffiHandle: UInt64,
+            token: UInt64,
+            items: RustBuffer,
+            x: Double,
+            y: Double,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let items = items
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeChatMenuHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.present(
+                     token: try FfiConverterUInt64.lift(token),
+                     items: try FfiConverterSequenceTypeChatMenuItem.lift(items),
+                     x: try FfiConverterDouble.lift(x),
+                     y: try FfiConverterDouble.lift(y)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceChatMenuHost> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceChatMenuHost>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitChatMenuHost() {
+    uniffi_fs_whats_fn_init_callback_vtable_chatmenuhost(UniffiCallbackInterfaceChatMenuHost.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeChatMenuHost: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<ChatMenuHost>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = ChatMenuHost
+
+    public static func lift(_ handle: UInt64) throws -> ChatMenuHost {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return ChatMenuHostImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: ChatMenuHost) -> UInt64 {
+         if let rustImpl = value as? ChatMenuHostImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChatMenuHost {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: ChatMenuHost, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChatMenuHost_lift(_ handle: UInt64) throws -> ChatMenuHost {
+    return try FfiConverterTypeChatMenuHost.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeChatMenuHost_lower(_ value: ChatMenuHost) -> UInt64 {
+    return FfiConverterTypeChatMenuHost.lower(value)
+}
+
+
+
+
+
+
 public protocol FilterRowHost: AnyObject, Sendable {
 
     func present(window: UInt64, snapshot: FilterRowSnapshot)  -> Bool
@@ -1661,6 +1870,80 @@ public func FfiConverterTypeLabelMenuHost_lift(_ handle: UInt64) throws -> Label
 
 
 /**
+ * The row's index identifies its action. Children refer to the index of
+ * an earlier parent. A blank title is a separator, even inside a submenu.
+ */
+public struct ChatMenuItem: Equatable, Hashable {
+    public var title: String
+    public var symbol: String
+    public var enabled: Bool
+    public var checked: Bool
+    public var rgba: UInt32?
+    public var parent: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(title: String, symbol: String, enabled: Bool, checked: Bool, rgba: UInt32?, parent: UInt32?) {
+        self.title = title
+        self.symbol = symbol
+        self.enabled = enabled
+        self.checked = checked
+        self.rgba = rgba
+        self.parent = parent
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ChatMenuItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeChatMenuItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChatMenuItem {
+        return
+            try ChatMenuItem(
+                title: FfiConverterString.read(from: &buf),
+                symbol: FfiConverterString.read(from: &buf),
+                enabled: FfiConverterBool.read(from: &buf),
+                checked: FfiConverterBool.read(from: &buf),
+                rgba: FfiConverterOptionUInt32.read(from: &buf),
+                parent: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ChatMenuItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.symbol, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterBool.write(value.checked, into: &buf)
+        FfiConverterOptionUInt32.write(value.rgba, into: &buf)
+        FfiConverterOptionUInt32.write(value.parent, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChatMenuItem_lift(_ buf: RustBuffer) throws -> ChatMenuItem {
+    return try FfiConverterTypeChatMenuItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeChatMenuItem_lower(_ value: ChatMenuItem) -> RustBuffer {
+    return FfiConverterTypeChatMenuItem.lower(value)
+}
+
+
+/**
  * The filter row alone, for the existing offline demo screenshot compositor.
  */
 public struct FilterBitmap: Equatable, Hashable {
@@ -2613,6 +2896,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeChatMenuItem: FfiConverterRustBuffer {
+    typealias SwiftType = [ChatMenuItem]
+
+    public static func write(_ value: [ChatMenuItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeChatMenuItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ChatMenuItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ChatMenuItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeChatMenuItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFilterChip: FfiConverterRustBuffer {
     typealias SwiftType = [FilterChip]
 
@@ -2709,6 +3017,14 @@ fileprivate struct FfiConverterSequenceTypeLabelRow: FfiConverterRustBuffer {
         return seq
     }
 }
+public func chatMenuEmit(token: UInt64, index: UInt32?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_func_chat_menu_emit(
+        FfiConverterUInt64.lower(token),
+        FfiConverterOptionUInt32.lower(index),uniffiCallStatus
+    )
+}
+}
 public func filterRowSelect(id: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_fs_whats_fn_func_filter_row_select(
@@ -2741,6 +3057,13 @@ public func labelRowSelect(id: String?)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_fs_whats_fn_func_label_row_select(
         FfiConverterOptionString.lower(id),uniffiCallStatus
+    )
+}
+}
+public func registerChatMenu(host: ChatMenuHost)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_fs_whats_fn_func_register_chat_menu(
+        FfiConverterTypeChatMenuHost_lower(host),uniffiCallStatus
     )
 }
 }
@@ -2789,6 +3112,9 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_fs_whats_checksum_func_chat_menu_emit() != 63976) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_fs_whats_checksum_func_filter_row_select() != 36259) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2801,6 +3127,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_fs_whats_checksum_func_label_row_select() != 64418) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_fs_whats_checksum_func_register_chat_menu() != 62519) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_fs_whats_checksum_func_register_filter_rows() != 63592) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2811,6 +3140,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_fs_whats_checksum_func_register_label_menu() != 38458) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_fs_whats_checksum_method_chatmenuhost_present() != 47144) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_fs_whats_checksum_method_filterrowhost_present() != 15988) {
@@ -2841,6 +3173,7 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitChatMenuHost()
     uniffiCallbackInitFilterRowHost()
     uniffiCallbackInitHistoryMenuHost()
     uniffiCallbackInitLabelManagerHost()

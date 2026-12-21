@@ -727,6 +727,7 @@ public func fsSwiftInstall() {
     if manager == nil { manager = SwiftLabelManager() }
     registerLabelManager(host: manager!)
     registerLabelMenu(host: SwiftLabelMenu())
+    registerChatMenu(host: SwiftChatMenu())
     registerHistoryMenu(host: SwiftHistoryMenu())
     registerFilterRows(filters: SwiftFilterRow(labels: false), labels: SwiftFilterRow(labels: true))
 }

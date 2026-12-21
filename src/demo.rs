@@ -7646,8 +7646,17 @@ mod tests {
             render(&mut app, &ctx);
             reads(&app);
             for _ in 0..2 {
-                apply_flags(&mut app, Some(page));
-                render(&mut app, &ctx);
+                if page == "chat-menu" {
+                    let chat = app.chat(SAMPLES[0].id).expect("chat");
+                    let menu = crate::ui::chats::chat_menu(&app, chat);
+                    assert!(
+                        menu.items.iter().any(|item| item.title == "Block contact"),
+                        "the menu uses the confirmed cache"
+                    );
+                } else {
+                    apply_flags(&mut app, Some(page));
+                    render(&mut app, &ctx);
+                }
                 assert_eq!(reads(&app), 0, "{page} uses the confirmed cache");
                 render(&mut app, &ctx);
                 assert_eq!(reads(&app), 0, "{page} must not poll while idle");
@@ -12271,12 +12280,14 @@ mod tests {
             "only the group row shows it"
         );
 
-        app.open_chat_menu = Some(group.into());
+        let menu = crate::ui::chats::chat_menu(&app, app.chat(group).unwrap());
+        let token = crate::macos::chat_list::begin_menu(menu);
         let texts = rest_on(&mut app, group);
+        crate::macos::chat_list::finish_menu(token, None);
         assert_eq!(
             count(&texts, "tail marker"),
             1,
-            "an open menu hides the tooltip"
+            "tracking hides the tooltip"
         );
     }
 
@@ -23867,204 +23878,116 @@ mod tests {
         }
     }
 
-    /// The chat list's menu is as wide as its longest label in the reader's
-    /// language, so a label that runs longer than its English is drawn whole
-    /// (#1162).
     #[test]
-    fn the_chat_menu_cuts_no_label_in_any_language() {
+    fn the_chat_menu_supplies_localized_titles() {
         for locale in crate::i18n::Locale::ALL {
             let mut app = app();
             app.locale = locale;
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            render(&mut app, &ctx);
-            let chat = sample_ids()[0].to_owned();
-            app.open_chat_menu = Some(chat.clone());
-            let mut shapes = Vec::new();
-            for _ in 0..3 {
-                shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
-            }
-            let menu = fastframe_ui::Menu::rect(&ctx, crate::ui::chats::chat_menu_id(&chat))
-                .expect("the menu is open");
-            // A galley keeps its whole text when its end is cut off: the
-            // ellipsis is its last glyph.
-            fn texts<'a>(shape: &'a egui::Shape, out: &mut Vec<(&'a str, egui::Pos2, bool)>) {
-                match shape {
-                    egui::Shape::Text(text) => {
-                        let cut = text
-                            .galley
-                            .rows
-                            .last()
-                            .and_then(|row| row.glyphs.last())
-                            .is_some_and(|glyph| glyph.chr == '…');
-                        out.push((text.galley.text(), text.pos, cut));
-                    }
-                    egui::Shape::Vec(shapes) => {
-                        shapes.iter().for_each(|shape| texts(shape, out));
-                    }
-                    _ => {}
-                }
-            }
-            let drawn: Vec<(&str, egui::Pos2, bool)> =
-                shapes.iter().fold(Vec::new(), |mut out, clipped| {
-                    texts(&clipped.shape, &mut out);
-                    out
-                });
-            let inside = |pos: egui::Pos2| menu.contains(pos);
-            let delete = crate::i18n::gettext(locale, "Delete chat");
-            let (_, edge, _) = drawn
-                .iter()
-                .copied()
-                .find(|(text, pos, _)| *text == delete.as_ref() && inside(*pos))
-                .expect("the menu lists Delete chat");
-            // The rows share one left edge, which the list under the menu does not.
-            let rows: Vec<(&str, bool)> = drawn
-                .iter()
-                .filter(|(_, pos, _)| pos.x == edge.x && inside(*pos))
-                .map(|(text, _, cut)| (*text, *cut))
-                .collect();
-            assert!(
-                rows.len() >= 8,
-                "{locale:?}: the menu's rows are read, not the list under them: {rows:?}"
+            let chat = app.chat(sample_ids()[0]).expect("chat");
+            let menu = crate::ui::chats::chat_menu(&app, chat);
+            let delete = menu.items.last().expect("a final menu item");
+            assert_eq!(
+                delete.title,
+                crate::i18n::gettext(locale, "Delete chat").as_ref(),
+                "{locale:?}"
             );
-            let cut: Vec<&str> = rows
-                .iter()
-                .filter(|(_, cut)| *cut)
-                .map(|(text, _)| *text)
-                .collect();
-            assert!(cut.is_empty(), "{locale:?}: {cut:?}");
+            assert_eq!(delete.parent, None);
+            assert!(
+                menu.items
+                    .iter()
+                    .filter(|item| item.parent.is_none() && !item.title.is_empty())
+                    .count()
+                    >= 8,
+                "{locale:?}"
+            );
         }
     }
 
-    /// The chat list's menu is tall enough for all its rows: the last one
-    /// is drawn whole, not cut off by the menu's edge.
     #[test]
-    fn the_chat_menu_shows_its_last_row_whole() {
-        for height in [780.0, 900.0] {
-            let mut app = app();
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            render(&mut app, &ctx);
-            let chat = sample_ids()[0].to_owned();
-            app.open_chat_menu = Some(chat.clone());
-            let mut shapes = Vec::new();
-            for _ in 0..4 {
-                shapes = frame_sized(&mut app, &ctx, height, Vec::new());
-            }
-            let menu = fastframe_ui::Menu::rect(&ctx, crate::ui::chats::chat_menu_id(&chat))
-                .expect("the menu is open");
-            let (clip, text) = shapes
+    fn chat_submenu_assigns_and_removes_labels_without_opening_the_row() {
+        let mut app = app();
+        labels_sample(&mut app);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let open = app.open_chat.clone();
+        let id = SAMPLES[1].id;
+        assert_ne!(open.as_deref(), Some(id));
+        for expected in [false, true] {
+            let menu = crate::ui::chats::chat_menu(&app, app.chat(id).unwrap());
+            let tags = menu
+                .items
                 .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text)
-                        if text.galley.text() == "Delete chat" && menu.contains(text.pos) =>
-                    {
-                        Some((clipped.clip_rect, text.visual_bounding_rect()))
-                    }
-                    _ => None,
-                })
-                .expect("the menu lists Delete chat");
+                .position(|row| row.title == "Labels" && row.parent.is_none())
+                .unwrap();
+            let (index, item) = menu
+                .items
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.parent == Some(tags as u32) && row.title == "Family")
+                .unwrap();
+            assert_eq!(item.checked, expected);
+            assert!(item.rgba.is_some());
             assert!(
-                clip.contains_rect(text) && menu.contains_rect(text),
-                "at {height}: Delete chat at {text:?}, clipped to {clip:?}, menu {menu:?}"
+                menu.items.iter().any(|row| row.parent == Some(tags as u32)
+                    && row.title == "Work"
+                    && row.checked)
             );
+            menu.apply(&mut app, index);
+            render(&mut app, &ctx);
+            crate::demo::tour::respond(&mut app);
+            render(&mut app, &ctx);
+            assert_eq!(app.open_chat, open);
+            assert!(app.dialog.is_none());
+            let chat = app.chat(id).unwrap();
+            assert_eq!(app.chat_wears(chat, "label-family"), !expected);
+            assert!(app.chat_wears(chat, "label-work"));
         }
     }
 
-    /// The chat list's menu offers Mute as one submenu, with WhatsApp's
-    /// choices of how long; a muted chat offers Unmute alone.
     #[test]
     fn the_chat_menu_mutes_through_a_submenu() {
-        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match shape {
-                egui::Shape::Text(text) => out.push((
-                    text.galley.text().to_owned(),
-                    text.galley.rect.translate(text.pos.to_vec2()),
-                )),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
-                _ => {}
-            }
-        }
-        let drawn = |shapes: &[egui::epaint::ClippedShape]| {
-            let mut out = Vec::new();
-            for clipped in shapes {
-                texts(&clipped.shape, &mut out);
-            }
-            out
-        };
-        let find = |shapes: &[egui::epaint::ClippedShape], label: &str| {
-            drawn(shapes)
-                .into_iter()
-                .find(|(text, _)| text == label)
-                .map(|(_, rect)| rect)
-        };
-        let click = |pos| {
-            [true, false].map(|pressed| egui::Event::PointerButton {
-                pos,
-                pressed,
-                button: egui::PointerButton::Primary,
-                modifiers: egui::Modifiers::NONE,
-            })
-        };
         let mut app = app();
         let ctx = egui::Context::default();
         app.attach(&ctx);
         render(&mut app, &ctx);
-        let chat = sample_ids()[0].to_owned();
-        app.open_chat_menu = Some(chat.clone());
-        let mut shapes = Vec::new();
-        for _ in 0..3 {
-            shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
-        }
-        for old in [
-            "Mute for 8 hours",
-            "Mute for a week",
-            "Mute indefinitely",
-            "Unmute",
-        ] {
-            assert!(find(&shapes, old).is_none(), "{old} is not a menu row");
-        }
-        let mute = find(&shapes, "Mute").expect("the menu has a Mute row");
-        // fastframe's menu follows a pointer that moves, as a real one does
-        // onto a row: arrive from a little to the left.
-        for at in [mute.center() - egui::vec2(4.0, 0.0), mute.center()]
-            .into_iter()
-            .chain([mute.center(); 2])
-        {
-            shapes = frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::PointerMoved(at)]);
-        }
-        for choice in ["8 hours", "1 week"] {
-            assert!(
-                find(&shapes, choice).is_some(),
-                "the submenu offers {choice}"
-            );
-        }
-        let always = find(&shapes, "Always").expect("the submenu offers Always");
-        app.actions.clear();
-        let [press, release] = click(always.center());
-        frame_sized(
-            &mut app,
-            &ctx,
-            780.0,
-            vec![egui::Event::PointerMoved(always.center()), press],
+        let chat = sample_ids()[0];
+        let menu = crate::ui::chats::chat_menu(&app, app.chat(chat).expect("chat"));
+        let mute = menu
+            .items
+            .iter()
+            .position(|item| item.title == "Mute" && item.parent.is_none())
+            .expect("a Mute submenu");
+        let choices: Vec<_> = menu
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.parent == Some(mute as u32))
+            .collect();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|(_, item)| item.title.as_str())
+                .collect::<Vec<_>>(),
+            ["8 hours", "1 week", "Always"]
         );
-        frame_sized(&mut app, &ctx, 780.0, vec![release]);
-        let now = crate::util::now();
-        assert!(
-            app.chat(&chat).expect("chat").muted(now),
-            "Always mutes the chat"
-        );
+        assert!(choices.iter().all(|(_, item)| item.enabled));
+        assert!(!menu.items.iter().any(|item| item.title == "Unmute"));
 
-        // Muted, the menu offers Unmute alone.
-        app.open_chat_menu = Some(chat.clone());
-        for _ in 0..3 {
-            shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
-        }
-        assert!(
-            find(&shapes, "Unmute").is_some(),
-            "a muted chat offers Unmute"
-        );
-        assert!(find(&shapes, "Mute").is_none(), "and no Mute submenu");
+        let always = choices[2].0;
+        menu.apply(&mut app, always);
+        render(&mut app, &ctx);
+        assert!(app.chat(chat).expect("chat").muted(crate::util::now()));
+
+        let menu = crate::ui::chats::chat_menu(&app, app.chat(chat).expect("chat"));
+        assert!(!menu.items.iter().any(|item| item.title == "Mute"));
+        let unmute = menu
+            .items
+            .iter()
+            .position(|item| item.title == "Unmute" && item.parent.is_none() && item.enabled)
+            .expect("an enabled Unmute item");
+        menu.apply(&mut app, unmute);
+        render(&mut app, &ctx);
+        assert!(!app.chat(chat).expect("chat").muted(crate::util::now()));
     }
 
     #[test]

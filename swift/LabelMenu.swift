@@ -1,40 +1,33 @@
 import AppKit
 
-// A separate target for each tracking session. NSMenuItem only retains its
-// target weakly, so keep it alive until popUp returns, including on Escape.
-private final class LabelMenuTarget: NSObject {
-    var choice: LabelMenuChoice?
+// NSMenuItem holds its target weakly. The tracking call keeps it alive.
+private final class MenuTarget: NSObject {
+    var selection: Any?
 
     @objc func selectItem(_ sender: NSMenuItem) {
-        choice = sender.representedObject as? LabelMenuChoice
+        selection = sender.representedObject
     }
 
-    func makeMenu(_ items: [LabelMenuItem], newTitle: String, manageTitle: String) -> NSMenu {
-        let menu = NSMenu(title: "")
-        menu.autoenablesItems = false
-        @discardableResult
-        func add(_ title: String, _ action: LabelMenuChoice) -> NSMenuItem {
-            let item = NSMenuItem(title: title, action: #selector(selectItem(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = action
-            menu.addItem(item)
-            return item
-        }
+    func makeItem(_ title: String, selection: Any) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(selectItem(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = selection
+        return item
+    }
+}
 
-        for label in items {
-            let item = add(label.name, .toggle(label: label.id))
-            let color = ink(label.rgba)
-            item.image = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { rect in
-                color.setFill()
-                NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5)).fill()
-                return true
-            }
-            item.state = label.worn ? .on : .off
-        }
-        if !items.isEmpty { menu.addItem(.separator()) }
-        add(newTitle, .new)
-        add(manageTitle, .manage)
-        return menu
+private func makeMenu(title: String = "") -> NSMenu {
+    let menu = NSMenu(title: title)
+    menu.autoenablesItems = false
+    return menu
+}
+
+private func labelDot(_ rgba: UInt32) -> NSImage {
+    let color = ink(rgba)
+    return NSImage(size: NSSize(width: 10, height: 10), flipped: false) { rect in
+        color.setFill()
+        NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5)).fill()
+        return true
     }
 }
 
@@ -42,10 +35,73 @@ final class SwiftLabelMenu: LabelMenuHost, Sendable {
     func present(token: UInt64, items: [LabelMenuItem], newTitle: String, manageTitle: String) {
         // AppKit enters a nested tracking loop. Start it after the Rust frame.
         DispatchQueue.main.async {
-            let target = LabelMenuTarget()
-            let menu = target.makeMenu(items, newTitle: newTitle, manageTitle: manageTitle)
+            let target = MenuTarget()
+            let menu = makeMenu()
+            for label in items {
+                let item = target.makeItem(label.name, selection: LabelMenuChoice.toggle(label: label.id))
+                item.image = labelDot(label.rgba)
+                item.state = label.worn ? .on : .off
+                menu.addItem(item)
+            }
+            if !items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(target.makeItem(newTitle, selection: LabelMenuChoice.new))
+            menu.addItem(target.makeItem(manageTitle, selection: LabelMenuChoice.manage))
             menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-            labelMenuEmit(token: token, choice: target.choice)
+            labelMenuEmit(token: token, choice: target.selection as? LabelMenuChoice)
+        }
+    }
+}
+
+final class SwiftChatMenu: ChatMenuHost, Sendable {
+    func present(token: UInt64, items: [ChatMenuItem], x: Double, y: Double) {
+        DispatchQueue.main.async {
+            guard let view = NSApp.mainWindow?.contentView else {
+                chatMenuEmit(token: token, index: nil)
+                return
+            }
+
+            let target = MenuTarget()
+            let menu = makeMenu()
+            let parents = Set(items.compactMap(\.parent))
+            var submenus: [UInt32: NSMenu] = [:]
+
+            for (offset, row) in items.enumerated() {
+                let index = UInt32(offset)
+                let container: NSMenu
+                if let parent = row.parent {
+                    guard let submenu = submenus[parent] else { continue }
+                    container = submenu
+                } else {
+                    container = menu
+                }
+                if row.title.isEmpty {
+                    container.addItem(.separator())
+                    continue
+                }
+
+                let item: NSMenuItem
+                if parents.contains(index) {
+                    item = NSMenuItem(title: row.title, action: nil, keyEquivalent: "")
+                    let submenu = makeMenu(title: row.title)
+                    item.submenu = submenu
+                    submenus[index] = submenu
+                } else {
+                    item = target.makeItem(row.title, selection: index)
+                }
+                item.isEnabled = row.enabled
+                item.state = row.checked ? .on : .off
+                if let rgba = row.rgba {
+                    item.image = labelDot(rgba)
+                } else if !row.symbol.isEmpty {
+                    item.image = NSImage(systemSymbolName: row.symbol, accessibilityDescription: nil)
+                }
+                container.addItem(item)
+            }
+
+            let bounds = view.bounds
+            let point = NSPoint(x: bounds.minX + x, y: view.isFlipped ? bounds.minY + y : bounds.maxY - y)
+            menu.popUp(positioning: nil, at: point, in: view)
+            chatMenuEmit(token: token, index: target.selection as? UInt32)
         }
     }
 }

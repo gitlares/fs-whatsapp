@@ -38,7 +38,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 ## Pendiente, en orden
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El submenú de etiquetas de un chat usa `swift/LabelMenu.swift`. El menú contextual de mensajes de texto del historial usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El historial de texto con formato, enlaces, menciones, citas, reacciones, reenvíos, adjuntos individuales, álbumes, stickers con y sin sonido, GIF, fotos con movimiento, notas de vídeo y vídeo dentro del chat también está en Swift. La ventana y la distribución general siguen en egui. El tipo de mensaje ya no cambia el motor de la conversación.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El menú contextual de la lista de chats y sus submenús de etiquetas, silencio, sonido y velocidad usan un árbol de `NSMenu` en `swift/LabelMenu.swift`. Al abrirlo, la tabla de AppKit sigue visible. El clic directo en los puntos de la cabecera conserva su acceso a las etiquetas. El menú contextual de mensajes de texto del historial usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El historial de texto con formato, enlaces, menciones, citas, reacciones, reenvíos, adjuntos individuales, álbumes, stickers con y sin sonido, GIF, fotos con movimiento, notas de vídeo y vídeo dentro del chat también está en Swift. La ventana y la distribución general siguen en egui. El tipo de mensaje ya no cambia el motor de la conversación.
 8. **Cambio de entrada.** `NSApplication` toma el bucle. Se retiran egui, eframe, winit y el renderizador de la ventana anterior.
 9. **Memoria y rendimiento.** Medir el cliente completamente nativo en uso y en reposo. Priorizar las optimizaciones según el coste observado y repetir las mediciones con el mismo contenido.
 
@@ -49,7 +49,7 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 | Conversación | Historial Swift, selección, teclado, menús, burbujas y medios | Reserva de espacio, acciones compartidas y dibujo alternativo en el host |
 | Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host y traducción de algunos atajos. El editor y la tarjeta de sticker son vistas aparte |
 | Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas. Las filas bajo menús y sin ventana conservan dibujo alternativo |
-| Lista y navegación | Tabla de chats, barra de navegación, campos de búsqueda y controles del encabezado | Tamaño y posición de los paneles, resultados, destacados, carpeta bloqueada y comunidades |
+| Lista y navegación | Tabla de chats, menú contextual con submenús, barra de navegación, campos de búsqueda y controles del encabezado | Tamaño y posición de los paneles, resultados, destacados, carpeta bloqueada y comunidades |
 | Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes | Disposición, selector de reacciones y controles pendientes |
 | Ventana | Material y servicios del sistema | Entrada por `eframe::run_native`, eventos, foco y composición del resto de vistas |
 
@@ -369,3 +369,18 @@ Comparación local del 21 de diciembre con `707be41` y el nuevo binario de desar
 Una pasada comparable por escena. En un ensayo previo las capturas mostraban posiciones distintas del historial y el visor ya cerrado en una ventana. Se repitió la comparación con las capturas de la misma ejecución. Las cifras no permiten extrapolar el consumo de una cuenta real.
 
 En el binario de demo, `nm` pasó de 217 símbolos que contenían `image_preview6legacy` y 93 que contenían `ui6labels7manager` a cero en ambos casos. Esto comprueba la retirada de esas dos implementaciones. El host aún enlaza egui.
+
+### Paso 7. Menú contextual de la lista de chats en AppKit
+
+Un clic derecho conserva la tabla nativa y abre un solo árbol de menús. Swift recibe filas traducidas con iconos, marcas, colores e índices de padre. Rust retiene la cuenta, el chat y las acciones. Una selección se consume una sola vez. El submenú de etiquetas vuelve a consultar la pertenencia actual antes de modificarla. Las pruebas incluyen editar las etiquetas de un chat distinto al abierto y conservar las demás.
+
+Se comprobó en la demo `label-chips` que al apuntar a Labels se mantuvo el menú de 199 × 357 puntos y apareció al lado su submenú de 144 × 189. Accesibilidad informó de cinco etiquetas. Work y Follow up tenían marca, Family, Friends y Travel estaban libres. Crear y gestionar quedaron aparte. El recorrido automático sin ventana muestra el filtro Follow up porque la navegación del menú ocurre en el bucle de AppKit.
+
+Medición local del 21 de diciembre en Apple Silicon. Binarios de desarrollo con los mismos datos ficticios en una ventana de 1096 × 781 puntos, clic derecho en la primera fila. Mediana de 12 muestras de huella física a intervalos de 250 ms con el menú principal abierto y tres lecturas de CPU por ejecución. Se descartan las ejecuciones que perdieron el primer plano.
+
+| Orden | Anterior `e9ae3fc` (MiB) | Swift (MiB) | CPU anterior → nueva |
+| --- | ---: | ---: | ---: |
+| Anterior, Swift | 337,67 | 142,10 | 2,2 % → 0,3 % |
+| Swift, anterior | 335,81 | 152,89 | 1,5 % → 0,0 % |
+
+Son muestras breves de la apertura de este menú en la demo. La huella de arranque varía y no se puede extrapolar el ahorro al resto de la aplicación. El ejecutable de desarrollo dejó de incluir los símbolos de `ui::chats::context_menu` y `ui::labels::legacy_menu`. El host sigue enlazando egui, eframe y winit.

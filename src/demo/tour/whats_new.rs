@@ -217,17 +217,18 @@ pub(super) fn script() -> Vec<Cue> {
     add(43.7, Click(left));
     add(46.8, esc("Esc · Close message info"));
 
-    // Favorites and label chips, and a chat's menu.
+    // AppKit tracks context menus outside this scripted frame loop.
+    // Show the second label filter here and exercise menu choices separately.
     add(47.4, Move(Label("Favorites")));
     add(47.8, Click(left));
     add(49.0, Move(Label("Work")));
     add(49.4, Click(left));
     add(50.6, Move(Label("All")));
     add(51.0, Click(left));
-    add(51.6, Move(Label("Katherine Johnson")));
-    add(52.0, Click(right));
-    add(52.8, Move(Label("Labels")));
-    add(55.0, esc("Esc · Close the menu"));
+    add(51.6, Move(Label("Follow up")));
+    add(52.0, Click(left));
+    add(53.8, Move(Label("All")));
+    add(54.2, Click(left));
 
     // Record a voice message, then pick a playback speed.
     add(55.6, Move(Stop(Control::Send)));

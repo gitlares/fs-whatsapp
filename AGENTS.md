@@ -270,11 +270,11 @@ coding agent access to anyone's chats or enable a live integration.
   plain data; the view draws them, answers the pointer, cursor, tooltip and VoiceOver, and
   reports a click as the label's id for the same `Action::SelectLabel`. The fade over the
   right edge is cut out of the chips (destination-out gradient), so it needs no colour and
-  works over the window's material. The chat context menu's Labels row pops a native
-  `NSMenu` at the pointer after the frame returns (a colour dot per label, a check on the
-  ones the chat wears, New label, Manage labels).
-  `swift/LabelMenu.swift` presents it after the frame. Keep account and chat
-  IDs in Rust. Return a one-use request number and a choice or cancellation.
+  works over the window's material. The chat list uses one native
+  `NSMenu` tree. Labels is a submenu with a colour dot per label, a check on
+  assigned labels, New label and Manage labels. Only a direct click on the
+  header dots opens just the labels. `swift/LabelMenu.swift` presents both.
+  Keep account and chat IDs in Rust. Return a one-use request number and a choice or cancellation.
   Ignore stale responses, deleted labels and selections for another account.
   A toggle becomes `Action::Labels` with `labels::Action::Assign`. The sheet and menu share
   `core/src/labels.rs`. Send edits through `labels::dispatch` with the account
@@ -312,10 +312,11 @@ coding agent access to anyone's chats or enable a live integration.
   open the neighbouring chat and keep focus in the list (`chat_list::keep_focus`),
   Enter focuses the message field, and a typed letter goes there with it
   (`type_later`). Tab and Escape cross as egui key events, and `Stop::ChatList`
-  is the list's Tab stop. A right click asks egui for the same context menu at
-  the pointer (`request_menu`, read by `row`). Anything that must draw over the
-  list (a popup, a dialog, the app lock) hides the
-  table and lets egui's own rows draw from the table's scroll offset
+  is the list's Tab stop. A right click passes the snapshot from
+  `src/ui/chats/menu.rs` to AppKit at the click position. Keep the table
+  visible during menu tracking. Other overlays that must draw over the
+  list (an egui popup, a dialog, the app lock) hide the
+  table and let egui's own rows draw from the table's scroll offset
   (`offset_for_egui`). Headless fixtures never host it, so the egui rows remain
   the reference. Search results, starred messages, every account's unread
   chats, the locked folder and Communities still draw in egui. Avatars decode

@@ -75,6 +75,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     picker::release_gif_animations(app, ctx);
     // The message list sets it again when it is drawn with focus.
     app.messages_focused = false;
+    crate::macos::chat_list::apply_menu(app);
     // Locked, nothing else is drawn: no chat list, no messages, no dialogs,
     // no toasts, and no shortcut reaches them.
     if app.app_lock.is_locked() {
