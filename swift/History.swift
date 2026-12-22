@@ -96,13 +96,15 @@ final class HistoryController: NSObject {
     private var pinned = true
     private var rows: Int64 = 0
     private var pending = false
+    private var pendingPreview: NSRect?
+    private var tail = true
     #if FS_WHATS_DEMO
     var driving = false
     #endif
 
     init(host: NSView) {
         super.init()
-        text.previewReady = { [weak self] in self?.scheduleFrost() }
+        text.previewReady = { [weak self] rect in self?.queueFrost(preview: rect) }
         scroll.drawsBackground = false
         scroll.contentView.drawsBackground = false
         scroll.borderType = .noBorder
@@ -157,6 +159,7 @@ final class HistoryController: NSObject {
         scroll.isHidden = true
         scroll.setAccessibilityLabel(nil)
         overlay.isHidden = true
+        overlay.releaseBuffers()
         text.discardCards(all: true)
         text.hideHover()
     }
@@ -219,6 +222,7 @@ final class HistoryController: NSObject {
         text.refreshChoices()
         text.refreshCarousels()
         scheduleFrost()
+        showNewest()
         let newPinned = offset >= maximum - 4
         if pinned != newPinned {
             pinned = newPinned
@@ -237,13 +241,24 @@ final class HistoryController: NSObject {
         }
     }
 
-    @objc private func scheduleFrost() {
-        guard !pending else { return }
+    private func showNewest() {
+        overlay.showNewest(rows > 0 && (!tail || maximum - offset > 160))
+    }
+
+    @objc private func scheduleFrost() { queueFrost(preview: nil) }
+
+    private func queueFrost(preview: NSRect?) {
+        // A scroll, selection or layout change always overrides a partial refresh.
+        if pending {
+            if let dirty = pendingPreview { pendingPreview = preview.map { dirty.union($0) } }
+            return
+        }
+        pendingPreview = preview
         pending = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.pending = false
-            if !self.scroll.isHidden { self.overlay.refresh(self.text, scroll: self.scroll) }
+            if !self.scroll.isHidden { self.overlay.refresh(self.text, scroll: self.scroll, preview: self.pendingPreview) }
         }
     }
 
@@ -283,6 +298,7 @@ final class HistoryController: NSObject {
             scroll.setAccessibilityLabel(listLabel)
         }
         overlay.isHidden = scroll.isHidden
+
         if host.subviews.first !== surface {
             host.addSubview(surface, positioned: .below, relativeTo: nil)
         }
@@ -301,6 +317,7 @@ final class HistoryController: NSObject {
                 if selectionChanged || abs(width - text.bounds.width) >= 1 { text.rewrap() }
             }
             if changed {
+                if resized { f.reuse_count = 0 }
                 if f.mode == 1 {
                     rows = 0
                     edgeTop = false
@@ -343,6 +360,7 @@ final class HistoryController: NSObject {
             } else { jump(target) }
         }
         if scroll.isHidden {
+            overlay.releaseBuffers()
             text.discardCards(all: true)
         } else if reopening {
             text.setNeedsDisplay(text.visibleRect)
@@ -364,6 +382,8 @@ final class HistoryController: NSObject {
             if f.highlight != 0 { text.flash(f.highlight) }
         }
         let bandsChanged = overlay.apply(f, scale: scale, area: area, scroll: scroll)
+        tail = f.tail != 0
+        showNewest()
         if reopening || resized || changed || bandsChanged || f.scroll_bottom != 0 || f.scroll_key != 0 || f.page != 0 {
             scheduleFrost()
         }

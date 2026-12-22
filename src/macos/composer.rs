@@ -324,6 +324,15 @@ pub fn begin() {
     });
 }
 
+/// Whether the clipboard holds text that only comes with a picture of itself.
+pub(crate) fn clipboard_is_text() -> bool {
+    unsafe extern "C" {
+        fn fs_clipboard_is_text() -> bool;
+    }
+    // SAFETY: AppKit reads the general pasteboard; nothing is borrowed.
+    objc2::MainThreadMarker::new().is_some() && unsafe { fs_clipboard_is_text() }
+}
+
 /// Consume the native shortcuts and pending file/image paste once.
 pub(crate) fn take_input() -> Option<(Vec<KeyPress>, bool)> {
     with(|state| {

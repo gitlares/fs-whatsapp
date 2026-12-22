@@ -5,6 +5,23 @@ import ImageIO
 
 private var viewerAssociation: UInt8 = 0
 
+/// The attachment just clicked, in its window's coordinates. Only the viewer
+/// that click opens may use it, so it is good for a moment and once.
+enum PreviewOrigin {
+    private static weak var window: NSWindow?
+    private static var place = (rect: NSRect.zero, image: CGImage?.none, time: 0.0)
+
+    static func mark(_ view: NSView, _ rect: NSRect, _ image: CGImage?) {
+        window = view.window
+        place = (view.convert(rect, to: nil), image, CACurrentMediaTime())
+    }
+    static func take(in window: NSWindow) -> (rect: NSRect, image: CGImage?)? {
+        defer { self.window = nil; place.image = nil }
+        guard self.window === window, CACurrentMediaTime()-place.time < 1, !place.rect.isEmpty else { return nil }
+        return (place.rect, place.image)
+    }
+}
+
 @_cdecl("fs_photo_viewer")
 public func showNativePhoto(_ raw: UnsafeMutableRawPointer, _ frame: UnsafePointer<FSPhotoFrame>?,
                             _ notify: @escaping FSPhotoNotify) {
@@ -14,7 +31,7 @@ public func showNativePhoto(_ raw: UnsafeMutableRawPointer, _ frame: UnsafePoint
         if let previous {
             let responder = host.window?.firstResponder as? NSView
             if responder === previous || responder?.isDescendant(of: previous) == true { host.window?.makeFirstResponder(host) }
-            previous.removeFromSuperview()
+            previous.leave()
             objc_setAssociatedObject(host, &viewerAssociation, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
         return
@@ -27,6 +44,7 @@ public func showNativePhoto(_ raw: UnsafeMutableRawPointer, _ frame: UnsafePoint
     }
     if viewer.frame != host.bounds { viewer.frame = host.bounds }
     viewer.apply(frame.pointee, notify)
+    if previous == nil { viewer.enter(from: PreviewOrigin.take(in: window)) }
 }
 
 // One job per visible picture. Cancellation also suppresses delivery after a
@@ -544,6 +562,11 @@ final class PhotoViewer: NSView {
     private var stage = NSRect.zero
     private var background = NSColor.windowBackgroundColor
     private var lastWidth: CGFloat = 0
+    // The picture on its way from the chat or back to it.
+    private var flight: CALayer?
+    private var landing: NSRect?
+    private var origin: (rect: NSRect, size: NSSize, token: UInt64)?
+    private var leaving = false
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -637,6 +660,7 @@ final class PhotoViewer: NSView {
             guard let self else { return }
             guard let cg else {
                 if self.picture.contents == nil {
+                    self.land()
                     self.unreadable = true
                     self.action.isHidden = false
                     self.notice.isHidden = false
@@ -651,8 +675,137 @@ final class PhotoViewer: NSView {
             CATransaction.commit()
             self.updateScale()
             self.positionPicture()
+            self.fly(cg)
         }
     }
+
+    private var chrome: [NSView] { subviews.filter { $0 !== player } }
+
+    private func fade(_ layer: CALayer?, from: Float, to: Float) {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = to
+        fade.duration = 0.18
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer?.opacity = to
+        layer?.add(fade, forKey: "fade")
+    }
+
+    /// Hold the clicked picture where it was until the file is decoded.
+    fileprivate func enter(from place: (rect: NSRect, image: CGImage?)?) {
+        let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard !still, let place, let image = place.image, player == nil, !path.isEmpty, !unreadable else {
+            fade(layer, from: 0, to: 1)
+            return
+        }
+        chrome.forEach { fade($0.layer, from: 0, to: 1) }
+        let rect = convert(place.rect, from: nil)
+        origin = (rect, bounds.size, token)
+        let moving = CALayer()
+        moving.contents = image
+        moving.contentsGravity = .resizeAspectFill
+        moving.masksToBounds = true
+        moving.cornerRadius = 7
+        moving.frame = rect
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        picture.opacity = 0
+        layer?.insertSublayer(moving, above: viewport)
+        CATransaction.commit()
+        flight = moving
+        if let contents = picture.contents { fly(contents as! CGImage) }
+    }
+
+    private func fly(_ image: CGImage) {
+        guard let flight, landing == nil, !leaving else { return }
+        landing = imageRect
+        flight.contents = image
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak flight] in
+            if let flight, self?.flight === flight, self?.leaving == false { self?.land() }
+        }
+        move(flight, to: imageRect, radius: 0, seconds: 0.34)
+        CATransaction.commit()
+    }
+
+    private func move(_ layer: CALayer, to rect: NSRect, radius: CGFloat, seconds: Double) {
+        let now = layer.presentation() ?? layer
+        for (key, from, to) in [
+            ("position", NSValue(point: now.position), NSValue(point: NSPoint(x: rect.midX, y: rect.midY))),
+            ("bounds", NSValue(rect: now.bounds), NSValue(rect: NSRect(origin: .zero, size: rect.size))),
+            ("cornerRadius", now.cornerRadius as NSNumber, radius as NSNumber)] as [(String, NSValue, NSValue)] {
+            let spring = CASpringAnimation(perceptualDuration: seconds, bounce: 0)
+            spring.keyPath = key
+            spring.fromValue = from
+            spring.toValue = to
+            spring.duration = min(spring.settlingDuration, seconds*2)
+            layer.add(spring, forKey: key)
+        }
+        CATransaction.setDisableActions(true)
+        layer.frame = rect
+        layer.cornerRadius = radius
+    }
+
+    private func land() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        picture.opacity = 1
+        flight?.removeFromSuperlayer()
+        CATransaction.commit()
+        flight = nil
+        landing = nil
+    }
+
+    /// The chat is already back underneath. Return the picture to its bubble,
+    /// or fade when another one is on screen or the window changed.
+    fileprivate func leave() {
+        send = nil
+        leaving = true
+        request = nil
+        setAccessibilityHidden(true)
+        guard window?.isVisible == true else { removeFromSuperview(); return }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { self.removeFromSuperview() }
+        if let origin, origin.token == token, origin.size == bounds.size, player == nil,
+           let contents = picture.contents, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let moving = flight ?? CALayer()
+            if flight == nil {
+                moving.contents = contents
+                moving.contentsGravity = .resizeAspectFill
+                moving.masksToBounds = true
+                moving.frame = imageRect
+                layer?.insertSublayer(moving, above: viewport)
+                flight = moving
+            }
+            chrome.forEach { fade($0.layer, from: $0.layer?.presentation()?.opacity ?? 1, to: 0) }
+            let clear = CABasicAnimation(keyPath: "backgroundColor")
+            clear.fromValue = background.cgColor
+            clear.toValue = background.withAlphaComponent(0).cgColor
+            clear.duration = 0.18
+            move(moving, to: origin.rect, radius: 7, seconds: 0.24)
+            picture.opacity = 0
+            layer?.backgroundColor = background.withAlphaComponent(0).cgColor
+            layer?.add(clear, forKey: "clear")
+        } else {
+            fade(layer, from: layer?.presentation()?.opacity ?? 1, to: 0)
+        }
+        CATransaction.commit()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { leaving ? nil : super.hitTest(point) }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        for tag in [2, 10, 9, 7, 1] where !tools[tag].isHidden {
+            let item = NSMenuItem(title: tools[tag].toolTip ?? "", action: #selector(chosen(_:)), keyEquivalent: "")
+            item.tag = tag
+            item.target = self
+            item.image = tools[tag].image
+            menu.addItem(item)
+        }
+        return menu.items.isEmpty ? nil : menu
+    }
+    @objc private func chosen(_ item: NSMenuItem) { emit(item.tag) }
 
     private var fitScale: CGFloat {
         guard source.width > 0, source.height > 0 else { return 1 }
@@ -709,6 +862,8 @@ final class PhotoViewer: NSView {
     // Let Core Animation composite the decoded CGImage directly. Avoid
     // another full-window bitmap, including while panning and zooming.
     private func positionPicture() {
+        // Zooming, resizing or another photo ends the flight where it belongs.
+        if let landing, landing != imageRect { land() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer?.backgroundColor = background.cgColor
@@ -723,6 +878,7 @@ final class PhotoViewer: NSView {
         send = notify
         let changed = token != f.token
         if changed {
+            if flight != nil { land() }
             token = f.token
             unreadable = f.unreadable != 0
             placeholder.image = nil

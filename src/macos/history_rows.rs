@@ -831,6 +831,41 @@ pub fn diff(old: &[Row], new: &[Row]) -> Change {
     Change::Reset
 }
 
+/// The longest unchanged run of text in a sliding window. Attachment cells
+/// have their own lifetimes and must still use the regular rebuild path.
+pub(super) fn reusable_text(old: &[Row], new: &[Row]) -> std::ops::Range<usize> {
+    let (Some(first), Some(previous)) = (new.first(), old.first()) else {
+        return 0..0;
+    };
+    let (start, offset) = if let Some(i) = old.iter().position(|r| r.key == first.key) {
+        (0, i)
+    } else if let Some(i) = new.iter().position(|r| r.key == previous.key) {
+        (i, 0)
+    } else {
+        return 0..0;
+    };
+    let mut best = 0..0;
+    let mut from = start;
+    for (i, (a, b)) in old[offset..].iter().zip(&new[start..]).enumerate() {
+        let end = start + i + 1;
+        if a.media.is_some()
+            || a.album_len > 0
+            || a.quote.is_some()
+            || !a.choices.is_empty()
+            || !a.slides.is_empty()
+            || !a.reactions.is_empty()
+            || a.call_detail.is_some()
+            || a.flags & 4 != 0
+            || a != b
+        {
+            from = end;
+        } else if end - from > best.len() {
+            best = from..end;
+        }
+    }
+    best
+}
+
 /// How many rows the native view holds at most around what is on screen.
 pub const WINDOW: usize = 300;
 
@@ -1133,6 +1168,24 @@ pub(super) mod tests {
             Change::Prepend(_) | Change::Reset
         ));
         assert_eq!(diff(&old, &build_of(3..5)), Change::Reset);
+    }
+
+    #[test]
+    fn sliding_windows_only_reuse_unchanged_text() {
+        let name = |id: &str, _: Option<&str>| id.to_owned();
+        let messages: Vec<_> = (0..9)
+            .map(|i| text(&i.to_string(), false, i, "x"))
+            .collect();
+        let rows = build(&messages, &context(&name, None)).unwrap();
+        let mut rows = rows[1..].to_vec();
+        assert_eq!(reusable_text(&rows[..6], &rows[3..]), 0..3);
+        assert_eq!(reusable_text(&rows[3..], &rows[..6]), 3..6);
+        assert!(reusable_text(&rows[..3], &rows[3..]).is_empty());
+        let previous = rows[..6].to_vec();
+        rows[3].text.push('!');
+        assert_eq!(reusable_text(&previous, &rows[3..]), 1..3);
+        rows[4].media = Some(1);
+        assert_eq!(reusable_text(&rows[..6], &rows[3..]), 0..1);
     }
 
     #[test]

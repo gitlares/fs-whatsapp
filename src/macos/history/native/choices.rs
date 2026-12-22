@@ -132,6 +132,14 @@ pub(super) fn list(app: &App, m: &Message, writable: bool) -> Box<[Choice]> {
             crate::shared_card::phone_text(app.locale, *view_once, *once),
             None,
         )),
+        // Not a kind we cannot show: it is still being asked for.
+        Content::Unsupported { what } if what.starts_with("Waiting for this message") => {
+            rows.push(info(
+                15,
+                crate::model::unsupported_kind(app.locale, what).into_owned(),
+                None,
+            ));
+        }
         Content::Unsupported { what } => rows.push(info(
             15,
             label("Unsupported: {what}")

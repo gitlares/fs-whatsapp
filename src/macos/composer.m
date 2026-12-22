@@ -60,6 +60,21 @@ static NSString *cstr(FSCStr s) {
 
 @class FSComposerView;
 
+// Word, Excel, Numbers and Keynote add a picture of the text they copy. The
+// text is what was copied then. A picture copied in a browser may carry its
+// address, which is not.
+static BOOL FSBoardIsText(NSPasteboard *board) {
+    if (![board availableTypeFromArray:@[NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeHTML]]) return NO;
+    NSString *text = [[board stringForType:NSPasteboardTypeString]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!text.length) return NO;
+    BOOL address = [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound &&
+                   [NSURL URLWithString:text].scheme.length > 0;
+    return !address;
+}
+
+bool fs_clipboard_is_text(void) { return FSBoardIsText(NSPasteboard.generalPasteboard); }
+
 // The text. Subclassed for the keys that cross to Rust, the paste of a picture
 // or a file, and the placeholder.
 @interface FSComposerText : NSTextView <NSTextViewDelegate>
@@ -214,14 +229,25 @@ static NSString *cstr(FSCStr s) {
     BOOL files = [board canReadObjectForClasses:@[NSURL.class]
                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     BOOL image = [board availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg"]] != nil;
-    if (files || image) {
+    if (files || (image && !FSBoardIsText(board))) {
         self.pastes++;
         if (self.notifyRust) self.notifyRust(FSCPaste, NULL, 0, 0, 0);
         // A copied file or picture only carries its name as text: that stays out.
         return;
     }
-    [self pasteAsPlainText:sender];
+    // Inserted here: AppKit's own plain paste ignores a board other than the
+    // general one and leaves the field untouched with these readable types.
+    NSString *text = [board stringForType:NSPasteboardTypeString];
+    if (!text.length || !self.isEditable) return;
+    text = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    text = [text stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    [self breakUndoCoalescing];
+    [self insertText:text replacementRange:self.selectedRange];
+    [self breakUndoCoalescing];
+    [self scrollRangeToVisible:self.selectedRange];
 }
+
+- (void)pasteAsPlainText:(id)sender { [self paste:sender]; }
 
 - (void)pasteAsRichText:(id)sender { [self paste:sender]; }
 

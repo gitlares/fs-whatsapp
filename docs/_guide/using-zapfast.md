@@ -27,8 +27,10 @@ Enter sends. Shift+Enter and Option+Enter both add a line on macOS. Turn off **E
 to make Enter add a line and send with Ctrl+Enter (Command+Enter on macOS).
 After five seconds without input, the text cursor stays visible without
 blinking; it starts blinking again when you use the window.
-Typing `:D` or `:-D` replaces the face with 😀. Lowercase names such as
-`:dog` still open the emoji suggestions. Pasted text stays literal.
+Typing `:D`, `:)`, `:(`, `:P`, `:O` or `:*` (also with a nose, as in `:-D`)
+replaces the face with its emoji at the start of a word or after punctuation.
+Lowercase `:d`, `:p` and `:o` change when you type a space after them, so
+names such as `:dog` still open the emoji suggestions.
 
 The emoji picker stays open while you choose emoji and closes when you send
 the text. Its search field finds emoji by name, by shortcode, and by
@@ -50,6 +52,8 @@ Linux applications.
 Use Ctrl+Shift+V (Option+Shift+Command+V on macOS) to paste only text, even when
 the clipboard also offers a picture or copied files. If there is no text,
 this shortcut inserts nothing.
+Text copied from Word, Excel, Numbers and similar apps pastes as text, even
+though they also offer a picture of it.
 Mentions in a group are written with `@`. Suggestions ignore accents and
 case, so `@jose` offers José. Choose **all** to mention
 everyone when the group's member list is available: the message shows `@all`,
@@ -451,6 +455,12 @@ A document shows its name on up to two lines, so files whose long names start
 alike can be told apart. A name longer than that is cut at the end of the
 second line; point at the document to see it whole.
 
+Click a document to read it inside FS Whats, on a card that grows from the
+message. One that is not on this computer yet downloads first and then opens,
+if you are still in that chat. Press Escape, the close button or the area
+around the card to return. The button at its top right opens the file in
+another app instead.
+
 Incoming attachments up to 64 MiB download when they enter view if automatic
 downloads are on, or on click. Visible stickers download automatically even
 when that setting is off. Larger attachments never download on their own:
@@ -597,7 +607,8 @@ the same position.
 
 Click a downloaded JPEG, PNG, or WebP photo to open it in the full-window
 viewer, with zoom (wheel, Ctrl+wheel, or a pinch, and a double-click between
-fitting the window and the original size) and **Copy image**. **Open in the
+fitting the window and the original size) and **Copy image**, also in the
+photo's right-click menu and with ⌘C. **Open in the
 viewer** in a photo's or a video's menu does the same. The chat's photos,
 videos and interactive-card images run along the bottom: click one, press the
 Left and Right arrow keys, or hover over the viewer and click the previous and
@@ -809,7 +820,8 @@ the left and right arrow keys. A post you see on screen is marked seen here,
 and the read receipt goes to the poster when read receipts are on for the
 number and its privacy setting allows them, as for chat messages. A status you
 posted from any of your devices appears under **My status**. A post's picture
-downloads in the background. A video downloads once you open its post and
+downloads in the background when automatic downloads are on, or else once you
+open its post. A video downloads once you open its post and
 then plays there, with the controls a video in a chat has (pause, seek, sound
 and speed); once it ends, click it to play it again. A picture or video that
 could not be downloaded offers **Try again** while the post is live. Posts
@@ -931,7 +943,8 @@ pages of inactive chats from memory. Scroll up to load them again from
 the local archive.
 
 Sending while reading older messages keeps your place. Use the
-newest-message button or `End` to return to the latest message when you are
+newest-message button (the arrow at the bottom right, with the number of unread
+messages) or `End` to return to the latest message when you are
 ready. After you send, the chat moves to the top of the chat list, and the list
 follows it there when it was already at or near the top. Scrolled further down,
 working through older chats, the list keeps your place.

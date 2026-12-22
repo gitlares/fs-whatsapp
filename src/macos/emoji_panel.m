@@ -95,6 +95,7 @@ static NSColor *col(const uint8_t *c) {
 @property(nonatomic, weak) FSEmojiController *owner;
 @property(nonatomic) NSInteger hovered; // column under the pointer, or -1
 @property(nonatomic) NSInteger selected; // column the keyboard is on, or -1
+@property(nonatomic, copy) NSString *pressed; // emoji the button went down on
 - (void)refresh;
 @end
 
@@ -428,9 +429,17 @@ static NSColor *col(const uint8_t *c) {
 - (void)mouseEntered:(NSEvent *)event { [self setHoverFrom:event]; }
 - (void)mouseMoved:(NSEvent *)event { [self setHoverFrom:event]; }
 - (void)mouseExited:(NSEvent *)event { [self setHoverFrom:nil]; }
-- (void)mouseUp:(NSEvent *)event {
+// Keep the press here: passed on, NSTableView tracks it and swallows the release.
+- (void)mouseDown:(NSEvent *)event {
     NSInteger column = [self columnAt:[self convertPoint:event.locationInWindow fromView:nil]];
-    if (column >= 0) [self.owner emit:1 text:self.item.emoji[column] a:self.item.first + column];
+    self.pressed = column >= 0 ? self.item.emoji[column] : nil;
+}
+- (void)mouseUp:(NSEvent *)event {
+    NSString *pressed = self.pressed;
+    self.pressed = nil;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger column = NSPointInRect(p, self.bounds) ? [self columnAt:p] : -1;
+    if (column >= 0 && [self.item.emoji[column] isEqualToString:pressed]) [self.owner emit:1 text:self.item.emoji[column] a:self.item.first + column];
 }
 
 - (void)drawRect:(NSRect)dirty {

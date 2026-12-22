@@ -190,25 +190,39 @@ pub fn banner(app: &App, area: [f32; 4]) -> [f32; 4] {
     [x, y + height, w, h - height]
 }
 
+/// The photo viewer alone covers the chat, so notices go above it.
+fn over_viewer(app: &App) -> bool {
+    app.image_preview.is_some()
+        && app.sticker_view.is_none()
+        && app.picture_edit.is_none()
+        && app.camera.is_none()
+}
+
 pub fn sync(app: &mut App, host: WindowHost<'_>, area: [f32; 4], ppp: f32) {
     let banner = STATE.with_borrow_mut(|s| s.pending.take());
     let Some(view) = host.view() else { return };
+    // Copying from the photo viewer must say whether it worked.
+    let viewing = over_viewer(app);
     if app.app_lock.is_locked()
         || app.accounts.get(app.active).is_none()
-        || app.media_overlay_up()
+        || (app.media_overlay_up() && !viewing)
         || (app.toasts.is_empty() && banner.is_none())
     {
         close();
         return;
     }
     let p = app.palette;
-    let bottom = super::conversation::bounds().map_or(area[1] + area[3] - 20., |r| r[1] - 12.);
+    let bottom = if viewing {
+        area[1] + area[3] - 110.
+    } else {
+        super::conversation::bounds().map_or(area[1] + area[3] - 20., |r| r[1] - 12.)
+    };
     let data = Display {
         owner: app.account().id.clone(),
         area,
         bottom,
         lifetime: INFO_TOAST_LIFETIME.as_secs_f32(),
-        banner: banner.filter(|_| !app.call_screen_up()),
+        banner: banner.filter(|_| !app.call_screen_up() && !viewing),
         messages: app.toasts.iter().map(Message::from).collect(),
         colors: [p.panel, p.text, p.accent, p.danger, p.secondary].map(rgba),
         copy: gettext(app.locale, "Copy this message").into_owned(),

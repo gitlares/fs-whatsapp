@@ -34,7 +34,12 @@ pub(super) fn action(app: &App, row: &Row, code: i32) -> Option<Action> {
     for (index, slide) in row.slides.iter().enumerate() {
         let child = parent.carousel.get(index)?;
         if code == slide.picture || code == slide.picture - 1 {
-            return picture(m, index, code == slide.picture, app.settings.auto_download);
+            return picture(
+                m,
+                index,
+                code == slide.picture,
+                app.account().settings.auto_download,
+            );
         }
         if let Some(i) = slide
             .buttons
@@ -73,7 +78,10 @@ fn picture(m: &Message, index: usize, manual: bool, auto: bool) -> Option<Action
                 card,
                 path: path.clone(),
             },
-            crate::image_preview::OpenTarget::External => Action::OpenFile(path.clone()),
+            crate::image_preview::OpenTarget::External => Action::PreviewFile {
+                chat,
+                path: path.clone(),
+            },
         });
     }
     if matches!(image.state, MediaState::Downloading)

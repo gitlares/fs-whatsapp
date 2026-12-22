@@ -69,6 +69,11 @@ final class HistoryOverlay: NSView {
     private lazy var close = button("xmark", "Ocultar las sugerencias de atajos", 4)
     private lazy var keys = button("keyboard", "Todos los atajos", 5)
     private var notice: HistoryNotice?
+    private let newestBody = TopDown()
+    private lazy var newestGlass = historyGlassSurface(newestBody)
+    private lazy var newest = button("arrow.down", "", 44)
+    private let unread = label(11, .semibold)
+    private var away = false
 
     func setFont(_ fonts: HistoryFonts) {
         name.font = fonts.font(ofSize: 14, weight: .semibold)
@@ -116,6 +121,55 @@ final class HistoryOverlay: NSView {
         addSubview(hint)
         addSubview(close)
         addSubview(keys)
+        newest.symbolConfiguration = .init(pointSize: 16, weight: .medium)
+        newestBody.addSubview(newest)
+        newestGlass.isHidden = true
+        addSubview(newestGlass)
+        unread.alignment = .center
+        unread.textColor = .white
+        unread.wantsLayer = true
+        unread.layer?.masksToBounds = true
+        unread.isHidden = true
+        addSubview(unread)
+    }
+
+    /// The way back to the newest message, while the reader is well above it.
+    func showNewest(_ show: Bool) {
+        guard show != away else { return }
+        away = show
+        newestGlass.isHidden = !show
+        unread.isHidden = !show || unread.stringValue.isEmpty
+        guard show, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        for view in [newestGlass, unread] {
+            view.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.15
+                view.animator().alphaValue = 1
+            }
+        }
+    }
+
+    private func applyNewest(_ f: FSHFrame, _ scale: CGFloat, _ area: NSRect) {
+        let side = 40 * scale
+        newestGlass.frame = NSRect(x: area.maxX - side - 18 * scale,
+                                   y: area.maxY - f.inset_bottom * scale - side - 12 * scale, width: side, height: side)
+        newestBody.frame = newestGlass.bounds
+        newest.frame = newestBody.bounds
+        roundHistoryGlass(newestGlass, side / 2)
+        newest.contentTintColor = historyColor(f.text)
+        let name = f.newest.string
+        if newest.toolTip != name {
+            newest.toolTip = name
+            newest.setAccessibilityLabel(name)
+        }
+        unread.stringValue = f.unread == 0 ? "" : f.unread > 99 ? "99+" : String(f.unread)
+        unread.isHidden = !away || unread.stringValue.isEmpty
+        unread.layer?.backgroundColor = historyColor(f.mention).cgColor
+        let height = ceil(unread.intrinsicContentSize.height) + 2
+        let width = max(height, ceil(unread.intrinsicContentSize.width) + 8)
+        unread.layer?.cornerRadius = height / 2
+        unread.frame = NSRect(x: newestGlass.frame.maxX - width + 4, y: newestGlass.frame.minY - 6,
+                              width: width, height: height)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -129,11 +183,16 @@ final class HistoryOverlay: NSView {
         notify?(Int32(sender.tag), 0)
     }
 
-    func refresh(_ text: HistoryText, scroll: NSScrollView) { frost.refresh(text, scroll: scroll) }
+    func releaseBuffers() { frost.releaseBuffers() }
+
+    func refresh(_ text: HistoryText, scroll: NSScrollView, preview: NSRect?) {
+        frost.refresh(text, scroll: scroll, preview: preview)
+    }
 
     func apply(_ f: FSHFrame, scale: CGFloat, area: NSRect, scroll: NSScrollView) -> Bool {
         applyChip(f.chip, scale)
         applyHint(f.hint, scale)
+        applyNewest(f, scale, area)
         if f.hidden == 0 && (f.drop_title.len > 0 || f.status.len > 0) {
             let view = notice ?? HistoryNotice()
             if notice == nil {

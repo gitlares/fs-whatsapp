@@ -384,6 +384,15 @@ const GIF_TIMEOUT: Duration = Duration::from_secs(30);
 /// 2 GiB video still has over four hours.
 const ATTACHMENT_SLOWEST_RATE: u64 = 128 * 1024;
 
+/// Decodes a picture by its content: a sender can name a PNG `.jpg`.
+fn open_picture(path: &std::path::Path) -> Result<image::DynamicImage, String> {
+    image::ImageReader::open(path)
+        .and_then(image::ImageReader::with_guessed_format)
+        .map_err(|error| error.to_string())?
+        .decode()
+        .map_err(|error| error.to_string())
+}
+
 /// Publishing bytes is not success until their archive reference has been accepted.
 fn confirmed_download(
     path: PathBuf,
@@ -1356,6 +1365,7 @@ pub async fn run(
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
         preferred_devices,
+        auto_download: false,
         wa_sender,
         me_pn: None,
         me_lid: None,
@@ -2105,6 +2115,8 @@ struct Worker {
     call_devices: crate::calls::DeviceList,
     /// The microphone, speaker and camera picked in Settings, which every call starts on.
     preferred_devices: crate::settings::DevicePreferences,
+    /// Whether this account downloads status pictures as they arrive.
+    auto_download: bool,
 }
 
 /// A queued forward: where it goes, the protobuf, and its disappearing timer.
@@ -8383,6 +8395,7 @@ impl Worker {
                 let _ = self.fetch_older(chat, explicit, false);
             }
             Command::ReloadHistory { chat, message } => self.reload_history(chat, message),
+            Command::SetAutoDownload(on) => self.auto_download = on,
             Command::SetHistoryPrefetch { on, focused } => {
                 self.prefetch.configure(on, focused);
             }
@@ -9039,17 +9052,15 @@ impl Worker {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
                 tokio::task::spawn_blocking(move || {
-                    let result = image::open(&path)
-                        .map_err(|error| error.to_string())
-                        .map(|img| {
-                            let rgba = img.to_rgba8();
-                            let (width, height) = rgba.dimensions();
-                            crate::model::DecodedImage {
-                                width: width as usize,
-                                height: height as usize,
-                                bytes: rgba.into_raw(),
-                            }
-                        });
+                    let result = open_picture(&path).map(|img| {
+                        let rgba = img.to_rgba8();
+                        let (width, height) = rgba.dimensions();
+                        crate::model::DecodedImage {
+                            width: width as usize,
+                            height: height as usize,
+                            bytes: rgba.into_raw(),
+                        }
+                    });
                     let _ = events.send(Event::ClipboardImage(result));
                     waker.wake();
                 });
@@ -17552,6 +17563,18 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_copied_whatever_its_extension_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        image::RgbaImage::new(3, 2)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let picture = open_picture(&path).unwrap();
+        assert_eq!((picture.width(), picture.height()), (3, 2));
+        assert!(open_picture(&dir.path().join("missing.jpg")).is_err());
+    }
+
+    #[test]
     fn the_download_deadline_grows_with_the_file() {
         assert_eq!(attachment_deadline(None), ATTACHMENT_TIMEOUT);
         assert_eq!(attachment_deadline(Some(1024)), ATTACHMENT_TIMEOUT);
@@ -22712,6 +22735,7 @@ mod receipt_tests {
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),
             preferred_devices: crate::settings::DevicePreferences::default(),
+            auto_download: false,
             wa_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,

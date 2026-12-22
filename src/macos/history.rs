@@ -195,6 +195,8 @@ mod native {
         mode: u8,
         items: *const FfiItem,
         item_count: usize,
+        reuse_start: usize,
+        reuse_count: usize,
         scroll_bottom: u8,
         scroll_key: u64,
         page: i8,
@@ -231,6 +233,9 @@ mod native {
         drop_title: FfiStr,
         drop_chat: FfiStr,
         list_label: FfiStr,
+        newest: FfiStr,
+        unread: u32,
+        tail: u8,
     }
 
     #[repr(C)]
@@ -669,6 +674,7 @@ mod native {
         let same_chat = plan
             .as_ref()
             .is_some_and(|p| STATE.with_borrow(|state| p.matches(state)));
+        let mut reuse = 0..0;
         let update = match &plan {
             Some(plan) => STATE.with_borrow_mut(|state| {
                 let new_chat = !plan.matches(state);
@@ -730,6 +736,9 @@ mod native {
                 } else {
                     slice
                 };
+                if !reset && (edge_up || edge_down) && state.revision == plan.revision {
+                    reuse = history_rows::reusable_text(&state.sent, &slice);
+                }
                 state.held = Some(held);
                 state.revision = plan.revision;
                 state.inter = inter;
@@ -1078,7 +1087,11 @@ mod native {
             .as_ref()
             .and_then(|_| app.current_chat())
             .map(|chat| app.chat_title(chat));
+        let newest = crate::i18n::gettext(app.locale, "Newest message");
         let frame = FfiFrame {
+            newest: FfiStr::of(&newest),
+            unread: app.current_chat().map_or(0, |chat| chat.unread),
+            tail: u8::from(STATE.with_borrow(|s| s.held.is_none_or(|held| held.tail))),
             list_label: FfiStr::of(&requests.list_label),
             status: status.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
             drop_title: drop_title.as_deref().map_or(FfiStr::EMPTY, FfiStr::of),
@@ -1098,6 +1111,8 @@ mod native {
             mode,
             items: items.as_ptr(),
             item_count: items.len(),
+            reuse_start: reuse.start,
+            reuse_count: if mode == 1 { reuse.len() } else { 0 },
             scroll_bottom: u8::from(requests.bottom),
             scroll_key: requests.key,
             page: requests.page,
@@ -1128,7 +1143,7 @@ mod native {
             cutout_count: cutouts.len(),
             selecting: u8::from(selection.is_some()),
             same_chat: u8::from(same_chat),
-            auto_download: u8::from(app.settings.auto_download),
+            auto_download: u8::from(app.account().settings.auto_download),
             blocked: u8::from(blocked(app, viewport.popup) || modal),
             shade: if modal {
                 palette.shadow.to_srgba_unmultiplied()
@@ -1609,6 +1624,7 @@ mod native {
                     }
                 }
                 4 => app.actions.push(Action::SetShortcutHints(false)),
+                44 => app.actions.push(Action::ScrollToBottom),
                 5 => app.actions.push(Action::ShowDialog(Dialog::Shortcuts)),
                 // Reaction, reply and forward: the hover controls' actions.
                 // A right click: the message's menu, popped after the frame.
@@ -1747,6 +1763,19 @@ mod native {
         let mut entries = Vec::new();
         if crate::ui::conversation::can_reply(&message.content) {
             entries.push((label("Reply"), Some(Action::Reply(id.to_owned()))));
+            if let Some(sender) = message.private_reply_recipient()
+                && app.chat(sender).is_none_or(|target| {
+                    !target.read_only && (!target.locked || app.locked_folder_open())
+                })
+            {
+                entries.push((
+                    label("Reply privately"),
+                    Some(Action::ReplyPrivately {
+                        chat: chat.to_owned(),
+                        message: id.to_owned(),
+                    }),
+                ));
+            }
         }
         if let Some(copy) =
             crate::ui::conversation::copy_key_action(message, &|id| app.mention_name(id))
@@ -1838,6 +1867,62 @@ mod native {
         crate::swift_bridge::history_menu_host()
             .choose(items, probe)
             .map(|index| index as usize)
+    }
+
+    #[test]
+    fn private_reply_menu_opens_the_sender_with_the_group_quote_without_sending() {
+        use crate::model::Action;
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        crate::demo::populate(&mut app);
+        crate::demo::apply_flags(&mut app, Some("private-reply-menu"));
+        let group = app.open_chat.clone().unwrap();
+        let title = crate::i18n::gettext(app.locale, "Reply privately");
+        let message = "group-photo";
+        let sender = app.conversations[&group]
+            .message(message)
+            .unwrap()
+            .sender
+            .clone();
+        let mut menu = message_menu(&app, &group, message).unwrap();
+        assert!(matches!(menu[0].1, Some(Action::Reply(_))));
+        assert_eq!(menu[1].0, title);
+        assert!(
+            matches!(&menu[1].1, Some(Action::ReplyPrivately { chat, message: id })
+            if chat == &group && id == message)
+        );
+        assert!(
+            message_menu(&app, &group, "group-reply")
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == &title)
+        );
+        app.backend.record_demo_commands();
+        app.actions.push(menu.remove(1).1.unwrap());
+        app.apply_actions(&crate::app::NativeHost::default());
+        assert_eq!(app.open_chat.as_deref(), Some(sender.as_str()));
+        let quote = app.reply_to.as_ref().unwrap();
+        assert_eq!(quote.chat.as_deref(), Some(group.as_str()));
+        assert_eq!(quote.id, message);
+        assert!(app.focus_composer);
+        assert!(!app.backend.take_demo_commands().iter().any(|cmd| matches!(
+            cmd,
+            crate::backend::Command::SendText { .. } | crate::backend::Command::SendFiles { .. }
+        )));
+        app.chats
+            .iter_mut()
+            .find(|c| c.id == sender)
+            .unwrap()
+            .locked = true;
+        assert!(
+            message_menu(&app, &group, message)
+                .unwrap()
+                .iter()
+                .all(|(name, _)| name != &title)
+        );
     }
 
     #[test]
@@ -2147,7 +2232,8 @@ mod native {
         assert!(click(&app, row.slides[1].picture).is_none());
         let remote = render(&app);
         let code = remote.slides[1].picture;
-        app.settings.auto_download = false;
+        app.settings.auto_download = true; // Legacy default disagrees with this account.
+        app.account_mut().settings.auto_download = false;
         assert!(carousel::action(&app, &remote, code - 1).is_none());
         assert!(matches!(
             carousel::action(&app, &remote, code),
@@ -2157,7 +2243,8 @@ mod native {
                 ..
             })
         ));
-        app.settings.auto_download = true;
+        app.settings.auto_download = false;
+        app.account_mut().settings.auto_download = true;
         assert!(matches!(
             carousel::action(&app, &remote, code - 1),
             Some(Action::Download {
@@ -2349,7 +2436,10 @@ mod native {
         );
         app.actions.clear();
         media::handle(&mut app, &chat, &rows[0], 17);
-        assert!(matches!(app.actions.pop(), Some(Action::OpenFile(_))));
+        assert!(matches!(
+            app.actions.pop(),
+            Some(Action::PreviewFile { .. })
+        ));
         media::handle(&mut app, &chat, &rows[5], 17);
         assert!(matches!(app.actions.pop(), Some(Action::PreviewSticker(_))));
         for row in &rows[1..5] {
@@ -2434,7 +2524,7 @@ mod native {
         ));
         assert!(matches!(
             click(&mut app, 17, "media-file"),
-            Some(Action::OpenFile(_))
+            Some(Action::PreviewFile { .. })
         ));
         assert!(
             matches!(click(&mut app,17,"media-link"),Some(Action::OpenUrl(url)) if url=="https://example.org/mission")
@@ -2460,6 +2550,27 @@ mod native {
                 .any(|(_, entry)| matches!(entry, Some(Action::ShowFileInFolder { .. })))
         );
         assert!(click(&mut app, 18, "media-file").is_none());
+        // An uncached photo must wait for a click when the account opts out.
+        let photo = app
+            .conversations
+            .get_mut(&chat)
+            .unwrap()
+            .message_mut("media-photo")
+            .unwrap()
+            .content
+            .media_mut()
+            .unwrap();
+        photo.path = None;
+        photo.state = crate::model::MediaState::Idle;
+        STATE.with_borrow_mut(|s| s.sent = Rc::new(plan.rows(&app, end - 12..end).unwrap()));
+        app.settings.auto_download = true;
+        app.account_mut().settings.auto_download = false;
+        assert!(click(&mut app, 18, "media-photo").is_none());
+        assert!(matches!(
+            click(&mut app, 17, "media-photo"),
+            Some(Action::Download { manual: true, message, .. }) if message == "media-photo"
+        ));
+
         let refresh = |app: &mut App, size| {
             let msg = app
                 .conversations
@@ -2475,16 +2586,17 @@ mod native {
             STATE.with_borrow_mut(|s| s.sent = Rc::new(plan.rows(app, end - 1..end).unwrap()));
         };
         refresh(&mut app, u64::MAX);
-        app.settings.auto_download = true;
+        app.account_mut().settings.auto_download = true;
         assert!(click(&mut app, 18, "media-audio").is_none());
         refresh(&mut app, 32);
-        app.settings.auto_download = false;
+        app.account_mut().settings.auto_download = false;
         assert!(click(&mut app, 18, "media-audio").is_none());
         assert!(matches!(
             click(&mut app, 17, "media-audio"),
             Some(Action::Download { manual: true, .. })
         ));
-        app.settings.auto_download = true;
+        app.settings.auto_download = false;
+        app.account_mut().settings.auto_download = true;
         assert!(matches!(
             click(&mut app, 18, "media-audio"),
             Some(Action::Download { manual: false, .. })

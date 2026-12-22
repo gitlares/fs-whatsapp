@@ -314,9 +314,10 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
     let Some(media) = content.media() else { return };
     let Some(path) = media.path.clone() else {
         let auto = kind == 18
-            && app.settings.auto_download
+            && app.account().settings.auto_download
             && media.is_within_download_limit()
             && matches!(media.state, MediaState::Idle);
+        let document = matches!(content, Content::Document { .. });
         let play = kind == 17 && matches!(content, Content::Video { gif: false, .. });
         if (kind == 17 || auto) && !matches!(media.state, MediaState::Downloading) {
             app.actions.push(Action::Download {
@@ -325,6 +326,10 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
                 manual: !auto,
                 card: None,
             });
+        }
+        if kind == 17 && document {
+            app.actions
+                .push(Action::PreviewFileWhenDownloaded(id.clone()));
         }
         if play {
             app.actions.push(Action::PlayVideoWhenDownloaded(id));
@@ -340,12 +345,17 @@ pub(super) fn handle(app: &mut App, chat: &str, row: &Row, kind: i32) {
                     message: id,
                     card: None,
                 },
-                crate::image_preview::OpenTarget::External => Action::OpenFile(path),
+                crate::image_preview::OpenTarget::External => Action::PreviewFile {
+                    chat: chat.into(),
+                    path,
+                },
             }
         }
-        (17, Content::Document { .. }) => Action::OpenFile(path),
+        (17, Content::Document { .. } | Content::Video { gif: true, .. }) => Action::PreviewFile {
+            chat: chat.into(),
+            path,
+        },
         (17, Content::Sticker { .. }) => Action::PreviewSticker(path),
-        (17, Content::Video { gif: true, .. }) => Action::OpenFile(path),
         (17, Content::Video { .. }) => Action::PlayVideo { message: id, path },
         (
             24,

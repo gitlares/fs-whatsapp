@@ -187,15 +187,20 @@ struct HistoryTests {
         tiny.unlockFocus()
         var ready = false
         let previous = text.previewReady
-        text.previewReady = { ready = true }
         defer { text.previewReady = previous }
         Array(tiny.tiffRepresentation!).withUnsafeBufferPointer { bytes in
             send(1, 83, 1, thumbnail: bytes)
             text.sizeToFit()
             text.scrollToBeginningOfDocument(nil)
             let first = card(83)
+            text.previewReady = { [weak first] rect in
+                check(!rect.isEmpty && rect == first?.rect)
+                ready = true
+            }
+            // Use the new document's visible origin after scrolling to the top.
+            let visible = NSRect(origin: NSPoint(x: 10, y: text.visibleRect.minY + 10), size: area.size)
             previewSurface.lockFocusFlipped(true)
-            first.paint(area, in: text)
+            first.paint(visible, in: text)
             previewSurface.unlockFocus()
             let limit = Date().addingTimeInterval(2)
             while !ready && Date() < limit {
@@ -724,7 +729,7 @@ struct HistoryTests {
                         frame.mode = mode
                         frame.items = rows.baseAddress
                         frame.item_count = rows.count
-                        check(syncHistory(view, &frame, &state, { _, _ in }))
+                        check(syncHistory(view, &frame, &state, { HistoryTests.event = ($0, $1) }))
                         frame.items = nil
                         frame.item_count = 0
                     }
@@ -744,6 +749,19 @@ struct HistoryTests {
         sync(0, 0..<0)
         check(scroll.accessibilityLabel() != "Messages with Ada")
         let text = scroll.documentView as! HistoryText
+        // Recenter in both directions. The retained text and its row keys
+        // must match a fresh rebuild, including emoji and inline line breaks.
+        let original = NSAttributedString(attributedString: text.document)
+        frame.same_chat = 1
+        frame.reuse_start = 30
+        frame.reuse_count = 50
+        sync(1, 70..<150)
+        check(text.start(of: 70) == 0 && text.start(of: 149) != nil && text.start(of: 150) == nil)
+        frame.reuse_start = 0
+        sync(1, 100..<180)
+        check(text.document.isEqual(to: original))
+        frame.reuse_count = 0
+        frame.same_chat = 0
         let start = text.start(of: 110)!
         func copied(until key: UInt64) -> String? {
             text.setSelectedRange(NSRange(location: start, length: text.start(of: key)! - start))
@@ -799,6 +817,33 @@ struct HistoryTests {
         let y = text.lineY(text.start(of: anchor)!) - state.offset
         check(state.at_bottom == 0 && abs(text.lineY(text.start(of: 130)!) - state.offset - 68) <= 1)
         let held = state.offset
+        // With both strips over messages, a preview in the middle should
+        // draw neither strip. One at the top only needs the upper strip.
+        do {
+            let frost = HistoryFrost()
+            let bands = NSView(frame: scroll.frame)
+            frost.attach(to: bands)
+            var f = frame
+            f.band.shown = 1
+            f.band.rect = (0, 0, 700, 60)
+            f.bottom_band.shown = 1
+            f.bottom_band.rect = (0, 450, 700, 50)
+            let mask = scroll.layer?.mask
+            defer { scroll.layer?.mask = mask }
+            check(frost.apply(f, scale: 1, area: bands.bounds, scroll: scroll))
+            func rendered() -> [Bool] {
+                bands.subviews.map { $0.layer?.sublayers?.first?.contents != nil }
+            }
+            let middle = NSRect(x: 20, y: held + 150, width: 100, height: 80)
+            frost.refresh(text, scroll: scroll, preview: middle)
+            check(rendered() == [false, false])
+            frost.refresh(text, scroll: scroll, preview: middle.offsetBy(dx: 0, dy: -140))
+            check(rendered() == [true, false])
+            frost.refresh(text, scroll: scroll, preview: nil)
+            check(rendered() == [true, true])
+            frost.releaseBuffers()
+            check(rendered() == [false, false])
+        }
         frame.selecting = 1
         [UInt64(130)].withUnsafeBufferPointer { ids in
             frame.selected = ids.baseAddress
@@ -878,9 +923,23 @@ struct HistoryTests {
         RunLoop.current.run(until: Date().addingTimeInterval(0.30))
         sync(0, 0..<0)
         check(state.offset > oldOffset && state.at_bottom == 0)
+        func newest() -> NSButton? {
+            func find(_ view: NSView) -> NSButton? {
+                if let button = view as? NSButton, button.tag == 44 { return button }
+                return view.subviews.lazy.compactMap(find).first
+            }
+            return find(surface).flatMap { $0.isHiddenOrHasHiddenAncestor ? nil : $0 }
+        }
+        frame.tail = 0
+        sync(0, 0..<0)
+        check(newest() != nil)
+        event = nil
+        newest()?.performClick(nil)
+        check(event?.0 == 44)
+        frame.tail = 1
         frame.scroll_bottom = 1
         sync(0, 0..<0)
-        check(state.at_bottom == 1)
+        check(state.at_bottom == 1 && newest() == nil)
         frame.scroll_bottom = 0
         check(syncHistory(view, nil, &state, { _, _ in }) && scroll.isHidden)
         sync(0, 0..<0)

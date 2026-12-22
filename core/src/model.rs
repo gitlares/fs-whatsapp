@@ -3195,9 +3195,9 @@ pub enum Action {
     RetryStatusMedia {
         id: String,
     },
-    /// The viewer shows a video status that has not downloaded yet: it is
-    /// asked for once.
-    FetchStatusVideo {
+    /// The viewer shows a picture or video status that has not downloaded
+    /// yet: it is asked for once.
+    FetchStatusMedia {
         id: String,
     },
     /// Answers the ringing incoming call.
@@ -3369,6 +3369,9 @@ pub enum Action {
     },
     /// Plays a video in the open chat once its download finishes.
     PlayVideoWhenDownloaded(String),
+    /// Previews a document in the open chat once the download its click
+    /// started finishes.
+    PreviewFileWhenDownloaded(String),
     /// Jumps to a fraction from 0 to 1 of the playing video.
     SeekVideo {
         message: String,
@@ -3430,6 +3433,12 @@ pub enum Action {
     PreviewSticker(PathBuf),
     CloseStickerPreview,
     OpenFile(PathBuf),
+    /// Shows a downloaded file inside FS Whats with Quick Look. An empty chat
+    /// belongs to no conversation.
+    PreviewFile {
+        chat: ChatId,
+        path: PathBuf,
+    },
     /// Opens FS Whats's log, or shows it in its folder when no application
     /// takes it, and says so when neither works.
     OpenLog(PathBuf),

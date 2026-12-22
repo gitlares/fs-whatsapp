@@ -587,8 +587,8 @@ fn active_mention(text: &str, start: Option<usize>, cursor: usize) -> Option<(us
     (!query.contains(['@', '\n'])).then_some((end, query))
 }
 
-/// Exact typed faces take precedence over shortcode search. Keep lowercase
-/// prefixes available to finish names such as :dog or :pizza.
+/// Exact typed faces take precedence over shortcode search. A lowercase one
+/// waits for the space after it, so :d can still become :dog.
 fn typed_face(text: &str, cursor: usize) -> Option<Action> {
     use unicode_segmentation::UnicodeSegmentation;
     let end = text
@@ -599,6 +599,10 @@ fn typed_face(text: &str, cursor: usize) -> Option<Action> {
         return None;
     }
     let before = &text[..end];
+    let (before, spaced) = before
+        .strip_suffix(' ')
+        .map_or((before, false), |face| (face, true));
+    let end = before.len();
     let start = before
         .len()
         .checked_sub(3)
@@ -606,6 +610,11 @@ fn typed_face(text: &str, cursor: usize) -> Option<Action> {
         .or_else(|| before.len().checked_sub(2))?;
     let face = before.get(start..)?;
     let emoji = match face {
+        ":d" | ":-d" if spaced => "😀",
+        ":p" | ":-p" if spaced => "😛",
+        ":o" | ":-o" if spaced => "😮",
+        // Already offered when it was typed, and perhaps undone since.
+        _ if spaced => return None,
         ":D" | ":-D" => "😀",
         ":)" | ":-)" => "🙂",
         ":(" | ":-(" => "🙁",
@@ -615,7 +624,7 @@ fn typed_face(text: &str, cursor: usize) -> Option<Action> {
         _ => return None,
     };
     if let Some(prev) = before[..start].graphemes(true).next_back()
-        && !prev.starts_with(char::is_whitespace)
+        && (prev == ":" || prev.starts_with(char::is_alphanumeric))
         && crate::emoji::lookup(prev).is_none()
     {
         return None;
@@ -2657,6 +2666,28 @@ END:VCARD"
             Action::InsertEmojiCompletion { emoji, .. } if emoji == "😀"
         )));
         crate::macos::composer::close();
+    }
+
+    #[test]
+    fn typed_faces_follow_punctuation_and_lowercase_ones_wait_for_a_space() {
+        let face = |text: &str| match typed_face(text, text.chars().count()) {
+            Some(Action::InsertEmojiCompletion { emoji, start, end }) => {
+                Some((emoji, text[start..end].to_owned()))
+            }
+            _ => None,
+        };
+        let found = |emoji: &str, typed: &str| Some((emoji.to_owned(), typed.to_owned()));
+        assert_eq!(face(":D"), found("😀", ":D"));
+        assert_eq!(face("hola!:D"), found("😀", ":D"));
+        assert_eq!(face("¿sí?:-("), found("🙁", ":-("));
+        assert_eq!(face("😀:("), found("🙁", ":("));
+        assert_eq!(face("hola :d "), found("😀", ":d"));
+        assert_eq!(face(":-p "), found("😛", ":-p"));
+        for text in [
+            ":d", ":dog ", "hola :D ", "nota:(", "12:)", "::)", " ", "", "ñ ",
+        ] {
+            assert_eq!(face(text), None, "{text:?}");
+        }
     }
 
     #[test]

@@ -322,7 +322,7 @@ final class HistoryText: NSTextView {
             setNeedsDisplay(cell.rect)
         }
     }
-    var previewReady: (() -> Void)?
+    var previewReady: ((NSRect) -> Void)?
     private(set) var motionKey: UInt64 = 0
     private(set) var elapsed: UInt32 = 0
     private(set) var audioKey: UInt64 = 0
@@ -537,6 +537,17 @@ final class HistoryText: NSTextView {
         var next = 0
         for (index, item) in items.enumerated() {
             if index < next { continue }
+            // Rust verified these rows against the last window. Copy the
+            // formatted run once, before replacing the old TextKit document.
+            if f.mode == 1, f.same_chat != 0, index == f.reuse_start,
+               f.reuse_count > 0, f.reuse_count <= items.count - index,
+               let first = start(of: item.key),
+               let last = start(of: items[index + f.reuse_count - 1].key), last >= first {
+                let end = NSMaxRange(document.mutableString.paragraphRange(for: NSRange(location: last, length: 0)))
+                chunk.append(document.attributedSubstring(from: NSRange(location: first, length: end - first)))
+                next = index + f.reuse_count
+                continue
+            }
             let key = NSNumber(value: item.key)
             if item.kind != 0 {
                 chunk.append(NSAttributedString(string: item.text.inline + "\n", attributes: [
@@ -977,7 +988,10 @@ final class HistoryText: NSTextView {
         }
         if let (key, _, _) = hit(point), let cell = visibleCards.first(where: { $0.key == key }),
            let action = cell.action(at: point) {
-            if event.clickCount == 1 { notify?(action, Int64(bitPattern: key)) }
+            if event.clickCount == 1 {
+                if action == 17 { cell.markOrigin(in: self) }
+                notify?(action, Int64(bitPattern: key))
+            }
             return
         }
         if event.clickCount == 2, let (key, _, _) = hit(point, beside: true), !isCall(at: point) {

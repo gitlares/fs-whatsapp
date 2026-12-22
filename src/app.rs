@@ -34,6 +34,20 @@ fn download_notice(locale: crate::i18n::Locale, error: String) -> String {
     }
 }
 
+/// How long a click on a document still opens it once downloaded. Later, a
+/// preview would interrupt whatever came next.
+const FILE_WAIT: Duration = Duration::from_secs(30);
+
+/// What the Quick Look card belongs to: it leaves with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QuickLook {
+    Staged(AttachmentId),
+    Message {
+        account: crate::model::AccountId,
+        chat: ChatId,
+    },
+}
+
 pub use crate::model::PAGE;
 /// Minimum delay between phone history requests.
 const PHONE_COOLDOWN: Duration = Duration::from_secs(6);
@@ -440,6 +454,8 @@ pub struct App {
     pub(crate) video_status: Option<String>,
     /// Video to play once its download finishes.
     video_wanted: Option<(ChatId, String)>,
+    /// The document a click asked to see once it is downloaded, and when.
+    file_wanted: Option<(ChatId, String, Instant)>,
     /// The replied message the keys asked to go to while it was not loaded:
     /// the list moves to it once history brings it, and stays put until then.
     pending_follow: Option<PendingFollow>,
@@ -503,7 +519,7 @@ pub struct App {
     /// The staged picture being cropped, while the cropper is open.
     pub picture_edit: Option<crate::model::PictureEdit>,
     markup: Option<Box<crate::macos::markup::Session>>,
-    quick_look: Option<AttachmentId>,
+    quick_look: Option<QuickLook>,
     /// The staged picture whose size was asked for, and whose cropper that
     /// answer may still open. A size that arrives for anything else has been
     /// overtaken by a cancellation or by another picture, and opening the
@@ -1423,6 +1439,7 @@ impl App {
             video_chat: None,
             video_status: None,
             video_wanted: None,
+            file_wanted: None,
             pending_follow: None,
             voice_chat: None,
             voice_clip_chat: None,
@@ -1808,6 +1825,7 @@ impl App {
         self.video_chat = None;
         self.video_status = None;
         self.video_wanted = None;
+        self.file_wanted = None;
         self.motion_playing = None;
         self.voice_chat = None;
         self.voice_clip_chat = None;
@@ -5366,7 +5384,7 @@ impl App {
                 self.statuses_loaded = false;
                 self.status_viewer = None;
                 self.status_index = 0;
-                self.status_videos_asked.clear();
+                self.status_media_asked.clear();
                 self.status_composing = false;
                 self.status_text.clear();
                 self.status_image = None;
@@ -6316,6 +6334,16 @@ impl App {
         // Playback waits belong to the account on screen.
         let want_video = want_video && !self.events_hidden;
         let want_voice = want_voice && !self.events_hidden;
+        let want_file = !self.events_hidden
+            && self
+                .file_wanted
+                .take_if(|(wanted_chat, wanted, _)| wanted_chat == chat && wanted == id)
+                .is_some_and(|(_, _, since)| since.elapsed() < FILE_WAIT)
+            && open
+            && self.chat_view()
+            && !self.window_hidden
+            && self.dialog.is_none()
+            && !self.media_overlay_up();
         let applied = {
             let Some(message) = self
                 .conversations
@@ -6342,7 +6370,12 @@ impl App {
         };
         match applied {
             Ok(path) => {
-                if want_video {
+                if want_file {
+                    self.actions.push(Action::PreviewFile {
+                        chat: chat.to_owned(),
+                        path,
+                    });
+                } else if want_video {
                     self.video_wanted = None;
                     self.actions.push(Action::PlayVideo {
                         message: id.to_owned(),
@@ -7429,6 +7462,11 @@ impl App {
             if suspended && account.prefetch_sent.is_none() {
                 continue;
             }
+            let auto = account.settings.auto_download;
+            if account.auto_download_sent != Some(auto) {
+                account.backend.send(Command::SetAutoDownload(auto));
+                account.auto_download_sent = Some(auto);
+            }
             let on = account.settings.history_prefetch && !suspended;
             let focused = if !suspended && index == active {
                 account.open_chat.as_ref()
@@ -7934,11 +7972,11 @@ impl App {
                 });
             }
             Action::RetryStatusMedia { id } => {
-                self.status_videos_asked.insert(id.clone());
+                self.status_media_asked.insert(id.clone());
                 self.backend.send(Command::FetchStatusMedia { id });
             }
-            Action::FetchStatusVideo { id } => {
-                if self.status_videos_asked.insert(id.clone()) {
+            Action::FetchStatusMedia { id } => {
+                if self.status_media_asked.insert(id.clone()) {
                     self.backend.send(Command::FetchStatusMedia { id });
                 }
             }
@@ -8328,7 +8366,7 @@ impl App {
                         host,
                     );
                 } else {
-                    self.actions.push(Action::OpenFile(path));
+                    self.actions.push(Action::PreviewFile { chat, path });
                 }
             }
             Action::ZoomImageBy(factor) => {
@@ -8496,6 +8534,21 @@ impl App {
             Action::OpenFile(path) => self.open_in_another_app(path, |path| {
                 open::that_detached(path).map_err(|error| error.to_string())
             }),
+            Action::PreviewFile { chat, path } => {
+                self.file_wanted = None;
+                let locale = self.locale;
+                let mut shown = false;
+                self.open_in_another_app(path, |path| {
+                    shown = crate::macos::preview(path, locale);
+                    shown.then_some(()).ok_or_else(|| "Quick Look".to_owned())
+                });
+                if shown {
+                    self.quick_look = Some(QuickLook::Message {
+                        account: self.account().id.clone(),
+                        chat,
+                    });
+                }
+            }
             Action::OpenLog(path) => self.backend.send(Command::OpenLog(path)),
             Action::ExportChat {
                 chat,
@@ -9043,8 +9096,8 @@ impl App {
                 if let Some(at) = self.staged_at(target)
                     && let Pending::File(path) | Pending::Document(path) = &self.pending[at].item
                 {
-                    if crate::macos::preview(path) {
-                        self.quick_look = Some(target);
+                    if crate::macos::preview(path, self.locale) {
+                        self.quick_look = Some(QuickLook::Staged(target));
                     } else {
                         self.toast(
                             crate::i18n::gettext(self.locale, "Could not open the file: {error}")
@@ -9145,6 +9198,12 @@ impl App {
                 self.voice_chat = None;
                 self.voice_wanted = None;
                 self.video_wanted = self.open_chat.clone().map(|chat| (chat, message));
+            }
+            Action::PreviewFileWhenDownloaded(message) => {
+                self.file_wanted = self
+                    .open_chat
+                    .clone()
+                    .map(|chat| (chat, message, Instant::now()));
             }
             Action::SeekVideo { message, fraction } => self.video.seek(&message, fraction),
             Action::ToggleVideoSound => self.video.toggle_mute(),
@@ -9304,8 +9363,14 @@ impl App {
                     && self.composer.is_char_boundary(start)
                     && self.composer.is_char_boundary(end)
                 {
+                    // Text typed past the replaced part, such as a space, keeps the caret.
+                    let after = host
+                        .cursor()
+                        .unwrap_or(0)
+                        .saturating_sub(self.composer[..end].chars().count());
                     self.composer.replace_range(start..end, &emoji);
-                    let cursor = self.composer[..start].chars().count() + emoji.chars().count();
+                    let cursor =
+                        self.composer[..start].chars().count() + emoji.chars().count() + after;
                     host.select(cursor, cursor);
                     self.remember_emoji(&emoji);
                     self.focus_composer = true;
@@ -11089,12 +11154,18 @@ impl App {
             self.window_focused = false;
         }
         self.tick_app_lock(host);
-        if let Some(id) = self.quick_look
+        if let Some(shown) = &self.quick_look
             && !crate::macos::preview_active(
                 self.window_hidden
                     || self.app_lock.is_locked()
-                    || !self.chat_view()
-                    || self.staged_at(id).is_none(),
+                    || match shown {
+                        QuickLook::Staged(id) => !self.chat_view() || self.staged_at(*id).is_none(),
+                        QuickLook::Message { account, chat } => {
+                            *account != self.account().id
+                                || (!chat.is_empty()
+                                    && self.open_chat.as_deref() != Some(chat.as_str()))
+                        }
+                    },
             )
         {
             self.quick_look = None;
@@ -11268,6 +11339,7 @@ impl App {
         self.voice_chat = None;
         self.voice_wanted = None;
         self.video_wanted = None;
+        self.file_wanted = None;
         // A replied message is never found over the lock screen.
         self.pending_follow = None;
         self.dropping = false;
@@ -12205,8 +12277,14 @@ impl App {
         {
             return;
         }
+        let image = || {
+            if crate::macos::composer::clipboard_is_text() {
+                return Err("the picture is of the copied text".to_owned());
+            }
+            clipboard_image()
+        };
         if !cfg!(test)
-            && let Ok(contents) = clipboard_contents(clipboard_files, clipboard_image)
+            && let Ok(contents) = clipboard_contents(clipboard_files, image)
         {
             self.stage_clipboard(contents);
         } else if let Some(text) = host.clipboard() {
@@ -18204,7 +18282,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_media_falls_back_to_the_external_opener() {
+    fn unsupported_media_falls_back_to_quick_look() {
         let ctx = NativeHost::default();
         let mut app = app();
         let file = tempfile::NamedTempFile::with_suffix(".heic").unwrap();
@@ -18225,10 +18303,10 @@ mod tests {
             "no preview for unsupported media"
         );
         assert!(
-            app.actions
-                .iter()
-                .any(|action| matches!(action, Action::OpenFile(path) if path == file.path())),
-            "the external opener is queued instead"
+            app.actions.iter().any(
+                |action| matches!(action, Action::PreviewFile { path, .. } if path == file.path())
+            ),
+            "Quick Look is queued instead"
         );
     }
 
@@ -20406,6 +20484,75 @@ mod tests {
             "next".into(),
             Instant::now() - VOICE_FETCH_HOLD,
         ));
+    }
+
+    #[test]
+    fn a_clicked_document_opens_once_downloaded_only_while_it_is_still_wanted() {
+        let ctx = NativeHost::default();
+        let chat = "1@s.whatsapp.net".to_owned();
+        let arrive = |app: &mut App| {
+            app.actions.clear();
+            app.handle_media(&chat, "doc", None, Ok("/fixture/a.pdf".into()));
+            app.actions
+                .iter()
+                .any(|a| matches!(a, Action::PreviewFile { chat: c, .. } if *c == chat))
+        };
+        let ready = || {
+            let mut app = app();
+            let mut message = message(&chat, "doc", 1);
+            message.content = Content::Document {
+                media: Media {
+                    mime: "application/pdf".into(),
+                    size: 10,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: None,
+                    state: MediaState::Downloading,
+                },
+                file_name: "a.pdf".into(),
+                caption: None,
+                pages: None,
+            };
+            app.conversations
+                .entry(chat.clone())
+                .or_default()
+                .messages
+                .push(message);
+            app.open_chat = Some(chat.clone());
+            app.page = Page::Chats;
+            app
+        };
+        let mut app = ready();
+        assert!(!arrive(&mut app), "nobody clicked it");
+        app.apply(Action::PreviewFileWhenDownloaded("doc".into()), &ctx);
+        assert!(arrive(&mut app));
+        assert!(!arrive(&mut app), "one click opens it once");
+
+        let mut app = ready();
+        app.apply(Action::PreviewFileWhenDownloaded("doc".into()), &ctx);
+        app.open_chat = Some("2@s.whatsapp.net".into());
+        assert!(!arrive(&mut app), "the reader went to another chat");
+    }
+
+    #[test]
+    fn the_worker_learns_each_change_of_automatic_downloads_once() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.account_mut().auto_download_sent = None;
+        for on in [false, true] {
+            app.account_mut().settings.auto_download = on;
+            app.sync_prefetch(false);
+            app.sync_prefetch(true);
+            let told: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|c| match c {
+                    Command::SetAutoDownload(on) => Some(on),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(told, [on]);
+        }
     }
 
     fn message(chat: &str, id: &str, timestamp: i64) -> Message {
@@ -26243,6 +26390,25 @@ mod tests {
     }
 
     #[test]
+    fn a_face_replaced_after_its_space_leaves_the_caret_after_the_space() {
+        let mut app = app();
+        let ctx = NativeHost::default();
+        app.composer = "Déjà :d ".into();
+        ctx.select(8, 8);
+        let start = "Déjà ".len();
+        app.apply(
+            Action::InsertEmojiCompletion {
+                emoji: "😀".into(),
+                start,
+                end: start + 2,
+            },
+            &ctx,
+        );
+        assert_eq!(app.composer, "Déjà 😀 ");
+        assert_eq!(ctx.selected.get(), Some((7, 7)));
+    }
+
+    #[test]
     fn returning_to_a_conversation_does_not_interrupt_search() {
         let mut app = app();
         let ctx = NativeHost::default();
@@ -26639,7 +26805,7 @@ mod name_tests {
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
         let ctx = NativeHost::default();
-        let fetch = || Action::FetchStatusVideo {
+        let fetch = || Action::FetchStatusMedia {
             id: "status-1".into(),
         };
         app.apply(fetch(), &ctx);

@@ -9,7 +9,6 @@ fn main() {
 
     swift();
     println!("cargo:rerun-if-changed=src/macos/thumbnail.m");
-    println!("cargo:rerun-if-changed=src/macos/preview.m");
     println!("cargo:rustc-link-lib=framework=Quartz");
     println!("cargo:rerun-if-changed=src/macos/markup.m");
     println!("cargo:rerun-if-changed=src/macos/video.m");
@@ -37,7 +36,6 @@ fn main() {
         .file("src/macos/emoji_panel.m")
         .file("src/macos/video.m")
         .file("src/macos/thumbnail.m")
-        .file("src/macos/preview.m")
         .file("src/macos/markup.m")
         .flag("-fobjc-arc")
         .compile("fs_whats_thumbnail");

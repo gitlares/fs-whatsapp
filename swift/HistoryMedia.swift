@@ -139,11 +139,16 @@ final class HistoryMedia: NSTextAttachmentCell {
                       view.visibleRect.intersects(self.rect) else { return }
                 self.previewImage = NSImage(cgImage: thumb, size: .zero)
                 view.setNeedsDisplay(self.rect)
-                (view as? HistoryText)?.previewReady?()
+                (view as? HistoryText)?.previewReady?(self.rect)
             }
         }
         work = job
         Self.decoders.addOperation(job)
+    }
+
+    /// A viewer opened by this click grows from here.
+    func markOrigin(in view: NSView) {
+        PreviewOrigin.mark(view, rect, previewImage?.cgImage(forProposedRect: nil, context: nil, hints: nil))
     }
 
     func action(at point: NSPoint) -> Int32? {

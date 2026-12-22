@@ -262,7 +262,7 @@ pub struct AccountCore {
     pub statuses_loaded: bool,
     /// The video statuses already asked for when the viewer reached them,
     /// so a post drawn every frame asks once.
-    pub status_videos_asked: std::collections::HashSet<String>,
+    pub status_media_asked: std::collections::HashSet<String>,
     /// Participating WhatsApp Communities and their linked subgroups.
     pub communities: Vec<crate::model::CommunityInfo>,
     /// Whether a community refresh is currently in flight.
@@ -274,6 +274,8 @@ pub struct AccountCore {
     /// The background-history state last sent to this account's worker: the
     /// switch and the chat on screen.
     pub prefetch_sent: Option<(bool, Option<ChatId>)>,
+    /// The automatic download choice last handed to the worker.
+    pub auto_download_sent: Option<bool>,
     pub chat_export: Option<(u64, crate::archive::chat_export::Counts)>,
     pub chat_export_sequence: u64,
     pub chat_export_allowed_sent: Option<bool>,
@@ -355,13 +357,14 @@ impl AccountCore {
             call_log_loaded: false,
             statuses: Vec::new(),
             statuses_loaded: false,
-            status_videos_asked: std::collections::HashSet::new(),
+            status_media_asked: std::collections::HashSet::new(),
             communities: Vec::new(),
             communities_loading: false,
             joining_subgroups: HashSet::new(),
             settings,
             settings_dirty: false,
             prefetch_sent: None,
+            auto_download_sent: None,
             chat_export: None,
             chat_export_sequence: 0,
             chat_export_allowed_sent: None,

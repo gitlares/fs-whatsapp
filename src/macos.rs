@@ -24,17 +24,26 @@ pub mod sheet;
 pub(crate) mod sparkle;
 pub mod split;
 
-/// Present a single local file. AppKit owns the URL after this call.
-pub(crate) fn preview(path: &std::path::Path) -> bool {
+/// Shows a single local file over the window (`swift/FilePreview.swift`).
+/// AppKit owns the URL after this call.
+pub(crate) fn preview(path: &std::path::Path, locale: crate::i18n::Locale) -> bool {
     use std::os::unix::ffi::OsStrExt;
     unsafe extern "C" {
-        fn fs_whats_preview(path: *const std::ffi::c_char) -> bool;
+        fn fs_whats_preview(
+            path: *const std::ffi::c_char,
+            open: *const std::ffi::c_char,
+            close: *const std::ffi::c_char,
+        ) -> bool;
     }
+    let label = |text| {
+        std::ffi::CString::new(crate::i18n::gettext(locale, text).as_bytes()).unwrap_or_default()
+    };
+    let (open, close) = (label("Open in another app"), label("Close"));
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    // SAFETY: The NUL-terminated path lives through the synchronous URL copy.
-    unsafe { fs_whats_preview(path.as_ptr()) }
+    // SAFETY: The NUL-terminated strings live through the synchronous call.
+    unsafe { fs_whats_preview(path.as_ptr(), open.as_ptr(), close.as_ptr()) }
 }
 
 pub(crate) fn preview_active(dismiss: bool) -> bool {
@@ -409,7 +418,12 @@ fn native_edit(id: &str) -> bool {
     };
     // Only native text editors (including a file dialog's field editor) can
     // handle these selectors. Other commands go through the action queue.
-    if responder.downcast_ref::<NSText>().is_none() {
+    let Some(text) = responder.downcast_ref::<NSText>() else {
+        return false;
+    };
+    // The transcript is a text view too. It would swallow a paste meant for
+    // the message field, which the action queue delivers.
+    if id == "paste" && !text.isEditable() {
         return false;
     }
     // SAFETY: standard AppKit editing selectors; nil target walks the native

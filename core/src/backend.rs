@@ -341,6 +341,9 @@ pub enum Command {
         on: bool,
         focused: Option<ChatId>,
     },
+    /// Whether status pictures download as they arrive. Until told, they wait
+    /// for the viewer.
+    SetAutoDownload(bool),
     /// A page of the chat's photos and playable videos, answered by
     /// `Event::ChatMedia`. `None` asks for the newest page; `around` centres it
     /// on one message, so a viewer opened on a photo older than the newest

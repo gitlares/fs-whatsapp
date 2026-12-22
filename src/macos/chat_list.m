@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include "chat_list.h"
 
@@ -998,6 +999,81 @@ static FSListController *controllerFor(NSView *host, BOOL make, FSListEvent noti
     return c;
 }
 
+static NSString *const kGlide = @"glide";
+
+// Where each row on screen is drawn now, part way through a glide included.
+static NSDictionary<NSString *, NSNumber *> *rowPlaces(FSListController *c) {
+    NSMutableDictionary *places = [NSMutableDictionary new];
+    [c.table enumerateAvailableRowViewsUsingBlock:^(NSTableRowView *rowView, NSInteger row) {
+        FSChatRowView *view = [rowView viewAtColumn:0];
+        if (!view.data || view.data.kind != 0) return;
+        CGFloat y = NSMinY([c.table rectOfRow:row]);
+        if ([rowView.layer animationForKey:kGlide]) y += rowView.layer.presentationLayer.transform.m42;
+        places[view.data.rid] = @(y);
+    }];
+    return places;
+}
+
+// A chat that changed place: its neighbours glide to theirs and it settles into
+// its own. Another filter, account or search is a different list, and jumps.
+static void glideRows(FSListController *c, NSDictionary<NSString *, NSNumber *> *before) {
+    if (!before.count || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
+    NSRange shown = [c.table rowsInRect:c.scroll.contentView.bounds];
+    NSMutableArray<FSChatRowView *> *views = [NSMutableArray new];
+    NSMutableArray<NSNumber *> *moves = [NSMutableArray new];
+    NSInteger entered = 0, mover = -1;
+    CGFloat most = 0.5;
+    for (NSUInteger row = shown.location; row < NSMaxRange(shown); row++) {
+        FSChatRowView *view = [c.table viewAtColumn:0 row:(NSInteger)row makeIfNecessary:YES];
+        view.superview.wantsLayer = YES;
+        if (!view.data || view.data.kind != 0 || !view.superview.layer) return;
+        NSNumber *old = before[view.data.rid];
+        CGFloat move = old ? old.doubleValue - NSMinY([c.table rectOfRow:(NSInteger)row]) : NAN;
+        if (!old) {
+            entered++;
+        } else if (fabs(move) > most + 0.5 || (fabs(move) > most - 0.5 && move > 0)) {
+            most = fabs(move);
+            mover = (NSInteger)views.count;
+        }
+        [views addObject:view];
+        [moves addObject:@(move)];
+    }
+    if (entered > 1 || (!entered && mover < 0)) return;
+    if (entered) mover = -1;
+    CGFloat last = -CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < views.count; i++) {
+        CGFloat move = moves[i].doubleValue;
+        if ((NSInteger)i == mover || isnan(move)) continue;
+        CGFloat old = move + NSMinY([c.table rectOfRow:(NSInteger)(shown.location + i)]);
+        if (old <= last) return;
+        last = old;
+    }
+    for (NSUInteger i = 0; i < views.count; i++) {
+        // The table's own row: the view inside it is clipped to its edges.
+        CALayer *layer = views[i].superview.layer;
+        CGFloat move = moves[i].doubleValue;
+        BOOL settles = (NSInteger)i == mover || isnan(move);
+        [layer removeAnimationForKey:kGlide];
+        if (!settles && fabs(move) < 0.5) continue;
+        // Rows are clear: one crossing the others would print over their text.
+        if (settles) move = (isnan(move) || move > 0 ? 0.35 : -0.35) * kRowHeight * c.scale;
+        CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+        slide.fromValue = @(move);
+        slide.toValue = @0;
+        CAAnimationGroup *group = [CAAnimationGroup animation];
+        group.animations = @[slide];
+        if (settles) {
+            CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            fade.fromValue = @0;
+            fade.toValue = @1;
+            group.animations = @[slide, fade];
+        }
+        group.duration = 0.28;
+        group.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0 :0 :1];
+        [layer addAnimation:group forKey:kGlide];
+    }
+}
+
 static void report(FSListController *c, FSListState *out) {
     if (!out) return;
     NSInteger first, count;
@@ -1051,7 +1127,11 @@ bool fs_chat_list(void *view, const FSListFrame *f, FSListState *out, FSListEven
     if (c.table.rowHeight != kRowHeight * scale) c.table.rowHeight = kRowHeight * scale;
 
     c.selected = str(f->selected);
-    BOOL reload = rescaled || c.total != (NSInteger)f->total;
+    NSDictionary *before = nil;
+    if (f->rows && !f->hidden && !f->set_offset && !rescaled && window.isVisible &&
+        labs(c.total - (NSInteger)f->total) <= 1)
+        before = rowPlaces(c);
+    BOOL reload = rescaled, counted = c.total != (NSInteger)f->total;
     if (f->rows) {
         NSMutableArray *rows = [NSMutableArray arrayWithCapacity:f->row_count];
         NSUInteger signature = 0;
@@ -1078,8 +1158,18 @@ bool fs_chat_list(void *view, const FSListFrame *f, FSListState *out, FSListEven
         c.rowStart = (NSInteger)f->row_start;
     }
     c.total = (NSInteger)f->total;
+    if (counted && !reload) {
+        // Chat rows share one height, so the ones on screen can stay.
+        if (before && !c.kindSignature && !c.chatsHeading && !c.messagesHeading && !c.contactsHeading) {
+            [c.table noteNumberOfRowsChanged];
+            [c.table layoutSubtreeIfNeeded];
+        } else {
+            reload = YES;
+        }
+    }
     if (reload) [c.table reloadData];
     else [c reconfigureVisible];
+    if (before) glideRows(c, before);
     if (f->set_offset) {
         NSClipView *clip = c.scroll.contentView;
         CGFloat maxOffset = MAX(0, NSHeight(c.table.frame) - NSHeight(clip.bounds));

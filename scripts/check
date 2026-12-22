@@ -22,6 +22,18 @@ HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/agents-
 swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
     swift/Workspace.swift swift/Communities.swift swift/WindowChrome.swift swift/ChatSidebar.swift swift/PlaybackControls.swift swift/SecureCard.swift tests/WorkspaceTests.swift -o "$FS_WHATS_WORK/workspace-tests"
 HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/workspace-tests"
+# So do clicks inside the emoji grid's table.
+clang -fobjc-arc -target arm64-apple-macos14.0 tests/EmojiPanelTests.m \
+    -framework AppKit -framework CoreText -framework QuartzCore -o "$FS_WHATS_WORK/emoji-tests"
+HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/emoji-tests"
+# Rows glide when one chat changes place, and only then.
+clang -fobjc-arc -target arm64-apple-macos14.0 tests/ChatListTests.m \
+    -framework AppKit -framework CoreText -framework QuartzCore -o "$FS_WHATS_WORK/list-tests"
+HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/list-tests"
+# Text copied in another app reaches the message field.
+clang -fobjc-arc -target arm64-apple-macos14.0 tests/ComposerPasteTests.m \
+    -framework AppKit -framework CoreText -framework QuartzCore -o "$FS_WHATS_WORK/paste-tests"
+HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/paste-tests"
 # The shell enables extra features. Also compile the core by itself to catch
 # dependencies masked by Cargo's workspace feature unification.
 cargo check --locked -p fs-whats-core --lib

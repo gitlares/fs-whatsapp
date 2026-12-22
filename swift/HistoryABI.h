@@ -75,6 +75,7 @@ typedef struct {
     FSHHint hint;
     uint8_t mode;
     const FSHItem *items; size_t item_count;
+    size_t reuse_start, reuse_count;
     uint8_t scroll_bottom; uint64_t scroll_key; int8_t page;
     uint8_t background[4], bubble_in[4], bubble_out[4], text[4], dim[4], pill[4], pill_text[4];
     uint8_t link[4], mention[4];
@@ -93,6 +94,9 @@ typedef struct {
     uint8_t shade[4];
     uint64_t highlight, cursor;
     FSHStr status, drop_title, drop_chat, list_label;
+    FSHStr newest; // the return button's name
+    uint32_t unread;
+    uint8_t tail; // the rows reach the chat's newest message
 } FSHFrame;
 typedef struct {
     double offset, max_offset;

@@ -485,8 +485,8 @@ pub fn show(app: &mut App, rect: [f32; 4], scale: f32, wake: impl Fn(Duration)) 
                     }
                 } else {
                     let failed = media.path.is_some() || status.download_failed;
-                    if !failed && clip {
-                        app.actions.push(Action::FetchStatusVideo {
+                    if !failed {
+                        app.actions.push(Action::FetchStatusMedia {
                             id: status.id.clone(),
                         });
                     }

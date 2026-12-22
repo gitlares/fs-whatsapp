@@ -189,10 +189,13 @@ impl Worker {
         {
             log::warn!("could not store a status update's raw message: {error}");
         }
-        // A status picture downloads like any attachment, into the cache. A
-        // video waits until the viewer reaches it: clips are larger, and most
-        // are never opened.
-        if !already_downloaded && let Some(image) = base.image_message.as_option() {
+        // With automatic downloads on, a status picture downloads as it comes,
+        // into the cache. Otherwise it waits until the viewer reaches it, as
+        // a video always does: clips are larger, and most are never opened.
+        if self.auto_download
+            && !already_downloaded
+            && let Some(image) = base.image_message.as_option()
+        {
             self.download_status_media(&status.id, &sender, StatusMedia::Image(image.clone()));
         }
         self.emit_statuses();

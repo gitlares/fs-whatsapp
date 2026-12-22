@@ -19,7 +19,7 @@ pub(super) fn native_edit(app: &mut App) -> Option<(bool, EditKeys, usize)> {
         keys = EditKeys {
             typed_colon: typed == ":",
             typed_at: typed == "@",
-            face_key: typed.ends_with(['D', ')', '(', 'P', 'O', '*']),
+            face_key: typed.ends_with(['D', ')', '(', 'P', 'O', '*', ' ']),
         };
         app.composer = edit.text;
     }
