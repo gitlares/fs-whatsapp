@@ -35,7 +35,10 @@ out="$root/dist/$version"
 work="$(mktemp -d "$FS_WHATS_WORK/staging.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 app="$work/FS Whats.app"
-bash packaging/macos/bundle.sh "$CARGO_TARGET_DIR/release/fs-whats" "$app" "$version" "$build"
+# Strip the staging copy before signing. Some Rust toolchains leave local
+# symbols and build paths in the executable when rust-objcopy cannot load LLVM.
+xcrun strip -S -x -o "$work/fs-whats" "$CARGO_TARGET_DIR/release/fs-whats"
+bash packaging/macos/bundle.sh "$work/fs-whats" "$app" "$version" "$build"
 codesign -dv --verbose=4 "$app" 2>&1 | grep -Fx 'TeamIdentifier=8VF4WQL462'
 notes="FS Whats $version para Mac con Apple Silicon (macOS 14 o posterior). Descomprime el ZIP y arrastra FS Whats a Aplicaciones. Cliente no oficial. Liquid Glass requiere macOS 26."
 if [[ -n "${FSWHATS_NOTARY_PROFILE:-}" ]]; then
