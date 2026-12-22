@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "fs-whats"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.9"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -1970,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "fs-whats-core"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.9"
 dependencies = [
  "aes 0.9.3",
  "anyhow",

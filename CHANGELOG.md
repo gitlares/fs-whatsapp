@@ -1,7 +1,8 @@
 # FS Whats changelog
 
-## Unreleased
+## [0.1.0-alpha.9](packaging/release-notes/v0.1.0-alpha.9.md) · Sparkle build 9
 
+- Open **Cómo conectar** in the native Agents & MCP panel for setup steps. Copy the URL or client-independent instructions without including a credential.
 - Connect personal agents through the optional [local MCP server](docs/_guide/agents.md). Choose accounts, chats and permissions in the Mac app. Revoke clients individually.
 - Search messages, follow incoming activity, review priorities, consult authorized contact details and work with local notes and labels. Downloaded attachments and local voice transcription have separate permissions.
 - Review the exact destination and proposed text in FS Whats before sending each reply. The server starts disabled.

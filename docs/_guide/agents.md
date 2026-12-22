@@ -6,7 +6,7 @@ nav_order: 4
 
 ## Connect a client
 
-The development build includes an optional MCP server. It starts disabled.
+Alpha 9 includes an optional MCP server. It starts disabled.
 For a rehearsal use the offline demo with `--demo --demo-page agents`.
 The demo uses a temporary port, synthetic chats, in-memory grants and simulated sends.
 
@@ -21,17 +21,20 @@ The demo uses a temporary port, synthetic chats, in-memory grants and simulated 
    what another process does with data once it has received it.
 4. Register the agent. Copy the token once into your client's secret store.
    FS Whats clears the clipboard after one minute if it still has the same contents.
-   Copy the configuration separately. For Codex, supply the token through
-   `FS_WHATS_TOKEN` in the client's environment and add this to its TOML configuration.
+5. In your client's MCP settings add a Streamable HTTP server. Choose
+   **Copiar URL** and paste the address into the client. Select Bearer
+   authentication and use the token saved in the previous step. If the
+   client accepts a header instead, set Authorization to Bearer followed
+   by a space and the token. Keep it out of URLs, project files and chats.
+6. Save and reconnect. Ask the agent to list permitted FS Whats accounts
+   using `list_accounts`. Open **Cómo conectar** for these steps in the app.
+   **Copiar instrucciones** copies connection details without the token.
 
-```toml
-[mcp_servers.fs_whats]
-url = "http://127.0.0.1:47821/mcp"
-bearer_token_env_var = "FS_WHATS_TOKEN"
-```
+The client must be able to run its MCP connection on the same Mac as FS Whats.
+A cloud service connecting to its own loopback address cannot reach your Mac.
+Keep the server local. If the list is empty, confirm that the assigned
+account is linked and the granted conversations are unlocked.
 
-Other local clients can use Streamable HTTP with a Bearer token in the
-Authorization header. Keep tokens out of URLs, project files, prompts and logs.
 Run `tools/list` after initialization. The catalog describes the interface.
 Each call is independently authorized. Locking FS Whats suspends access.
 To change grants or replace a lost token, revoke the client and register it again.

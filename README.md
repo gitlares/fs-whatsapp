@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 8 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.8/FS-Whats-0.1.0-alpha.8-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 9 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.9/FS-Whats-0.1.0-alpha.9-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -10,21 +10,22 @@ your phone as a companion device through
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and ships no browser
 engine: chats, media, calls, notifications and settings are drawn natively.
 
-The development build includes [optional local MCP access](docs/_guide/agents.md) for personal agents. It is off by default and is not included in alpha 8.
+Connect a personal agent using [local MCP access](docs/_guide/agents.md). It starts disabled and works with clients that support Streamable HTTP and Bearer authentication on this Mac.
 
 ## Install or update
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. If you already have FS Whats, choose **FS Whats → Check for Updates…**.
 
-## [Alpha 8](packaging/release-notes/v0.1.0-alpha.8.md)
+## [Alpha 9](packaging/release-notes/v0.1.0-alpha.9.md)
 
-- **A native window from start to finish.** Swift and AppKit run the window, message history, composer, search, settings and media viewer. The app and offline demo no longer include egui, eframe, winit or wgpu.
-- **A history that stays in place.** Browse and select messages, jump from a quote or a search result, open a poll, or play a clip in the same transcript. AppKit keeps a limited set of rows around the visible messages.
-- **Labels in the chat menu.** Right-click a chat, open **Labels** and select a label to add or remove it. Manage names and colours in a native sheet. Labels stay on this Mac.
-- **Photos, video and stickers.** Browse the gallery with the arrow keys or the thumbnail strip. Chat controls stay behind the viewer. The picker clears the composer, even after a resize.
-- **Fieltro sounds.** The Brisa set covers messages, reactions, typing, send errors and call events. Notification preferences and Focus still apply.
+Open **FS Whats → Agents & MCP → Cómo conectar** for the setup guide. Start with one chat and read-only access. The panel is in Spanish.
 
-In a [controlled development comparison](PLAN-SWIFT.md#memoria-tras-retirar-el-bucle-de-egui), the foreground sample chat with attachments used 110.9 MiB, down from 144.9 MiB in the last hybrid build. Real accounts, media and calls can change memory use. CPU results varied by scene.
+- **Choose what each agent can see.** Select accounts, chats and permissions. New chats stay private. Access to phone numbers, files and local transcription requires separate grants.
+- **Find messages without opening chats.** Search, check for new activity and surface unanswered questions without marking chats as read. Agents can work with private notes and local labels.
+- **Review every reply.** Check the account, recipient and text in FS Whats. A proposed reply expires after ten minutes. Locking the app suspends access.
+- **Use the client you choose.** Copy the server URL and instructions separately from the token. A local client may still use a cloud model. Review its data handling before granting access.
+
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous native interface release](packaging/release-notes/v0.1.0-alpha.8.md)
 
 ## Chats, notes and media
 
