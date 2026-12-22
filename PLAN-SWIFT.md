@@ -54,13 +54,28 @@ El 21 de diciembre, `scripts/egui-status --base ecd762e` pasó de 13 a 0 archivo
 
 Swift aloja el bucle de eventos, el fondo, las llamadas y los controles de AppKit. Quedan adaptadores de Objective-C y lógica de presentación en Rust. La aplicación y la demo comparten la misma ventana. Las pruebas de modelos y acciones no sustituyen las pruebas de teclado y accesibilidad en una ventana real.
 
+### Memoria tras retirar el bucle de egui
+
+El 21 de diciembre de 2026 se compararon `ecd762e` y `2efcc60` en el mismo Mac. Ambos binarios se compilaron con el perfil de desarrollo y la característica `demo`. Cada arranque usó datos ficticios, un perfil nuevo y una ventana de 1096 × 781 puntos. Se midió `ri_phys_footprint` durante 14 segundos, cada 100 ms al inicio y cada 250 ms después del cuarto segundo. Las cifras en reposo son medianas desde el segundo ocho. El pico es el máximo observado en toda la ejecución. La CPU se estimó a partir del tiempo de proceso de los últimos seis segundos. Se comprobó el foco tres veces por ejecución.
+
+| Escena | Mediana anterior (MiB) | AppKit (MiB) | Pico anterior (MiB) | AppKit (MiB) | CPU anterior | CPU AppKit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Texto, segundo plano, anterior primero | 143,33 | 109,45 | 366,36 | 237,97 | 0,00 % | 0,52 % |
+| Texto, segundo plano, AppKit primero | 142,91 | 105,95 | 350,16 | 236,36 | 1,04 % | 1,56 % |
+| Texto, segundo plano, repetición AppKit primero | 140,61 | 106,24 | 351,47 | 234,97 | 0,00 % | 0,52 % |
+| Chat con adjuntos, primer plano | 144,91 | 110,86 | 399,28 | 282,75 | 0,86 % | 0,35 % |
+| Chat con adjuntos, segundo plano | 145,36 | 98,09 | 397,03 | 130,27 | 0,53 % | 0,35 % |
+| Galería, segundo plano | 102,72 | 63,42 | 302,58 | 63,77 | 0,35 % | 0,00 % |
+
+Las escenas son `history-rich`, `chat` y `preview`. La tabla empareja ejecuciones con el mismo estado de foco de la ventana medida. En segundo plano varió qué otra ventana estaba delante y la parte visible puede afectar al resultado. La comparación principal es el chat con adjuntos en primer plano. Su huella bajó 34,05 MiB (23,5 %). Las muestras cortas de CPU varían entre escenas. El binario de desarrollo de la demo pasó de 175 710 096 a 149 033 696 bytes. Falta repetir con la compilación de distribución y una cuenta vinculada para estimar el ahorro en uso real.
+
 ### Distribución nativa de la ventana
 
 `swift/Workspace.swift` mantiene una sola instancia de `NSSplitView` por ventana. Aloja la navegación y la lista, el encabezado y el historial, y la columna de información. La aplicación dejó de crear los dos paneles izquierdos, el panel central de conversación y el panel derecho de egui. La tarjeta de vinculación la presenta AppKit. Rust sigue calculando los rectángulos interiores, el ancho visible durante la animación y la presentación flotante en ventanas estrechas.
 
-`swift/WindowChrome.swift` coloca los semáforos, atiende el arrastre y recupera una ventana que quedó en una pantalla desconectada. Se eliminó `fastframe-titlebar`. Las vistas reciben un `WindowHost` prestado. Solo los métodos `logic` y `ui` del adaptador en `src/main.rs` necesitan `eframe::Frame`.
+`swift/WindowChrome.swift` coloca los semáforos, atiende el arrastre y recupera una ventana que quedó en una pantalla desconectada. Se eliminó `fastframe-titlebar`. Las vistas reciben un `WindowHost` prestado. En `src/main.rs`, `Shell::draw` recibe la vista de AppKit y traduce sus eventos a `NativeHost`.
 
-El proceso conserva las cuentas al cerrar y volver a abrir la ventana. `src/resident.rs` usa `swift/BackgroundWait.swift` para esperar a los avisos del backend y a los temporizadores de AppKit. `App::headless_frame` despacha eventos y acciones sin iniciar un cuadro gráfico. La ventana visible conserva el adaptador gráfico de `EventHost`.
+El proceso conserva las cuentas al cerrar y volver a abrir la ventana. `src/resident.rs` usa `swift/BackgroundWait.swift` para esperar a los avisos del backend y a los temporizadores de AppKit. `App::headless_frame` despacha eventos y acciones sin iniciar un cuadro gráfico.
 
 El botón de nuevo chat y el buscador forman parte de `swift/ChatSidebar.swift`. El historial, los menús y el campo de escritura se coordinan con los eventos de AppKit. La captura de la demo toma la vista montada en la ventana.
 
