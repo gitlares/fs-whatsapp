@@ -17,7 +17,6 @@ pub mod label_manager;
 pub mod labels;
 pub(crate) mod markup;
 pub(crate) mod movie;
-pub mod new_chat;
 pub mod photo_viewer;
 pub mod rail;
 pub mod settings;
@@ -64,15 +63,11 @@ pub struct WindowHost<'a> {
 }
 
 impl<'a> WindowHost<'a> {
-    pub fn new(frame: &'a impl raw_window_handle::HasWindowHandle) -> Self {
-        let view = objc2::MainThreadMarker::new().and_then(|_| {
-            match frame.window_handle().ok()?.as_raw() {
-                raw_window_handle::RawWindowHandle::AppKit(handle) => Some(handle.ns_view),
-                _ => None,
-            }
-        });
+    /// # Safety
+    /// Only pass the main-thread root view during its synchronous window callback.
+    pub unsafe fn from_root(view: *mut std::ffi::c_void) -> Self {
         Self {
-            view,
+            view: std::ptr::NonNull::new(view),
             _borrow: std::marker::PhantomData,
         }
     }
@@ -149,18 +144,14 @@ fn monitor_memory() -> dispatch2::DispatchRetained<dispatch2::DispatchSource> {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ControlInput {
-    Tab { reverse: bool },
     Escape,
-    Up,
-    Down,
-    Enter,
     Text(String),
 }
 
 pub(crate) enum MenuEdit {
     Copy,
     Cut,
-    Paste(String),
+    Paste,
     Undo,
     Redo,
     SelectAll,
@@ -243,8 +234,6 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
     // "Edit" names the menu here, while the message menu uses the word as
     // its action: each has a message of its own, as "About" does (#352).
     let edit = Submenu::new(pgettext(locale, "application menu", "Edit").as_ref(), true);
-    // Winit's view is not an NSTextView: AppKit's copy:/undo: selectors
-    // cannot edit egui text. Send the same events as its keyboard shortcuts.
     edit.append_items(&[
         &item("undo", gettext(locale, "Undo").as_ref(), Some("Super+KeyZ")),
         &item(
@@ -380,7 +369,7 @@ pub(crate) fn attach(locale: crate::i18n::Locale, waker: &crate::backend::Waker)
 }
 
 /// A native file dialog runs a modal loop, so its text fields must receive
-/// editing commands immediately instead of leaving them queued for egui.
+/// editing commands immediately instead of leaving them queued until the next update.
 fn native_edit(id: &str) -> bool {
     use objc2::sel;
     let selector = match id {
@@ -400,8 +389,7 @@ fn native_edit(id: &str) -> bool {
         return false;
     };
     // Only native text editors (including a file dialog's field editor) can
-    // handle these selectors. GL views and AccessKit's dynamically subclassed
-    // WinitView must use egui, regardless of their Objective-C class name.
+    // handle these selectors. Other commands go through the action queue.
     if responder.downcast_ref::<NSText>().is_none() {
         return false;
     }
@@ -414,12 +402,7 @@ pub(crate) fn edit_event(id: &str) -> Option<MenuEdit> {
     Some(match id {
         "copy" => MenuEdit::Copy,
         "cut" => MenuEdit::Cut,
-        "paste" => MenuEdit::Paste(
-            arboard::Clipboard::new()
-                .ok()
-                .and_then(|mut clipboard| clipboard.get_text().ok())
-                .unwrap_or_default(),
-        ),
+        "paste" => MenuEdit::Paste,
         "undo" => MenuEdit::Undo,
         "redo" => MenuEdit::Redo,
         "select-all" => MenuEdit::SelectAll,
@@ -504,8 +487,7 @@ thread_local! {
 
 /// Puts AppKit's sidebar material behind the window's content while `on`,
 /// light or dark as `palette` is, or takes it away. The window is
-/// transparent; whatever egui leaves translucent, the sidebar in the
-/// Messages theme, shows the blurred desktop as Messages does. Cheap to call
+/// transparent, so the sidebar shows the blurred desktop. Cheap to call
 /// every frame: it changes the view only when the palette does or the
 /// window was made anew.
 pub fn vibrancy(host: WindowHost<'_>, palette: &crate::theme::Palette, on: bool) -> bool {
@@ -546,7 +528,7 @@ pub fn vibrancy(host: WindowHost<'_>, palette: &crate::theme::Palette, on: bool)
         }
         match (on, slot.is_some()) {
             (true, false) => {
-                // Keep the material below winit so it never intercepts input.
+                // Keep the material below the content so it never intercepts input.
                 let view: objc2::rc::Retained<NSView> = if objc2::available!(macos = 26.0) {
                     let glass = objc2_app_kit::NSGlassEffectView::initWithFrame(
                         mtm.alloc(),

@@ -1,28 +1,92 @@
-//! Colors, typography, icons, and base widgets.
-//!
-//! The UI uses Inter's font weights and Lucide icons. [`Palette`] holds all
-//! light and dark theme colors.
+//! Native palette and vector assets shared by the AppKit views.
 
-use egui::{Color32, CornerRadius, Response, Sense, Stroke, Vec2};
-
-/// A local JSON palette, known by its filename in the themes directory.
-pub type CustomTheme = fastframe_theme::CustomTheme<Palette>;
-
-/// Local JSON palettes and built-in presets.
-pub type Catalog = fastframe_theme::Catalog<Palette>;
-
-/// What a normal launch adds to the catalogue. Demos and tests leave it out
-/// and stay isolated from the desktop and its files.
-pub const DESKTOP_THEMES: fastframe_theme::DesktopThemes = fastframe_theme::DesktopThemes {
-    slug: "fs-whats",
-    omarchy_template: "",
-    omarchy_previous_templates: &[],
-    presets: true,
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::mpsc,
 };
 
-/// The shared palettes, as FS Whats reads them.
-pub fn presets() -> impl Iterator<Item = CustomTheme> {
-    fastframe_theme::presets::themes::<Palette>()
+/// Premultiplied sRGB bytes. The on-disk representation stays `[r, g, b, a]`
+/// so an existing account can still use its cached theme offline.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Color32([u8; 4]);
+
+impl Color32 {
+    pub const WHITE: Self = Self::from_gray(255);
+    pub const BLACK: Self = Self::from_gray(0);
+    pub const RED: Self = Self::from_rgb(255, 0, 0);
+    pub const TRANSPARENT: Self = Self([0; 4]);
+
+    pub const fn from_gray(v: u8) -> Self {
+        Self::from_rgb(v, v, v)
+    }
+    pub const fn from_black_alpha(a: u8) -> Self {
+        Self([0, 0, 0, a])
+    }
+    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self([r, g, b, 255])
+    }
+    pub const fn from_rgba_premultiplied(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self([r, g, b, a])
+    }
+    pub fn from_rgba_unmultiplied(r: u8, g: u8, b: u8, a: u8) -> Self {
+        let premul = |v| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+        Self([premul(r), premul(g), premul(b), a])
+    }
+    pub const fn r(self) -> u8 {
+        self.0[0]
+    }
+    pub const fn g(self) -> u8 {
+        self.0[1]
+    }
+    pub const fn b(self) -> u8 {
+        self.0[2]
+    }
+    pub const fn a(self) -> u8 {
+        self.0[3]
+    }
+    pub const fn to_array(self) -> [u8; 4] {
+        self.0
+    }
+    pub fn to_normalized_gamma_f32(self) -> [f32; 4] {
+        self.0.map(|v| f32::from(v) / 255.0)
+    }
+    pub fn to_srgba_unmultiplied(self) -> [u8; 4] {
+        let [r, g, b, a] = self.0;
+        if a == 255 || a == 0 {
+            return self.0;
+        }
+        let channel = |v| (f32::from(v) * 255.0 / f32::from(a)).round() as u8;
+        [channel(r), channel(g), channel(b), a]
+    }
+    pub fn gamma_multiply(self, factor: f32) -> Self {
+        Self(self.0.map(|v| (f32::from(v) * factor).round() as u8))
+    }
+    pub fn lerp_to_gamma(self, other: Self, t: f32) -> Self {
+        Self(std::array::from_fn(|i| {
+            let start = f32::from(self.0[i]);
+            (start + (f32::from(other.0[i]) - start) * t).round() as u8
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub offset: [i8; 2],
+    pub blur: u8,
+    pub color: Color32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomTheme {
+    pub filename: String,
+    pub palette: Palette,
+}
+
+pub fn display_name(name: &str) -> &str {
+    name.strip_suffix(".json").unwrap_or(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -153,7 +217,7 @@ impl Palette {
     }
 
     /// Whether this is the Messages theme's glass: a frosted header, glass
-    /// pills and tints, on every platform. Whether the desktop also shows
+    /// pills and tints, in an AppKit window. Whether the desktop also shows
     /// through the window is [`crate::backdrop::active`].
     pub fn vibrant(&self) -> bool {
         self.bubbles == BubbleStyle::Messages
@@ -227,11 +291,6 @@ impl Palette {
         self.vibrant_pill(self.chat)
     }
 
-    /// The faint edge around glass.
-    pub fn glass_edge(&self) -> Stroke {
-        Stroke::new(1.0, self.text.gamma_multiply(0.08))
-    }
-
     /// The palette for a message bubble's contents. Secondary and dim text,
     /// and the read ticks, move toward the text colour just far enough to
     /// stay readable on the bubble: a grey that reads on the panel can vanish
@@ -256,34 +315,11 @@ impl Palette {
     /// the palette's own shadow colour, so custom themes steer it. A shadow
     /// alone barely darkens a dark chat; [`Palette::raised_edge`] lights
     /// the top as well.
-    pub fn bubble_shadow(&self) -> egui::epaint::Shadow {
-        egui::epaint::Shadow {
+    pub fn bubble_shadow(&self) -> Shadow {
+        Shadow {
             offset: [0, 2],
             blur: 6,
-            spread: 0,
             color: denser(self.lift_shadow(), SHADOW_DENSITY),
-        }
-    }
-
-    /// The shadow under a surface that floats over the window for a moment:
-    /// menus, toasts, the emoji picker, and egui's own popups.
-    pub fn float_shadow(&self) -> egui::epaint::Shadow {
-        egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 20,
-            spread: 0,
-            color: self.shadow,
-        }
-    }
-
-    /// The deeper shadow under a modal surface that holds the window until
-    /// it closes: dialogs, the update dialog, and the image preview.
-    pub fn modal_shadow(&self) -> egui::epaint::Shadow {
-        egui::epaint::Shadow {
-            offset: [0, 12],
-            blur: 40,
-            spread: 0,
-            color: self.shadow,
         }
     }
 
@@ -328,14 +364,7 @@ impl Palette {
     }
 }
 
-impl fastframe_theme::Palette for Palette {
-    fn base(base: fastframe_theme::Base) -> Self {
-        match base {
-            fastframe_theme::Base::Dark => Self::dark(),
-            fastframe_theme::Base::Light => Self::light(),
-        }
-    }
-
+impl Palette {
     fn set(&mut self, name: &str, color: Color32) -> bool {
         match name {
             "window" => self.window = color,
@@ -438,7 +467,7 @@ fn denser(color: Color32, factor: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
-/// Converts HSL to color bytes for non-egui drawing.
+/// Converts HSL to color bytes for native drawing.
 pub fn hsl_rgb(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
     let color = hsl(hue, saturation, lightness);
     [color.r(), color.g(), color.b()]
@@ -467,773 +496,7 @@ pub const FOCUS_STROKE_WIDTH: f32 = 1.0;
 pub const ROW_HEIGHT: f32 = 68.0;
 pub const TOP_BAR_HEIGHT: f32 = 60.0;
 
-pub fn regular(size: f32) -> egui::FontId {
-    fastframe_fonts::Weight::Regular.font_id(size)
-}
-
-pub fn medium(size: f32) -> egui::FontId {
-    fastframe_fonts::Weight::Medium.font_id(size)
-}
-
-pub fn semibold(size: f32) -> egui::FontId {
-    fastframe_fonts::Weight::SemiBold.font_id(size)
-}
-
-pub fn bold(size: f32) -> egui::FontId {
-    fastframe_fonts::Weight::Bold.font_id(size)
-}
-
-/// The face for counting timers (recording, playback positions): Inter at
-/// `weight`, whose figures are all one width, so a timer does not shift as
-/// it counts. San Francisco and Segoe UI draw proportional figures.
-pub fn tabular(weight: fastframe_fonts::Weight, size: f32) -> egui::FontId {
-    egui::FontId::new(size, tabular_family(weight))
-}
-
-fn tabular_family(weight: fastframe_fonts::Weight) -> egui::FontFamily {
-    egui::FontFamily::Name(format!("fs-whats-tabular-{}", weight.name()).into())
-}
-
-/// Installs fonts, icons, and base style.
-pub fn install(ctx: &egui::Context) {
-    install_fonts(ctx);
-    // A size-bounded image loader on the shared decode pool, so a received
-    // thumbnail or photo declaring absurd dimensions cannot allocate past a
-    // ceiling (a zero-click DoS otherwise); see `crate::bounded_image`.
-    crate::bounded_image::install(ctx);
-    // Served by a loader that never forgets them, so `reduce_texture_memory`
-    // below cannot leave an icon drawn at two sizes without bytes.
-    fastframe_icons::install::<Icon>(ctx);
-    // Drop the raw bytes and the decoded pixels once a texture is on the GPU.
-    // egui keeps all three copies of every image otherwise, and only ever
-    // evicts the textures of SVGs.
-    ctx.options_mut(|options| options.reduce_texture_memory = true);
-}
-
-/// Applies the palette to egui widgets.
-pub fn apply(ctx: &egui::Context, palette: &Palette) {
-    let mut style = (*ctx.global_style()).clone();
-    let visuals = &mut style.visuals;
-    *visuals = if palette.dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    visuals.dark_mode = palette.dark;
-    configure_text(visuals);
-    visuals.panel_fill = palette.panel;
-    visuals.window_fill = palette.overlay;
-    visuals.extreme_bg_color = palette.surface;
-    visuals.faint_bg_color = palette.surface;
-    visuals.code.bg_color = palette.surface;
-    visuals.override_text_color = Some(palette.text);
-    visuals.weak_text_color = Some(palette.secondary);
-    visuals.hyperlink_color = palette.link;
-    visuals.selection.bg_fill = palette.accent.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(FOCUS_STROKE_WIDTH, palette.accent);
-    visuals.window_stroke = Stroke::new(1.0, palette.outline);
-    visuals.window_corner_radius = CornerRadius::same(RADIUS + 2);
-    visuals.menu_corner_radius = CornerRadius::same(RADIUS);
-    visuals.window_shadow = palette.modal_shadow();
-    visuals.popup_shadow = palette.float_shadow();
-    let corner = CornerRadius::same(RADIUS_SMALL + 2);
-    for widget in [
-        &mut visuals.widgets.inactive,
-        &mut visuals.widgets.hovered,
-        &mut visuals.widgets.active,
-        &mut visuals.widgets.open,
-    ] {
-        widget.corner_radius = corner;
-        widget.bg_stroke = Stroke::NONE;
-        widget.fg_stroke = Stroke::new(1.0, palette.text);
-        widget.expansion = 0.0;
-    }
-    visuals.widgets.noninteractive.corner_radius = corner;
-    visuals.widgets.noninteractive.bg_fill = palette.panel;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.outline);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
-    visuals.widgets.inactive.bg_fill = palette.surface;
-    visuals.widgets.inactive.weak_bg_fill = palette.surface;
-    visuals.widgets.hovered.bg_fill = palette.surface_hover;
-    visuals.widgets.hovered.weak_bg_fill = palette.surface_hover;
-    visuals.widgets.active.bg_fill = palette.surface_active;
-    visuals.widgets.active.weak_bg_fill = palette.surface_active;
-    visuals.widgets.open.bg_fill = palette.surface_hover;
-    visuals.widgets.open.weak_bg_fill = palette.surface_hover;
-    visuals.text_cursor.stroke = Stroke::new(2.0, palette.accent);
-    visuals.grid.striped = false;
-    visuals.table.striped = false;
-    visuals.slider_trailing_fill = true;
-    visuals.handle_shape = egui::style::HandleShape::Circle;
-
-    use egui::FontFamily::{Monospace, Proportional};
-    use egui::{FontId, TextStyle};
-    style.text_styles = [
-        (TextStyle::Small, FontId::new(11.5, Proportional)),
-        (TextStyle::Body, FontId::new(14.0, Proportional)),
-        (TextStyle::Button, medium(13.0)),
-        (TextStyle::Heading, semibold(20.0)),
-        (TextStyle::Monospace, FontId::new(13.0, Monospace)),
-    ]
-    .into();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.interact_size = Vec2::new(40.0, 28.0);
-    style.spacing.menu_margin = egui::Margin::same(6);
-    style.spacing.window_margin = egui::Margin::same(16);
-    style.spacing.scroll = egui::style::ScrollStyle {
-        bar_width: 8.0,
-        floating_width: 6.0,
-        floating_allocated_width: 0.0,
-        handle_min_length: 28.0,
-        bar_inner_margin: 3.0,
-        bar_outer_margin: 2.0,
-        dormant_background_opacity: 0.0,
-        dormant_handle_opacity: 0.0,
-        active_background_opacity: 0.0,
-        active_handle_opacity: 0.55,
-        interact_handle_opacity: 0.85,
-        foreground_color: true,
-        ..egui::style::ScrollStyle::floating()
-    };
-    style.interaction.selectable_labels = false;
-    style.interaction.tooltip_delay = 0.4;
-    style.animation_time = 0.12;
-    style.url_in_tooltip = false;
-    ctx.set_global_style(style);
-    crate::ui::look::install(ctx, palette);
-}
-
-/// Whether the interface is drawn in the bundled Inter instead of the
-/// platform's font (Settings, Appearance, Font).
-static INTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Set the saved choice before building the fallback chains. Calling
-/// `set_font` here would build them twice when the saved choice is Inter.
-pub(crate) fn install_with_font(ctx: &egui::Context, font: crate::settings::FontChoice) {
-    INTER.store(
-        font == crate::settings::FontChoice::Inter,
-        std::sync::atomic::Ordering::Release,
-    );
-    install(ctx);
-}
-
-/// Change the typeface of an already installed interface.
-pub fn set_font(ctx: &egui::Context, font: crate::settings::FontChoice) {
-    let inter = font == crate::settings::FontChoice::Inter;
-    if INTER.swap(inter, std::sync::atomic::Ordering::AcqRel) != inter {
-        install_fonts(ctx);
-    }
-}
-
-/// Whether Inter is the chosen typeface.
-#[cfg(test)]
-pub fn inter_chosen() -> bool {
-    INTER.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// The typeface the interface is asked to draw with: the setting's, and
-/// always Inter in tests, so layouts do not depend on the machine.
-fn primary_font() -> fastframe_fonts::Primary {
-    if cfg!(test) || INTER.load(std::sync::atomic::Ordering::Acquire) {
-        fastframe_fonts::Primary::Inter
-    } else {
-        fastframe_fonts::Primary::System
-    }
-}
-
-/// The chosen interface font at four weights (the platform's, or Inter
-/// where there is none), egui's own fonts behind it, and installed fonts
-/// for the scripts it lacks. Inter also draws
-/// the [`tabular`] timers.
-fn install_fonts(ctx: &egui::Context) {
-    let primary = primary_font();
-    let mut fonts = fastframe_fonts::FontSetup::default()
-        .primary(primary)
-        .monospace(fastframe_fonts::Monospace::System)
-        .definitions();
-    if primary == fastframe_fonts::Primary::System {
-        // NSFont.systemFont uses these SF variable weights at text sizes.
-        use fastframe_fonts::Weight;
-        for (weight, value) in [(Weight::Medium, 510.0), (Weight::SemiBold, 590.0)] {
-            if let Some(face) = fonts.font_data.get_mut(weight.name()) {
-                let coords = &mut std::sync::Arc::make_mut(face).tweak.coords;
-                if coords
-                    .as_ref()
-                    .iter()
-                    .any(|(tag, v)| tag.to_be_bytes() == *b"opsz" && *v == 17.0)
-                {
-                    *coords = egui::epaint::text::VariationCoords::new([
-                        (b"wght", value),
-                        (b"opsz", 17.0),
-                    ]);
-                }
-            }
-        }
-    }
-    add_tabular(&mut fonts);
-    // Fonts, including fallbacks, inherit the style from the first layout.
-    // This avoids taking a mutable copy of every shared font.
-    ctx.all_styles_mut(|style| configure_text(&mut style.visuals));
-    ctx.set_fonts(fonts);
-    crate::markup::fonts_changed(ctx);
-}
-
-/// SF Text's normal tracking (font units per 2048 em) at 10–17 pt.
-/// epaint shapes the runs but does not apply the macOS trak table.
-pub(crate) fn track_text(job: &mut egui::text::LayoutJob, start: usize) {
-    if primary_font() != fastframe_fonts::Primary::System {
-        return;
-    }
-    apply_sf_tracking(job, start);
-}
-
-fn apply_sf_tracking(job: &mut egui::text::LayoutJob, start: usize) {
-    for section in &mut job.sections[start..] {
-        let format = &mut section.format;
-        let font = &format.font_id;
-        if format.color == Color32::TRANSPARENT
-            || format.extra_letter_spacing != 0.0
-            || !fastframe_fonts::Weight::ALL
-                .iter()
-                .any(|w| w.family() == font.family)
-            || !job.text[section.byte_range.start.0..section.byte_range.end.0]
-                .chars()
-                .all(|c| c <= '\u{024f}' || ('\u{2000}'..='\u{206f}').contains(&c))
-        {
-            continue;
-        }
-        let size = font.size;
-        let units = [24.0, 12.0, 0.0, -12.0, -22.0, -32.0, -40.0, -52.0];
-        let index = (size - 10.0).clamp(0.0, 7.0);
-        let lo = index.floor() as usize;
-        let hi = index.ceil() as usize;
-        format.extra_letter_spacing =
-            egui::lerp(units[lo]..=units[hi], index.fract()) * size / 2048.0;
-    }
-}
-
-/// Registers Inter at each weight as the [`tabular`] families, each falling
-/// back like the interface family of the same weight.
-fn add_tabular(fonts: &mut egui::FontDefinitions) {
-    use fastframe_fonts::Weight;
-    for weight in Weight::ALL {
-        let name = format!("fs-whats-tabular-{}", weight.name());
-        let mut data = egui::FontData::from_static(fastframe_fonts::INTER);
-        data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight.value())]);
-        fonts
-            .font_data
-            .insert(name.clone(), std::sync::Arc::new(data));
-        let mut family = vec![name];
-        if let Some(behind) = fonts.families.get(&weight.family()) {
-            family.extend(behind.iter().cloned());
-        }
-        fonts.families.insert(tabular_family(weight), family);
-    }
-}
-
-/// Keep fractional glyph spacing without grid hinting, as on macOS.
-/// The light and dark visuals already select their own coverage curves.
-fn configure_text(visuals: &mut egui::Visuals) {
-    visuals.text_options.font_hinting = false;
-    visuals.text_options.subpixel_binning = true;
-}
-
-fastframe_icons::icons! {
-    /// Every icon the interface draws. Icons Spotifast ships too come from
-    /// fastframe-icons (`lucide`); the rest are FS Whats's own files.
-    pub enum Icon {
-        prefix: "fs-whats-icon-",
-        directory: "../assets/icons/",
-        Archive => "archive",
-        ArrowDown => "arrow-down",
-        ArrowLeft => lucide "arrow-left",
-        Ban => "ban",
-        Bell => "bell",
-        BellOff => "bell-off",
-        Calendar => "calendar",
-        Crop => "crop",
-        Camera => "camera",
-        Check => lucide "check",
-        CheckCheck => "check-check",
-        ChevronDown => lucide "chevron-down",
-        ChevronLeft => lucide "chevron-left",
-        ChevronRight => lucide "chevron-right",
-        ChevronUp => lucide "chevron-up",
-        ListChecks => "list-checks",
-        CircleAlert => lucide "circle-alert",
-        CircleCheck => lucide "circle-check",
-        CircleDashed => "circle-dashed",
-        CircleX => lucide "circle-x",
-        Clock => lucide "clock",
-        Contact => "contact",
-        Copy => lucide "copy",
-        Download => "download",
-        Timer => "timer",
-        Ellipsis => lucide "ellipsis",
-        Eraser => "eraser",
-        ExternalLink => lucide "external-link",
-        Eye => lucide "eye",
-        EyeOff => lucide "eye-off",
-        StickyNote => "sticky-note",
-        FileText => "file-text",
-        Forward => "forward",
-        Gif => "gif",
-        Heart => "heart",
-        Image => "image",
-        Inbox => "inbox",
-        Info => lucide "info",
-        Keyboard => "keyboard",
-        Link => "link",
-        Lock => lucide "lock",
-        LockOpen => "lock-open",
-        LogOut => lucide "log-out",
-        MapPin => "map-pin",
-        Maximize => lucide "maximize-2",
-        MessageCircle => "message-circle",
-        Mic => lucide "mic",
-        MicOff => "mic-off",
-        Minimize => lucide "minimize-2",
-        Minus => lucide "minus",
-        Monitor => lucide "monitor",
-        Moon => lucide "moon",
-        Music => "music",
-        PanelLeft => lucide "panel-left",
-        Paperclip => "paperclip",
-        Pause => lucide "pause",
-        Pencil => lucide "pencil",
-        Phone => "phone",
-        PhoneIncoming => "phone-incoming",
-        PhoneMissed => "phone-missed",
-        PhoneOff => "phone-off",
-        PhoneOutgoing => "phone-outgoing",
-        PhonePlus => "phone-plus",
-        Pin => lucide "pin",
-        PinOff => lucide "pin-off",
-        Play => lucide "play",
-        Plus => lucide "plus",
-        QrCode => "qr-code",
-        Refresh => lucide "refresh-cw",
-        RotateLeft => "rotate-ccw",
-        RotateRight => "rotate-cw",
-        Reply => "reply",
-        Search => lucide "search",
-        Send => "send",
-        Settings => lucide "settings",
-        Shield => "shield",
-        ShieldOff => "shield-off",
-        Smartphone => lucide "smartphone",
-        Smile => "smile",
-        SquarePen => lucide "square-pen",
-        Star => "star",
-        StarFill => "star-fill",
-        StarOff => "star-off",
-        Sticker => "sticker",
-        Sun => lucide "sun",
-        Tag => "tag",
-        Trash => lucide "trash-2",
-        User => lucide "user",
-        UserMinus => "user-minus",
-        UserPlus => "user-plus",
-        Users => lucide "users",
-        Video => "video",
-        VideoOff => "video-off",
-        ViewOnce => "view-once",
-        Volume2 => lucide "volume-2",
-        VolumeX => lucide "volume-x",
-        WifiOff => "wifi-off",
-        X => lucide "x",
-    }
-}
-
-/// A static icon.
-pub fn icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> Response {
-    ui.add(icon.image(color, size))
-}
-
-/// Paints a centered icon in `rect` without allocating space.
-pub fn paint_icon(ui: &egui::Ui, icon: Icon, rect: egui::Rect, size: f32, color: Color32) {
-    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(size));
-    icon.image(color, size).paint_at(ui, icon_rect);
-}
-
-/// The room an icon button keeps around its icon: one is this much wider
-/// than its icon.
 pub const ICON_BUTTON_PAD: f32 = 12.0;
-
-/// Frameless icon button with hover color: fastframe-ui's button drawn
-/// with its [`FramelessIcon`](fastframe_ui::button_styles::FramelessIcon)
-/// style, named for screen readers by its tooltip.
-pub fn icon_button(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    size: f32,
-    color: Color32,
-    hover: Color32,
-    tooltip: &str,
-) -> Response {
-    let style = fastframe_ui::button_styles::FramelessIcon { color, hover };
-    let response = ui.add(
-        fastframe_ui::Button::icon_only(icon.image(color, size))
-            .style(&style)
-            .icon_size(size)
-            // An icon-only button has no name of its own: the tooltip is
-            // its name.
-            .accessibility_label(tooltip),
-    );
-    reveal_focus(&response);
-    #[cfg(any(test, feature = "demo"))]
-    crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
-    if tooltip.is_empty() {
-        response
-    } else {
-        response.on_hover_text(tooltip)
-    }
-}
-
-/// Round filled icon button: fastframe-ui's button in its own colours,
-/// as round as it is tall, named for screen readers by its tooltip.
-pub fn circle_button(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    diameter: f32,
-    fill: Color32,
-    fill_hover: Color32,
-    icon_color: Color32,
-    tooltip: &str,
-) -> Response {
-    let icon_size = diameter * 0.46;
-    let response = ui.add(
-        fastframe_ui::Button::icon_only(icon.image(icon_color, icon_size))
-            .height(diameter)
-            .icon_size(icon_size)
-            .colors(fastframe_ui::ButtonColors {
-                background: fill,
-                foreground: icon_color,
-                hover_background: fill_hover,
-                hover_foreground: icon_color,
-            })
-            .accessibility_label(tooltip),
-    );
-    reveal_focus(&response);
-    focus_outline_on_fill(ui, response.id, response.rect, diameter / 2.0, fill);
-    #[cfg(any(test, feature = "demo"))]
-    crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
-    if tooltip.is_empty() {
-        response
-    } else {
-        response.on_hover_text(tooltip)
-    }
-}
-
-/// FS Wink, rasterized once per size.
-pub fn mark(ui: &egui::Ui, center: egui::Pos2, diameter: f32) {
-    wink(ui, center, diameter, None);
-}
-
-/// The empty chat uses the same silhouette as the menu bar.
-pub fn logo(ui: &egui::Ui, center: egui::Pos2, diameter: f32, tint: Color32) {
-    wink(ui, center, diameter, Some(tint));
-}
-
-fn wink(ui: &egui::Ui, center: egui::Pos2, diameter: f32, tint: Option<Color32>) {
-    let ctx = ui.ctx();
-    let pixels = (diameter * ctx.pixels_per_point()).round().max(1.0) as usize;
-    let id = egui::Id::unique(("fs-wink", pixels, tint.is_some()));
-    let texture = ctx
-        .data(|d| d.get_temp::<egui::TextureHandle>(id))
-        .unwrap_or_else(|| {
-            let rgba = if tint.is_some() {
-                let mut rgba = crate::util::tray_template_rgba(pixels);
-                for pixel in rgba.as_chunks_mut::<4>().0 {
-                    pixel[..3].fill(255);
-                }
-                rgba
-            } else {
-                crate::util::app_icon_rgba(pixels)
-            };
-            let image = egui::ColorImage::from_rgba_unmultiplied([pixels, pixels], &rgba);
-            let texture = ctx.load_texture("fs-wink", image, egui::TextureOptions::LINEAR);
-            ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
-            texture
-        });
-    ui.painter().image(
-        texture.id(),
-        egui::Rect::from_center_size(center, Vec2::splat(diameter)),
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        tint.unwrap_or(Color32::WHITE),
-    );
-}
-
-/// A pill-shaped text button: filled for the primary action, outlined
-/// otherwise. fastframe-ui's button, which the look draws as a pill.
-pub fn pill_button(ui: &mut egui::Ui, palette: &Palette, label: &str, primary: bool) -> Response {
-    let role = if primary {
-        fastframe_ui::ButtonRole::Primary
-    } else {
-        fastframe_ui::ButtonRole::Normal
-    };
-    let response = ui.add(
-        fastframe_ui::Button::new(label)
-            .role(role)
-            .size(fastframe_ui::Size::Large),
-    );
-    reveal_focus(&response);
-    focus_outline_on_fill(
-        ui,
-        response.id,
-        response.rect,
-        response.rect.height() / 2.0,
-        if primary {
-            palette.accent
-        } else {
-            Color32::TRANSPARENT
-        },
-    );
-    response
-}
-
-/// Subtle button with an optional icon and label: fastframe-ui's ghost
-/// button, which the look draws on the surface colour.
-pub fn soft_button(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    icon: Option<Icon>,
-    label: &str,
-    active: bool,
-) -> Response {
-    let mut button = fastframe_ui::Button::new(label)
-        .style(&fastframe_ui::button_styles::Ghost)
-        .size(fastframe_ui::Size::Medium)
-        .selected(active);
-    if let Some(icon) = icon {
-        button = button
-            .icon(icon.image(palette.text, SOFT_ICON))
-            .icon_size(SOFT_ICON);
-    }
-    let response = ui.add(button);
-    reveal_focus(&response);
-    // A filter that is off says so, which fastframe's button leaves unsaid.
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
-    });
-    focus_outline(ui, response.id, response.rect, response.rect.height() / 2.0);
-    response
-}
-
-/// The icon in a [`soft_button`].
-const SOFT_ICON: f32 = 15.0;
-
-/// Calculates [`soft_button`] width before layout.
-pub fn soft_button_width(ui: &egui::Ui, label: &str, icon: bool) -> f32 {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), medium(13.0), Color32::WHITE);
-    let icon_width = if icon { SOFT_ICON + 6.0 } else { 0.0 };
-    (galley.size().x + icon_width + 24.0).ceil()
-}
-
-/// Whether focus last moved by keyboard, like the web's `:focus-visible`.
-pub fn keyboard_focus_id() -> egui::Id {
-    egui::Id::unique("keyboard-focus")
-}
-
-/// The visible control may be larger than its text editor, or circular rather
-/// than rectangular. Keep its outline geometry with the current frame only.
-#[derive(Clone, Copy, Debug)]
-pub struct FocusOutline {
-    pub rect: egui::Rect,
-    pub radius: f32,
-    pub clip: egui::Rect,
-    pub frame: u64,
-    pub fill: Color32,
-}
-
-pub fn focus_outline(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, radius: f32) {
-    focus_outline_on_fill(ui, id, rect, radius, Color32::TRANSPARENT);
-}
-
-fn focus_outline_on_fill(
-    ui: &egui::Ui,
-    id: egui::Id,
-    rect: egui::Rect,
-    radius: f32,
-    fill: Color32,
-) {
-    let outline = FocusOutline {
-        rect,
-        radius,
-        clip: ui.clip_rect(),
-        frame: ui.ctx().cumulative_frame_nr(),
-        fill,
-    };
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(id.with("focus-outline"), outline));
-}
-
-/// Leaves the focused widget to show its focus itself when it lies in
-/// `ui`'s layer, as a fastframe-ui menu's rows do by their highlight: the
-/// central ring then skips it.
-pub fn no_focus_ring_in_layer(ui: &egui::Ui) {
-    let ctx = ui.ctx();
-    let Some(id) = ctx.memory(|memory| memory.focused()) else {
-        return;
-    };
-    if ctx
-        .read_response(id)
-        .is_some_and(|response| response.layer_id == ui.layer_id())
-    {
-        focus_outline(ui, id, egui::Rect::NOTHING, 0.0);
-    }
-}
-
-/// Scrolls a widget that keyboard focus reached into view. egui does not do
-/// this itself, and a scroll target only counts when set while the widget's
-/// scroll area is being laid out, so each focusable widget calls this.
-pub fn reveal_focus(response: &Response) {
-    reveal_focus_aligned(response, None);
-}
-
-/// [`reveal_focus`] for a widget in `ui`'s scroll area that may be too short
-/// for the margin egui keeps around a scroll target (ours, and the item
-/// spacing at each end): there egui would line the margin up with the top
-/// and leave the widget's foot cut off, so the widget is centred instead.
-pub fn reveal_focus_in(ui: &egui::Ui, response: &Response) {
-    let margin = 2.0 * (FOCUS_SCROLL_MARGIN + ui.spacing().item_spacing.y);
-    let short = response.rect.height() + margin > ui.clip_rect().height();
-    reveal_focus_aligned(response, short.then_some(egui::Align::Center));
-}
-
-/// Room kept around a widget [`reveal_focus`] scrolls into view.
-const FOCUS_SCROLL_MARGIN: f32 = 4.0;
-
-fn reveal_focus_aligned(response: &Response, align: Option<egui::Align>) {
-    let keyboard = response
-        .ctx
-        .data(|data| data.get_temp::<bool>(keyboard_focus_id()).unwrap_or(false));
-    // Once per focus change: scrolling again before the first scroll lands
-    // would overshoot.
-    if keyboard && response.gained_focus() && response.interact_rect != response.rect {
-        // Jump rather than glide: the focus should be visible at once.
-        // A small margin avoids subpixel clipping when scroll offsets round to
-        // device pixels, and leaves room for the focus stroke.
-        let mut target = response.clone();
-        target.rect = target.rect.expand(FOCUS_SCROLL_MARGIN);
-        target.scroll_to_me_animation(align, egui::style::ScrollAnimation::none());
-    }
-}
-
-/// Animated busy indicator: fastframe-ui's stepped spinner, one spoke lit
-/// with the others fading behind it, ten frames a second.
-pub fn spinner(ui: &mut egui::Ui, size: f32, color: Color32) -> Response {
-    progress(ui, size, None, color)
-}
-
-/// Paints a centered spinner `size` points across in `rect` without
-/// allocating space: fastframe-ui's stepped spinner.
-pub fn paint_spinner(ui: &egui::Ui, rect: egui::Rect, size: f32, color: Color32) {
-    paint_progress(ui, rect, size, None, color);
-}
-
-/// A ring `size` points across in the middle of `rect`, filled to
-/// `fraction` of the way round, or a stepped spinner while how far it has
-/// got is unknown, painted without allocating space: fastframe-ui's
-/// progress circle.
-pub fn paint_progress(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    size: f32,
-    fraction: Option<f32>,
-    color: Color32,
-) {
-    let ring = egui::Rect::from_center_size(rect.center(), Vec2::splat(size));
-    fastframe_ui::Progress::new()
-        .style(&fastframe_ui::progress_styles::Circular)
-        .value(fraction.map(|fraction| fraction * 100.0))
-        .color(color)
-        .paint_at(ui, ring);
-}
-
-/// A ring `size` points across filled to `fraction`, or a [`spinner`] while
-/// how far it has got is unknown: fastframe-ui's progress circle in space
-/// of its own.
-pub fn progress(ui: &mut egui::Ui, size: f32, fraction: Option<f32>, color: Color32) -> Response {
-    ui.add(
-        fastframe_ui::Progress::new()
-            .style(&fastframe_ui::progress_styles::Circular)
-            .value(fraction.map(|fraction| fraction * 100.0))
-            .width(size)
-            .color(color),
-    )
-}
-
-/// Truncated single-line text.
-pub fn text(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-) -> Response {
-    ui.add(
-        egui::Label::new(egui::RichText::new(text).font(font).color(color))
-            .truncate()
-            .selectable(false),
-    )
-}
-
-/// Selectable text label.
-pub fn selectable_text(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-) -> Response {
-    ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).selectable(true))
-}
-
-/// Wrapping text label.
-pub fn paragraph(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-) -> Response {
-    ui.add(
-        egui::Label::new(egui::RichText::new(text).font(font).color(color))
-            .wrap()
-            .selectable(false),
-    )
-}
-
-/// Clickable single-line text with a hover underline.
-pub fn link(
-    ui: &mut egui::Ui,
-    text: impl Into<String>,
-    font: egui::FontId,
-    color: Color32,
-) -> Response {
-    let response = ui.add(
-        egui::Label::new(egui::RichText::new(text).font(font).color(color))
-            .truncate()
-            .selectable(false)
-            .sense(Sense::click()),
-    );
-    if response.hovered() {
-        let rect = response.rect;
-        ui.painter()
-            .hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, color));
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-pub fn section_title(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
-    text(ui, label, bold(17.0), palette.text)
-}
-
-pub fn subtle(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
-    text(ui, label, regular(13.0), palette.secondary)
-}
-
 /// Mixes two colors; `t = 1` returns `b`.
 pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
@@ -1275,93 +538,527 @@ pub fn readable_on(background: Color32, color: Color32, toward: Color32, target:
     }
 }
 
-/// AppKit reserves traffic lights at the leading edge outside fullscreen.
-pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
-    if ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
-        0.0
-    } else {
-        crate::ui::window_chrome(ctx).inset / ctx.zoom_factor()
+/// Files can override any subset of a light or dark palette. Never infer
+/// an arbitrary field from saved settings or accept a typo as a valid theme.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeFile {
+    #[serde(default)]
+    base: Option<String>,
+    colors: std::collections::BTreeMap<String, String>,
+}
+
+fn parse_palette(text: &str) -> Result<Palette, &'static str> {
+    let file: ThemeFile = serde_json::from_str(text).map_err(|_| "Invalid theme JSON")?;
+    let mut palette = match file.base.as_deref() {
+        Some("light") => Palette::light(),
+        Some("dark") | None => Palette::dark(),
+        _ => return Err("Unknown theme base"),
+    };
+    for (name, value) in &file.colors {
+        let hex = value.strip_prefix('#').ok_or("Missing #")?;
+        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Expected #RRGGBB or #RRGGBBAA");
+        }
+        let rgb = u32::from_str_radix(hex, 16).map_err(|_| "Invalid color")?;
+        let [r, g, b, a] = if hex.len() == 6 {
+            (rgb << 8) | 255
+        } else {
+            rgb
+        }
+        .to_be_bytes();
+        if !palette.set(name, Color32::from_rgba_unmultiplied(r, g, b, a)) {
+            return Err("Unknown color name");
+        }
+    }
+    palette.derive(&file.colors.keys().map(String::as_str).collect());
+    Ok(palette)
+}
+
+fn preset_json(dark: bool, rgb: &[u32; 14]) -> String {
+    let colors = [
+        "window",
+        "panel",
+        "surface",
+        "surface_hover",
+        "surface_active",
+        "outline",
+        "text",
+        "secondary",
+        "dim",
+        "accent",
+        "accent_hover",
+        "on_accent",
+        "danger",
+        "warning",
+    ]
+    .into_iter()
+    .zip(rgb)
+    .map(|(name, value)| (name.to_owned(), format!("#{value:06x}")))
+    .collect();
+    serde_json::to_string_pretty(&ThemeFile {
+        base: Some(if dark { "dark" } else { "light" }.into()),
+        colors,
+    })
+    .expect("only string keys and values")
+}
+
+pub fn presets() -> impl Iterator<Item = CustomTheme> {
+    PRESETS.iter().map(|&(name, dark, ref colors)| CustomTheme {
+        filename: format!("{name}.json"),
+        palette: parse_palette(&preset_json(dark, colors)).expect("built-in palette"),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    Unreadable,
+    TooManyEntries,
+    TooManyThemes,
+    LoaderFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Loading,
+    SelectedUnavailable,
+    Problem(Problem),
+}
+
+#[derive(Default)]
+struct Listing {
+    files: Vec<CustomTheme>,
+    problem: Option<Problem>,
+}
+
+struct Request {
+    directory: PathBuf,
+    selected: Option<String>,
+    wake: Box<dyn FnOnce() + Send>,
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    desktop: bool,
+    list: Listing,
+    loading: Option<mpsc::Receiver<Listing>>,
+    pending: Option<Request>,
+}
+
+/// Normal launches may populate the local palette folder. Offline previews
+/// and tests receive their palette list in memory and never write presets.
+pub struct DesktopThemes {
+    install_presets: bool,
+}
+pub const DESKTOP_THEMES: DesktopThemes = DesktopThemes {
+    install_presets: true,
+};
+
+impl Catalog {
+    pub fn preview(themes: Vec<CustomTheme>, _follow_system: bool) -> Self {
+        Self {
+            list: Listing {
+                files: themes,
+                problem: None,
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn enable_desktop_themes(&mut self, options: DesktopThemes) {
+        self.desktop = options.install_presets;
+    }
+
+    pub fn find(&self, name: &str) -> Option<&CustomTheme> {
+        self.list.files.iter().find(|theme| theme.filename == name)
+    }
+
+    pub fn picker_themes(&self) -> impl Iterator<Item = &CustomTheme> {
+        self.list.files.iter()
+    }
+
+    pub fn status(&self, selected: Option<&str>) -> Option<Status> {
+        if self.loading.is_some() {
+            return Some(Status::Loading);
+        }
+        if selected.is_some_and(|name| self.find(name).is_none()) {
+            return Some(Status::SelectedUnavailable);
+        }
+        self.list.problem.map(Status::Problem)
+    }
+
+    /// Keep at most one scan in flight, coalescing reloads until it completes.
+    pub fn start(
+        &mut self,
+        directory: PathBuf,
+        selected: Option<String>,
+        wake: impl FnOnce() + Send + 'static,
+    ) {
+        let request = Request {
+            directory,
+            selected,
+            wake: Box::new(wake),
+        };
+        if self.loading.is_some() {
+            self.pending = Some(request);
+        } else {
+            self.scan(request);
+        }
+    }
+
+    fn scan(&mut self, request: Request) {
+        let (tx, rx) = mpsc::channel();
+        let desktop = self.desktop;
+        let started = std::thread::Builder::new()
+            .name("themes".into())
+            .spawn(move || {
+                let result = load(&request.directory, request.selected.as_deref(), desktop);
+                if tx.send(result).is_ok() {
+                    (request.wake)();
+                }
+            });
+        if started.is_ok() {
+            self.loading = Some(rx);
+        } else {
+            self.list.problem = Some(Problem::LoaderFailed);
+        }
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = &self.loading else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            result => result,
+        };
+        self.loading = None;
+        if let Some(request) = self.pending.take() {
+            self.scan(request);
+            return false;
+        }
+        match result {
+            Ok(list) => self.list = list,
+            Err(_) => self.list.problem = Some(Problem::LoaderFailed),
+        }
+        true
     }
 }
 
-/// Traffic-light strip used only while linking, before the chat header exists.
-pub fn titlebar_inset(ctx: &egui::Context) -> f32 {
-    if !ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
-        28.0 / ctx.zoom_factor()
-    } else {
-        0.0
+const MAX_BYTES: u64 = 64 * 1024;
+
+/// Cap the read itself as well as checking the opened file. A symlink may
+/// point to a palette elsewhere, but a pipe must never block the loader.
+fn read_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let metadata = path.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut bytes)?;
+    if bytes.len() > MAX_BYTES as usize {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+fn palette_file(folder: &Path, filename: &str) -> Option<CustomTheme> {
+    if !filename.ends_with(".json") || filename.starts_with('.') || filename.contains('/') {
+        return None;
+    }
+    let text = read_file(&folder.join(filename)).ok()?;
+    match parse_palette(&text) {
+        Ok(palette) => Some(CustomTheme {
+            filename: filename.to_owned(),
+            palette,
+        }),
+        Err(reason) => {
+            log::warn!("Skipping local theme: {reason}");
+            None
+        }
     }
 }
 
+/// The existing marker records palettes installed on first launch. Respect
+/// both edited and deliberately removed palettes. Never overwrite a theme.
+fn install_presets(folder: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(folder)?;
+    let marker = folder.join(".installed-palettes");
+    let previous = match read_file(&marker) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut known: BTreeSet<_> = previous.lines().map(str::to_owned).collect();
+    let mut changed = false;
+    for (name, dark, rgb) in PRESETS {
+        let filename = format!("{name}.json");
+        if !known.insert(filename.clone()) {
+            continue;
+        }
+        let target = folder.join(filename);
+        if !target.try_exists()? {
+            let mut file = tempfile::NamedTempFile::new_in(folder)?;
+            file.write_all(preset_json(*dark, rgb).as_bytes())?;
+            if let Err(e) = file.persist_noclobber(&target)
+                && e.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(e.error);
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        let mut file = tempfile::NamedTempFile::new_in(folder)?;
+        for name in known {
+            writeln!(file, "{name}")?;
+        }
+        file.persist(marker).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
+fn load(folder: &Path, selected: Option<&str>, desktop: bool) -> Listing {
+    let mut list = Listing::default();
+    if desktop && install_presets(folder).is_err() {
+        log::warn!("Unable to install local palettes");
+        list.problem = Some(Problem::Unreadable);
+        list.files
+            .extend(presets().filter(|theme| !folder.join(&theme.filename).exists()));
+    }
+    if let Some(theme) = selected.and_then(|name| palette_file(folder, name)) {
+        list.files.push(theme);
+    }
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                list.problem = Some(Problem::Unreadable);
+            }
+            return list;
+        }
+    };
+    let mut names = Vec::new();
+    for (i, entry) in entries.enumerate() {
+        if i >= 512 {
+            list.problem = Some(Problem::TooManyEntries);
+            return list;
+        }
+        let Ok(entry) = entry else {
+            list.problem = Some(Problem::Unreadable);
+            return list;
+        };
+        if let Ok(name) = entry.file_name().into_string()
+            && Some(name.as_str()) != selected
+            && name.ends_with(".json")
+        {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    for name in names {
+        if let Some(theme) = palette_file(folder, &name) {
+            if list.files.len() >= 128 {
+                list.problem = Some(Problem::TooManyThemes);
+                break;
+            }
+            list.files.push(theme);
+        }
+    }
+    list.files.sort_by(|a, b| a.filename.cmp(&b.filename));
+    list
+}
+
+// Color values of the twelve existing community palettes, in preset_json order.
+#[rustfmt::skip]
+const PRESETS: &[(&str,bool,[u32;14])] = &[
+    ("Alucard", false, [0xFFFBEB, 0xEFEDDC, 0xECE9DF, 0xDEDCCF, 0xCFCFDE, 0xCECCC0, 0x1F1F1F, 0x6C664B, 0x6C664B, 0x644AC9, 0xA3144D, 0xFFFBEB, 0xDE5735, 0xA39514]),
+    ("Catppuccin Frappe", true, [0x303446, 0x292c3c, 0x414559, 0x51576d, 0x626880, 0x737994, 0xc6d0f5, 0xa5adce, 0x838ba7, 0x8caaee, 0xbabbf1, 0x303446, 0xe78284, 0xe5c890]),
+    ("Catppuccin Latte", false, [0xeff1f5, 0xeaecf1, 0xe2e4ea, 0xdbdee4, 0xd2d4dc, 0xced1d9, 0x4c4f69, 0x7d8093, 0x9ea0af, 0x1e66f5, 0x2563e0, 0xeff1f5, 0xd20f39, 0xdf8e1d]),
+    ("Catppuccin Macchiato", true, [0x24273a, 0x1e2030, 0x363a4f, 0x494d64, 0x5b6078, 0x6e738d, 0xcad3f5, 0xa5adcb, 0x8087a2, 0x8aadf4, 0xb7bdf8, 0x24273a, 0xed8796, 0xeed49f]),
+    ("Catppuccin", true, [0x1e1e2e, 0x232434, 0x2c2d3e, 0x333446, 0x3e3f52, 0x414356, 0xcdd6f4, 0x999fb9, 0x767a91, 0x89b4fa, 0x93b9f9, 0x1e1e2e, 0xf38ba8, 0xf9e2af]),
+    ("Dracula", true, [0x282A36, 0x21222C, 0x30323F, 0x3A3D4B, 0x44475A, 0x44475A, 0xF8F8F2, 0xB6B7C9, 0x9295A5, 0xBD93F9, 0xD6ACFF, 0x282A36, 0xFF5555, 0xFFB86C]),
+    ("Nord", true, [0x2e3440, 0x333945, 0x3c424e, 0x424854, 0x4d535e, 0x505662, 0xd8dee9, 0xa5abb6, 0x838995, 0x81a1c1, 0x8eaac7, 0x2e3440, 0xbf616a, 0xebcb8b]),
+    ("Ristretto", true, [0x2c2525, 0x322a2a, 0x3b3334, 0x423b3b, 0x4d4546, 0x514949, 0xe6d9db, 0xaea3a4, 0x897f80, 0xf38d70, 0xf19880, 0x2c2525, 0xfd6883, 0xf9cc6c]),
+    ("Rose Pine Dawn", false, [0xfaf4ed, 0xfffaf3, 0xf2e9e1, 0xdfdad9, 0xcecacd, 0xdfdad9, 0x575279, 0x797593, 0x9893a5, 0x907aa9, 0x575279, 0xfaf4ed, 0xb4637a, 0xea9d34]),
+    ("Rose Pine Moon", true, [0x232136, 0x2a273f, 0x393552, 0x44415a, 0x56526e, 0x44415a, 0xe0def4, 0x908caa, 0x6e6a86, 0xc4a7e7, 0xf0cdcb, 0x232136, 0xeb6f92, 0xf6c177]),
+    ("Rose Pine", true, [0x191724, 0x1f1d2e, 0x26233a, 0x403d52, 0x524f67, 0x403d52, 0xe0def4, 0x908caa, 0x6e6a86, 0xc4a7e7, 0xf0cdcb, 0x191724, 0xeb6f92, 0xf6c177]),
+    ("Tokyo Night", true, [0x1a1b26, 0x1e202b, 0x252734, 0x2b2d3b, 0x343646, 0x373949, 0xa9b1d6, 0x7e84a1, 0x62667e, 0x7aa2f7, 0x81a4f2, 0x1a1b26, 0xf7768e, 0xe0af68]),
+];
+
+/// Template images for AppKit, at the same 24-point view box as the
+/// original artwork. The host tints these masks for the active appearance.
+macro_rules! symbol {
+    ($path:literal) => { concat!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d=""##, $path, r#""/></svg>"#).as_bytes() };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icon {
+    Archive,
+    ArrowLeft,
+    Bell,
+    Check,
+    ChevronRight,
+    ChevronUp,
+    CircleAlert,
+    CircleDashed,
+    Ellipsis,
+    Image,
+    Inbox,
+    Link,
+    Lock,
+    LockOpen,
+    Maximize,
+    MessageCircle,
+    Mic,
+    MicOff,
+    Minimize,
+    Phone,
+    PhoneIncoming,
+    PhoneMissed,
+    PhoneOff,
+    PhoneOutgoing,
+    Pin,
+    Plus,
+    Refresh,
+    Search,
+    Send,
+    Settings,
+    Smartphone,
+    Smile,
+    SquarePen,
+    Star,
+    StickyNote,
+    Timer,
+    User,
+    Users,
+    Video,
+    VideoOff,
+    ViewOnce,
+    Volume2,
+    VolumeX,
+    WifiOff,
+}
+impl Icon {
+    pub const fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Archive => include_bytes!("../assets/icons/archive.svg"),
+            Self::ArrowLeft => symbol!("M20 12H4m7-7-7 7 7 7"),
+            Self::Bell => include_bytes!("../assets/icons/bell.svg"),
+            Self::Check => symbol!("M4 12l5 5L20 6"),
+            Self::ChevronRight => symbol!("M9 6l6 6-6 6"),
+            Self::ChevronUp => symbol!("M6 15l6-6 6 6"),
+            Self::CircleAlert => symbol!("M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0M12 7v5m0 4v.1"),
+            Self::CircleDashed => include_bytes!("../assets/icons/circle-dashed.svg"),
+            Self::Ellipsis => symbol!("M4 12h.2M12 12h.2M20 12h.2"),
+            Self::Image => include_bytes!("../assets/icons/image.svg"),
+            Self::Inbox => include_bytes!("../assets/icons/inbox.svg"),
+            Self::Link => include_bytes!("../assets/icons/link.svg"),
+            Self::Lock => {
+                symbol!("M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2ZM7 10V7a5 5 0 0 1 10 0v3")
+            }
+            Self::LockOpen => include_bytes!("../assets/icons/lock-open.svg"),
+            Self::Maximize => symbol!("M14 4h6v6M20 4l-6 6M10 20H4v-6M4 20l6-6"),
+            Self::MessageCircle => include_bytes!("../assets/icons/message-circle.svg"),
+            Self::Mic => symbol!("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0M12 18v4"),
+            Self::MicOff => include_bytes!("../assets/icons/mic-off.svg"),
+            Self::Minimize => symbol!("M20 4l-6 6h6m-6 0V4M4 20l6-6H4m6 0v6"),
+            Self::Phone => include_bytes!("../assets/icons/phone.svg"),
+            Self::PhoneIncoming => include_bytes!("../assets/icons/phone-incoming.svg"),
+            Self::PhoneMissed => include_bytes!("../assets/icons/phone-missed.svg"),
+            Self::PhoneOff => include_bytes!("../assets/icons/phone-off.svg"),
+            Self::PhoneOutgoing => include_bytes!("../assets/icons/phone-outgoing.svg"),
+            Self::Pin => symbol!("M7 3h10m-9 0v6c0 3-4 2-4 7h16c0-5-4-4-4-7V3M12 16v6"),
+            Self::Plus => symbol!("M4 12h16M12 4v16"),
+            Self::Refresh => symbol!("M21 4v6h-6M3 20v-6h6m12-4A9 9 0 0 0 4 8m-1 6a9 9 0 0 0 17 2"),
+            Self::Search => symbol!("M18 10.5a7.5 7.5 0 1 1-15 0a7.5 7.5 0 1 1 15 0M16 16l5 5"),
+            Self::Send => include_bytes!("../assets/icons/send.svg"),
+            Self::Settings => symbol!(
+                "M9.5 4l.8-2h3.4l.8 2 2.1.9 2.2-.7 2.4 2.4-.8 2.2.8 2 1.3.5v2.5l-2 1-.9 2 .5 2.1-2.3 2.2-2.2-.7-2 .8-.6 1h-2.8L9 20.5l-2-.8-1.8.6-2.1-2.6.7-2.2-.8-2-1.2-.6v-2.5l2-1 .8-2-.8-2L6 3.5l1.8 1.2ZM15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0"
+            ),
+            Self::Smartphone => {
+                symbol!("M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2ZM12 18h.1")
+            }
+            Self::Smile => include_bytes!("../assets/icons/smile.svg"),
+            Self::SquarePen => symbol!(
+                "M12 4H5q-2 0-2 2v13q0 2 2 2h13q2 0 2-2v-7M10 11l8-8a2 2 0 1 1 3 3l-8 8-4 1Z"
+            ),
+            Self::Star => include_bytes!("../assets/icons/star.svg"),
+            Self::StickyNote => include_bytes!("../assets/icons/sticky-note.svg"),
+            Self::Timer => include_bytes!("../assets/icons/timer.svg"),
+            Self::User => symbol!("M16 7a4 4 0 1 1-8 0a4 4 0 1 1 8 0M4 21v-1q0-5 5-5h6q5 0 5 5v1"),
+            Self::Users => symbol!(
+                "M13 7a4 4 0 1 1-8 0a4 4 0 1 1 8 0M2 21v-1q0-5 5-5h4q5 0 5 5v1M17 3.5q5 3.5 0 7M19 15.5q3 1 3 5"
+            ),
+            Self::Video => include_bytes!("../assets/icons/video.svg"),
+            Self::VideoOff => include_bytes!("../assets/icons/video-off.svg"),
+            Self::ViewOnce => include_bytes!("../assets/icons/view-once.svg"),
+            Self::Volume2 => symbol!("M3 9h4l5-5v16l-5-5H3ZM16 9q3 3 0 6M19 5q6 7 0 14"),
+            Self::VolumeX => symbol!("M3 9h4l5-5v16l-5-5H3ZM16 9l6 6m0-6-6 6"),
+            Self::WifiOff => include_bytes!("../assets/icons/wifi-off.svg"),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sf_tracking_preserves_code_emoji_and_other_scripts() {
-        let mut job = egui::text::LayoutJob::default();
-        let body = egui::TextFormat::simple(regular(14.0), Color32::BLACK);
-        job.append("Hola José", 0.0, body.clone());
-        // The editor uses a separate transparent section for each emoji.
-        job.append(
-            "🙂",
-            0.0,
-            egui::TextFormat::simple(regular(14.0), Color32::TRANSPARENT),
-        );
-        job.append("مرحبا", 0.0, body);
-        job.append(
-            "code",
-            0.0,
-            egui::TextFormat::simple(egui::FontId::monospace(14.0), Color32::BLACK),
-        );
-        apply_sf_tracking(&mut job, 0);
+    fn saved_colors_keep_their_premultiplied_bytes() {
+        let c = Color32::from_rgba_unmultiplied(255, 128, 0, 128);
+        assert_eq!(serde_json::to_string(&c).unwrap(), "[128,64,0,128]");
+        assert_eq!(c.to_srgba_unmultiplied(), [255, 128, 0, 128]);
+        assert_eq!(Color32::TRANSPARENT.to_srgba_unmultiplied(), [0; 4]);
+    }
+
+    #[test]
+    fn edits_and_deletions_survive_a_catalog_reload() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        assert_eq!(load(root, None, true).files.len(), 12);
+        std::fs::remove_file(root.join("Nord.json")).unwrap();
+        std::fs::write(
+            root.join("Dracula.json"),
+            r##"{"colors":{"accent":"#234567"}}"##,
+        )
+        .unwrap();
+        let loaded = load(root, Some("Dracula.json"), true);
+        assert_eq!(loaded.files.len(), 11);
+        assert!(!root.join("Nord.json").exists());
+        let catalog = Catalog::preview(loaded.files, false);
         assert_eq!(
-            job.sections[0].format.extra_letter_spacing,
-            -22.0 * 14.0 / 2048.0
+            catalog.find("Dracula.json").unwrap().palette.accent,
+            Color32::from_rgb(35, 69, 103)
         );
-        assert!(
-            job.sections[1..]
-                .iter()
-                .all(|s| s.format.extra_letter_spacing == 0.0)
+        assert_eq!(
+            catalog.status(Some("Nord.json")),
+            Some(Status::SelectedUnavailable)
         );
     }
 
-    /// Timers count in Inter's tabular figures whatever face draws the
-    /// rest, and fall back like the interface text of their weight.
     #[test]
-    fn timers_count_in_figures_of_one_width() {
-        use fastframe_fonts::Weight;
-        let mut fonts = fastframe_fonts::FontSetup::default().definitions();
-        add_tabular(&mut fonts);
-        for weight in Weight::ALL {
-            let family = &fonts.families[&tabular_family(weight)];
-            assert_eq!(family[0], format!("fs-whats-tabular-{}", weight.name()));
-            assert_eq!(family[1..], fonts.families[&weight.family()][..]);
+    fn invalid_or_oversized_palettes_never_replace_a_selection() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        for text in [
+            r##"{"colors":{"accent":"#123"}}"##,
+            r#"{"colors":{},"unexpected":true}"#,
+            r##"{"base":"broken","colors":{"text":"#445566"}}"##,
+        ] {
+            assert!(parse_palette(text).is_err());
         }
-        let ctx = egui::Context::default();
-        ctx.set_fonts(fonts);
-        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
-        output.textures_delta.clear();
-        let widths: Vec<f32> = ["0:00", "1:11", "8:48"]
-            .into_iter()
-            .map(|time| {
-                ctx.fonts_mut(|fonts| {
-                    fonts
-                        .layout_no_wrap(
-                            time.into(),
-                            tabular(Weight::Medium, 14.0),
-                            egui::Color32::WHITE,
-                        )
-                        .size()
-                        .x
-                })
-            })
-            .collect();
-        ctx.tex_manager().write().take_delta().clear();
-        assert!(
-            widths.iter().all(|width| (width - widths[0]).abs() < 0.01),
-            "{widths:?}"
-        );
+        std::fs::write(
+            root.join("oversize.json"),
+            " ".repeat(MAX_BYTES as usize + 1),
+        )
+        .unwrap();
+        assert!(read_file(&root.join("oversize.json")).is_err());
+        assert!(palette_file(root, "../outside.json").is_none());
+        assert!(load(root, Some("oversize.json"), false).files.is_empty());
     }
 
     #[test]
@@ -1414,30 +1111,6 @@ mod tests {
             );
         }
     }
-
-    /// Both appearances use the platform text rendering settings.
-    #[test]
-    fn text_follows_the_desktop_rendering_in_both_themes() {
-        use egui::epaint::FontColorTransferFunction as Coverage;
-        for palette in [Palette::dark(), Palette::light()] {
-            let ctx = egui::Context::default();
-            apply(&ctx, &palette);
-            let options = ctx.global_style().visuals.text_options;
-            assert_eq!(
-                options.color_transfer_function,
-                if palette.dark {
-                    Coverage::DARK_MODE_DEFAULT
-                } else {
-                    Coverage::LIGHT_MODE_DEFAULT
-                },
-                "dark: {}",
-                palette.dark
-            );
-            assert!(options.subpixel_binning);
-            assert!(!options.font_hinting);
-        }
-    }
-
     fn assert_readable(name: &str, pairs: &[(&str, Color32, Color32)], target: f32) {
         for (what, color, background) in pairs {
             let ratio = contrast(*color, *background);
@@ -1565,19 +1238,6 @@ mod tests {
         }
     }
 
-    /// WCAG contrast ratio between two opaque colours.
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let luminance = |color: Color32| {
-            let linear = egui::Rgba::from(color);
-            0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
-        };
-        let (light, dark) = {
-            let (a, b) = (luminance(a), luminance(b));
-            (a.max(b), a.min(b))
-        };
-        (light + 0.05) / (dark + 0.05)
-    }
-
     #[test]
     fn spotifast_palettes_also_colour_the_conversation() {
         let themes: Vec<_> = presets().collect();
@@ -1632,7 +1292,7 @@ mod tests {
     /// colours Spotifast's palettes lack; explicit ones win over derived ones.
     #[test]
     fn palette_files_set_every_colour_and_keep_explicit_chat_colours() {
-        let palette: Palette = fastframe_theme::parse_palette(
+        let palette: Palette = parse_palette(
             r##"{"base":"light","colors":{"window":"#101010","accent":"#203040","chat":"#010203","bubble_out":"#040506","shadow":"#00000080"}}"##,
         )
         .unwrap();
@@ -1666,15 +1326,9 @@ mod tests {
             "read",
         ] {
             let mut palette = Palette::dark();
-            assert!(
-                fastframe_theme::Palette::set(&mut palette, name, Color32::RED),
-                "{name}"
-            );
+            assert!(palette.set(name, Color32::RED), "{name}");
         }
-        assert!(
-            fastframe_theme::parse_palette::<Palette>(r##"{"colors":{"typo":"#ffffff"}}"##)
-                .is_err()
-        );
+        assert!(parse_palette(r##"{"colors":{"typo":"#ffffff"}}"##).is_err());
     }
 
     #[test]

@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, LinkStatus};
-#[cfg(any(test, feature = "test-support"))]
-use crate::model::Scroll;
 use crate::model::{
     AccountId, Chat, ChatActivity, ChatId, ComposerMention, Contact, Delivery, Label, MediaState,
     Message, PAGE, StatusUpdate, StickerPack,
@@ -37,14 +35,6 @@ pub struct Conversation {
     pub phone_misses: u32,
     /// Whether messages arrived after the latest phone request.
     pub phone_delivered: bool,
-    /// Only the windowless fixture caches egui geometry. The height each
-    /// row last took, keyed by message id, so the transcript
-    /// can skip rows far from the viewport instead of laying them out.
-    #[cfg(any(test, feature = "test-support"))]
-    pub rows: HashMap<String, RowHeight>,
-    /// The keyboard page, Home, or End scroll under way in the message list.
-    #[cfg(any(test, feature = "test-support"))]
-    pub key_scroll: Option<KeyScroll>,
     /// The message that was first when older history was asked for, so the
     /// transcript can keep it where the reader was looking when the page
     /// lands rather than jumping up to the new rows above it.
@@ -54,63 +44,6 @@ pub struct Conversation {
     /// Only then is reaching its top their ask for older messages: the unread
     /// divider also leaves the view near the top of a short chat (#1375).
     pub reader_moved: bool,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-/// A keyboard scroll the message list eases through, one instant step per
-/// frame.
-#[derive(Clone, Copy, Debug)]
-pub struct KeyScroll {
-    pub kind: Scroll,
-    /// For PgUp/PgDn, the signed `scroll_with_delta` distance still to cover.
-    pub remaining: f32,
-    /// `ui.input().time` when it started.
-    start: f64,
-    duration: f32,
-    /// The eased progress already applied, from 0 to 1.
-    progress: f32,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl KeyScroll {
-    pub fn new(kind: Scroll, remaining: f32, start: f64, duration: f32) -> Self {
-        Self {
-            kind,
-            remaining,
-            start,
-            duration,
-            progress: 0.0,
-        }
-    }
-
-    /// Advances the easing to `now` and returns the share of the distance
-    /// still to cover that this frame moves: all of it once time is up. A
-    /// pass redone in the same frame gets 0.
-    pub fn advance(&mut self, now: f64) -> f32 {
-        let t = ((now - self.start) / f64::from(self.duration)).clamp(0.0, 1.0) as f32;
-        if t >= 1.0 || self.progress >= 1.0 {
-            self.progress = 1.0;
-            return 1.0;
-        }
-        // Ease out: a scroll a held key restarts still moves at once.
-        let eased = cubic_out(t);
-        let fraction = (eased - self.progress) / (1.0 - self.progress);
-        self.progress = eased;
-        fraction
-    }
-
-    pub fn done(&self) -> bool {
-        self.progress >= 1.0
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-/// A transcript row's height as last laid out or estimated.
-#[derive(Clone, Copy, Debug)]
-pub struct RowHeight {
-    pub height: f32,
-    /// The frame pass the row was last laid out in; `None` for an estimate.
-    pub pass: Option<u64>,
 }
 
 impl Conversation {
@@ -215,10 +148,6 @@ impl Conversation {
         self.messages.drain(..cut);
         self.complete = false;
         self.keep_place = None;
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.key_scroll = None;
-        }
     }
 
     fn refresh(existing: &mut Message, message: Message) {
@@ -251,13 +180,6 @@ impl Conversation {
 pub struct Presence {
     pub online: bool,
     pub last_seen: Option<i64>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-/// The cubic ease-out curve (the same curve the interface's toolkit uses).
-fn cubic_out(t: f32) -> f32 {
-    let t = 1.0 - t;
-    1.0 - t * t * t
 }
 
 /// How old a remembered chat picture may be before opening the chat asks

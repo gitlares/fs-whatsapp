@@ -9,17 +9,11 @@ use crate::{
 };
 use std::{cell::RefCell, ffi::c_void};
 
-#[cfg(any(test, feature = "demo"))]
-#[path = "../demo/account_menu.rs"]
-pub(crate) mod fixture;
-
 /// What the switcher lists for one account.
 struct Entry {
     id: AccountId,
     name: String,
     detail: String,
-    #[cfg(any(test, feature = "demo"))]
-    me: String,
     picture: Option<std::path::PathBuf>,
     unread: u32,
     current: bool,
@@ -48,8 +42,6 @@ fn entries(app: &mut App) -> Vec<Entry> {
                 id: account.id.clone(),
                 name,
                 detail,
-                #[cfg(any(test, feature = "demo"))]
-                me,
                 picture,
                 unread: account.unread_chat_count(),
                 current: index == active,

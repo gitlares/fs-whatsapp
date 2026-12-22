@@ -23,18 +23,7 @@ const CELL: f32 = 40.;
 const COLUMNS: usize = 10;
 
 thread_local! {
-    static PANEL: RefCell<Option<[f32;4]>> = const { RefCell::new(None) };
     static PLAY: RefCell<Option<(native::Target,crate::animation::Playback,u64)>> = const { RefCell::new(None) };
-}
-
-#[cfg(any(test, feature = "demo"))]
-pub(crate) fn bounds() -> Option<[f32; 4]> {
-    PANEL.with_borrow(|r| *r)
-}
-
-#[cfg(test)]
-pub(crate) fn resident(seed: Option<&Path>) -> usize {
-    PLAY.with_borrow_mut(|p| p.as_mut().map_or(0, |(_, player, _)| player.resident(seed)))
 }
 
 pub(crate) fn with_playback(f: impl FnOnce(&crate::animation::Playback)) {
@@ -105,7 +94,6 @@ pub fn show(
         PLAY.take();
     }
     let Some(tab) = tab else {
-        PANEL.take();
         native::withdraw();
         return;
     };
@@ -144,16 +132,11 @@ pub fn show(
     } else {
         let Some(a) = app.picker_anchor else { return };
         (
-            composer_picker_rect(
-                screen,
-                a.left(),
-                composer_top.unwrap_or(a.top()).min(a.top()),
-            ),
-            Some([a.left(), a.top(), a.width(), a.height()]),
+            composer_picker_rect(screen, a[0], composer_top.unwrap_or(a[1]).min(a[1])),
+            Some([a[0], a[1], a[2], a[3]]),
             None,
         )
     };
-    PANEL.set(Some(rect));
     if covered {
         native::withdraw();
         return;

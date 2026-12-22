@@ -6,7 +6,8 @@ private var historyAssociation: UInt8 = 0
 
 @_cdecl("fs_history")
 public func syncHistory(_ view: UnsafeMutableRawPointer, _ frame: UnsafePointer<FSHFrame>?,
-                        _ state: UnsafeMutablePointer<FSHState>, _ notify: @escaping FSHNotify) -> Bool {
+                        _ state: UnsafeMutablePointer<FSHState>, _ notify: @escaping FSHNotify,
+                        _ inter: Bool = false) -> Bool {
     let host = Unmanaged<NSView>.fromOpaque(view).takeUnretainedValue()
     let current = objc_getAssociatedObject(host, &historyAssociation) as? HistoryController
     state.pointee = FSHState()
@@ -20,6 +21,7 @@ public func syncHistory(_ view: UnsafeMutableRawPointer, _ frame: UnsafePointer<
     if current == nil {
         objc_setAssociatedObject(host, &historyAssociation, controller, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
+    controller.setFont(inter ? .inter : .system)
     controller.apply(frame.pointee, host: host, backing: window.backingScaleFactor, notify: notify)
     state.pointee = controller.state
     return true
@@ -79,6 +81,13 @@ final class HistoryController: NSObject {
     let scroll = NSScrollView(frame: .zero)
     private let surface = HistorySurface()
     let text = HistoryText()
+
+    func setFont(_ fonts: HistoryFonts) {
+        guard text.fonts !== fonts else { return }
+        text.fonts = fonts
+        overlay.setFont(fonts)
+    }
+
     private let overlay = HistoryOverlay()
     private var keyMonitor: Any?
     private var applying = false

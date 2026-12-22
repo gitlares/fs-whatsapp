@@ -19,6 +19,7 @@ final class HistoryMedia: NSTextAttachmentCell {
     private let ratio: CGFloat
     private let bytes: Data
     private let ink, dim, accent: NSColor
+    private let fonts: HistoryFonts
     private(set) var rect = NSRect.zero
     private var extent = NSSize.zero
     private var previewImage: NSImage?
@@ -50,7 +51,8 @@ final class HistoryMedia: NSTextAttachmentCell {
         return queue
     }()
 
-    init(_ card: FSHMedia, key: UInt64, ink: NSColor, dim: NSColor, accent: NSColor) {
+    init(_ card: FSHMedia, key: UInt64, ink: NSColor, dim: NSColor, accent: NSColor, fonts: HistoryFonts = .system) {
+        self.fonts = fonts
         self.key = key
         kind = Kind(rawValue: card.kind) ?? .file
         downloadState = card.state
@@ -157,7 +159,7 @@ final class HistoryMedia: NSTextAttachmentCell {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
         (string as NSString).draw(in: box, withAttributes: [.paragraphStyle: style, .foregroundColor: color,
-            .font: NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)])
+            .font: fonts.font(ofSize: size, weight: bold ? .semibold : .regular)])
     }
 
     private func symbol(_ name: String, at center: NSPoint, color: NSColor) {
@@ -249,7 +251,7 @@ final class HistoryMedia: NSTextAttachmentCell {
             symbol(name, at: mid, color: .white)
         }
         let time = active ? String(format: "%d:%02d", view.elapsed/60, view.elapsed%60) : detail
-        let w = ceil((time as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5)]).width) + 14
+        let w = ceil((time as NSString).size(withAttributes: [.font: fonts.font(ofSize: 11.5)]).width) + 14
         let labelRect = NSRect(x: mid.x-w/2, y: picture.maxY-36, width: w, height: 20)
         NSColor.black.withAlphaComponent(0.55).setFill()
         NSBezierPath(roundedRect: labelRect, xRadius: 10, yRadius: 10).fill()

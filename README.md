@@ -4,8 +4,8 @@
 
 [Download alpha 7 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.7/FS-Whats-0.1.0-alpha.7-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
-FS Whats uses a Rust core and a macOS interface in Swift and AppKit. The window
-and remaining views still use [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev). It links to
+The development branch uses a Rust core with a native macOS interface.
+Swift and AppKit own the window and event loop. The client links to
 your phone as a companion device through
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and ships no browser
 engine: chats, media, calls, notifications and settings are drawn natively.
@@ -92,6 +92,10 @@ To test the Swift label manager with sample chats and temporary, in-memory edits
 scripts/with-build sh -ec 'cargo build --locked --features demo --bin fs-whats && HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$CARGO_TARGET_DIR/debug/fs-whats" --demo --demo-page labels-dialog'
 ```
 
+On an unlocked Mac, run `scripts/check-native-demo` to open eight offline
+scenes. Each scene must produce a PNG at the expected window size and exit
+cleanly. The runner discards the screenshots and temporary profiles.
+
 To sample physical memory for the same demo scenes, run
 
 ```sh
@@ -100,7 +104,7 @@ scripts/with-build sh -ec 'cargo build --locked --features demo --bin fs-whats &
 
 Keep the display unlocked and the demo visible. The last column indicates whether the window was in front at all three checks. Pass two demo executables and `--rounds 2` to alternate the order of the builds. Use `--page label-chips` to measure both rows together. For the native label menu, pass `--page label-menu` and leave the menu open while sampling.
 
-All application builds include the Swift transcript. Use `--demo-page live,shared-contact` to check a live map preview, a pin and Chat and Add actions on a shared contact. Other screens and the main event loop still use egui and eframe.
+All application builds include the Swift transcript. Use `--demo-page live,shared-contact` to check a live map preview, a pin and Chat and Add actions on a shared contact. Both the app and the demo start in the same AppKit window.
 
 Press Control+2 to focus the conversation. Move between messages with the arrow keys, Page Up, Page Down, Home and End. Shift+F10 opens the current message’s menu. On a Mac keyboard without dedicated navigation keys, use Fn with the arrow keys.
 

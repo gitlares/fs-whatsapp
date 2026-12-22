@@ -32,6 +32,76 @@ private final class FilterButton: NSAccessibilityElement {
 private final class FilterView: NSView, NSViewToolTipOwner {
     private var snapshot: FilterRowSnapshot?
     private var scale: CGFloat = 1
+    private var boxes: [CGRect] = []
+    private var offset: CGFloat = 0
+    private var cursor = 0
+    private var contentWidth: CGFloat { boxes.last?.maxX ?? 0 }
+
+    private func measure(_ data: FilterRowSnapshot) {
+        let nameFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        let countFont = NSFont.systemFont(ofSize: 11.5)
+        var x: CGFloat = 0
+        boxes = data.chips.map { chip in
+            var w: CGFloat = 18 + (chip.name as NSString).size(withAttributes: [.font: nameFont]).width
+            if chip.dot != nil { w += 13 }
+            if !chip.count.isEmpty { w += 5 + (chip.count as NSString).size(withAttributes: [.font: countFont]).width }
+            let box = CGRect(x: x, y: 0, width: chip.manage ? 28 : ceil(w), height: 28)
+            x = box.maxX + 4
+            return box
+        }
+        offset = min(offset, max(0, contentWidth - data.width))
+        cursor = min(cursor, max(0, boxes.count - 1))
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+    override func becomeFirstResponder() -> Bool {
+        needsDisplay = true
+        return true
+    }
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return true
+    }
+    override func keyDown(with event: NSEvent) {
+        guard let data = snapshot, !boxes.isEmpty else { super.keyDown(with: event); return }
+        switch event.keyCode {
+        case 123: cursor = max(0, cursor - 1)
+        case 124: cursor = min(boxes.count - 1, cursor + 1)
+        case 36, 49, 76: activate(data.chips[cursor]); return
+        case 48:
+            if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) }
+            else { window?.selectNextKeyView(self) }
+            return
+        default: super.keyDown(with: event); return
+        }
+        let box = boxes[cursor]
+        adjustOffset(min(box.minX, max(box.maxX - data.width, offset)))
+        needsDisplay = true
+    }
+
+    private func adjustOffset(_ value: CGFloat) {
+        guard let data = snapshot else { return }
+        offset = min(max(0, value), max(0, contentWidth - data.width))
+        track()
+        updateToolTips(data)
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+    override func scrollWheel(with event: NSEvent) {
+        let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
+        let delta = abs(dx) > abs(dy) ? dx : dy
+        adjustOffset(offset - delta * (event.hasPreciseScrollingDeltas ? 1 : 12) / scale)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard !isLabelRow, let i = index(at: convert(event.locationInWindow, from: nil)),
+              let c = chip(i), !c.tooltip.isEmpty else { return }
+        let menu = NSMenu()
+        menu.addItem(withTitle: c.tooltip, action: #selector(channelMenu), keyEquivalent: "").target = self
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+    @objc private func channelMenu() { filterRowSelect(id: "channel-menu") }
+
     private var buttons: [FilterButton] = []
     private var hovered: Int? {
         didSet { if hovered != oldValue { needsDisplay = true } }
@@ -68,18 +138,12 @@ private final class FilterView: NSView, NSViewToolTipOwner {
         var area = CGRect(x: data.x * scale, y: data.y * scale,
                           width: data.width * scale, height: data.height * scale)
         if !host.isFlipped { area.origin.y = host.bounds.height - area.maxY }
+        measure(data)
         snapshot = data
         if area != frame { frame = area }
         isHidden = data.hidden
         if isHidden { hide() }
-        if isLabelRow && !isHidden {
-            removeAllToolTips()
-            for (i, chip) in data.chips.enumerated() where !chip.tooltip.isEmpty {
-                if let visible = rect(i)?.intersection(bounds), !visible.isEmpty {
-                    addToolTip(visible, owner: self, userData: nil)
-                }
-            }
-        }
+        updateToolTips(data)
         if buttons.count != data.chips.count {
             buttons = data.chips.indices.map { i in
                 let button = FilterButton()
@@ -94,6 +158,17 @@ private final class FilterView: NSView, NSViewToolTipOwner {
         NSAccessibility.post(element: self, notification: .layoutChanged)
     }
 
+    private func updateToolTips(_ data: FilterRowSnapshot) {
+        if isLabelRow && !isHidden {
+            removeAllToolTips()
+            for (i, chip) in data.chips.enumerated() where !chip.tooltip.isEmpty {
+                if let visible = rect(i)?.intersection(bounds), !visible.isEmpty {
+                    addToolTip(visible, owner: self, userData: nil)
+                }
+            }
+        }
+    }
+
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
               userData data: UnsafeMutableRawPointer?) -> String {
         guard let i = index(at: point) else { return "" }
@@ -106,8 +181,8 @@ private final class FilterView: NSView, NSViewToolTipOwner {
     }
 
     func rect(_ i: Int) -> CGRect? {
-        guard let c = chip(i) else { return nil }
-        return CGRect(x: c.x * scale, y: c.y * scale, width: c.width * scale, height: c.height * scale)
+        guard boxes.indices.contains(i) else { return nil }
+        return boxes[i].offsetBy(dx: -offset, dy: 0).applying(CGAffineTransform(scaleX: scale, y: scale))
     }
 
     private func index(at point: CGPoint) -> Int? {
@@ -116,8 +191,7 @@ private final class FilterView: NSView, NSViewToolTipOwner {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        // Leave secondary clicks to the Channels context menu in the list.
-        if !isLabelRow && NSApp.currentEvent?.type == .rightMouseDown { return nil }
+        if NSApp.currentEvent?.type == .scrollWheel { return super.hitTest(point) }
         return index(at: convert(point, from: superview)) == nil ? nil : self
     }
 
@@ -183,21 +257,24 @@ private final class FilterView: NSView, NSViewToolTipOwner {
         defer { cg.restoreGState() }
         cg.clip(to: bounds)
         cg.scaleBy(x: scale, y: scale)
-        let fading = data.fadeLeft > 0 || data.fadeRight > 0
+        let fadeLeft = offset > 0 ? data.fadeLeft : 0
+        let fadeRight = offset + data.width < contentWidth ? data.fadeRight : 0
+        let fading = fadeLeft > 0 || fadeRight > 0
         if fading { cg.beginTransparencyLayer(auxiliaryInfo: nil) }
         let nameFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         let countFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         for (i, c) in data.chips.enumerated() {
-            let box = CGRect(x: c.x, y: c.y, width: c.width, height: c.height)
+            let box = boxes[i].offsetBy(dx: -offset, dy: 0)
+            let focused = (window?.firstResponder === self && i == cursor) || c.focused
             if c.manage {
                 drawPlus(cg, box: box, icon: c.icon, scale: data.pixelsPerPoint,
-                         color: c.focused || i == hovered ? data.text : data.secondary)
+                         color: focused || i == hovered ? data.text : data.secondary)
                 continue
             }
             func pill(_ r: CGRect) -> CGPath {
                 CGPath(roundedRect: r, cornerWidth: r.height / 2, cornerHeight: r.height / 2, transform: nil)
             }
-            if c.selected || c.focused || i == hovered {
+            if c.selected || focused || i == hovered {
                 cg.setFillColor(ink(c.selected ? data.selectedFill : data.hoverFill).cgColor)
                 cg.addPath(pill(box))
                 cg.fillPath()
@@ -236,8 +313,8 @@ private final class FilterView: NSView, NSViewToolTipOwner {
                                            end: CGPoint(x: to, y: 0), options: [])
                     cg.restoreGState()
                 }
-                fade(from: data.width - data.fadeRight, to: data.width)
-                fade(from: data.fadeLeft, to: 0)
+                fade(from: data.width - fadeRight, to: data.width)
+                fade(from: fadeLeft, to: 0)
             }
             cg.endTransparencyLayer()
         }

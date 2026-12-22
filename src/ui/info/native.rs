@@ -1,15 +1,12 @@
-//! The overview page as the native column (`macos::info_column`). This file
-//! describes the page as plain items from the same state, strings and actions
-//! as `identity` and its parts (`action_buttons`, `media_row`, `members`,
-//! `common_groups`), and keeps what each item's id does until AppKit reports a
-//! click. The egui page stays for everything the column has no control for;
-//! see [`eligible`].
+//! Inspector snapshots and replies. A click resolves only against the
+//! account, conversation and page that offered its control.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use super::pages;
 use super::{
     COMMON_GROUPS_SHOWN, DESCRIPTION_LINES, MEMBERS_SHOWN, Shown, action_buttons, groups_in_common,
     media_title, take_members, view_photo,
@@ -17,7 +14,7 @@ use super::{
 use crate::app::App;
 use crate::macos::info_column as column;
 use crate::model::{Action, ChatMedia, Content, Dialog, InfoView, MediaTab, Message};
-use crate::theme::Icon;
+pub(super) type Owner = (String, String, InfoView);
 
 /// What an item's id does.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,66 +24,18 @@ pub(super) enum Reply {
     Description,
     /// View all under the groups in common.
     CommonGroups,
+    Offset(usize),
+    Save,
 }
 
 thread_local! {
     /// What each id of the page last drawn does, for the next frame's clicks.
+    static OWNER: RefCell<Option<Owner>> = const { RefCell::new(None) };
     static REPLIES: RefCell<HashMap<String, Reply>> = RefCell::new(HashMap::new());
 }
 
-/// The SF Symbol standing for an icon the page uses.
-fn symbol(icon: Icon) -> &'static str {
-    match icon {
-        Icon::MessageCircle => "message",
-        Icon::User => "person",
-        Icon::Copy => "doc.on.doc",
-        Icon::Bell => "bell",
-        Icon::BellOff => "bell.slash",
-        Icon::Pin => "pin",
-        Icon::PinOff => "pin.slash",
-        Icon::Archive => "archivebox",
-        Icon::Ban => "nosign",
-        Icon::Users => "person.2",
-        _ => "circle",
-    }
-}
-
-/// Whether a description is plain text: markup, mentions and links need the
-/// egui layout, which the column does not have.
-fn plain(text: &str) -> bool {
-    let linked = |word: &str| {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-        word.to_ascii_lowercase().starts_with("www.")
-            || word.rsplit_once('.').is_some_and(|(head, tail)| {
-                !head.is_empty() && tail.len() >= 2 && tail.chars().all(char::is_alphabetic)
-            })
-    };
-    !text.contains(['*', '_', '~', '`', '@'])
-        && !text.contains("://")
-        && !text.split_whitespace().any(linked)
-}
-
-/// Whether the column draws this overview: a docked panel in a window that
-/// can host it, with no editor open, none of a group admin's rows, no
-/// community section, and a description without markup or links.
-pub(super) fn eligible(app: &App, shown: &Shown, overlay: bool) -> bool {
-    app.window_attached
-        && !overlay
-        && app.contact_edit.is_none()
-        && app.group_name_edit.is_none()
-        && app.group_description_edit.is_none()
-        && !shown.can_edit_info
-        && !shown.can_add
-        && !shown.can_share_link
-        && !shown.can_manage
-        && !app.info_media_failed
-        && shown.description.as_deref().is_none_or(plain)
-        && !app
-            .chat(&shown.id)
-            .is_some_and(|chat| app.community_of_chat(chat).is_some())
-}
-
 /// The page, what each id does, and the pictures it names by bytes.
+#[derive(Default)]
 pub(super) struct Built {
     pub page: Value,
     pub replies: HashMap<String, Reply>,
@@ -103,6 +52,7 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
     let mut replies: HashMap<String, Reply> = HashMap::new();
     let mut images: Vec<(String, Vec<u8>)> = Vec::new();
 
+    pages::editors(app, shown, &mut items, &mut replies);
     // The picture opens the viewer when there is one.
     let picture = app.avatar_full(id).or_else(|| app.avatar(id));
     let mut photo = json!({
@@ -192,7 +142,7 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
         .map(|(index, (icon, title, actions))| {
             let key = format!("act:{index}");
             replies.insert(key.clone(), Reply::Actions(actions));
-            json!({"id": key, "title": title, "symbol": symbol(icon)})
+            json!({"id": key, "title": title, "symbol": icon})
         })
         .collect();
     let mut actions = json!({"t": "actions", "buttons": buttons});
@@ -203,20 +153,32 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
             replies.insert("block".into(), Reply::Actions(vec![control.action]));
         }
         items.push(json!({
-            "t": "button", "id": "block", "symbol": symbol(Icon::Ban),
+            "t": "button", "id": "block", "symbol": "nosign",
             "title": control.text, "enabled": control.enabled,
         }));
     }
     if let Some(description) = shown.description.as_deref() {
+        let runs:Vec<_>=crate::markup::parse(&app.resolve_mention_tokens(description),&[]).into_iter().enumerate().map(|(index,span)|{
+            let target=span.link.map(|url|{
+                let key=format!("open-link:{index}");
+                replies.insert(key.clone(),Reply::Actions(vec![Action::OpenUrl(url)]));
+                key
+            });
+            json!({"text":span.text,"bold":span.bold,"italic":span.italic,"mono":span.mono,"strike":span.strike,"link":target})
+        }).collect();
         replies.insert("description".into(), Reply::Description);
         items.push(json!({"t": "heading", "text": crate::i18n::gettext(locale, "Description"), "space": 8}));
         items.push(json!({
-            "t": "description", "text": description, "lines": DESCRIPTION_LINES,
+            "t": "description", "runs": runs, "lines": DESCRIPTION_LINES,
             "expanded": app.info_expanded.description, "id": "description",
             "more": crate::i18n::gettext(locale, "Read more"),
         }));
     }
+    pages::admin(app, shown, &mut items, &mut replies);
     if app.info_media_allowed() {
+        if app.info_media_failed {
+            pages::failed(app, &mut items, &mut replies);
+        }
         let listing = app.info_media.as_ref().filter(|media| media.chat == id);
         let detail = listing.map(|media: &ChatMedia| {
             let count = media.media.len() + media.docs.len() + media.links.len();
@@ -229,44 +191,7 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
         let mut thumbs: Vec<Value> = Vec::new();
         if let Some(media) = listing {
             for (index, message) in media.media.iter().take(3).enumerate() {
-                let key = format!("thumb:{index}");
-                replies.insert(key.clone(), Reply::Actions(open_message(app, message)));
-                let (path, thumb_key) = match (&message.thumbnail, &message.content) {
-                    (Some(bytes), _) => {
-                        let name = format!("{}|{}", message.chat, message.id);
-                        images.push((name.clone(), bytes.clone()));
-                        (None, Some(name))
-                    }
-                    (_, Content::Image { media, .. }) => (
-                        media
-                            .path
-                            .as_deref()
-                            .map(|p| p.to_string_lossy().into_owned()),
-                        None,
-                    ),
-                    _ => (None, None),
-                };
-                let (video, seconds) = match &message.content {
-                    Content::Video { seconds, .. } => (true, *seconds),
-                    _ => (false, None),
-                };
-                let what = if video {
-                    crate::i18n::gettext(locale, "Video")
-                } else {
-                    crate::i18n::gettext(locale, "Photo")
-                };
-                items_thumb(
-                    &mut thumbs,
-                    &key,
-                    path,
-                    thumb_key,
-                    video,
-                    seconds,
-                    format!(
-                        "{what}, {}",
-                        crate::util::chat_stamp(locale, message.timestamp)
-                    ),
-                );
+                thumbs.push(thumb(app, message, index, &mut replies, &mut images));
             }
         }
         replies.insert(
@@ -291,8 +216,8 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
                 crate::i18n::ngettext(locale, "{} group in common", "{} groups in common", groups.len() as u32)
                     .replace("{}", &groups.len().to_string())}));
             let mut rows = Vec::new();
-            for (group, name) in groups.iter().take(listed) {
-                let key = format!("group:{group}");
+            for (index, (group, name)) in groups.iter().take(listed).enumerate() {
+                let key = format!("group:{index}");
                 replies.insert(
                     key.clone(),
                     Reply::Actions(vec![Action::OpenChat(group.clone()), Action::CloseInfo]),
@@ -306,7 +231,7 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
             let more = groups.len() - listed;
             if more > 0 {
                 replies.insert("groups-more".into(), Reply::CommonGroups);
-                items.push(json!({"t": "nav", "id": "groups-more", "symbol": symbol(Icon::Users),
+                items.push(json!({"t": "nav", "id": "groups-more", "symbol": "person.2",
                     "title": crate::i18n::ngettext(locale, "View all ({} more)", "View all ({} more)", more as u32)
                         .replace("{}", &more.to_string())}));
             }
@@ -317,22 +242,14 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
         let roles = super::MemberRoles::of(app, id);
         items.push(json!({"t": "heading", "space": 8, "text":
             crate::i18n::gettext(locale, "Members ({})").replace("{}", &members.len().to_string())}));
-        let mut rows = Vec::new();
-        for (member, name) in members.iter().take(MEMBERS_SHOWN) {
-            let key = format!("member:{member}");
-            if Some(member.as_str()) != app.me.as_deref() {
-                replies.insert(
-                    key.clone(),
-                    Reply::Actions(vec![Action::OpenInfo(member.clone())]),
-                );
-            }
-            rows.push(json!({
-                "id": key, "name": name, "seed": member,
-                "avatar": app.avatar(member).map(|p| p.to_string_lossy().into_owned()),
-                "tag": roles.roles.is_admin(member).then(|| crate::i18n::gettext(locale, "Group admin")),
-            }));
-        }
-        items.push(json!({"t": "rows", "rows": rows}));
+        let rows = pages::rows(
+            app,
+            id,
+            &roles,
+            members.iter().take(MEMBERS_SHOWN),
+            &mut replies,
+        );
+        items.push(json!({"t":"rows","rows":rows}));
         let more = members.len().saturating_sub(MEMBERS_SHOWN);
         app.info_members = Some((id.to_owned(), members));
         if more > 0 {
@@ -340,7 +257,7 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
                 "members-more".into(),
                 Reply::Actions(vec![Action::ShowInfo(InfoView::Members)]),
             );
-            items.push(json!({"t": "nav", "id": "members-more", "symbol": symbol(Icon::Users),
+            items.push(json!({"t": "nav", "id": "members-more", "symbol": "person.2",
                 "title": crate::i18n::ngettext(locale, "View all ({} more)", "View all ({} more)", more as u32)
                     .replace("{}", &more.to_string())}));
         }
@@ -368,19 +285,46 @@ pub(super) fn build(app: &mut App, shown: &Shown) -> Built {
     }
 }
 
-fn items_thumb(
-    thumbs: &mut Vec<Value>,
-    id: &str,
-    path: Option<String>,
-    key: Option<String>,
-    video: bool,
-    seconds: Option<u32>,
-    label: String,
-) {
-    thumbs.push(json!({
-        "id": id, "path": path, "key": key, "video": video, "label": label,
-        "seconds": seconds.map(crate::util::duration),
-    }));
+pub(super) fn thumb(
+    app: &App,
+    message: &Message,
+    index: usize,
+    replies: &mut HashMap<String, Reply>,
+    images: &mut Vec<(String, Vec<u8>)>,
+) -> Value {
+    let locale = app.locale;
+    let key = format!("thumb:{index}");
+    replies.insert(key.clone(), Reply::Actions(open_message(app, message)));
+    let (path, thumb_key) = match (&message.thumbnail, &message.content) {
+        (Some(bytes), _) => {
+            let name = format!("{}|{}", message.chat, message.id);
+            images.push((name.clone(), bytes.clone()));
+            (None, Some(name))
+        }
+        (_, Content::Image { media, .. }) => (
+            media
+                .path
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            None,
+        ),
+        _ => (None, None),
+    };
+    let (video, seconds) = match &message.content {
+        Content::Video { seconds, .. } => (true, *seconds),
+        _ => (false, None),
+    };
+    let what = if video {
+        crate::i18n::gettext(locale, "Video")
+    } else {
+        crate::i18n::gettext(locale, "Photo")
+    };
+    let label = format!(
+        "{what}, {}",
+        crate::util::chat_stamp(locale, message.timestamp)
+    );
+    json!({"id":key,"path":path,"key":thumb_key,"video":video,"label":label,
+        "seconds": seconds.map(crate::util::duration)})
 }
 
 /// What a listed picture does: the viewer's album, or the message itself.
@@ -393,26 +337,31 @@ fn open_message(app: &App, message: &Message) -> Vec<Action> {
     } else {
         // Inline GIFs and contacts opened from a different chat have no album
         // in the current viewer.
-        vec![Action::OpenMessage {
+        let mut actions = vec![Action::OpenMessage {
             chat: message.chat.clone(),
             message: message.id.clone(),
-        }]
+        }];
+        if app.inspector.kind == 0 {
+            actions.push(Action::CloseInfo);
+        }
+        actions
     }
 }
 
 /// All geometry and presentation decisions belong to the containing pane.
 /// The column receives only point coordinates, controls and a scoped reply map.
-pub(super) fn submit(built: Built, rect: [f32; 4], clip: [f32; 4], hidden: bool, overlay: bool) {
+pub(super) fn submit(built: Built, owner: Owner, rect: [f32; 4], overlay: bool) {
     let Built {
         page,
         replies,
         images,
     } = built;
+    OWNER.set(Some(owner));
     REPLIES.with_borrow_mut(|map| *map = replies);
     column::submit(column::Frame {
         rect,
-        clip,
-        hidden,
+        clip: rect,
+        hidden: false,
         overlay,
         key: page["key"].as_str().unwrap_or_default().to_owned(),
         json: page.to_string(),
@@ -420,19 +369,49 @@ pub(super) fn submit(built: Built, rect: [f32; 4], clip: [f32; 4], hidden: bool,
     });
 }
 
-/// Applies what the column reported since the last frame, as the egui page's
-/// own clicks would have.
-pub(super) fn apply(app: &mut App) {
+pub(crate) fn discard() {
+    OWNER.take();
+    REPLIES.with_borrow_mut(HashMap::clear);
+    column::take_events();
+}
+
+pub(super) fn apply(app: &mut App, owner: &Owner) {
+    if OWNER.with_borrow(|current| current.as_ref() != Some(owner)) {
+        discard();
+        return;
+    }
     for id in column::take_events() {
-        if let Some(event) = id.strip_prefix("notes:") {
+        if let Some(event) = id.strip_prefix("notes:")
+            && owner.2 == InfoView::Notes
+        {
             super::notes::apply(app, event);
+            continue;
+        }
+        if let Some(query) = id.strip_prefix("media-query:")
+            && matches!(owner.2, InfoView::Media(_))
+        {
+            app.info_media_search.query = query.into();
+            continue;
+        }
+        if let Some(query) = id.strip_prefix("members-query:")
+            && owner.2 == InfoView::Members
+        {
+            app.info_member_search = query.into();
+            continue;
+        }
+        if owner.2 == InfoView::Overview && pages::edit(app, &id) {
             continue;
         }
         let reply = REPLIES.with_borrow(|map| map.get(&id).cloned());
         match reply {
             Some(Reply::Actions(actions)) => app.actions.extend(actions),
             Some(Reply::Description) => app.info_expanded.description = true,
-            Some(Reply::CommonGroups) => app.info_expanded.common_groups = true,
+            Some(Reply::CommonGroups) => {
+                app.info_expanded.common_groups = true;
+                app.info_focus = Some(crate::app::InfoFocus::CommonGroup(COMMON_GROUPS_SHOWN));
+            }
+            Some(Reply::Offset(offset)) => app.info_media_search.offset = offset,
+            Some(Reply::Save) => pages::save(app, &owner.1),
             None => {}
         }
     }
@@ -472,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn a_contacts_page_lists_what_the_egui_page_does() {
+    fn a_contact_offers_all_available_actions() {
         let (mut app, _dir) = app_with(vec![Chat::new(PERSON.into(), "Ada".into())]);
         let shown = Shown::of(&app, PERSON);
         let built = build(&mut app, &shown);
@@ -509,15 +488,21 @@ mod tests {
     }
 
     #[test]
-    fn a_click_does_what_the_egui_control_did() {
+    fn a_click_resolves_against_its_original_subject() {
         let (mut app, _dir) = app_with(vec![Chat::new(PERSON.into(), "Ada".into())]);
         let shown = Shown::of(&app, PERSON);
         let built = build(&mut app, &shown);
         REPLIES.with_borrow_mut(|map| *map = built.replies);
+        let owner = (
+            app.account().id.to_string(),
+            PERSON.to_owned(),
+            InfoView::Overview,
+        );
+        OWNER.set(Some(owner.clone()));
         column::inject("act:0");
         column::inject("media");
         column::inject("gone");
-        apply(&mut app);
+        apply(&mut app, &owner);
         assert_eq!(app.actions.len(), 3);
         assert!(matches!(app.actions[0], Action::StartChat { .. }));
         assert_eq!(
@@ -531,7 +516,7 @@ mod tests {
         });
         column::inject("description");
         column::inject("groups-more");
-        apply(&mut app);
+        apply(&mut app, &owner);
         assert!(app.info_expanded.description && app.info_expanded.common_groups);
     }
 
@@ -561,30 +546,109 @@ mod tests {
     }
 
     #[test]
-    fn the_column_gives_way_to_egui_where_it_has_no_control() {
-        let mut chat = Chat::new(PERSON.into(), "Ada".into());
-        chat.group_description = Some("Plain words".into());
-        let (mut app, _dir) = app_with(vec![chat]);
-        // A headless window hosts nothing.
-        let shown = Shown::of(&app, PERSON);
-        assert!(!eligible(&app, &shown, false));
-        app.window_attached = true;
-        assert!(eligible(&app, &shown, false));
-        assert!(!eligible(&app, &shown, true), "an overlaid panel");
-        app.contact_edit = Some((String::new(), String::new()));
-        assert!(!eligible(&app, &shown, false), "an editor is open");
-        app.contact_edit = None;
-        app.info_media_failed = true;
-        assert!(!eligible(&app, &shown, false), "the retry line is egui's");
+    fn group_admin_actions_come_from_the_current_member_roles() {
+        let id = "120363011122233344@g.us";
+        let mut group = Chat::new(id.into(), "Family".into());
+        group.admin = true;
+        group.participants = vec![PERSON.into()];
+        group.group_description = Some("Read *this* https://example.org/".into());
+        let (mut app, _dir) = app_with(vec![group]);
+        let shown = Shown::of(&app, id);
+        let page = build(&mut app, &shown);
+        assert!(page.replies.contains_key("permissions"));
+        assert!(page.replies.keys().any(|k| k.starts_with("open-link:")));
+        assert_eq!(
+            page.replies[&format!("remove:{PERSON}")],
+            Reply::Actions(vec![Action::ShowDialog(Dialog::ConfirmRemoveMember {
+                chat: id.into(),
+                member: PERSON.into()
+            })])
+        );
+        app.chats[0].admin = false;
+        let shown = Shown::of(&app, id);
+        let page = build(&mut app, &shown);
+        assert!(!page.replies.contains_key("permissions"));
+        assert!(!page.replies.contains_key(&format!("remove:{PERSON}")));
     }
 
     #[test]
-    fn only_plain_descriptions_reach_the_column() {
-        assert!(plain("Everything for the family. Sunday at one."));
-        assert!(!plain("Rules: *bold* matters"));
-        assert!(!plain("Join https://example.org today"));
-        assert!(!plain("See example.com"));
-        assert!(!plain("Ping @Ana"));
-        assert!(plain("e.g. a plain list, etc."));
+    fn a_media_search_finds_links_and_pages_only_the_visible_results() {
+        use crate::model::{ChatLink, ChatMedia};
+        let (mut app, _dir) = app_with(vec![Chat::new(PERSON.into(), "Ada".into())]);
+        app.set_info_media(ChatMedia {
+            chat: PERSON.into(),
+            links: (0..61)
+                .map(|i| ChatLink {
+                    message: i.to_string(),
+                    timestamp: 123,
+                    url: format!("https://example.org/{i}"),
+                    title: Some("Mi página".into()),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        app.info_media_search.query = "pagina".into();
+        let page = pages::media(&mut app, PERSON, MediaTab::Media, false);
+        assert_eq!(
+            app.actions.last(),
+            Some(&Action::ShowInfo(InfoView::Media(MediaTab::Links)))
+        );
+        assert_eq!(page.replies["next"], Reply::Offset(60));
+        assert!(!page.replies.contains_key("url:60"));
+        app.info_media_search.offset = 60;
+        let page = pages::media(&mut app, PERSON, MediaTab::Links, false);
+        assert_eq!(page.replies["previous"], Reply::Offset(0));
+        assert_eq!(
+            page.replies["url:60"],
+            Reply::Actions(vec![Action::OpenUrl("https://example.org/60".into())])
+        );
+        app.info_media_search.query = "nothing here".into();
+        let page = pages::media(&mut app, PERSON, MediaTab::Links, false);
+        assert_eq!(app.info_media_search.offset, 0);
+        assert!(!page.replies.contains_key("url:60"));
+    }
+
+    #[test]
+    fn contact_fields_apply_the_latest_edit_before_submit() {
+        let (mut app, _dir) = app_with(vec![Chat::new(PERSON.into(), "Ada".into())]);
+        app.contact_edit = Some(("Ada".into(), String::new()));
+        let shown = Shown::of(&app, PERSON);
+        let page = build(&mut app, &shown);
+        let owner = (
+            app.account().id.to_string(),
+            PERSON.to_owned(),
+            InfoView::Overview,
+        );
+        REPLIES.with_borrow_mut(|map| *map = page.replies);
+        OWNER.set(Some(owner.clone()));
+        column::inject("last:Lovelace");
+        column::inject("save");
+        apply(&mut app, &owner);
+        assert_eq!(
+            app.actions.last(),
+            Some(&Action::SaveContact {
+                id: PERSON.into(),
+                first: "Ada".into(),
+                last: "Lovelace".into()
+            })
+        );
+        discard();
+    }
+
+    #[test]
+    fn events_discarded_when_changing_accounts() {
+        let (mut app, _dir) = app_with(vec![Chat::new(PERSON.into(), "Ada".into())]);
+        let owner = (
+            app.account().id.to_string(),
+            PERSON.to_owned(),
+            InfoView::Media(MediaTab::Media),
+        );
+        OWNER.set(Some(owner.clone()));
+        column::inject("media-query:example");
+        apply(&mut app, &owner);
+        assert_eq!(app.info_media_search.query, "example");
+        column::inject("media-query:other");
+        apply(&mut app, &("different".to_owned(), owner.1, owner.2));
+        assert_eq!(app.info_media_search.query, "example");
     }
 }

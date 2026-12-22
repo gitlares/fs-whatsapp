@@ -1,8 +1,8 @@
 //! The main chat list as an AppKit table. Rust still owns the chats, the
-//! selection, the focus and every action: egui reserves the list's rectangle,
+//! selection, the focus and every action: Rust reserves the list's rectangle,
 //! describes the rows near the ones on screen, and AppKit draws them in
 //! reused row views and scrolls them. Clicks and keys come back as events that
-//! `ui::chats` turns into the same `Action`s the egui rows pushed.
+//! `ui::chats` turns into the same `Action`s other pages use.
 use super::ControlInput;
 use crate::app::App;
 use crate::macos::WindowHost;
@@ -91,6 +91,9 @@ struct FfiRow {
     extra: u8,
     glyph: u8,
     button: u8,
+    account_picture: FfiStr,
+    account_name: FfiStr,
+    account_fill: [u8; 4],
 }
 
 #[repr(C)]
@@ -112,6 +115,7 @@ struct FfiFrame {
     style: Style,
     icons: [FfiStr; ICONS],
     label: FfiStr,
+    headings: [usize; 3],
 }
 
 #[repr(C)]
@@ -242,6 +246,9 @@ pub(crate) struct Row {
     pub glyph: u8,
     /// The trailing button's icon, the same way.
     pub button: u8,
+    pub account_picture: String,
+    pub account_name: String,
+    pub account_fill: [u8; 4],
 }
 
 /// The colours a row paints with besides its own.
@@ -264,7 +271,7 @@ pub(crate) struct Style {
 /// What one frame asks of the table.
 pub(crate) struct Frame {
     pub rect: [f32; 4],
-    /// Laid out but not shown: egui draws the list this frame.
+    /// Laid out but not shown: the list is covered.
     pub hidden: bool,
     pub focus: bool,
     pub offset: Option<f32>,
@@ -277,6 +284,8 @@ pub(crate) struct Frame {
     pub label: String,
     /// Which list this is (see `Page`): each keeps its own scroll position.
     pub page: u8,
+    /// Search section headings use one-based indices. Zero indicates an absent section.
+    pub headings: [usize; 3],
 }
 
 /// What the table sent back.
@@ -304,15 +313,9 @@ struct State {
     pending: Option<Frame>,
     last_hash: Option<u64>,
     exists: bool,
-    shown: bool,
     first: usize,
     count: usize,
     offset: f32,
-    responder: bool,
-    /// The scroll position egui hands back after drawing the rows itself.
-    egui_offset: Option<f32>,
-    /// Set after a native frame: egui's rows start from the table's offset.
-    handoff: bool,
     window: Range<usize>,
     typed: Option<Typed>,
     keep_focus: u8,
@@ -325,6 +328,8 @@ struct State {
 
 /// A letter typed in the list, on its way to the message field.
 struct Typed {
+    account: crate::model::AccountId,
+    chat: Option<String>,
     text: String,
     focus_seen: bool,
     waited: u8,
@@ -345,6 +350,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 /// Whether the table exists, so that a frame can leave the rows to it.
+#[cfg(feature = "demo")]
 pub(crate) fn ready() -> bool {
     with(|state| state.exists)
 }
@@ -373,6 +379,7 @@ pub(crate) fn next_window(
     count: usize,
     total: usize,
 ) -> Range<usize> {
+    let first = first.min(total.saturating_sub(count));
     let end = (first + count).min(total);
     let covers = previous.end <= total
         && (previous.start == 0 || previous.start + REFRESH_AT + 4 <= first)
@@ -393,7 +400,9 @@ pub(crate) fn submit(mut frame: Frame) {
             // Another list takes the table: each returns to where it was left.
             let left = state.offset;
             state.offsets.insert(state.page, left);
-            frame.offset = Some(state.offsets.get(&frame.page).copied().unwrap_or(0.0));
+            frame
+                .offset
+                .get_or_insert_with(|| state.offsets.get(&frame.page).copied().unwrap_or(0.0));
             state.page = frame.page;
             state.last_hash = None;
         }
@@ -403,25 +412,6 @@ pub(crate) fn submit(mut frame: Frame) {
 
 pub(crate) fn take_events() -> Vec<ListEvent> {
     with(|state| std::mem::take(&mut state.events))
-}
-
-/// Egui's rows start where the table stopped, once, after native frames.
-pub(crate) fn offset_for_egui() -> Option<f32> {
-    with(|state| std::mem::take(&mut state.handoff).then_some(state.offset))
-}
-
-/// What egui's own rows were scrolled to, for the table's next frame.
-pub(crate) fn remember_egui_offset(offset: f32) {
-    with(|state| state.egui_offset = Some(offset));
-}
-
-pub(crate) fn take_egui_offset() -> Option<f32> {
-    with(|state| state.egui_offset.take())
-}
-
-/// A native frame took place: the next egui one picks its offset up.
-pub(crate) fn mark_native() {
-    with(|state| state.handoff = true);
 }
 
 pub(crate) fn begin_menu(menu: ChatMenu) -> u64 {
@@ -495,9 +485,18 @@ pub(crate) fn apply_menu(app: &mut App) {
 }
 
 /// A letter is on its way from the list to the message field.
-pub(crate) fn type_later(text: String) {
+pub(crate) fn type_later(app: &App, text: String) {
     with(|state| {
+        if let Some(typed) = &mut state.typed
+            && typed.account == app.core.id
+            && typed.chat == app.open_chat
+        {
+            typed.text.push_str(&text);
+            return;
+        }
         state.typed = Some(Typed {
+            account: app.core.id.clone(),
+            chat: app.open_chat.clone(),
             text,
             focus_seen: false,
             waited: 0,
@@ -547,17 +546,15 @@ extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64, b: f64) {
             8 => ListEvent::Text(text()),
             11 => ListEvent::Focus(true),
             12 => ListEvent::Focus(false),
-            13 => ListEvent::Moved,
+            13 => {
+                state.first = a as usize;
+                state.count = b as usize;
+                ListEvent::Moved
+            }
             15 => ListEvent::Button(text()),
             16 => ListEvent::Voice(text()),
-            9 | 10 | 14 => {
-                state.keys.push(if kind == 14 {
-                    ControlInput::Escape
-                } else {
-                    ControlInput::Tab {
-                        reverse: kind == 10,
-                    }
-                });
+            14 => {
+                state.keys.push(ControlInput::Escape);
                 super::wake_process();
                 return;
             }
@@ -568,7 +565,7 @@ extern "C" fn notify(kind: i32, text: *const u8, len: usize, a: f64, b: f64) {
     });
 }
 
-/// Feeds Tab and Escape from the table through the shortcuts egui owns, and
+/// Forwards Escape from the table to the window and
 /// types the letter that moved focus from the list into the message field.
 pub(crate) fn input(app: &App, mut deliver: impl FnMut(ControlInput)) {
     with(|state| {
@@ -577,6 +574,16 @@ pub(crate) fn input(app: &App, mut deliver: impl FnMut(ControlInput)) {
         }
         let mut done = false;
         if let Some(typed) = &mut state.typed {
+            if typed.account != app.core.id
+                || typed.chat != app.open_chat
+                || app.app_lock.is_locked()
+                || app.dialog.is_some()
+                || app.media_overlay_up()
+                || app.call_screen_up()
+            {
+                state.typed = None;
+                return;
+            }
             if app.focus_composer {
                 typed.focus_seen = true;
             } else if typed.focus_seen {
@@ -603,6 +610,7 @@ fn hash_of(frame: &Frame) -> u64 {
     frame.style.hash(&mut hasher);
     frame.label.hash(&mut hasher);
     frame.page.hash(&mut hasher);
+    frame.headings.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -626,13 +634,8 @@ pub fn sync(app: &App, ppp: f32, popup: bool, host: WindowHost<'_>) {
         // SAFETY: a null frame only hides the table.
         if with(|state| state.exists) {
             unsafe { fs_chat_list(view, std::ptr::null(), &raw mut state_out, notify) };
-            let shown = with(|state| std::mem::take(&mut state.shown));
-            if shown {
-                with(|state| state.handoff = true);
-            }
             with(|state| {
                 state.offset = state_out.offset as f32;
-                state.responder = false;
             });
         }
         return;
@@ -717,6 +720,9 @@ pub fn sync(app: &App, ppp: f32, popup: bool, host: WindowHost<'_>) {
                 extra: row.extra,
                 glyph: row.glyph,
                 button: row.button,
+                account_picture: FfiStr::of(&row.account_picture),
+                account_name: FfiStr::of(&row.account_name),
+                account_fill: row.account_fill,
             })
             .collect()
     } else {
@@ -745,6 +751,7 @@ pub fn sync(app: &App, ppp: f32, popup: bool, host: WindowHost<'_>) {
         style: pending.style,
         icons,
         label: FfiStr::of(&pending.label),
+        headings: pending.headings,
     };
     // SAFETY: host borrows the main-thread NSView. AppKit copies every string
     // and row during the call and retains only the static callback.
@@ -755,21 +762,15 @@ pub fn sync(app: &App, ppp: f32, popup: bool, host: WindowHost<'_>) {
         if ok && resend {
             state.last_hash = Some(hash);
         }
-        let shown = ok && !pending.hidden;
-        if state.shown && !shown {
-            state.handoff = true;
-        }
-        state.shown = shown;
         if ok {
             state.first = state_out.first.max(0) as usize;
             state.count = state_out.count.max(0) as usize;
             state.offset = state_out.offset as f32;
-            state.responder = state_out.responder != 0;
         }
         created
     });
     if created {
-        // The first frame had to draw the rows itself; the next leaves them.
+        // The first frame now has a measured viewport and actual row count.
         super::wake_process();
     }
 }
@@ -947,6 +948,7 @@ mod tests {
             icons: [&[]; ICONS],
             label: String::new(),
             page: 0,
+            headings: [0; 3],
         };
         let before = hash_of(&frame(&a));
         assert_eq!(before, hash_of(&frame(&a)));
@@ -990,6 +992,19 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_rebuilds_only_the_requested_window_and_clamps_a_shorter_result_set() {
+        close();
+        notify(13, std::ptr::null(), 0, 760.0, 12.0);
+        let (first, count) = visible();
+        assert_eq!((first, count), (760, 12));
+        let range = window(first, count, 4_000);
+        assert!(range.contains(&760) && range.contains(&771));
+        assert!(range.len() <= count + 2 * MARGIN);
+        assert_eq!(window(first, count, 7), 0..7);
+        close();
+    }
+
+    #[test]
     fn a_typed_letter_waits_for_the_message_field_to_take_focus() {
         close();
         let root = tempfile::tempdir().unwrap();
@@ -997,7 +1012,7 @@ mod tests {
             crate::paths::AppDirs::under(root.path()),
             Default::default(),
         );
-        type_later("é".into());
+        type_later(&app, "é".into());
         let mut frame = Vec::new();
         // Focus not asked for yet.
         app.focus_composer = false;
@@ -1018,6 +1033,30 @@ mod tests {
     }
 
     #[test]
+    fn buffered_typing_is_never_inserted_in_another_conversation() {
+        close();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            Default::default(),
+        );
+        app.open_chat = Some("first".into());
+        type_later(&app, "a".into());
+        type_later(&app, "b".into());
+        assert_eq!(
+            with(|state| state.typed.as_ref().unwrap().text.clone()),
+            "ab"
+        );
+        app.focus_composer = true;
+        input(&app, |_| panic!("pending focus"));
+        app.focus_composer = false;
+        app.open_chat = Some("second".into());
+        input(&app, |_| panic!("stale input"));
+        assert!(with(|state| state.typed.is_none()));
+        close();
+    }
+
+    #[test]
     fn keeping_focus_expires_when_no_chat_asks_for_the_field() {
         close();
         keep_focus();
@@ -1031,22 +1070,13 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_escape_from_the_table_preserve_order_and_direction() {
+    fn escape_and_row_events_from_the_table_preserve_order() {
         close();
-        notify(9, std::ptr::null(), 0, 0.0, 0.0);
-        notify(10, std::ptr::null(), 0, 0.0, 0.0);
         notify(14, std::ptr::null(), 0, 0.0, 0.0);
         notify(8, "x".as_ptr(), 1, 0.0, 0.0);
         notify(1, "chat-7".as_ptr(), 6, 0.0, 0.0);
         let keys = with(|state| std::mem::take(&mut state.keys));
-        assert_eq!(
-            keys,
-            [
-                ControlInput::Tab { reverse: false },
-                ControlInput::Tab { reverse: true },
-                ControlInput::Escape
-            ]
-        );
+        assert_eq!(keys, [ControlInput::Escape]);
         assert_eq!(
             take_events(),
             vec![

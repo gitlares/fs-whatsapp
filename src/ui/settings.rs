@@ -322,8 +322,6 @@ struct Window {
     page: Option<Page>,
     profile: Option<(String, String)>,
     handlers: Vec<Handlers>,
-    #[cfg(any(test, feature = "demo"))]
-    choices: Vec<(String, native::Event)>,
 }
 thread_local! {
     static WINDOW: std::cell::RefCell<Window> = std::cell::RefCell::new(Window::default());
@@ -369,23 +367,6 @@ fn dispatch(app: &mut App, event: native::Event) {
         handler(app, event.change);
     }
     WINDOW.with_borrow_mut(|state| state.handlers = handlers);
-}
-
-/// The offline tour uses the same menu indices and handlers as AppKit.
-#[cfg(any(test, feature = "demo"))]
-pub(crate) fn menu_choice(app: &mut App, label: &str, select: bool) -> bool {
-    let event = WINDOW.with_borrow(|state| {
-        state
-            .choices
-            .iter()
-            .find(|(text, _)| text == label)
-            .map(|(_, event)| event.clone())
-    });
-    let Some(event) = event else { return false };
-    if select {
-        dispatch(app, event);
-    }
-    true
 }
 
 pub fn apply_native(app: &mut App) {
@@ -473,8 +454,6 @@ pub fn show(app: &mut App, rect: [f32; 4], covered: bool) {
     let filter = Filter::new(if wallpaper { "" } else { &app.settings_search });
     let mut hooks = Vec::with_capacity(groups.len());
     native::begin(rect, meta);
-    #[cfg(any(test, feature = "demo"))]
-    let mut choices = Vec::new();
     for (slot, section) in groups.into_iter().enumerate() {
         let (title, mut entries) = section.visible(&filter);
         if entries.is_empty() {
@@ -484,26 +463,6 @@ pub fn show(app: &mut App, rect: [f32; 4], covered: bool) {
         let Some((rows, handlers)) = native_rows(app, &mut entries) else {
             continue;
         };
-        #[cfg(any(test, feature = "demo"))]
-        if slot == 0 {
-            for (row, settings) in rows.iter().enumerate() {
-                for (ctl, control) in settings.ctls.iter().enumerate() {
-                    if let native::Kind::Popup { items, .. } = &control.kind {
-                        for (index, name) in items.iter().enumerate() {
-                            choices.push((
-                                name.clone(),
-                                native::Event {
-                                    slot,
-                                    row,
-                                    ctl,
-                                    change: native::Change::Index(index),
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
-        }
         hooks.push(handlers);
         native::submit(native::Frame {
             slot,
@@ -512,10 +471,6 @@ pub fn show(app: &mut App, rect: [f32; 4], covered: bool) {
         });
     }
     WINDOW.with_borrow_mut(|state| {
-        #[cfg(any(test, feature = "demo"))]
-        {
-            state.choices = choices;
-        }
         state.handlers = hooks;
         state.owner = Some(app.account().id.clone());
         state.page = Some(app.page.clone());
@@ -526,8 +481,8 @@ pub fn show(app: &mut App, rect: [f32; 4], covered: bool) {
 /// something went wrong. Each message is asked for by itself, so every
 /// language can say it its own way, and through `translated`, so that the
 /// search keeps its English words.
-fn theme_status(locale: Locale, status: fastframe_theme::Status) -> Text {
-    use fastframe_theme::{Problem, Status};
+fn theme_status(locale: Locale, status: crate::theme::Status) -> Text {
+    use crate::theme::{Problem, Status};
     match status {
         Status::Loading => translated(locale, "Loading local themes…"),
         Status::SelectedUnavailable => translated(
@@ -546,7 +501,7 @@ fn theme_status(locale: Locale, status: fastframe_theme::Status) -> Text {
             locale,
             "Only 128 custom palettes can be listed. Keep fewer JSON files in the themes folder to see the rest.",
         ),
-        Status::Problem(Problem::LoaderFailed | _) => translated(
+        Status::Problem(Problem::LoaderFailed) => translated(
             locale,
             "Custom themes could not be loaded. Run fs-whats reload-themes to try again.",
         ),
@@ -1526,7 +1481,7 @@ fn theme_native(app: &App) -> Vec<NativeCtl> {
     items.extend(
         customs
             .iter()
-            .map(|name| fastframe_theme::display_name(name).to_owned()),
+            .map(|name| crate::theme::display_name(name).to_owned()),
     );
     let selected = match app.settings.custom_theme.as_deref() {
         Some(name) => customs
@@ -2164,7 +2119,7 @@ mod tests {
             !said.contains("gettext("),
             "asked for through gettext, a status loses its English words: {said}"
         );
-        let text = theme_status(Locale::German, fastframe_theme::Status::Loading);
+        let text = theme_status(Locale::German, crate::theme::Status::Loading);
         assert_eq!(text.source, "Loading local themes…");
         assert_eq!(
             text.shown,

@@ -36,6 +36,7 @@ struct FfiButton {
     fill: [u8; 4],
     circle: u8,
     ring: u8,
+    action: u8,
     icon_size: f64,
     tooltip: FfiStr,
     icon: FfiStr,
@@ -123,6 +124,7 @@ struct State {
     host: usize,
     edit: Option<Edit>,
     keys: Vec<KeyPress>,
+    clicks: Vec<u8>,
     hosted: bool,
     failed: bool,
     placement: Option<Placement>,
@@ -217,6 +219,7 @@ extern "C" fn notify(kind: i32, bytes: *const u8, len: usize, a: i64, b: i64) {
             6 => state.paste = true,
             7 => state.used = Some((a as f32 / 1000.0, b as f32 / 1000.0)),
             9 => state.formats.push(a.clamp(0, 3) as u8),
+            10 => state.clicks.push(a as u8),
             _ => return,
         }
         super::wake_process();
@@ -330,6 +333,24 @@ pub(crate) fn take_input() -> Option<(Vec<KeyPress>, bool)> {
     })
 }
 
+/// Key, paste and button events are only for the draft that emitted them.
+pub(crate) fn take_clicks(generation: u64) -> Vec<u8> {
+    with(|state| {
+        if state
+            .generation
+            .is_some_and(|current| generation != current)
+        {
+            state.clicks.clear();
+            state.keys.clear();
+            state.paste = false;
+            state.formats.clear();
+            state.focus_gained = false;
+            state.focus_lost = false;
+        }
+        std::mem::take(&mut state.clicks)
+    })
+}
+
 /// Text typed in the chat list after focus moved into the composer.
 pub(crate) fn insert(text: &str) {
     with(|state| state.inserts.push_str(text));
@@ -410,6 +431,7 @@ pub(crate) struct ButtonSpec {
     pub fill: [u8; 4],
     pub circle: bool,
     pub ring: bool,
+    pub action: u8,
     pub size: f32,
     pub tooltip: String,
     pub icon: &'static [u8],
@@ -465,6 +487,7 @@ pub fn sync(
             state.live = false;
             state.edit = None;
             state.keys.clear();
+            state.clicks.clear();
             state.inserts.clear();
             state.paste = false;
             state.focus_gained = false;
@@ -537,6 +560,7 @@ pub fn sync(
             fill: button.fill,
             circle: u8::from(button.circle),
             ring: u8::from(button.ring),
+            action: button.action,
             icon_size: f64::from(button.size),
             tooltip: FfiStr::of(&button.tooltip),
             icon: FfiStr::bytes(button.icon),
@@ -666,14 +690,6 @@ pub(crate) mod fixture {
         );
     }
 
-    pub fn inserted_text() -> String {
-        with(|state| std::mem::take(&mut state.inserts))
-    }
-
-    pub fn focus_gained() {
-        notify(4, std::ptr::null(), 0, 0, 0);
-    }
-
     /// The capsule and text rectangles a frame described, and its buttons.
     pub fn described() -> Option<(Placement, Vec<ButtonSpec>)> {
         with(|state| Some((state.placement.clone()?, state.buttons.clone())))
@@ -687,6 +703,21 @@ mod tests {
     fn live() {
         close();
         with(|state| state.live = true);
+    }
+
+    #[test]
+    fn composer_clicks_and_send_keys_stay_with_the_draft_that_reported_them() {
+        live();
+        with(|state| state.generation = Some(3));
+        notify(10, std::ptr::null(), 0, 2, 0);
+        assert_eq!(take_clicks(3), vec![2]);
+        assert!(take_clicks(3).is_empty());
+        notify(10, std::ptr::null(), 0, 4, 0);
+        notify(2, std::ptr::null(), 0, 3, 0);
+        notify(6, std::ptr::null(), 0, 0, 0);
+        assert!(take_clicks(4).is_empty());
+        assert_eq!(take_input(), Some((vec![], false)));
+        close();
     }
 
     #[test]

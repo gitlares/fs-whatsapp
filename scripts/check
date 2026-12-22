@@ -7,9 +7,17 @@ fi
 python3 -B scripts/test-build-policy.py
 cargo fmt --all --check
 bash scripts/swift-bindings --check
-# Divider gestures are AppKit events. Headless egui input cannot exercise them.
+# Check both the shipped application and optional demo/test features.
+for flags in "" "--all-features"; do
+    cargo tree --locked -p fs-whats $flags -e normal,build,dev --prefix none >"$FS_WHATS_WORK/app-deps"
+    if grep -E '^(eframe|egui([-_][^ ]*)?|epaint|winit|wgpu|fastframe-shell) ' "$FS_WHATS_WORK/app-deps"; then
+        echo "The AppKit host must not pull in the retired window or renderer." >&2
+        exit 1
+    fi
+done
+# Divider gestures need real AppKit events.
 swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
-    swift/Workspace.swift swift/Communities.swift swift/WindowChrome.swift swift/NewChat.swift swift/PlaybackControls.swift swift/SecureCard.swift tests/WorkspaceTests.swift -o "$FS_WHATS_WORK/workspace-tests"
+    swift/Workspace.swift swift/Communities.swift swift/WindowChrome.swift swift/ChatSidebar.swift swift/PlaybackControls.swift swift/SecureCard.swift tests/WorkspaceTests.swift -o "$FS_WHATS_WORK/workspace-tests"
 HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/workspace-tests"
 # The shell enables extra features. Also compile the core by itself to catch
 # dependencies masked by Cargo's workspace feature unification.

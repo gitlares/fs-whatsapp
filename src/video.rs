@@ -711,14 +711,6 @@ impl Player {
         };
         Some((session.serial, pixels))
     }
-
-    #[cfg(test)]
-    pub(crate) fn fixture_frame(&self) -> Option<RgbaImage> {
-        match self.session.as_ref()?.current.as_ref()? {
-            Picture::Native(surface) => surface.image(surface.size()),
-            Picture::Cpu(image) => Some(image.clone()),
-        }
-    }
 }
 
 /// Plays one video at a time inside its message.

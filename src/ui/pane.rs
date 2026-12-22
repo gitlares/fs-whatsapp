@@ -17,6 +17,7 @@ struct Placement {
     rect: [f32; 4],
     clip: [f32; 4],
     revision: u64,
+    subject: u64,
 }
 
 thread_local! {
@@ -26,6 +27,12 @@ thread_local! {
 }
 
 // Do not resolve a deferred row click against another search or account.
+fn subject(app: &App) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (&app.account().id, &app.open_chat).hash(&mut hash);
+    hash.finish()
+}
+
 fn revision(app: &App) -> u64 {
     let mut h = DefaultHasher::new();
     (
@@ -79,6 +86,7 @@ pub(super) fn prepare(
             rect,
             clip,
             revision: revision(app),
+            subject: subject(app),
         }));
     }
 }
@@ -238,6 +246,15 @@ fn snapshot(app: &App, revision: u64) -> Value {
     json!({
         "revision": revision.to_string(),
         "title": gettext(locale, "Search messages"),
+        "panel":app.palette.panel.to_srgba_unmultiplied(),
+        "ink":app.palette.text.to_srgba_unmultiplied(),
+        "secondary":app.palette.secondary.to_srgba_unmultiplied(),
+        "surface":app.palette.surface.to_srgba_unmultiplied(),
+        "accent":app.palette.accent.to_srgba_unmultiplied(),
+        "query":app.chat_search,
+        "placeholder":gettext(locale,"Search"),
+        "clearQuery":gettext(locale,"Clear search"),
+        "subject":subject(app).to_string(),
         "close": gettext(locale, "Close search"),
         "filter": gettext(locale, "Filter by date"),
         "clear": gettext(locale, "Clear the day filter"),
@@ -260,13 +277,15 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
         wake: extern "C" fn(),
+        edit: extern "C" fn(*const u8, usize, i32),
+        focus: bool,
     ) -> i32;
 }
 
 pub fn sync(app: &mut App, ppp: f32, popup: bool, host: WindowHost<'_>) {
     let place = PLACE.take();
     let Some(view) = host.view() else { return };
-    let page = place.filter(|p| {
+    let mut page = place.filter(|p| {
         app.accounts.get(app.active).is_some()
             && !popup
             && !app.app_lock.is_locked()
@@ -275,9 +294,15 @@ pub fn sync(app: &mut App, ppp: f32, popup: bool, host: WindowHost<'_>) {
             && app.dialog.is_none()
             && !app.dropping
             && app.chat_search_visible()
-            && revision(app) == p.revision
+            && subject(app) == p.subject
     });
-    if page.is_none() {
+    let mut focus = false;
+    if let Some(placement) = page.as_mut() {
+        placement.revision = revision(app);
+        crate::macos::chat_search::mount(app);
+        focus = std::mem::take(&mut app.focus_chat_search);
+    } else {
+        crate::macos::chat_search::close();
         CLICK.set(None);
         if !MOUNTED.get() {
             return;
@@ -301,6 +326,8 @@ pub fn sync(app: &mut App, ppp: f32, popup: bool, host: WindowHost<'_>) {
             bytes.as_ptr(),
             bytes.len(),
             crate::macos::wake_process,
+            crate::macos::chat_search::notify,
+            focus,
         )
     };
     if code > 0

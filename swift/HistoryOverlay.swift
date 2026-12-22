@@ -1,5 +1,7 @@
 import AppKit
 
+var conversationChipClick: ((Int32) -> Void)?
+
 func historyRect(_ rect: (Double, Double, Double, Double), _ scale: CGFloat) -> NSRect {
     NSRect(x: rect.0 * scale, y: rect.1 * scale, width: rect.2 * scale, height: rect.3 * scale)
 }
@@ -25,7 +27,7 @@ private final class TopDown: NSView {
     override var isFlipped: Bool { true }
 }
 
-private func surface(_ content: NSView) -> NSView {
+func historyGlassSurface(_ content: NSView) -> NSView {
     if #available(macOS 26, *) {
         let glass = NSGlassEffectView()
         glass.contentView = content
@@ -40,19 +42,19 @@ private func surface(_ content: NSView) -> NSView {
     return material
 }
 
-private func roundSurface(_ view: NSView, _ radius: CGFloat) {
+func roundHistoryGlass(_ view: NSView, _ radius: CGFloat) {
     if #available(macOS 26, *), let glass = view as? NSGlassEffectView {
         glass.cornerRadius = radius
     } else { view.layer?.cornerRadius = radius }
 }
 
-// In host coordinates so the glass, shortcut hint and toasts don't scroll
+// In host coordinates so the glass and shortcut hint don't scroll
 // with the document. Leave header and composer events to their existing views.
 final class HistoryOverlay: NSView {
     var notify: FSHNotify?
     private let frost = HistoryFrost()
     private let body = TopDown()
-    private lazy var glass = surface(body)
+    private lazy var glass = historyGlassSurface(body)
     private let name = label(14, .semibold)
     private let subtitle = label(11.5)
     private let avatar = NSView()
@@ -62,13 +64,18 @@ final class HistoryOverlay: NSView {
     private let badge = NSImageView()
     private let dots = (0..<3).map { _ in NSView() }
     private let hint = label(11)
+    private lazy var showInfo = button("", "Información del chat", -1)
+    private lazy var labels = button("", "Etiquetas", -2)
     private lazy var close = button("xmark", "Ocultar las sugerencias de atajos", 4)
     private lazy var keys = button("keyboard", "Todos los atajos", 5)
-    private var toasts = [NSView]()
-    private struct Toast: Equatable { let text: String; let error: Bool }
-    private var messages = [Toast]()
-    private var toastArea = NSRect.zero
     private var notice: HistoryNotice?
+
+    func setFont(_ fonts: HistoryFonts) {
+        name.font = fonts.font(ofSize: 14, weight: .semibold)
+        subtitle.font = fonts.font(ofSize: 11.5)
+        initials.font = fonts.font(ofSize: 16, weight: .semibold)
+        hint.font = fonts.font(ofSize: 11)
+    }
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -104,6 +111,8 @@ final class HistoryOverlay: NSView {
         badge.symbolConfiguration = .init(pointSize: 9, weight: .bold)
         badge.contentTintColor = .secondaryLabelColor
         addSubview(badge)
+        addSubview(showInfo)
+        addSubview(labels)
         addSubview(hint)
         addSubview(close)
         addSubview(keys)
@@ -116,8 +125,8 @@ final class HistoryOverlay: NSView {
     }
 
     @objc private func pressed(_ sender: NSButton) {
-        if sender.tag < 1000 { notify?(Int32(sender.tag), 0) }
-        else { notify?(Int32(sender.tag / 1000), Int64(sender.tag % 1000)) }
+        if sender.tag < 0 { conversationChipClick?(Int32(sender.tag)); return }
+        notify?(Int32(sender.tag), 0)
     }
 
     func refresh(_ text: HistoryText, scroll: NSScrollView) { frost.refresh(text, scroll: scroll) }
@@ -125,7 +134,6 @@ final class HistoryOverlay: NSView {
     func apply(_ f: FSHFrame, scale: CGFloat, area: NSRect, scroll: NSScrollView) -> Bool {
         applyChip(f.chip, scale)
         applyHint(f.hint, scale)
-        applyToasts(f, scale)
         if f.hidden == 0 && (f.drop_title.len > 0 || f.status.len > 0) {
             let view = notice ?? HistoryNotice()
             if notice == nil {
@@ -142,6 +150,8 @@ final class HistoryOverlay: NSView {
 
     private func applyChip(_ chip: FSHChip, _ scale: CGFloat) {
         glass.isHidden = chip.shown == 0
+        showInfo.isHidden = glass.isHidden
+        labels.isHidden = glass.isHidden || chip.dot_count == 0
         avatar.isHidden = glass.isHidden
         badge.isHidden = glass.isHidden || chip.badge == 0
         guard chip.shown != 0 else { return }
@@ -156,19 +166,23 @@ final class HistoryOverlay: NSView {
         let dotSize = 7 * scale
         let dotWidth = chip.dot_count == 0 ? 0 : 6 + CGFloat(chip.dot_count) * (dotSize + 3)
         let subWidth = subtitle.isHidden ? 0 : ceil(subtitle.intrinsicContentSize.width) + 10
-        g.size.width = max(g.width, max(ceil(name.intrinsicContentSize.width) + 10, subWidth + dotWidth) + 2 * pad)
+        g.size.width = min(g.width, max(ceil(name.intrinsicContentSize.width) + 10, subWidth + dotWidth) + 2 * pad)
+        showInfo.frame = a.union(g)
+        showInfo.setAccessibilityLabel(chip.title.string)
+        labels.setAccessibilityLabel("Etiquetas")
         glass.frame = g
-        roundSurface(glass, chip.radius * scale)
+        roundHistoryGlass(glass, chip.radius * scale)
         body.frame = glass.bounds
         let h = ceil(name.intrinsicContentSize.height)
         let subH = subtitle.isHidden ? 0 : ceil(subtitle.intrinsicContentSize.height)
         let top = (g.height - h - subH) / 2
         name.frame = NSRect(x: pad, y: top, width: g.width - 2 * pad, height: h)
-        subtitle.frame = NSRect(x: pad, y: top + h, width: g.width - 2 * pad, height: subH)
+        subtitle.frame = NSRect(x: pad, y: top + h, width: max(0, g.width - 2 * pad - dotWidth), height: subH)
         for (i, dot) in dots.enumerated() {
             dot.isHidden = i >= chip.dot_count
             guard !dot.isHidden else { continue }
-            let x = pad + (subtitle.isHidden ? name.intrinsicContentSize.width : subtitle.intrinsicContentSize.width)
+            let x = pad + min(max(0, g.width - 2 * pad - dotWidth), subtitle.isHidden ? name.intrinsicContentSize.width : subtitle.intrinsicContentSize.width)
+            labels.frame = NSRect(x: g.minX + x, y: g.minY, width: dotWidth, height: g.height)
             let y = subtitle.isHidden ? name.frame.midY : subtitle.frame.midY
             dot.frame = NSRect(x: x + 6 + CGFloat(i) * (dotSize + 3), y: y - dotSize / 2,
                                width: dotSize, height: dotSize)
@@ -208,58 +222,13 @@ final class HistoryOverlay: NSView {
         hint.frame = NSRect(x: close.frame.maxX + 6, y: historyRect(k.row, scale).midY - height / 2,
                             width: max(0, keys.frame.minX - close.frame.maxX - 12), height: height)
     }
-
-    private func applyToasts(_ f: FSHFrame, _ scale: CGFloat) {
-        let values = UnsafeBufferPointer(start: f.toasts, count: f.toast_count)
-            .map { Toast(text: $0.text.string, error: $0.error != 0) }
-        let area = NSRect(x: 0, y: 0, width: bounds.width - 20 * scale, height: bounds.height - f.toast_bottom * scale)
-        guard values != messages || toastArea != area else { return }
-        toastArea = area
-        messages = values
-        toasts.forEach { $0.removeFromSuperview() }
-        toasts.removeAll()
-        var y = area.maxY
-        for (i, item) in values.enumerated().reversed() {
-            let field = label(13.5, .medium)
-            field.stringValue = item.text
-            field.lineBreakMode = .byWordWrapping
-            field.maximumNumberOfLines = 0
-            field.preferredMaxLayoutWidth = min(max(bounds.width - 150 * scale, 80), 360 * scale)
-            let size = field.sizeThatFits(NSSize(width: field.preferredMaxLayoutWidth, height: CGFloat.greatestFiniteMagnitude))
-            let w = 52 + ceil(size.width) + (item.error ? 74 : 0)
-            let h = max(ceil(size.height), 26) + 20
-            let content = NSView()
-            let toast = surface(content)
-            toast.frame = NSRect(x: area.maxX - w, y: y - h, width: w, height: h)
-            roundSurface(toast, 12)
-            content.frame = toast.bounds
-            let icon = NSImageView(frame: NSRect(x: 14, y: (h - 16) / 2, width: 16, height: 16))
-            icon.image = NSImage(systemSymbolName: item.error ? "exclamationmark.circle" : "checkmark.circle",
-                                 accessibilityDescription: nil)
-            icon.contentTintColor = item.error ? .systemRed : .controlAccentColor
-            field.frame = NSRect(x: 38, y: (h - size.height) / 2, width: ceil(size.width), height: size.height)
-            content.addSubview(icon)
-            content.addSubview(field)
-            if item.error {
-                let copy = button("doc.on.doc", "Copiar este mensaje", 3000 + i)
-                let dismiss = button("xmark", "Descartar", 2000 + i)
-                copy.frame = NSRect(x: w - 78, y: (h - 26) / 2, width: 26, height: 26)
-                dismiss.frame = NSRect(x: w - 40, y: (h - 26) / 2, width: 26, height: 26)
-                content.addSubview(copy)
-                content.addSubview(dismiss)
-            }
-            addSubview(toast)
-            toasts.append(toast)
-            y -= h + 8
-        }
-    }
 }
 
 // An empty chat and a file drag need no synthetic message or second list.
 // All strings are copied before the borrowed frame returns to Rust.
 final class HistoryNotice: NSView {
     private let body = TopDown()
-    private lazy var card = surface(body)
+    private lazy var card = historyGlassSurface(body)
     private let icon = NSImageView()
     private let title = label(15, .semibold)
     private let destination = label(13)
@@ -306,7 +275,7 @@ final class HistoryNotice: NSView {
         let y = drop ? bounds.midY - h / 2 : (f.inset_top + 24) * scale
         card.frame = NSRect(x: bounds.midX - w / 2, y: y, width: w, height: h)
         body.frame = card.bounds
-        roundSurface(card, min(h / 2, 22 * scale))
+        roundHistoryGlass(card, min(h / 2, 22 * scale))
         icon.frame = NSRect(x: w / 2 - 22 * scale, y: 18 * scale,
                             width: 44 * scale, height: 44 * scale)
         let center = h / 2 + (tall ? 26 : 0) * scale

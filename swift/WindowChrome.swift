@@ -1,8 +1,5 @@
 import AppKit
 
-// The host hit-tests the header after AppKit has dispatched mouseDown.
-// currentEvent can already be a trackpad pressure event by then. Retain
-// only the latest down in this window until its header claims it.
 private var chromeKey: UInt8 = 0
 
 // NSWindow frames and NSScreen.visibleFrame are already in the same
@@ -17,54 +14,32 @@ func recoveredOrigin(frame: NSRect, screens: [NSRect]) -> NSPoint? {
 }
 
 private final class WindowChrome {
-    private var monitor: Any?
-    private var down: NSEvent?
-
     init(window: NSWindow) {
         if !window.isMiniaturized,
            let origin = recoveredOrigin(frame: window.frame, screens: NSScreen.screens.map({ $0.visibleFrame })) {
             window.setFrameOrigin(origin)
         }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self, weak window] event in
-            if let window, event.window === window {
-                self?.down = event
-            }
-            return event
-        }
-    }
-
-    deinit {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-    }
-
-    func press(in window: NSWindow, held: Bool) {
-        guard let event = down else { return }
-        down = nil
-        guard event.window === window, !window.styleMask.contains(.fullScreen) else { return }
-        guard event.clickCount == 2 else {
-            if held { window.performDrag(with: event) }
-            return
-        }
-        // Resize after the current layout pass. AppKit handles Fill as
-        // part of window dragging. Never turn an unknown setting into Zoom.
-        DispatchQueue.main.async { [weak window] in
-            guard let window, window.isVisible, !window.styleMask.contains(.fullScreen) else { return }
-            let defaults = UserDefaults.standard
-            let legacy = defaults.bool(forKey: "AppleMiniaturizeOnDoubleClick")
-            switch defaults.string(forKey: "AppleActionOnDoubleClick") ?? (legacy ? "Minimize" : "Maximize") {
-            case "Minimize": window.performMiniaturize(nil)
-            case "Maximize": window.performZoom(nil)
-            default: break
-            }
-        }
     }
 }
 
-@_cdecl("fs_window_chrome_press")
-public func pressWindowChrome(_ number: Int, _ held: Bool) {
-    guard Thread.isMainThread, let window = NSApp.window(withWindowNumber: number),
-          let chrome = objc_getAssociatedObject(window, &chromeKey) as? WindowChrome else { return }
-    chrome.press(in: window, held: held)
+func pressWindowChrome(_ window: NSWindow, _ event: NSEvent) {
+    guard event.window === window, !window.styleMask.contains(.fullScreen) else { return }
+    guard event.clickCount == 2 else {
+        window.performDrag(with: event)
+        return
+    }
+    // Resize after the current layout pass. AppKit handles Fill as
+    // part of window dragging. Never turn an unknown setting into Zoom.
+    DispatchQueue.main.async { [weak window] in
+        guard let window, window.isVisible, !window.styleMask.contains(.fullScreen) else { return }
+        let defaults = UserDefaults.standard
+        let legacy = defaults.bool(forKey: "AppleMiniaturizeOnDoubleClick")
+        switch defaults.string(forKey: "AppleActionOnDoubleClick") ?? (legacy ? "Minimize" : "Maximize") {
+        case "Minimize": window.performMiniaturize(nil)
+        case "Maximize": window.performZoom(nil)
+        default: break
+        }
+    }
 }
 
 @_cdecl("fs_window_chrome")

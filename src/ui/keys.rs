@@ -1,592 +1,342 @@
-//! Keyboard shortcuts.
-
-use egui::{Key, Modifiers};
+//! AppKit resolves shortcuts for the main window, with native text editing,
+//! menu tracking, the viewer and sheets retaining their own responder chains.
+//! Resolve semantic commands against the current account on the main thread.
 
 use crate::app::App;
 use crate::macos::MenuEdit;
-use crate::model::{Action, Chat, ChatId, Dialog, InfoView, Page, Scroll};
+use crate::model::{Action, Dialog, InfoView, Page, Scroll};
+use std::ffi::{CStr, c_char, c_void};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// Deliver search and table input to the window's current shortcuts and focused editor.
-pub fn control_input(app: &crate::app::App, raw: &mut egui::RawInput) {
-    use crate::macos::{ControlInput, chat_list, chat_search};
-    let mut deliver = |input| {
-        let (key, shift) = match input {
-            ControlInput::Up => (egui::Key::ArrowUp, false),
-            ControlInput::Down => (egui::Key::ArrowDown, false),
-            ControlInput::Enter => (egui::Key::Enter, false),
-            ControlInput::Tab { reverse } => (egui::Key::Tab, reverse),
-            ControlInput::Escape => (egui::Key::Escape, false),
-            ControlInput::Text(text) => {
-                raw.events.push(egui::Event::Text(text));
-                return;
-            }
-        };
-        for pressed in [true, false] {
-            raw.events.push(egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers: egui::Modifiers {
-                    shift,
-                    ..Default::default()
-                },
-            });
+unsafe extern "C" {
+    fn fs_window_keys_poll(
+        flags: u32,
+        owner: u64,
+        context: *mut c_void,
+        deliver: extern "C" fn(*mut c_void, *const c_char),
+    );
+}
+
+extern "C" fn receive(context: *mut c_void, command: *const c_char) {
+    // SAFETY: fs_window_keys_poll invokes this synchronously for each command,
+    // with a borrowed C string and the exclusive output buffer from handle.
+    let queue = unsafe { &mut *context.cast::<Vec<String>>() };
+    if let Ok(name) = unsafe { CStr::from_ptr(command) }.to_str() {
+        queue.push(name.to_owned());
+    }
+}
+
+fn chat_shortcuts(app: &App) -> bool {
+    app.chat_view()
+        && app.open_chat.is_some()
+        && app.dialog.is_none()
+        && app.picker.is_none()
+        && app.reaction_target.is_none()
+        && app.recording.is_none()
+        && !app.call_screen_up()
+}
+
+/// The matching flags are FSWindowKeys.Context in WindowKeys.swift. A queued
+/// shortcut cannot survive a switch of accounts, chat, page or full-window overlay.
+fn context(app: &App) -> (u32, u64) {
+    if app.accounts.get(app.active).is_none() || app.app_lock.is_locked() || app.dialog.is_some() {
+        return (1, 0);
+    }
+    let mut flags = 0;
+    #[cfg(any(feature = "demo", test))]
+    if crate::demo::tour::waiting() {
+        flags |= 1024;
+    }
+    if app.media_overlay_up() {
+        flags |= 2;
+    }
+    if chat_shortcuts(app) {
+        flags |= 4;
+        if app.messages_focused {
+            flags |= 8;
         }
-    };
-    chat_search::input(app, &mut deliver);
-    chat_list::input(app, deliver);
-}
-
-pub fn menu_edits(raw: &mut egui::RawInput) {
-    crate::macos::drain_edits(|edit| raw.events.push(menu_input(edit)));
-}
-
-fn menu_input(edit: MenuEdit) -> egui::Event {
-    let (key, shift) = match edit {
-        MenuEdit::Copy => return egui::Event::Copy,
-        MenuEdit::Cut => return egui::Event::Cut,
-        MenuEdit::Paste(text) => return egui::Event::Paste(text),
-        MenuEdit::Undo => (Key::Z, false),
-        MenuEdit::Redo => (Key::Z, true),
-        MenuEdit::SelectAll => (Key::A, false),
-        MenuEdit::Search => (Key::F, false),
-        MenuEdit::SearchChats => (Key::F, true),
-    };
-    egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: Modifiers {
-            command: true,
-            mac_cmd: true,
-            shift,
-            ..Default::default()
-        },
-    }
-}
-
-#[cfg(test)]
-mod menu_tests {
-    use super::*;
-    use crate::macos::edit_event;
-    #[test]
-    fn menu_edits_reach_the_focused_text_field_before_the_pass() {
-        let ctx = egui::Context::default();
-        let id = egui::Id::unique("menu-edit-fixture");
-        let mut text = String::from("draft");
-        let mut frame = |event: Option<MenuEdit>| {
-            let mut raw = egui::RawInput::default();
-            raw.events.extend(event.map(menu_input));
-            ctx.memory_mut(|memory| memory.request_focus(id));
-            let mut output = ctx.run_ui(raw, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut text).id(id));
-            });
-            output.textures_delta.clear();
-            output
-        };
-        let _ = frame(None);
-        let _ = frame(edit_event("select-all"));
-        let output = frame(edit_event("cut"));
-        assert!(output.platform_output.commands.iter().any(|command| {
-            matches!(command, egui::OutputCommand::CopyText(value) if value == "draft")
-        }));
-        let _ = frame(Some(MenuEdit::Paste("replacement".into())));
-        let _ = frame(edit_event("select-all"));
-        let output = frame(edit_event("copy"));
-        assert!(output.platform_output.commands.iter().any(|command| {
-            matches!(command, egui::OutputCommand::CopyText(value) if value == "replacement")
-        }));
-        assert_eq!(text, "replacement");
-    }
-
-    #[test]
-    fn menu_keys_use_the_same_modifiers_as_keyboard_input() {
-        assert!(matches!(
-            edit_event("copy").map(menu_input),
-            Some(egui::Event::Copy)
-        ));
-        assert!(
-            matches!(edit_event("redo").map(menu_input), Some(egui::Event::Key { key: egui::Key::Z, modifiers, .. }) if modifiers.command && modifiers.shift)
-        );
-        for (id, shift) in [("search", false), ("search-chats", true)] {
-            assert!(
-                matches!(edit_event(id).map(menu_input), Some(egui::Event::Key {key: egui::Key::F, modifiers, ..})
-                if modifiers.command && modifiers.mac_cmd && modifiers.shift == shift)
-            );
+        if app.selection.is_some() {
+            flags |= 16;
         }
     }
+    if app.emoji_start.is_some() || app.mention_start.is_some() {
+        flags |= 32;
+    }
+    if app.recording.is_some() {
+        flags |= 64;
+    }
+    if app.chat_search_visible() {
+        flags |= 128;
+    }
+    if app.page == Page::Settings {
+        flags |= 256;
+    }
+    if app.contact_edit.is_some()
+        || app.group_name_edit.is_some()
+        || app.group_description_edit.is_some()
+    {
+        flags |= 512;
+    }
+    let mut h = DefaultHasher::new();
+    (
+        &app.account().id,
+        &app.open_chat,
+        std::mem::discriminant(&app.page),
+        flags & 3,
+    )
+        .hash(&mut h);
+    (flags, h.finish())
 }
 
-/// Whether Home, End and Ctrl+End scroll the open chat rather than move the
-/// cursor of the focused text field (#456).
-fn jump_keys_reach_chat(editing_text: bool, composer_focused: bool, composer_empty: bool) -> bool {
-    !editing_text || (composer_focused && composer_empty)
-}
-
-/// Takes the quit shortcut, Ctrl+Q (Command+Q on macOS), and reports whether
-/// it was pressed. `consume_key` ignores extra Alt, but Ctrl+Alt+Q / AltGr+Q
-/// types `@`, so Alt-modified presses stay for text input.
-pub(super) fn take_quit(input: &mut egui::InputState) -> bool {
-    let mut quit = false;
-    input.events.retain(|event| {
-        let matched = matches!(
-            event,
-            egui::Event::Key {
-                key: Key::Q,
-                pressed: true,
-                modifiers,
-                ..
-            } if !modifiers.alt && modifiers.matches_logically(Modifiers::COMMAND)
+pub fn handle(app: &mut App) {
+    let (flags, owner) = context(app);
+    let mut commands = Vec::<String>::new();
+    // SAFETY: on the window thread, Swift calls receive while commands is
+    // exclusively borrowed. Neither pointer escapes the poll.
+    unsafe {
+        fs_window_keys_poll(
+            flags,
+            owner,
+            std::ptr::from_mut(&mut commands).cast(),
+            receive,
         );
-        quit |= matched;
-        !matched
-    });
-    quit
-}
-
-/// The camera covers the window: Escape closes it, and Enter takes the
-/// photo unless a button has the focus, which Enter presses instead.
-fn camera_keys(app: &mut App, ctx: &egui::Context) {
-    // Native buttons consume their own key events before they reach the host.
-    ctx.input_mut(|input| {
-        if input.consume_key(Modifiers::NONE, Key::Escape) {
-            app.actions.push(Action::CloseCamera);
-        } else if input.consume_key(Modifiers::NONE, Key::Enter) {
-            app.actions.push(Action::TakePhoto);
+    }
+    crate::macos::drain_edits(|edit| {
+        // AppKit has already sent cut, paste, undo, redo, selectAll and
+        // ordinary copy to the active native editor, including field editors.
+        if flags & 1 != 0 {
+            return;
+        }
+        match edit {
+            MenuEdit::Search => dispatch(app, "find"),
+            MenuEdit::SearchChats => dispatch(app, "search"),
+            MenuEdit::Copy => dispatch(app, "copy-selection"),
+            MenuEdit::Paste => dispatch(app, "paste"),
+            MenuEdit::Cut | MenuEdit::SelectAll | MenuEdit::Undo | MenuEdit::Redo => {}
         }
     });
+    if flags & 1 == 0 {
+        for name in commands {
+            dispatch(app, &name);
+        }
+    }
 }
 
-/// Routes keyboard commands to actions, respecting overlays and text focus.
-pub fn handle(app: &mut App, ctx: &egui::Context) {
-    // A focused menu takes what is typed before any shortcut sees it.
-    super::widgets::menu_letters(ctx);
-    if ctx.input_mut(take_quit) {
+pub(crate) fn dispatch(app: &mut App, name: &str) {
+    use super::rail::Destination;
+    if name == "quit" {
         app.actions.push(Action::Quit);
+        return;
     }
-    if let Some(owner) = super::overlay::media(app) {
-        use super::overlay::Media;
-        match owner {
-            Media::Camera => camera_keys(app, ctx),
-            Media::Editor => editor_keys(app, ctx),
-            Media::Viewer => {
-                video_keys(app, ctx);
-                preview_keys(app, ctx);
-            }
-            Media::Sticker => sticker_view_keys(app, ctx),
+    if app.media_overlay_up() {
+        if name == "copy-selection"
+            && let Some(preview) = &app.image_preview
+            && !preview.shows_video(&app.viewer_media)
+            && let Some(path) = preview.path()
+        {
+            app.actions.push(Action::CopyImage(path.to_owned()));
         }
         return;
     }
-    let editing_text = ctx.text_edit_focused();
-    let find = find_action(app);
-    let archive = archive_action(app);
-    let next_account = next_account_action(app);
-    let composer_focused = ctx.memory(|memory| memory.has_focus(egui::Id::unique("composer-text")));
-    // Home/End (and Ctrl+End) move the text cursor in a field with text in
-    // it, as in any editor; they scroll the chat only from an empty composer
-    // or with no field focused.
-    let jump_allowed =
-        jump_keys_reach_chat(editing_text, composer_focused, app.composer.is_empty());
-    let mut actions = Vec::new();
-    ctx.input_mut(|input| {
-        // The message list's key counts only with its modifier alone:
-        // `consume_key` would also take Alt+Shift+2, and on macOS
-        // Command+Control+2, which is Command+2's chat.
-        let messages_key_free = input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: Key::Num2,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if messages_modifier_alone(*modifiers)
-            )
-        });
-        let mut key = |modifiers: Modifiers, key: Key, action: Action| {
-            if input.consume_key(modifiers, key) {
-                actions.push(action);
+    match name {
+        #[cfg(any(feature = "demo", test))]
+        "tour-start" => crate::demo::tour::start(),
+        "escape" | "escape-composer" | "escape-search" => {
+            escape(app, name == "escape-composer", name == "escape-search")
+        }
+        "find" => app.actions.push(find_action(app)),
+        "search" => app.actions.push(Action::FocusSearch),
+        "compose" if chat_shortcuts(app) => app.actions.push(Action::FocusComposer),
+        "lock" if app.settings.app_lock_hash.is_some() => app.actions.push(Action::LockApp),
+        "switch" => app.actions.extend(next_account_action(app)),
+        "close" => app.actions.push(Action::CloseWindow),
+        "settings" => app.actions.push(Action::ToggleSettings),
+        "new" if app.is_linked() => app.actions.push(Action::ShowDialog(Dialog::NewChat)),
+        "archive" => app.actions.extend(archive_action(app)),
+        "help" => app.actions.push(Action::ShowDialog(Dialog::Shortcuts)),
+        "larger" => app.actions.push(Action::ZoomBy(0.1)),
+        "smaller" => app.actions.push(Action::ZoomBy(-0.1)),
+        "reset" => app.actions.push(Action::ResetZoom),
+        "copy-selection" if chat_shortcuts(app) && !app.chat_search_calendar => {
+            if let Some(text) = super::conversation::selected_text(app) {
+                app.actions.push(Action::CopyText(text));
             }
-        };
-        // Checked first: a plain Ctrl+F binding also matches Ctrl+Shift+F.
-        key(
-            Modifiers::COMMAND | Modifiers::SHIFT,
-            Key::F,
-            Action::FocusSearch,
+        }
+        "paste" if chat_shortcuts(app) && app.selection.is_none() => {
+            app.actions.push(Action::PasteComposer)
+        }
+        "bottom" if chat_shortcuts(app) => app.actions.push(Action::ScrollToBottom),
+        "send-recording" if app.recording.is_some() => app.actions.push(Action::SendRecording),
+        "page-up" | "page-down" | "home" | "end" if chat_shortcuts(app) => {
+            let scroll = match name {
+                "page-up" => Scroll::PageUp,
+                "page-down" => Scroll::PageDown,
+                "home" => Scroll::Top,
+                _ => Scroll::Bottom,
+            };
+            app.actions.push(Action::ScrollPage(scroll));
+        }
+        "chats" | "calls" | "updates" | "communities" if app.is_linked() => {
+            let destination = match name {
+                "chats" => Destination::Chats,
+                "calls" => Destination::Calls,
+                "updates" => Destination::Updates,
+                _ => Destination::Communities,
+            };
+            app.actions.extend(destination.actions(app));
+        }
+        "previous" | "next" => switch_chat(app, if name == "previous" { -1 } else { 1 }, None),
+        digit if matches!(digit.as_bytes(), [b'1'..=b'9']) && app.page == Page::Chats => {
+            switch_chat(app, 0, Some(usize::from(digit.as_bytes()[0] - b'1')));
+        }
+        _ if chat_shortcuts(app) && app.messages_focused => {
+            let actions = message_command(app, name);
+            app.actions.extend(actions);
+        }
+        _ => {}
+    }
+}
+
+/// Keep the established dismissal order, independent of the focused
+/// responder. An active composer cancels its draft operation first.
+pub(crate) fn escape(app: &mut App, composer_focused: bool, search_focused: bool) {
+    if app.dialog.is_some() {
+        app.actions.push(Action::CloseDialog);
+    } else if app.recording.is_some() {
+        app.actions.push(Action::CancelRecording);
+    } else if app.picker.is_some() || app.reaction_target.is_some() {
+        app.actions.push(Action::ClosePicker);
+    } else if app.selection.is_some() {
+        // Taken here, the key never reaches the selection bar, and
+        // would otherwise fall through to closing the chat.
+        app.actions.push(Action::CancelSelection);
+    } else if app.show_all_unread && app.page == Page::Chats {
+        app.actions.push(Action::ShowAllUnread(false));
+    } else if app.show_starred {
+        app.actions.push(Action::ToggleStarred);
+    } else if app.chat_search_visible() && app.chat_search_calendar {
+        // The day filter first, then the pane it hangs from.
+        app.chat_search_calendar = false;
+    } else if app.chat_search_visible() && !composer_focused {
+        app.actions.push(Action::CloseChatSearch);
+    } else if app.emoji_start.is_some() {
+        app.actions.push(Action::CloseEmojiSuggestions);
+    } else if app.mention_start.is_some() {
+        app.actions.push(Action::CloseMentions);
+    } else if !app.pending.is_empty() {
+        app.actions.push(Action::ClearPending);
+    } else if app.editing.is_some() {
+        app.actions.push(Action::CancelEdit);
+    } else if app.reply_to.is_some() {
+        app.actions.push(Action::CancelReply);
+    } else if app.call_fullscreen {
+        // The window shrinks back first, and only then does the next Escape put the surface
+        // aside. Neither one ends the call; only the hang-up button does that.
+        app.actions.push(Action::ToggleCallFullscreen);
+    } else if app.call_surface_open() {
+        // The same move the surface's own button makes: the call keeps running, and the bar at
+        // the bottom of the chat offers the way back.
+        app.actions.push(Action::LeaveCallSurface);
+    } else if app.info_visible() && app.group_name_edit.is_some() {
+        // Cancels the group rename and keeps the panel open.
+        app.actions.push(Action::CloseGroupName);
+    } else if app.info_visible() && app.group_description_edit.is_some() {
+        app.actions.push(Action::CloseGroupDescription);
+    } else if app.info_visible() && app.contact_edit.is_some() {
+        app.actions.push(Action::CloseContactEdit);
+    } else if app.info_visible() {
+        // After what the composer was in the middle of: the media view
+        // and the members page go back to the overview, and the
+        // overview closes the panel.
+        let media = matches!(
+            app.info.as_ref().map(|info| info.view),
+            Some(InfoView::Media(_) | InfoView::Members)
         );
-        key(Modifiers::COMMAND, Key::F, find);
-        // Before Ctrl+L, which would also match it with Shift held.
-        if app.settings.app_lock_hash.is_some() {
-            key(
-                Modifiers::COMMAND | Modifiers::SHIFT,
-                Key::L,
-                Action::LockApp,
-            );
-        }
-        key(Modifiers::COMMAND, Key::K, Action::FocusSearch);
-        if let Some(next_account) = next_account {
-            key(Modifiers::COMMAND | Modifiers::SHIFT, Key::A, next_account);
-        }
-        if app.is_linked() {
-            key(
-                Modifiers::COMMAND,
-                Key::N,
-                Action::ShowDialog(Dialog::NewChat),
-            );
-        }
-        if !editing_text {
-            key(
-                Modifiers::NONE,
-                Key::Questionmark,
-                Action::ShowDialog(Dialog::Shortcuts),
-            );
-        }
-        if app.chat_view()
-            && app.open_chat.is_some()
-            && app.dialog.is_none()
-            && app.picker.is_none()
-            && app.reaction_target.is_none()
-            && app.recording.is_none()
-        {
-            key(Modifiers::COMMAND, Key::L, Action::FocusComposer);
-        }
-        if let Some(archive) = archive {
-            key(Modifiers::COMMAND, Key::E, archive);
-        }
-        key(Modifiers::COMMAND, Key::Comma, Action::ToggleSettings);
-        key(Modifiers::COMMAND, Key::W, Action::CloseWindow);
-        key(
-            Modifiers::COMMAND,
-            Key::Slash,
-            Action::ShowDialog(Dialog::Shortcuts),
-        );
-        key(Modifiers::COMMAND, Key::Plus, Action::ZoomBy(0.1));
-        key(Modifiers::COMMAND, Key::Equals, Action::ZoomBy(0.1));
-        key(Modifiers::COMMAND, Key::Minus, Action::ZoomBy(-0.1));
-        key(Modifiers::COMMAND, Key::Num0, Action::ResetZoom);
-        if jump_allowed {
-            key(Modifiers::COMMAND, Key::End, Action::ScrollToBottom);
-        }
-        // Alt+2 goes to the message list. On macOS it is Control+2:
-        // Command+1 to 9 open chats there, and Option with a digit types
-        // characters some keyboard layouts need, such as # and €.
-        if app.dialog.is_none()
-            && app.picker.is_none()
-            && app.reaction_target.is_none()
-            && app.recording.is_none()
-            // The call screen covers the chats.
-            && (app.call.is_none() || app.call_surface_hidden)
-            && messages_key_free
-        {
-            key(Modifiers::CTRL, Key::Num2, Action::FocusMessages);
-        }
-        // The rail's Chats and Calls, by the digit's place on the keyboard:
-        // with Shift held, layouts report the digits as their symbols.
-        // Ctrl+1..9 without Shift open chats by their place in the list.
-        if app.is_linked() {
-            match take_destination(input) {
-                Some(1) => actions.extend(super::rail::Destination::Chats.actions(app)),
-                Some(2) => actions.extend(super::rail::Destination::Calls.actions(app)),
-                Some(3) => actions.extend(super::rail::Destination::Updates.actions(app)),
-                Some(4) => actions.extend(super::rail::Destination::Communities.actions(app)),
-                _ => {}
-            }
-        }
-    });
-    drop_shortcut_text(ctx);
-    // Escape cancels the topmost state. Menus handle Escape themselves.
-    let menu_open = egui::Popup::is_any_open(ctx);
-    let search_focused = ctx.memory(|memory| memory.has_focus(egui::Id::unique("chat-search")));
-    if app.chat_view()
-        && app.selection.as_ref().is_some_and(|(chat, selected)| {
-            app.open_chat.as_ref() == Some(chat) && !selected.is_empty()
-        })
-        && app.dialog.is_none()
-        && app.picker.is_none()
-        && app.reaction_target.is_none()
-        && app.recording.is_none()
-        && !app.chat_search_calendar
-        && !menu_open
-        // The selection bar replaces the composer. Its previous frame's
-        // focus must not swallow Copy before egui drops that hidden field.
-        && (!editing_text || composer_focused)
-        && ctx.input(|input| input.events.iter().any(is_copy_event))
-        && let Some(text) = super::conversation::selected_text(app)
-    {
-        // Native clipboard commands arrive as Event::Copy, including Copy
-        // from the macOS menu. Consume only when we have text to export;
-        // otherwise leave Copy available to egui's text-selection hook.
-        ctx.input_mut(|input| {
-            input.events.retain(|event| !is_copy_event(event));
-        });
-        actions.push(Action::CopyText(text));
-    }
-    // The focused message list takes the arrows, Home, End and the page keys
-    // to move its current message, ahead of the scrolling below.
-    if app.chat_view()
-        && app.dialog.is_none()
-        && app.picker.is_none()
-        && app.reaction_target.is_none()
-        && (app.call.is_none() || app.call_surface_hidden)
-        && !menu_open
-        && let Some(chat) = app.open_chat.clone()
-        && ctx.memory(|memory| memory.has_focus(crate::ui::conversation::messages_list_id(&chat)))
-        && let Some(step) = take_message_step(ctx, || app.message_page_rows(ctx, &chat))
-    {
-        actions.push(Action::MessageCursor(step));
-    }
-    // The focused list's current message takes the keys that act on it.
-    if app.dialog.is_none()
-        && app.picker.is_none()
-        && app.reaction_target.is_none()
-        && app.recording.is_none()
-        && !menu_open
-        // The call screen covers the chats.
-        && (app.call.is_none() || app.call_surface_hidden)
-        && let Some((chat, id)) = focused_message(app, ctx)
-    {
-        let taken = message_keys(app, ctx, &chat, &id);
-        if !taken.is_empty() {
-            // Acting from the keyboard is keyboard navigation, as Tab is:
-            // the focus these keys move (into the menu, the picker, the
-            // input, a dialog) is shown.
-            ctx.data_mut(|data| data.insert_temp(crate::theme::keyboard_focus_id(), true));
-            actions.extend(taken);
-        }
-    }
-    // PgUp/PgDn/Home/End scroll the open chat. PgUp/PgDn also work while the
-    // composer has focus, since egui's TextEdit does not handle them itself;
-    // Home/End keep moving the text cursor in a non-empty field, as ↑ keeps
-    // its normal meaning outside an empty composer.
-    if app.chat_view()
-        && app.open_chat.is_some()
-        && app.dialog.is_none()
-        && app.picker.is_none()
-        && app.reaction_target.is_none()
-        && !menu_open
-    {
-        ctx.input_mut(|input| {
-            if take_plain(input, Key::PageUp) {
-                actions.push(Action::ScrollPage(Scroll::PageUp));
-            }
-            if take_plain(input, Key::PageDown) {
-                actions.push(Action::ScrollPage(Scroll::PageDown));
-            }
-            if jump_allowed {
-                if take_plain(input, Key::Home) {
-                    actions.push(Action::ScrollPage(Scroll::Top));
-                }
-                if take_plain(input, Key::End) {
-                    actions.push(Action::ScrollPage(Scroll::Bottom));
-                }
-            }
-        });
-    }
-    let escape = (!menu_open || app.reaction_target.is_some())
-        && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
-    if escape {
-        if app.dialog.is_some() {
-            actions.push(Action::CloseDialog);
-        } else if app.recording.is_some() {
-            actions.push(Action::CancelRecording);
-        } else if app.picker.is_some() || app.reaction_target.is_some() {
-            actions.push(Action::ClosePicker);
-        } else if app.selection.is_some() {
-            // Taken here, the key never reaches the selection bar, and
-            // would otherwise fall through to closing the chat.
-            actions.push(Action::CancelSelection);
-        } else if app.show_all_unread && app.page == Page::Chats {
-            actions.push(Action::ShowAllUnread(false));
-        } else if app.show_starred {
-            actions.push(Action::ToggleStarred);
-        } else if app.chat_search_visible() && app.chat_search_calendar {
-            // The day filter first, then the pane it hangs from.
-            app.chat_search_calendar = false;
-        } else if app.chat_search_visible() && !composer_focused {
-            actions.push(Action::CloseChatSearch);
-        } else if app.emoji_start.is_some() {
-            actions.push(Action::CloseEmojiSuggestions);
-        } else if app.mention_start.is_some() {
-            actions.push(Action::CloseMentions);
-        } else if !app.pending.is_empty() {
-            actions.push(Action::ClearPending);
-        } else if app.editing.is_some() {
-            actions.push(Action::CancelEdit);
-        } else if app.reply_to.is_some() {
-            actions.push(Action::CancelReply);
-        } else if app.call_fullscreen {
-            // The window shrinks back first, and only then does the next Escape put the surface
-            // aside. Neither one ends the call; only the hang-up button does that.
-            actions.push(Action::ToggleCallFullscreen);
-        } else if app.call_surface_open() {
-            // The same move the surface's own button makes: the call keeps running, and the bar at
-            // the bottom of the chat offers the way back.
-            actions.push(Action::LeaveCallSurface);
-        } else if app.info_visible() && app.group_name_edit.is_some() {
-            // Cancels the group rename and keeps the panel open.
-            actions.push(Action::CloseGroupName);
-        } else if app.info_visible() && app.group_description_edit.is_some() {
-            actions.push(Action::CloseGroupDescription);
-        } else if app.info_visible() && app.contact_edit.is_some() {
-            actions.push(Action::CloseContactEdit);
-        } else if app.info_visible() {
-            // After what the composer was in the middle of: the media view
-            // and the members page go back to the overview, and the
-            // overview closes the panel.
-            let media = matches!(
-                app.info.as_ref().map(|info| info.view),
-                Some(InfoView::Media(_) | InfoView::Members)
-            );
-            actions.push(if media {
-                Action::ShowInfo(InfoView::Overview)
-            } else {
-                Action::CloseInfo
-            });
-        } else if app.page == Page::Wallpaper {
-            actions.push(Action::Open(Page::Settings));
-        } else if app.page == Page::Settings && !app.settings_search.is_empty() {
-            actions.push(Action::SearchSettings(String::new()));
-        } else if app.page == Page::Calls && app.new_call {
-            actions.push(Action::ShowNewCall(false));
-        } else if app.page == Page::Updates && app.status_composing {
-            actions.push(Action::ComposeStatus);
-        } else if app.page == Page::Updates && app.status_viewer.is_some() {
-            actions.push(Action::CloseStatusViewer);
-        } else if app.page == Page::Communities && app.open_chat.is_some() {
-            actions.push(Action::CloseChat);
-        } else if app.page == Page::Communities && app.selected_community.is_some() {
-            actions.push(Action::SelectCommunity(None));
-        } else if app.page == Page::Settings
-            || app.page == Page::Calls
-            || app.page == Page::Updates
-            || app.page == Page::Communities
-        {
-            actions.push(Action::Open(Page::Chats));
-        } else if search_focused || !app.search.is_empty() {
-            if !app.search.is_empty() {
-                actions.push(Action::Search(String::new()));
-            }
-            if app.open_chat.is_some() {
-                actions.push(Action::FocusComposer);
-            }
-        } else if app.chat_search_visible() {
-            actions.push(Action::CloseChatSearch);
-        } else if app.open_chat.is_some() {
-            actions.push(Action::CloseChat);
-        } else if app.locked_folder {
-            actions.push(Action::CloseLockedFolder);
-        } else if app.show_archived {
-            // As the locked folder above and WhatsApp Web: with no chat open,
-            // Escape goes back from the archive to the chats.
-            actions.push(Action::ShowArchived(false));
-        }
-    }
-    if escape {
-        keep_focus_on_escape(app, ctx);
-    }
-    // Enter sends a recording because the text field is hidden.
-    if app.recording.is_some()
-        && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
-    {
-        actions.push(Action::SendRecording);
-    }
-    // Alt+Up/Down switches chats without leaving the composer, and so do
-    // Ctrl+Shift+[ and Ctrl+Shift+], WhatsApp's own keys. With Shift held,
-    // US-style layouts report the brackets as braces, so both spellings
-    // count; a layout with another character on the shifted key has Alt.
-    let step = ctx.input_mut(|input| {
-        let brackets = Modifiers::COMMAND | Modifiers::SHIFT;
-        let mut pressed = |modifiers: Modifiers, keys: &[Key]| {
-            keys.iter().any(|key| input.consume_key(modifiers, *key))
-        };
-        if pressed(Modifiers::ALT, &[Key::ArrowDown])
-            || pressed(brackets, &[Key::CloseBracket, Key::CloseCurlyBracket])
-        {
-            1
-        } else if pressed(Modifiers::ALT, &[Key::ArrowUp])
-            || pressed(brackets, &[Key::OpenBracket, Key::OpenCurlyBracket])
-        {
-            -1
+        app.actions.push(if media {
+            Action::ShowInfo(InfoView::Overview)
         } else {
-            0
-        }
-    });
-    // Numbered shortcuts use the same ordering and filters as the sidebar.
-    let number = if app.page == Page::Chats
-        && app.dialog.is_none()
-        && app.picker.is_none()
-        && app.reaction_target.is_none()
-        && app.recording.is_none()
-        && !menu_open
+            Action::CloseInfo
+        });
+    } else if app.page == Page::Wallpaper {
+        app.actions.push(Action::Open(Page::Settings));
+    } else if app.page == Page::Settings && !app.settings_search.is_empty() {
+        app.actions.push(Action::SearchSettings(String::new()));
+    } else if app.page == Page::Calls && app.new_call {
+        app.actions.push(Action::ShowNewCall(false));
+    } else if app.page == Page::Updates && app.status_composing {
+        app.actions.push(Action::ComposeStatus);
+    } else if app.page == Page::Updates && app.status_viewer.is_some() {
+        app.actions.push(Action::CloseStatusViewer);
+    } else if app.page == Page::Communities && app.open_chat.is_some() {
+        app.actions.push(Action::CloseChat);
+    } else if app.page == Page::Communities && app.selected_community.is_some() {
+        app.actions.push(Action::SelectCommunity(None));
+    } else if app.page == Page::Settings
+        || app.page == Page::Calls
+        || app.page == Page::Updates
+        || app.page == Page::Communities
     {
-        ctx.input_mut(take_chat_number)
+        app.actions.push(Action::Open(Page::Chats));
+    } else if search_focused || !app.search.is_empty() {
+        if !app.search.is_empty() {
+            app.actions.push(Action::Search(String::new()));
+        }
+        if app.open_chat.is_some() {
+            app.actions.push(Action::FocusComposer);
+        }
+    } else if app.chat_search_visible() {
+        app.actions.push(Action::CloseChatSearch);
+    } else if app.open_chat.is_some() {
+        app.actions.push(Action::CloseChat);
+    } else if app.locked_folder {
+        app.actions.push(Action::CloseLockedFolder);
+    } else if app.show_archived {
+        // As the locked folder above and WhatsApp Web: with no chat open,
+        // Escape goes back from the archive to the chats.
+        app.actions.push(Action::ShowArchived(false));
+    }
+}
+
+fn switch_chat(app: &mut App, step: i64, number: Option<usize>) {
+    if app.dialog.is_some()
+        || app.picker.is_some()
+        || app.reaction_target.is_some()
+        || app.recording.is_some()
+    {
+        return;
+    }
+    let every = app.show_all_unread && app.page == Page::Chats;
+    if every {
+        // The rows of every account's unread chats, each in its account.
+        app.actions
+            .extend(all_unread_step(&app.all_unread, step, number));
+    }
+    let visible = if every {
+        Vec::new()
     } else {
-        None
+        app.visible_chats()
     };
-    if step != 0 || number.is_some() {
-        // Switching chats from the keyboard is keyboard navigation, as Tab
-        // is: a chat without a message field then hands its focus to the
-        // message list rather than to nothing.
-        ctx.data_mut(|data| data.insert_temp(crate::theme::keyboard_focus_id(), true));
-        let every = app.show_all_unread && app.page == Page::Chats;
-        if every {
-            // The rows of every account's unread chats, each in its account.
-            actions.extend(all_unread_step(&app.all_unread, step, number));
-        }
-        let visible = if every {
-            Vec::new()
-        } else {
-            app.visible_chats()
-        };
-        if !visible.is_empty() {
-            let current = app
-                .open_chat
-                .as_ref()
-                .and_then(|open| visible.iter().position(|chat| chat.id == *open));
-            let next = number.unwrap_or_else(|| match current {
-                Some(index) => (index as i64 + step).rem_euclid(visible.len() as i64) as usize,
-                None => 0,
-            });
-            if let Some(next) = visible.get(next).map(|chat| chat.id.clone()) {
-                if number.is_some() {
-                    app.search_selected = None;
-                }
-                // Stepping through the Unread list must not shift it underfoot.
-                if app.search.trim().is_empty() && !app.show_archived {
-                    actions.push(Action::KeepUnread(next.clone()));
-                }
-                app.scroll_chat_into_view = Some(next.clone());
-                actions.push(Action::OpenChat(next));
-            }
-        }
-    }
-    // Arrow Up in an empty, focused composer edits the user's most recent
-    // message, as WhatsApp does. The key keeps its normal meaning everywhere
-    // else: it navigates open overlays and moves the cursor in a non-empty
-    // field.
-    let edit_previous = composer_focused
-        && app.chat_view()
-        && app.open_chat.is_some()
-        && app
+    if !visible.is_empty() {
+        let current = app
             .open_chat
-            .as_deref()
-            .and_then(|id| app.chat(id))
-            .is_some_and(Chat::can_send)
-        && app.composer.is_empty()
-        && app.pending.is_empty()
-        && app.editing.is_none()
-        && app.picker.is_none()
-        && app.reaction_target.is_none()
-        && app.dialog.is_none()
-        && app.recording.is_none()
-        && !menu_open
-        && ctx.input_mut(|input| take_plain(input, Key::ArrowUp));
-    if let Some(id) = edit_previous.then(|| app.previous_own_editable()).flatten() {
-        actions.push(Action::Edit(id));
+            .as_ref()
+            .and_then(|open| visible.iter().position(|chat| chat.id == *open));
+        let next = number.unwrap_or_else(|| match current {
+            Some(index) => (index as i64 + step).rem_euclid(visible.len() as i64) as usize,
+            None => 0,
+        });
+        if let Some(next) = visible.get(next).map(|chat| chat.id.clone()) {
+            if number.is_some() {
+                app.search_selected = None;
+            }
+            // Stepping through the Unread list must not shift it underfoot.
+            if app.search.trim().is_empty() && !app.show_archived {
+                app.actions.push(Action::KeepUnread(next.clone()));
+            }
+            app.scroll_chat_into_view = Some(next.clone());
+            app.actions.push(Action::OpenChat(next));
+        }
     }
-    app.actions.extend(actions);
 }
 
 /// What Ctrl+1..9 (`number`) or Alt+Up/Down (`step`) opens among every
@@ -611,50 +361,14 @@ fn all_unread_step(
     })
 }
 
-/// Recognizes native Copy and plain Command/Ctrl+C presses.
-fn is_copy_event(event: &egui::Event) -> bool {
-    matches!(event, egui::Event::Copy)
-        || matches!(event, egui::Event::Key {
-            key: Key::C, pressed: true, modifiers, ..
-        } if (modifiers.command || modifiers.ctrl)
-            && !modifiers.alt && !modifiers.shift)
-}
-
-/// The open chat's current message while its message list has keyboard
-/// focus: the message the cursor names, or the newest when it names none
-/// loaded, as the list itself resolves it. An album is one row, named by
-/// its first item. The Calls tab shows the open chat beside its history, so
-/// its list counts there too.
-pub fn focused_message(app: &App, ctx: &egui::Context) -> Option<(ChatId, String)> {
-    if !app.chat_view() {
-        return None;
-    }
-    let chat = app.open_chat.as_ref()?;
-    if !ctx.memory(|memory| memory.has_focus(crate::ui::conversation::messages_list_id(chat))) {
-        return None;
-    }
-    let message = super::conversation::current_message(app, chat)?;
-    Some((chat.clone(), message.to_owned()))
-}
-
-/// Takes this frame's key for the focused message `id`, if any, and returns
-/// what it does: each key is the message menu's item of the same name, with
-/// the same conditions, so the keys never offer what the menu does not.
-/// Shift+F10 opens the menu itself: egui never reports the Applications
-/// key. Enter opens no message's menu: only a call, whose menu is all it
-/// offers, opens it on Space or Enter too. A key whose item the menu does
-/// not offer does nothing, except Shift+Delete, which says why.
-fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec<Action> {
-    use crate::ui::conversation as view;
-    // Every key below is a press: a frame without one has nothing to take.
-    if !ctx.input(|input| {
-        input
-            .events
-            .iter()
-            .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
-    }) {
+fn message_command(app: &mut App, key: &str) -> Vec<Action> {
+    use super::conversation as view;
+    let Some(chat) = app.open_chat.as_deref() else {
         return Vec::new();
-    }
+    };
+    let Some(id) = view::current_message(app, chat) else {
+        return Vec::new();
+    };
     // While this chat selects messages, a key acting on one message would
     // act behind the selection's back, and the bubbles draw no menu then: one
     // asked for would open only once the selection ends. The keys that move
@@ -675,521 +389,36 @@ fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec
     let record = matches!(message.content, crate::model::Content::Call { .. });
     let mut actions = Vec::new();
     let mut revoke_refused = None;
-    ctx.input_mut(|input| {
-        if take_exact(input, Modifiers::SHIFT, Key::F10) {
-            actions.push(Action::OpenMessageMenu(id.to_owned()));
-        } else if record {
-            // Nothing else acts on a call.
-            if take_space_or_enter(input) {
-                actions.push(Action::OpenMessageMenu(id.to_owned()));
-            }
-        } else if take_plain(input, Key::R) {
-            if view::can_reply(&message.content) {
+
+    if key == "message-menu" || (record && key == "call-menu") {
+        actions.push(Action::OpenMessageMenu(id.to_owned()));
+    } else if !record {
+        match key {
+            "reply" if view::can_reply(&message.content) => {
                 actions.push(Action::Reply(id.to_owned()));
                 actions.push(Action::FocusComposer);
             }
-        } else if let Some(quoted) = &message.quoted
-            && take_plain_once(input, Key::G)
-        {
-            // The quote's jump: the list moves to the replied message, once
-            // for a key held down.
-            actions.push(view::quote_key_action(quoted));
-        } else if take_plain(input, Key::E) {
-            actions.push(view::open_reaction_picker_action(chat, id, true));
-        } else if take_plain(input, Key::C) {
-            let names = |mention: &str| app.mention_name(mention);
-            actions.extend(view::copy_key_action(message, &names));
-        } else if take_plain(input, Key::F) {
-            if crate::app::can_select(&message.content) {
-                actions.push(view::forward_action(chat, id));
+            "quote" => actions.extend(message.quoted.as_ref().map(view::quote_key_action)),
+            "react" => actions.push(view::open_reaction_picker_action(chat, id, true)),
+            "copy-message" => actions.extend(view::copy_key_action(message, &|mention: &str| {
+                app.mention_name(mention)
+            })),
+            "forward" if crate::app::can_select(&message.content) => {
+                actions.push(view::forward_action(chat, id))
             }
-        } else if take_delete(input, Modifiers::SHIFT) {
-            // Never a deletion: the confirmation that "Delete for everyone"
-            // opens, where the menu offers it.
-            match view::revoke_blocker(message, crate::util::now()) {
+            "revoke" => match view::revoke_blocker(message, crate::util::now()) {
                 None => actions.push(view::delete_for_everyone_action(chat, id)),
                 Some(blocker) => revoke_refused = Some(blocker),
-            }
-        } else if take_delete(input, Modifiers::NONE) {
-            // Never a deletion: the confirmation that "Delete for me" opens.
-            actions.push(view::delete_for_me_action(chat, id));
+            },
+            "delete" => actions.push(view::delete_for_me_action(chat, id)),
+            _ => {}
         }
-    });
+    }
     if let Some(blocker) = revoke_refused {
         let text = view::revoke_refusal_said(app.locale, blocker);
         app.announcer.say(crate::announcer::Category::Status, text);
     }
     actions
-}
-
-/// Takes this frame's first press of the Delete key with exactly
-/// `modifiers`. A Mac's Delete key is Backspace, and Fn with it is Delete.
-fn take_delete(input: &mut egui::InputState, modifiers: Modifiers) -> bool {
-    take_exact(input, modifiers, Key::Delete) || take_exact(input, modifiers, Key::Backspace)
-}
-
-/// Takes an exact Command/Ctrl+1..9 press, leaving modified number keys alone.
-fn take_chat_number(input: &mut egui::InputState) -> Option<usize> {
-    let keys = [
-        Key::Num1,
-        Key::Num2,
-        Key::Num3,
-        Key::Num4,
-        Key::Num5,
-        Key::Num6,
-        Key::Num7,
-        Key::Num8,
-        Key::Num9,
-    ];
-    let mut number = None;
-    input.events.retain(|event| {
-        if number.is_none()
-            && let egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = event
-            && modifiers.matches_exact(Modifiers::COMMAND)
-            && let Some(index) = keys.iter().position(|candidate| candidate == key)
-        {
-            number = Some(index);
-            return false;
-        }
-        true
-    });
-    number
-}
-
-/// Takes Ctrl+Shift+1 to Ctrl+Shift+4 (Cmd on macOS), the rail's Chats,
-/// Calls, Updates and Communities, and says which. It goes by the key's place
-/// on the keyboard: with Shift held, each layout reports the digit as a
-/// symbol of its own.
-fn take_destination(input: &mut egui::InputState) -> Option<u8> {
-    let mut destination = None;
-    input.events.retain(|event| {
-        if destination.is_none()
-            && let egui::Event::Key {
-                key,
-                physical_key,
-                pressed: true,
-                modifiers,
-                ..
-            } = event
-            && modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT)
-        {
-            destination = match physical_key.unwrap_or(*key) {
-                Key::Num1 => Some(1),
-                Key::Num2 => Some(2),
-                Key::Num3 => Some(3),
-                Key::Num4 => Some(4),
-                _ => None,
-            };
-            return destination.is_none();
-        }
-        true
-    });
-    destination
-}
-
-/// Consume the same unmodified keys as the native transcript. Read the
-/// viewport outside the input lock, and only for Page Up or Page Down.
-fn take_message_step(
-    ctx: &egui::Context,
-    page: impl FnOnce() -> usize,
-) -> Option<crate::model::ListStep> {
-    use super::list_nav::Direction;
-    let direction = ctx.input_mut(|input| {
-        [
-            (Key::ArrowUp, Direction::Previous),
-            (Key::ArrowDown, Direction::Next),
-            (Key::Home, Direction::First),
-            (Key::End, Direction::Last),
-            (Key::PageUp, Direction::PageUp),
-            (Key::PageDown, Direction::PageDown),
-        ]
-        .into_iter()
-        .find_map(|(key, direction)| take_plain(input, key).then_some(direction))
-    })?;
-    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-    Some(direction.resolve(page))
-}
-
-/// Removes this frame's first plain (unmodified) press of `key`, if any, and
-/// reports whether one was found. `consume_key` is unsuitable here: it also
-/// matches the key with Shift or Alt held, and a plain binding must leave
-/// those combinations, such as Shift+Home for text selection, alone.
-pub(crate) fn take_plain(input: &mut egui::InputState, key: Key) -> bool {
-    take_exact(input, Modifiers::NONE, key)
-}
-
-/// [`take_plain`] for a key that acts once however long it is held: its
-/// first press counts, and a repeat is taken without acting, so nothing
-/// else acts on it either.
-fn take_plain_once(input: &mut egui::InputState, key: Key) -> bool {
-    let mut taken = None;
-    input.events.retain(|event| {
-        if taken.is_some() {
-            return true;
-        }
-        if let egui::Event::Key {
-            key: found,
-            pressed: true,
-            repeat,
-            modifiers,
-            ..
-        } = event
-            && *found == key
-            && *modifiers == Modifiers::NONE
-        {
-            taken = Some(!repeat);
-            return false;
-        }
-        true
-    });
-    taken.unwrap_or(false)
-}
-
-/// Removes this frame's first press of `key` with exactly `modifiers`, if
-/// any, and reports whether one was found.
-pub(crate) fn take_exact(input: &mut egui::InputState, modifiers: Modifiers, key: Key) -> bool {
-    let wanted = modifiers;
-    let mut taken = false;
-    input.events.retain(|event| {
-        if taken {
-            return true;
-        }
-        let matches = matches!(
-            event,
-            egui::Event::Key {
-                key: found,
-                pressed: true,
-                modifiers,
-                ..
-            } if *found == key && *modifiers == wanted
-        );
-        taken |= matches;
-        !matches
-    });
-    taken
-}
-
-/// Takes this frame's first plain Space or, failing that, its first plain
-/// Enter: the message list's current message takes the two alike, a held
-/// key acting on each repeat.
-fn take_space_or_enter(input: &mut egui::InputState) -> bool {
-    take_plain(input, Key::Space) || take_plain(input, Key::Enter)
-}
-
-/// Keyboard and menu events delivered to the host before AppKit takes
-/// first responder. The native viewer handles subsequent events itself.
-fn preview_action(key: Key, modifiers: Modifiers) -> Option<Action> {
-    let plain = !modifiers.any();
-    if !(plain || modifiers.command || modifiers.ctrl) {
-        return None;
-    }
-    match key {
-        Key::Plus | Key::Equals => Some(Action::ZoomImageIn),
-        Key::Minus => Some(Action::ZoomImageOut),
-        Key::Num0 => Some(Action::FitImage),
-        Key::ArrowLeft if plain => Some(Action::ViewerStep(-1)),
-        Key::ArrowRight if plain => Some(Action::ViewerStep(1)),
-        _ => None,
-    }
-}
-
-fn preview_consumes(event: &egui::Event) -> bool {
-    use egui::Event;
-    match event {
-        Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
-        // Leave the preview's own focus, activation and scroll keys alone.
-        Event::Key { key, .. } => !matches!(
-            key,
-            Key::Tab
-                | Key::Enter
-                | Key::Space
-                | Key::ArrowUp
-                | Key::ArrowDown
-                | Key::Home
-                | Key::End
-                | Key::PageUp
-                | Key::PageDown
-        ),
-        _ => false,
-    }
-}
-
-/// Handles keys while the image preview is open. No chat shortcut runs, and
-/// typing and clipboard input are swallowed; Left/Right browse photos, while
-/// Tab, Enter, Space and Up/Down stay for the preview's own controls.
-fn preview_keys(app: &mut App, ctx: &egui::Context) {
-    let mut actions = Vec::new();
-    ctx.input_mut(|input| {
-        if input.consume_key(Modifiers::NONE, Key::Escape) {
-            actions.push(Action::CloseImagePreview);
-        }
-        let copy_shortcut = input.consume_key(Modifiers::COMMAND, Key::C)
-            || input.consume_key(Modifiers::CTRL, Key::C);
-        // The header leaves the copy action out while a clip is on screen, so
-        // the shortcut does the same: copying a clip would decode a video as an
-        // image and fail.
-        if copy_shortcut
-            && let Some(preview) = &app.image_preview
-            && let Some(path) = preview.path()
-            && !preview.shows_video(&app.viewer_media)
-        {
-            actions.push(Action::CopyImage(path.to_owned()));
-        }
-        let mut event_actions = Vec::new();
-        for event in &input.events {
-            if let egui::Event::Key {
-                key,
-                modifiers,
-                pressed: true,
-                ..
-            } = event
-            {
-                event_actions.extend(preview_action(*key, *modifiers));
-            }
-        }
-        // A clip has no zoom, as its header has no zoom controls.
-        let clip = app
-            .image_preview
-            .as_ref()
-            .is_some_and(|preview| preview.shows_video(&app.viewer_media));
-        if clip {
-            event_actions.retain(|action| {
-                !matches!(
-                    action,
-                    Action::ZoomImageIn
-                        | Action::ZoomImageOut
-                        | Action::FitImage
-                        | Action::ImageActualSize
-                )
-            });
-        }
-        actions.extend(event_actions);
-        input.events.retain(|event| !preview_consumes(event));
-    });
-    app.actions.extend(actions);
-}
-
-/// Keeps keyboard focus where it was on an Escape in the window itself,
-/// anywhere in the app, after keyboard navigation or with a screen reader
-/// attached; a dialog or the update notice keep their own handling of it.
-/// egui lets go of focus on a plain Escape at the start of the pass, before
-/// anything is drawn, unless the focused widget claims the key, and a screen
-/// reader then hears focus fall to the window. Given back in this pass,
-/// which draws the widget again, focus stays on it while Escape still does
-/// what `handle` gives it to do: it closes or clears the topmost thing, up
-/// to the open chat itself. When that takes the focused widget away, as
-/// closing the chat does, focus goes with it once the widget is no longer
-/// drawn, as before; with nothing to close, focus stays where it was.
-fn keep_focus_on_escape(app: &App, ctx: &egui::Context) {
-    if app.dialog.is_some() || ctx.memory(|memory| memory.focused().is_some()) {
-        return;
-    }
-    // Only for the keyboard: a pointer user who clicked into a field sees
-    // it let go on Escape, as egui does.
-    if escape_keeps_focus(ctx)
-        && let Some(id) = focus_before_escape(ctx)
-    {
-        ctx.memory_mut(|memory| memory.request_focus(id));
-    }
-}
-
-/// The widget that had focus when this pass began, among those the last
-/// pass drew.
-fn focus_before_escape(ctx: &egui::Context) -> Option<egui::Id> {
-    let drawn: Vec<egui::Id> = ctx.viewport(|viewport| {
-        viewport
-            .prev_pass
-            .widgets
-            .layers()
-            .flat_map(|(_, widgets)| widgets.iter().map(|widget| widget.id))
-            .collect()
-    });
-    ctx.memory(|memory| {
-        drawn
-            .into_iter()
-            .find(|id| memory.had_focus_last_frame(*id))
-    })
-}
-
-/// Whether Escape keeps focus where it was: after keyboard navigation, or
-/// with a screen reader attached, which always hears where focus goes.
-fn escape_keeps_focus(ctx: &egui::Context) -> bool {
-    keyboard_or_reader(ctx)
-}
-
-/// Whether focus is followed: after keyboard navigation, or with a screen
-/// reader attached, which always hears where focus goes. A pointer user
-/// sees focus move only on a text field, as its caret and outline.
-pub(crate) fn keyboard_or_reader(ctx: &egui::Context) -> bool {
-    let keyboard = ctx.data(|data| {
-        data.get_temp::<bool>(crate::theme::keyboard_focus_id())
-            .unwrap_or(false)
-    });
-    // A node builder exists only while AccessKit is on.
-    let screen_reader = ctx
-        .accesskit_node_builder(egui::accesskit_root_id(), |_| ())
-        .is_some();
-    keyboard || screen_reader
-}
-
-/// Suppress duplicate digit text after handling a Control shortcut.
-fn drop_shortcut_text(ctx: &egui::Context) {
-    let held = |modifiers: &Modifiers| modifiers.ctrl;
-    ctx.input_mut(|input| {
-        // Taken: in this frame's input, but no longer among its events.
-        let taken: Vec<&str> = input
-            .raw
-            .events
-            .iter()
-            .filter(|event| !input.events.contains(event))
-            .filter_map(|event| match event {
-                egui::Event::Key {
-                    key:
-                        key @ (Key::Num0
-                        | Key::Num1
-                        | Key::Num2
-                        | Key::Num3
-                        | Key::Num4
-                        | Key::Num5
-                        | Key::Num6
-                        | Key::Num7
-                        | Key::Num8
-                        | Key::Num9),
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if held(modifiers) => Some(key.name()),
-                _ => None,
-            })
-            .collect();
-        for digit in taken {
-            if let Some(index) = input
-                .events
-                .iter()
-                .position(|event| matches!(event, egui::Event::Text(text) if text == digit))
-            {
-                input.events.remove(index);
-            }
-        }
-    });
-}
-
-/// Handles keys while the cropper covers the window: Escape leaves the
-/// staged picture alone, Enter keeps the crop. Enter on a focused button
-/// the reader can reach, the cropper's own or the window's above it,
-/// presses that button instead, as anywhere else, so Enter on Cancel
-/// cancels and Enter on Turn left turns the picture. A control under the
-/// cropper, such as the message field it was opened over, leaves Enter to
-/// the crop, also in the cropper's first frame, before egui knows it covers
-/// that control.
-fn editor_keys(app: &mut App, ctx: &egui::Context) {
-    let on_button = on_overlay_button(ctx, super::widgets::editor_id());
-    let mut actions = Vec::new();
-    ctx.input_mut(|input| {
-        if input.consume_key(Modifiers::NONE, Key::Escape) {
-            actions.push(Action::CancelPictureEdit);
-        }
-        if !on_button && input.consume_key(Modifiers::NONE, Key::Enter) {
-            actions.push(Action::ApplyPictureEdit);
-        }
-    });
-    app.actions.extend(actions);
-}
-
-/// Whether the focus is on a button of the full-window overlay `area`, which
-/// Enter then presses rather than the overlay's own Enter.
-fn on_overlay_button(ctx: &egui::Context, area: egui::Id) -> bool {
-    let focused = ctx.memory(|memory| memory.focused()).and_then(|focused| {
-        ctx.viewport(|viewport| {
-            viewport
-                .prev_pass
-                .widgets
-                .get(focused)
-                .map(|widget| (widget.layer_id, widget.sense.senses_click()))
-        })
-    });
-    let overlay = egui::LayerId::new(egui::Order::Foreground, area);
-    focused.is_some_and(|(layer, clicks)| {
-        clicks
-            && ctx.memory(|memory| {
-                // The overlay is the modal layer from the pass after its
-                // first: until then everything takes the pointer and the
-                // keys, the message field under it too, so only a layer
-                // drawn above every Foreground one is surely above it.
-                memory.allows_interaction(layer)
-                    && (memory.top_modal_layer() == Some(overlay)
-                        || layer.order > egui::Order::Foreground)
-            })
-    })
-}
-
-/// Handles a playing clip's keys while the viewer shows it: Space plays or
-/// pauses, M mutes, S changes the speed, and the arrows jump five seconds, as
-/// they step through the album only while a picture is on the stage. Escape
-/// closes the viewer, which puts a video back in its message.
-fn video_keys(app: &mut App, ctx: &egui::Context) {
-    let Some((message, path)) = app
-        .video
-        .message()
-        .map(str::to_owned)
-        .zip(app.video.path().map(std::path::Path::to_owned))
-    else {
-        return;
-    };
-    // Only the clip on the viewer: anything else was stopped as it opened.
-    let on_screen = app.image_preview.as_ref().is_some_and(|preview| {
-        preview.message() == message
-            && preview.shows_video(&app.viewer_media)
-            && preview.clip_path() == Some(path.as_path())
-    });
-    if !on_screen {
-        return;
-    }
-    let status = app.video.status(&message);
-    let jump = |seconds: f32| {
-        let status = status.as_ref()?;
-        crate::image_preview::seek(&message, status.position, status.total, seconds)
-    };
-    let mut actions = Vec::new();
-    ctx.input_mut(|input| {
-        if input.consume_key(Modifiers::NONE, Key::Space) {
-            actions.push(Action::PlayVideo {
-                message: message.clone(),
-                path: path.clone(),
-            });
-        }
-        if input.consume_key(Modifiers::NONE, Key::M) {
-            actions.push(Action::ToggleVideoSound);
-        }
-        if input.consume_key(Modifiers::NONE, Key::S) {
-            actions.push(Action::CycleVideoSpeed);
-        }
-        if input.consume_key(Modifiers::NONE, Key::ArrowLeft) {
-            actions.extend(jump(-5.0));
-        }
-        if input.consume_key(Modifiers::NONE, Key::ArrowRight) {
-            actions.extend(jump(5.0));
-        }
-    });
-    app.actions.extend(actions);
-}
-
-/// Handles keys while a sticker is shown large: Escape closes it, and no
-/// chat shortcut or typing reaches the chat behind it.
-fn sticker_view_keys(app: &mut App, ctx: &egui::Context) {
-    let close = ctx.input_mut(|input| {
-        let close = input.consume_key(Modifiers::NONE, Key::Escape);
-        input.events.retain(|event| !preview_consumes(event));
-        close
-    });
-    if close {
-        app.actions.push(Action::CloseStickerPreview);
-    }
 }
 
 /// Ctrl+F searches the open chat, as in WhatsApp, the chat list when no
@@ -1234,17 +463,6 @@ fn next_account_action(app: &App) -> Option<Action> {
     }
     let next = (app.active + 1) % app.accounts.len();
     Some(Action::SwitchAccount(app.accounts[next].id.clone()))
-}
-
-/// Control held with no other modifier: on macOS, Command+Control is
-/// Command's, which `consume_key` would also match as Control.
-fn control_alone(modifiers: Modifiers) -> bool {
-    modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd && !modifiers.alt && !modifiers.shift
-}
-
-/// The message list's modifier held alone: Control.
-fn messages_modifier_alone(modifiers: Modifiers) -> bool {
-    control_alone(modifiers)
 }
 
 /// The message list's shortcut: Control+2 on macOS, where
@@ -1442,131 +660,7 @@ pub fn label(keys: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The page size is worked out only for a page key.
-    #[test]
-    fn only_a_page_key_asks_for_the_page_size() {
-        use crate::model::ListStep as Step;
-        let ctx = egui::Context::default();
-        let press = |key| {
-            let mut asked = 0;
-            let mut step = None;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    events: vec![egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    }],
-                    ..Default::default()
-                },
-                |ui| {
-                    step = take_message_step(ui.ctx(), || {
-                        asked += 1;
-                        7
-                    });
-                },
-            );
-            output.textures_delta.clear();
-            (step, asked)
-        };
-        assert_eq!(press(egui::Key::ArrowDown), (Some(Step::Next), 0));
-        assert_eq!(press(egui::Key::End), (Some(Step::Last), 0));
-        assert_eq!(press(egui::Key::PageDown), (Some(Step::PageDown(7)), 1));
-        assert_eq!(press(egui::Key::PageUp), (Some(Step::PageUp(7)), 1));
-        assert_eq!(press(egui::Key::A), (None, 0));
-    }
-
-    #[test]
-    fn the_viewer_steps_with_the_arrow_keys() {
-        use egui::Event;
-        assert_eq!(
-            preview_action(Key::ArrowRight, Modifiers::NONE),
-            Some(crate::model::Action::ViewerStep(1))
-        );
-        assert_eq!(
-            preview_action(Key::ArrowLeft, Modifiers::NONE),
-            Some(crate::model::Action::ViewerStep(-1))
-        );
-        assert_eq!(preview_action(Key::ArrowRight, Modifiers::SHIFT), None);
-        assert_eq!(preview_action(Key::Period, Modifiers::NONE), None);
-        // The arrows reach the viewer rather than the modal's focus walk.
-        assert!(preview_consumes(&Event::Key {
-            key: Key::ArrowLeft,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }));
-    }
-
-    #[test]
-    fn preview_keys_map_to_zoom_commands_including_shifted_equals() {
-        assert_eq!(
-            preview_action(Key::Equals, Modifiers::COMMAND),
-            Some(crate::model::Action::ZoomImageIn)
-        );
-        assert_eq!(
-            preview_action(
-                Key::Equals,
-                Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..Default::default()
-                },
-            ),
-            Some(crate::model::Action::ZoomImageIn)
-        );
-        assert_eq!(
-            preview_action(Key::Minus, Modifiers::NONE),
-            Some(crate::model::Action::ZoomImageOut)
-        );
-        assert_eq!(
-            preview_action(Key::Num0, Modifiers::COMMAND),
-            Some(crate::model::Action::FitImage)
-        );
-        assert_eq!(preview_action(Key::Escape, Modifiers::NONE), None);
-    }
-
-    #[test]
-    fn the_preview_swallows_chat_input_keys() {
-        use egui::Event;
-
-        assert!(preview_consumes(&Event::Text("a".into())));
-        assert!(preview_consumes(&Event::Copy));
-        assert!(preview_consumes(&Event::Cut));
-        assert!(preview_consumes(&Event::Paste("a".into())));
-        assert!(preview_consumes(&Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }));
-        assert!(!preview_consumes(&Event::PointerMoved(egui::pos2(
-            1.0, 2.0
-        ))));
-        for key in [
-            Key::Tab,
-            Key::Enter,
-            Key::Space,
-            Key::ArrowDown,
-            Key::ArrowUp,
-        ] {
-            assert!(
-                !preview_consumes(&Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }),
-                "modal navigation key {key:?} must reach the preview"
-            );
-        }
-    }
-
+    use crate::model::Chat;
     /// Every description the shortcuts dialog shows is asked for by its own
     /// literal, so a catalog can translate it, and a language without the
     /// words keeps the English.
@@ -1632,32 +726,6 @@ mod tests {
         (root, app, chat)
     }
 
-    /// G takes no key from a message that replies to nothing.
-    #[test]
-    fn g_is_left_alone_without_a_quote() {
-        let (_root, mut app, chat) = app_with(vec![("text", crate::model::Content::text("Hello"))]);
-        let ctx = egui::Context::default();
-        let mut left = 0;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: Key::G,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }],
-                ..Default::default()
-            },
-            |ui| {
-                assert!(message_keys(&mut app, ui.ctx(), &chat, "text").is_empty());
-                left = ui.input(|input| input.events.len());
-            },
-        );
-        output.textures_delta.clear();
-        assert_eq!(left, 1, "G is still there for others");
-    }
-
     #[test]
     fn ctrl_f_searches_the_open_chat_the_list_or_the_settings() {
         let root = tempfile::tempdir().unwrap();
@@ -1676,320 +744,6 @@ mod tests {
         assert!(matches!(find_action(&app), Action::FocusSearch));
     }
 
-    /// An app with three texts in its open chat, the message list focused.
-    fn focused_list() -> (tempfile::TempDir, App, String, egui::Context) {
-        let (root, mut app, chat) = app_with(vec![
-            ("one", crate::model::Content::text("One")),
-            (
-                "two",
-                crate::model::Content::text("Two https://a.org https://b.org"),
-            ),
-            ("three", crate::model::Content::text("Three")),
-        ]);
-        app.page = Page::Chats;
-        app.message_cursor.insert(chat.clone(), "two".into());
-        (root, app, chat, egui::Context::default())
-    }
-
-    /// `press` with the message list of `chat` focused, and the actions it
-    /// queued.
-    fn press_in_list(app: &mut App, ctx: &egui::Context, chat: &str, key: Key) -> Vec<Action> {
-        app.actions.clear();
-        let list = crate::ui::conversation::messages_list_id(chat);
-        ctx.memory_mut(|memory| memory.request_focus(list));
-        press(app, ctx, key, Modifiers::NONE);
-        std::mem::take(&mut app.actions)
-    }
-
-    /// The keys that act on one message (R, E, C, F, Delete) wait while the
-    /// chat selects messages: the bubbles draw no menu then, and the keys
-    /// would act behind the selection's back. Up and Down still move the
-    /// list.
-    #[test]
-    fn a_selection_holds_the_keys_that_act_on_a_message() {
-        let (_root, mut app, chat, ctx) = focused_list();
-        let keys = [Key::R, Key::E, Key::C, Key::F, Key::Delete];
-        for key in keys {
-            assert!(
-                !press_in_list(&mut app, &ctx, &chat, key).is_empty(),
-                "{key:?} acts without a selection"
-            );
-        }
-        app.selection = Some((chat.clone(), Vec::new()));
-        for key in keys {
-            let actions = press_in_list(&mut app, &ctx, &chat, key);
-            assert!(actions.is_empty(), "{key:?} while selecting: {actions:?}");
-        }
-        assert_eq!(
-            press_in_list(&mut app, &ctx, &chat, Key::ArrowUp),
-            [Action::MessageCursor(crate::ui::list_nav::Step::Previous)]
-        );
-    }
-
-    /// The call screen covers the chats: the message keys leave the list
-    /// behind it alone, and come back once the screen is put aside.
-    #[test]
-    fn the_call_screen_holds_the_message_keys() {
-        let (_root, mut app, chat, ctx) = focused_list();
-        app.call = Some(crate::calls::CallUpdate {
-            generation: 1,
-            chat: chat.clone(),
-            direction: crate::model::CallDirection::Outgoing,
-            video: false,
-            phase: crate::calls::CallPhase::Active,
-            started: Some(std::time::Instant::now()),
-            muted: false,
-            camera_on: false,
-            speaker_muted: false,
-            remote_video: false,
-            video_requested: false,
-            outcome: None,
-            peer_audio: None,
-            lost_devices: Vec::new(),
-            microphone: None,
-            speaker: None,
-            camera: None,
-            group: None,
-        });
-        assert_eq!(press_in_list(&mut app, &ctx, &chat, Key::R), []);
-        app.call_surface_hidden = true;
-        assert_eq!(
-            press_in_list(&mut app, &ctx, &chat, Key::R),
-            [Action::Reply("two".into()), Action::FocusComposer]
-        );
-    }
-
-    /// One frame with the message list of `chat` focused, `events` in it and
-    /// `modifiers` held: the actions it queued, and what it said.
-    fn in_list_with(
-        app: &mut App,
-        ctx: &egui::Context,
-        chat: &str,
-        modifiers: Modifiers,
-        events: Vec<egui::Event>,
-    ) -> (Vec<Action>, String) {
-        app.actions.clear();
-        app.announcer = Default::default();
-        let list = crate::ui::conversation::messages_list_id(chat);
-        ctx.memory_mut(|memory| memory.request_focus(list));
-        let held = std::iter::once(egui::Event::ModifiersChanged(modifiers));
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: held.chain(events).collect(),
-                ..Default::default()
-            },
-            |ui| {
-                handle(app, ui.ctx());
-                app.announcer.show(true);
-            },
-        );
-        output.textures_delta.clear();
-        let spoken = app.announcer.spoken().concat();
-        (std::mem::take(&mut app.actions), spoken)
-    }
-
-    /// Shift+Delete key press.
-    fn shift_delete() -> egui::Event {
-        egui::Event::Key {
-            key: Key::Delete,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::SHIFT,
-        }
-    }
-
-    /// The focused list's current message made ours, sent now.
-    fn own_recent(app: &mut App, chat: &str) {
-        let conversation = app.conversations.get_mut(chat).unwrap();
-        let message = conversation
-            .messages
-            .iter_mut()
-            .find(|message| message.id == "two")
-            .unwrap();
-        message.from_me = true;
-        message.timestamp = crate::util::now();
-    }
-
-    /// Shift+Delete on our own recent message opens the confirmation that
-    /// the menu's "Delete for everyone" opens, and deletes nothing itself.
-    /// Cut events alone must never delete a message.
-    #[test]
-    fn shift_delete_asks_to_delete_the_message_for_everyone() {
-        let (_root, mut app, chat, ctx) = focused_list();
-        own_recent(&mut app, &chat);
-        let everyone = crate::ui::conversation::delete_for_everyone_action(&chat, "two");
-        let (actions, spoken) = in_list_with(
-            &mut app,
-            &ctx,
-            &chat,
-            Modifiers::SHIFT,
-            vec![shift_delete()],
-        );
-        assert_eq!(actions, std::slice::from_ref(&everyone));
-        assert_eq!(spoken, "");
-        assert!(
-            app.dialog.is_none(),
-            "the dialog opens from the action, not before"
-        );
-        let (actions, _) = in_list_with(
-            &mut app,
-            &ctx,
-            &chat,
-            Modifiers::SHIFT,
-            vec![egui::Event::Cut],
-        );
-        assert_eq!(actions, []);
-        let (actions, _) = in_list_with(
-            &mut app,
-            &ctx,
-            &chat,
-            Modifiers::COMMAND,
-            vec![egui::Event::Cut],
-        );
-        assert_eq!(actions, [], "Ctrl+X");
-        assert!(
-            app.conversations[&chat]
-                .message("two")
-                .is_some_and(|message| !matches!(message.content, crate::model::Content::Revoked)),
-            "nothing deleted"
-        );
-    }
-
-    /// Where the menu offers no "Delete for everyone", Shift+Delete opens
-    /// nothing and says why, as the keyboard menu names an unavailable entry.
-    #[test]
-    fn shift_delete_says_why_a_message_cannot_be_deleted_for_everyone() {
-        let (_root, mut app, chat, ctx) = focused_list();
-        let said = |app: &mut App| {
-            let (actions, spoken) =
-                in_list_with(app, &ctx, &chat, Modifiers::SHIFT, vec![shift_delete()]);
-            assert_eq!(actions, []);
-            spoken
-        };
-        assert_eq!(
-            said(&mut app),
-            "Delete for everyone, unavailable: Only messages you sent"
-        );
-        own_recent(&mut app, &chat);
-        let two = app.conversations[&chat].message("two").unwrap().clone();
-        let mut old = two.clone();
-        old.timestamp = 1;
-        let mut deleted = two;
-        deleted.content = crate::model::Content::Revoked;
-        for (message, reason) in [
-            (old, "The time limit has passed"),
-            (deleted, "This message was deleted"),
-        ] {
-            let messages = &mut app.conversations.get_mut(&chat).unwrap().messages;
-            messages[1] = message;
-            assert_eq!(
-                said(&mut app),
-                format!("Delete for everyone, unavailable: {reason}")
-            );
-        }
-        assert!(app.dialog.is_none());
-    }
-
-    /// Shift+Delete waits during a selection and under the call screen, as
-    /// the other message keys do, and while the message field has focus it
-    /// is the field's.
-    #[test]
-    fn shift_delete_waits_as_the_other_message_keys_do() {
-        let (_root, mut app, chat, ctx) = focused_list();
-        own_recent(&mut app, &chat);
-        app.selection = Some((chat.clone(), Vec::new()));
-        let (actions, spoken) = in_list_with(
-            &mut app,
-            &ctx,
-            &chat,
-            Modifiers::SHIFT,
-            vec![shift_delete()],
-        );
-        assert_eq!((actions, spoken.as_str()), (Vec::new(), ""), "selecting");
-        app.selection = None;
-        app.call_surface_hidden = false;
-        app.call = Some(crate::calls::CallUpdate {
-            generation: 1,
-            chat: chat.clone(),
-            direction: crate::model::CallDirection::Outgoing,
-            video: false,
-            phase: crate::calls::CallPhase::Active,
-            started: Some(std::time::Instant::now()),
-            muted: false,
-            camera_on: false,
-            speaker_muted: false,
-            remote_video: false,
-            video_requested: false,
-            outcome: None,
-            peer_audio: None,
-            lost_devices: Vec::new(),
-            microphone: None,
-            speaker: None,
-            camera: None,
-            group: None,
-        });
-        let (actions, spoken) = in_list_with(
-            &mut app,
-            &ctx,
-            &chat,
-            Modifiers::SHIFT,
-            vec![shift_delete()],
-        );
-        assert_eq!((actions, spoken.as_str()), (Vec::new(), ""), "call screen");
-        app.call = None;
-        // Focus on the message field, not the list: no message is current.
-        app.actions.clear();
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![
-                    egui::Event::ModifiersChanged(Modifiers::SHIFT),
-                    shift_delete(),
-                ],
-                ..Default::default()
-            },
-            |ui| {
-                ui.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
-                handle(&mut app, ui.ctx());
-            },
-        );
-        output.textures_delta.clear();
-        assert_eq!(app.actions, [], "typing");
-    }
-
-    /// A Mac's Delete key is Backspace: there it asks to delete the message
-    /// for me, as Delete does; elsewhere Backspace is left alone.
-    #[test]
-    fn backspace_deletes_for_me_on_macos_only() {
-        let (_root, mut app, chat) = app_with(vec![("text", crate::model::Content::text("Hello"))]);
-        let mut key = |key: Key, modifiers: Modifiers| {
-            let ctx = egui::Context::default();
-            let mut actions = Vec::new();
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    events: vec![egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    }],
-                    ..Default::default()
-                },
-                |ui| actions = message_keys(&mut app, ui.ctx(), &chat, "text"),
-            );
-            output.textures_delta.clear();
-            actions
-        };
-        let actions = key(Key::Backspace, Modifiers::NONE);
-        assert_eq!(
-            actions,
-            [crate::ui::conversation::delete_for_me_action(&chat, "text")]
-        );
-        let actions = key(Key::Backspace, Modifiers::COMMAND);
-        assert!(actions.is_empty(), "only plain: {actions:?}");
-    }
-
     #[test]
     fn escape_clears_the_settings_search_before_leaving_settings() {
         let root = tempfile::tempdir().unwrap();
@@ -2000,14 +754,13 @@ mod tests {
         .0;
         app.page = Page::Settings;
         app.settings_search = "sound".into();
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(
             matches!(app.actions.as_slice(), [Action::SearchSettings(text)] if text.is_empty())
         );
         app.actions.clear();
         app.settings_search.clear();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::Open(Page::Chats)]
@@ -2023,7 +776,7 @@ mod tests {
         )
         .0;
         app.page = Page::Calls;
-        escape(&mut app, &egui::Context::default());
+        escape(&mut app, false, false);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::Open(Page::Chats)]
@@ -2042,8 +795,7 @@ mod tests {
         app.new_call = true;
         app.open_chat = Some("ada@s.whatsapp.net".into());
         app.picked_call = Some(("ada@s.whatsapp.net".into(), "call-1".into()));
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::ShowNewCall(false)]
@@ -2051,7 +803,7 @@ mod tests {
         app.actions.clear();
         app.new_call = false;
         // Beside the history, the picked chat stays open on the way out.
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::Open(Page::Chats)]
@@ -2093,8 +845,7 @@ mod tests {
             group: None,
         });
         app.call_fullscreen = true;
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(
             matches!(app.actions.as_slice(), [Action::ToggleCallFullscreen]),
             "the window shrinks back first: {:?}",
@@ -2104,7 +855,7 @@ mod tests {
         // The window is back at its normal size, which is what that action does, so the next
         // Escape reaches the surface rather than the full-screen state.
         app.call_fullscreen = false;
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(
             matches!(app.actions.as_slice(), [Action::LeaveCallSurface]),
             "and only then does the surface step aside: {:?}",
@@ -2123,132 +874,6 @@ mod tests {
         );
     }
 
-    /// Copy is for a picture. The header leaves the action out while a clip is
-    /// on screen, and the shortcut follows the same rule rather than decoding a
-    /// video as an image and failing.
-    #[test]
-    fn ctrl_c_does_not_copy_a_clip_from_the_viewer() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            crate::settings::Settings::default(),
-        )
-        .0;
-        let ctx = egui::Context::default();
-        let copy = |app: &mut App, ctx: &egui::Context| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    events: vec![egui::Event::Key {
-                        key: Key::C,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: Modifiers::CTRL,
-                    }],
-                    ..Default::default()
-                },
-                |ui| handle(app, ui.ctx()),
-            );
-            output.textures_delta.clear();
-        };
-        let showing = |path: &str, message: &str| {
-            Some(crate::image_preview::PreviewState::new(
-                Some(std::path::PathBuf::from(path)),
-                "fixture".into(),
-                message.into(),
-            ))
-        };
-        app.image_preview = showing("/cache/photo.png", "m1");
-        copy(&mut app, &ctx);
-        assert!(matches!(app.actions.as_slice(), [Action::CopyImage(_)]));
-        app.actions.clear();
-        app.image_preview = showing("/cache/clip.mp4", "m2");
-        copy(&mut app, &ctx);
-        assert!(app.actions.is_empty(), "a clip is played, not copied");
-    }
-
-    /// Under the cropper, Enter on a focused button the reader can reach
-    /// presses that button, here one above the cropper, as FS Whats's own
-    /// window buttons are; with focus on a control under the cropper, such
-    /// as the message field it was opened over, Enter keeps the crop.
-    #[test]
-    fn the_croppers_enter_presses_a_reachable_button_and_keeps_the_crop_otherwise() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            crate::settings::Settings::default(),
-        )
-        .0;
-        let ctx = egui::Context::default();
-        let cropper = egui::LayerId::new(egui::Order::Foreground, crate::ui::widgets::editor_id());
-        let above = egui::Id::unique("fixture-window-button");
-        let under = egui::Id::unique("fixture-field-under");
-        let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(40.0, 40.0));
-        let enter = |app: &mut App, focus: egui::Id| {
-            app.actions.clear();
-            for events in [
-                Vec::new(),
-                vec![egui::Event::Key {
-                    key: Key::Enter,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }],
-            ] {
-                let pressed = !events.is_empty();
-                ctx.memory_mut(|memory| memory.request_focus(focus));
-                let mut output = ctx.run_ui(
-                    egui::RawInput {
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        if pressed {
-                            editor_keys(app, ui.ctx());
-                        }
-                        let ctx = ui.ctx().clone();
-                        ctx.memory_mut(|memory| memory.set_modal_layer(cropper));
-                        egui::Area::new(egui::Id::unique("fixture-under"))
-                            .order(egui::Order::Middle)
-                            .show(&ctx, |ui| {
-                                ui.interact(place, under, egui::Sense::click());
-                            });
-                        egui::Area::new(egui::Id::unique("fixture-above"))
-                            .order(egui::Order::Tooltip)
-                            .show(&ctx, |ui| {
-                                ui.interact(place, above, egui::Sense::click());
-                            });
-                    },
-                );
-                output.textures_delta.clear();
-            }
-            std::mem::take(&mut app.actions)
-        };
-        assert!(
-            enter(&mut app, above).is_empty(),
-            "the button above the cropper takes Enter"
-        );
-        assert_eq!(enter(&mut app, under), [Action::ApplyPictureEdit]);
-    }
-
-    fn escape(app: &mut App, ctx: &egui::Context) {
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }],
-                ..Default::default()
-            },
-            |ui| handle(app, ui.ctx()),
-        );
-        output.textures_delta.clear();
-    }
-
     #[test]
     fn escape_folds_the_day_filter_then_the_search_pane_then_the_chat() {
         let root = tempfile::tempdir().unwrap();
@@ -2261,16 +886,15 @@ mod tests {
         app.open_chat = Some("fixture".into());
         app.chat_search_open = true;
         app.chat_search_calendar = true;
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(!app.chat_search_calendar);
         assert!(app.actions.is_empty(), "the pane stays for now");
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(app.actions.as_slice(), [Action::CloseChatSearch]));
         app.actions.clear();
         // Settings hide the pane, so Escape leaves them instead.
         app.page = Page::Settings;
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::Open(Page::Chats)]
@@ -2288,22 +912,21 @@ mod tests {
         app.page = Page::Chats;
         app.show_archived = true;
         app.open_chat = Some("fixture".into());
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(
             matches!(app.actions.as_slice(), [Action::CloseChat]),
             "the open chat closes first"
         );
         app.actions.clear();
         app.open_chat = None;
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::ShowArchived(false)]
         ));
         app.actions.clear();
         app.show_archived = false;
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(app.actions.is_empty(), "the chats have nothing to leave");
     }
 
@@ -2322,8 +945,7 @@ mod tests {
             chat: "fixture".into(),
             view: InfoView::Media(MediaTab::Links),
         });
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::ShowInfo(InfoView::Overview)]
@@ -2332,11 +954,11 @@ mod tests {
         app.info.as_mut().unwrap().view = InfoView::Overview;
         // A group rename in the panel is cancelled before the panel closes.
         app.group_name_edit = Some("Rust".into());
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(app.actions.as_slice(), [Action::CloseGroupName]));
         app.actions.clear();
         app.group_name_edit = None;
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(app.actions.as_slice(), [Action::CloseInfo]));
     }
 
@@ -2359,15 +981,14 @@ mod tests {
             chat: "fixture".into(),
             view: InfoView::Overview,
         });
-        let ctx = egui::Context::default();
         app.reply_to = Some("reply".into());
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(app.actions.as_slice(), [Action::CancelReply]));
         assert!(app.info.is_some(), "the panel stays");
         app.actions.clear();
         app.reply_to = None;
         app.emoji_start = Some(0);
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(
             app.actions.as_slice(),
             [Action::CloseEmojiSuggestions]
@@ -2375,12 +996,11 @@ mod tests {
         app.actions.clear();
         app.emoji_start = None;
         app.stage(crate::app::Pending::File("unsent.png".into()));
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(app.actions.as_slice(), [Action::ClearPending]));
         app.actions.clear();
         app.pending.clear();
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("composer-text")));
-        escape(&mut app, &ctx);
+        escape(&mut app, true, false);
         assert!(
             matches!(app.actions.as_slice(), [Action::CloseInfo]),
             "the panel, not the chat: {:?}",
@@ -2404,49 +1024,8 @@ mod tests {
             view: InfoView::Overview,
         });
         app.contact_edit = Some(("Ada".into(), String::new()));
-        let ctx = egui::Context::default();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(app.actions.as_slice(), [Action::CloseContactEdit]));
-    }
-
-    #[test]
-    fn focus_input_shortcut_only_targets_an_available_composer() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            crate::settings::Settings::default(),
-        )
-        .0;
-        let ctx = egui::Context::default();
-        for (page, chat, dialog, expected) in [
-            (Page::Chats, Some("fixture"), None, true),
-            (Page::Chats, None, None, false),
-            (Page::Settings, Some("fixture"), None, false),
-            (Page::Chats, Some("fixture"), Some(Dialog::Shortcuts), false),
-        ] {
-            app.page = page;
-            app.open_chat = chat.map(str::to_owned);
-            app.dialog = dialog;
-            app.actions.clear();
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    events: vec![egui::Event::Key {
-                        key: Key::L,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: Modifiers::COMMAND,
-                    }],
-                    ..Default::default()
-                },
-                |ui| handle(&mut app, ui.ctx()),
-            );
-            output.textures_delta.clear();
-            assert_eq!(
-                matches!(app.actions.as_slice(), [Action::FocusComposer]),
-                expected
-            );
-        }
     }
 
     #[test]
@@ -2459,20 +1038,19 @@ mod tests {
         .0;
         app.page = Page::Chats;
         app.open_chat = Some("fixture".into());
-        let ctx = egui::Context::default();
         app.reply_to = Some("reply".into());
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(app.actions.as_slice(), [Action::CancelReply]));
         app.actions.clear();
         app.reply_to = None;
         app.search = "Ada".into();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(
             matches!(app.actions.as_slice(), [Action::Search(text), Action::FocusComposer] if text.is_empty())
         );
         app.actions.clear();
         app.search.clear();
-        escape(&mut app, &ctx);
+        escape(&mut app, false, false);
         assert!(matches!(app.actions.as_slice(), [Action::CloseChat]));
     }
 
@@ -2495,366 +1073,40 @@ mod tests {
         (root, app, ids)
     }
 
-    /// Runs `handle` on one key press and reports whether the press was left
-    /// for the views, as every press that is not a shortcut must be.
-    fn press(app: &mut App, ctx: &egui::Context, key: Key, modifiers: Modifiers) -> bool {
-        let mut survived = false;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
-                ..Default::default()
-            },
-            |ui| {
-                handle(app, ui.ctx());
-                survived = ui.ctx().input(|input| {
-                    input.events.iter().any(|event| {
-                        matches!(
-                            event,
-                            egui::Event::Key {
-                                key: found,
-                                pressed: true,
-                                ..
-                            } if *found == key
-                        )
-                    })
-                });
-            },
-        );
-        output.textures_delta.clear();
-        survived
-    }
-
-    /// Ctrl+Q (Command+Q on macOS) quits, with or without Shift, while Alt
-    /// (Ctrl+Alt+Q, AltGr+Q) leaves the press for the focused text field.
-    #[test]
-    fn alt_q_never_quits_but_the_quit_shortcut_still_does() {
-        let (_root, mut app, _) = app_with_chats(1);
-        let ctx = egui::Context::default();
-        for command in [
-            Modifiers::COMMAND,
-            Modifiers::CTRL | Modifiers::COMMAND,
-            Modifiers::MAC_CMD | Modifiers::COMMAND,
-        ] {
-            for shift in [Modifiers::NONE, Modifiers::SHIFT] {
-                app.actions.clear();
-                assert!(press(
-                    &mut app,
-                    &ctx,
-                    Key::Q,
-                    command | shift | Modifiers::ALT
-                ));
-                assert!(
-                    !app.actions
-                        .iter()
-                        .any(|action| matches!(action, Action::Quit))
-                );
-                app.actions.clear();
-                assert!(!press(&mut app, &ctx, Key::Q, command | shift));
-                assert!(
-                    app.actions
-                        .iter()
-                        .any(|action| matches!(action, Action::Quit))
-                );
-            }
-        }
-    }
-
-    /// egui's own quit binding is off, so the quit shortcut must also reach
-    /// past the screens that take every other key, such as the media viewer.
-    #[test]
-    fn the_quit_shortcut_quits_over_the_media_viewer() {
-        let (_root, mut app, _) = app_with_chats(1);
-        let ctx = egui::Context::default();
-        app.image_preview = Some(crate::image_preview::PreviewState::new(
-            None,
-            "1@s.whatsapp.net".into(),
-            "m1".into(),
-        ));
-        assert!(!press(&mut app, &ctx, Key::Q, Modifiers::COMMAND));
-        assert!(
-            app.actions
-                .iter()
-                .any(|action| matches!(action, Action::Quit))
-        );
-        app.actions.clear();
-        // The viewer swallows typing itself, so only the quit is checked.
-        press(&mut app, &ctx, Key::Q, Modifiers::COMMAND | Modifiers::ALT);
-        assert!(
-            !app.actions
-                .iter()
-                .any(|action| matches!(action, Action::Quit))
-        );
-    }
-
-    /// Q without the command key, with or without Shift or Alt (Option+Q on
-    /// macOS), is typing and neither quits nor is taken.
-    #[test]
-    fn q_without_the_command_key_is_left_for_typing() {
-        let (_root, mut app, _) = app_with_chats(1);
-        let ctx = egui::Context::default();
-        for modifiers in [
-            Modifiers::NONE,
-            Modifiers::SHIFT,
-            Modifiers::ALT,
-            Modifiers::ALT | Modifiers::SHIFT,
-        ] {
-            app.actions.clear();
-            assert!(press(&mut app, &ctx, Key::Q, modifiers));
-            assert!(
-                !app.actions
-                    .iter()
-                    .any(|action| matches!(action, Action::Quit))
-            );
-        }
-    }
-
-    /// The modifiers a real Ctrl+Shift press carries on Linux and Windows,
-    /// and a real Cmd+Shift press on macOS.
-    fn ctrl_shift() -> [Modifiers; 3] {
-        [
-            Modifiers::COMMAND | Modifiers::SHIFT,
-            Modifiers {
-                ctrl: true,
-                command: true,
-                shift: true,
-                ..Modifiers::NONE
-            },
-            Modifiers {
-                mac_cmd: true,
-                command: true,
-                shift: true,
-                ..Modifiers::NONE
-            },
-        ]
-    }
-
-    #[test]
-    fn bracket_shortcuts_step_to_the_previous_and_next_chat() {
-        let (_root, mut app, ids) = app_with_chats(3);
-        app.open_chat = Some(ids[1].clone());
-        let ctx = egui::Context::default();
-        // With Shift held, US-style layouts report the brackets as braces.
-        for modifiers in ctrl_shift() {
-            for (key, expected) in [
-                (Key::CloseBracket, &ids[2]),
-                (Key::CloseCurlyBracket, &ids[2]),
-                (Key::OpenBracket, &ids[0]),
-                (Key::OpenCurlyBracket, &ids[0]),
-            ] {
-                app.actions.clear();
-                app.scroll_chat_into_view = None;
-                let survived = press(&mut app, &ctx, key, modifiers);
-                assert!(!survived, "{key:?} with {modifiers:?} reached the views");
-                assert!(
-                    app.actions.contains(&Action::OpenChat(expected.clone())),
-                    "{key:?} with {modifiers:?} opens {expected}: {:?}",
-                    app.actions
-                );
-                assert_eq!(app.scroll_chat_into_view.as_ref(), Some(expected));
-            }
-        }
-    }
-
-    #[test]
-    fn only_control_alone_counts_as_the_macos_messages_key() {
-        assert!(control_alone(Modifiers::CTRL));
-        // Command+Control+2 stays Command+2's chat.
-        assert!(!control_alone(Modifiers {
-            ctrl: true,
-            command: true,
-            ..Modifiers::NONE
-        }));
-        assert!(!control_alone(Modifiers {
-            ctrl: true,
-            mac_cmd: true,
-            command: true,
-            ..Modifiers::NONE
-        }));
-        assert!(!control_alone(Modifiers::CTRL | Modifiers::SHIFT));
-        assert!(!control_alone(Modifiers::NONE));
-    }
-
-    #[test]
-    fn numbered_shortcuts_open_each_position_with_platform_command_modifiers() {
-        let (_root, mut app, ids) = app_with_chats(9);
-        let ctx = egui::Context::default();
-        for modifiers in ctrl_shift().map(|modifiers| Modifiers {
-            shift: false,
-            ..modifiers
-        }) {
-            for (key, expected) in [
-                Key::Num1,
-                Key::Num2,
-                Key::Num3,
-                Key::Num4,
-                Key::Num5,
-                Key::Num6,
-                Key::Num7,
-                Key::Num8,
-                Key::Num9,
-            ]
-            .into_iter()
-            .zip(&ids)
-            {
-                app.actions.clear();
-                app.scroll_chat_into_view = None;
-                assert!(!press(&mut app, &ctx, key, modifiers));
-                assert!(app.actions.contains(&Action::OpenChat(expected.clone())));
-                assert_eq!(app.scroll_chat_into_view.as_ref(), Some(expected));
-            }
-        }
-    }
-
     #[test]
     fn numbered_shortcuts_follow_pins_filters_search_and_archived_order() {
         let (_root, mut app, ids) = app_with_chats(4);
-        let ctx = egui::Context::default();
         app.chats[3].pinned = true;
         app.chats[2].archived = true;
         app.chats[1].locked = true;
-        assert!(!press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND));
+        dispatch(&mut app, "1");
         assert!(app.actions.contains(&Action::OpenChat(ids[3].clone())));
         app.actions.clear();
-        assert!(!press(&mut app, &ctx, Key::Num2, Modifiers::COMMAND));
+        dispatch(&mut app, "2");
         assert!(app.actions.contains(&Action::OpenChat(ids[0].clone())));
 
         app.chat_filter = crate::model::ChatFilter::Unread;
         app.chats[0].unread = 1;
         app.actions.clear();
-        press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND);
+        dispatch(&mut app, "1");
         assert!(app.actions.contains(&Action::OpenChat(ids[0].clone())));
         assert!(app.actions.contains(&Action::KeepUnread(ids[0].clone())));
 
         app.search = "Chat 02".into();
         app.search_selected = Some(ids[0].clone());
         app.actions.clear();
-        press(&mut app, &ctx, Key::Num9, Modifiers::COMMAND);
+        dispatch(&mut app, "9");
         assert!(app.actions.is_empty());
         assert_eq!(app.search_selected.as_ref(), Some(&ids[0]));
-        press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND);
+        dispatch(&mut app, "1");
         assert_eq!(app.actions, [Action::OpenChat(ids[2].clone())]);
         assert!(app.search_selected.is_none());
 
         app.search.clear();
         app.show_archived = true;
         app.actions.clear();
-        press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND);
+        dispatch(&mut app, "1");
         assert_eq!(app.actions, [Action::OpenChat(ids[2].clone())]);
-    }
-
-    #[test]
-    fn numbered_shortcuts_do_not_wrap_missing_positions_or_change_zero_zoom() {
-        let (_root, mut app, ids) = app_with_chats(2);
-        let ctx = egui::Context::default();
-        app.open_chat = Some(ids[0].clone());
-        for key in [Key::Num3, Key::Num9] {
-            assert!(!press(&mut app, &ctx, key, Modifiers::COMMAND));
-            assert!(app.actions.is_empty());
-            assert!(app.scroll_chat_into_view.is_none());
-        }
-        app.chats.clear();
-        press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND);
-        assert!(app.actions.is_empty());
-        press(&mut app, &ctx, Key::Num0, Modifiers::COMMAND);
-        assert_eq!(app.actions, [Action::ResetZoom]);
-    }
-
-    #[test]
-    fn numbered_shortcuts_leave_plain_and_modified_numbers_alone() {
-        let (_root, mut app, _ids) = app_with_chats(2);
-        let ctx = egui::Context::default();
-        for modifiers in [
-            Modifiers::NONE,
-            Modifiers::SHIFT,
-            Modifiers::ALT,
-            Modifiers::COMMAND | Modifiers::ALT,
-        ] {
-            assert!(press(&mut app, &ctx, Key::Num1, modifiers));
-            assert!(app.actions.is_empty());
-        }
-    }
-
-    /// Ctrl+Shift+1 and Ctrl+Shift+2 (Cmd on macOS) lead to the rail's
-    /// Chats and Calls by where the digit sits, whatever symbol the layout
-    /// puts on it with Shift held; Ctrl+1 and Ctrl+2 still open chats.
-    #[test]
-    fn shifted_digits_lead_to_the_chats_and_the_calls() {
-        let (_root, mut app, ids) = app_with_chats(2);
-        app.link = crate::backend::LinkStatus::Connected;
-        let ctx = egui::Context::default();
-        let shifted = |app: &mut App, key: Key, physical: Key| {
-            app.actions.clear();
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    events: vec![egui::Event::Key {
-                        key,
-                        physical_key: Some(physical),
-                        pressed: true,
-                        repeat: false,
-                        modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
-                    }],
-                    ..Default::default()
-                },
-                |ui| handle(app, ui.ctx()),
-            );
-            output.textures_delta.clear();
-            std::mem::take(&mut app.actions)
-        };
-        // US layouts report Shift+2 as "@", which egui has no key for, and
-        // Shift+1 as "!".
-        assert_eq!(
-            shifted(&mut app, Key::Num2, Key::Num2),
-            [Action::Open(Page::Calls)]
-        );
-        app.page = Page::Calls;
-        assert!(
-            shifted(&mut app, Key::Num2, Key::Num2).is_empty(),
-            "Calls is not a toggle"
-        );
-        assert_eq!(
-            shifted(&mut app, Key::Num4, Key::Num4),
-            [Action::Open(Page::Communities)]
-        );
-        app.page = Page::Communities;
-        assert!(
-            shifted(&mut app, Key::Num4, Key::Num4).is_empty(),
-            "Communities is not a toggle"
-        );
-        assert_eq!(
-            shifted(&mut app, Key::Exclamationmark, Key::Num1),
-            [Action::Open(Page::Chats)]
-        );
-        app.page = Page::Chats;
-        app.show_starred = true;
-        assert_eq!(
-            shifted(&mut app, Key::Exclamationmark, Key::Num1),
-            [Action::ToggleStarred]
-        );
-        app.show_starred = false;
-        app.show_all_unread = true;
-        assert_eq!(
-            shifted(&mut app, Key::Exclamationmark, Key::Num1),
-            [Action::ShowAllUnread(false)]
-        );
-        // Escape leaves every account's unread chats too, but over Settings
-        // it closes Settings first.
-        assert!(!press(&mut app, &ctx, Key::Escape, Modifiers::NONE));
-        assert!(app.actions.contains(&Action::ShowAllUnread(false)));
-        app.actions.clear();
-        app.page = Page::Settings;
-        press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
-        assert!(!app.actions.contains(&Action::ShowAllUnread(false)));
-        app.actions.clear();
-        app.page = Page::Chats;
-        app.show_all_unread = false;
-        assert!(!press(&mut app, &ctx, Key::Num2, Modifiers::COMMAND));
-        assert!(app.actions.contains(&Action::OpenChat(ids[1].clone())));
     }
 
     /// Ctrl+1..9 and Alt+Up/Down walk every account's unread chats by their
@@ -2893,21 +1145,6 @@ mod tests {
         assert!(all_unread_step(&[], 1, None).is_none());
     }
 
-    #[test]
-    fn numbered_shortcuts_leave_settings_and_overlays_alone() {
-        let (_root, mut app, _ids) = app_with_chats(2);
-        let ctx = egui::Context::default();
-        app.page = Page::Settings;
-        assert!(press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND));
-        app.page = Page::Chats;
-        app.dialog = Some(Dialog::Shortcuts);
-        assert!(press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND));
-        app.dialog = None;
-        app.reaction_target = Some(("chat-fixture".into(), "message-fixture".into()));
-        assert!(press(&mut app, &ctx, Key::Num1, Modifiers::COMMAND));
-        assert!(app.actions.is_empty());
-    }
-
     /// One number on screen and a second linked beside it.
     fn app_with_two_numbers() -> (tempfile::TempDir, App) {
         let root = tempfile::tempdir().unwrap();
@@ -2927,416 +1164,85 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_shift_a_steps_through_linked_numbers_and_wraps() {
-        let (_root, mut app) = app_with_two_numbers();
-        let ids: Vec<_> = app
-            .accounts
-            .iter()
-            .map(|account| account.id.clone())
-            .collect();
-        let ctx = egui::Context::default();
-        for modifiers in ctrl_shift() {
-            for (active, expected) in [(0, &ids[1]), (1, &ids[0])] {
-                app.active = active;
-                app.actions.clear();
-                assert!(!press(&mut app, &ctx, Key::A, modifiers));
-                assert_eq!(app.actions, [Action::SwitchAccount(expected.clone())]);
-            }
-        }
-    }
-
-    #[test]
-    fn ctrl_shift_a_needs_a_second_number_that_is_not_being_added() {
-        let (_root, mut single, _ids) = app_with_chats(1);
-        let ctx = egui::Context::default();
-        let ctrl_shift_a = Modifiers::COMMAND | Modifiers::SHIFT;
-        assert!(press(&mut single, &ctx, Key::A, ctrl_shift_a));
-        assert!(
-            single.actions.is_empty(),
-            "one number has nothing to switch to"
-        );
-        let (_root, mut app) = app_with_two_numbers();
-        app.adding_account = true;
-        assert!(press(&mut app, &ctx, Key::A, ctrl_shift_a));
-        assert!(
-            app.actions.is_empty(),
-            "a number being added keeps its Cancel"
-        );
-    }
-
-    #[test]
-    fn ctrl_shift_a_leaves_dialogs_and_other_combinations_alone() {
-        let (_root, mut app) = app_with_two_numbers();
-        let ctx = egui::Context::default();
-        app.dialog = Some(Dialog::Shortcuts);
-        assert!(press(
-            &mut app,
-            &ctx,
-            Key::A,
-            Modifiers::COMMAND | Modifiers::SHIFT
-        ));
-        app.dialog = None;
-        for modifiers in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND] {
-            assert!(press(&mut app, &ctx, Key::A, modifiers));
-        }
-        assert!(
-            !app.actions
-                .iter()
-                .any(|action| matches!(action, Action::SwitchAccount(_))),
-            "{:?}",
-            app.actions
-        );
-    }
-
-    #[test]
-    fn ctrl_e_archives_and_unarchives_the_open_chat() {
-        let (_root, mut app, ids) = app_with_chats(2);
-        app.open_chat = Some(ids[1].clone());
-        let ctx = egui::Context::default();
-        for modifiers in ctrl_shift().map(|modifiers| Modifiers {
-            shift: false,
-            ..modifiers
-        }) {
-            app.chats[1].archived = false;
-            app.actions.clear();
-            assert!(!press(&mut app, &ctx, Key::E, modifiers));
-            assert_eq!(app.actions, [Action::SetArchived(ids[1].clone(), true)]);
-            app.chats[1].archived = true;
-            app.actions.clear();
-            assert!(!press(&mut app, &ctx, Key::E, modifiers));
-            assert_eq!(app.actions, [Action::SetArchived(ids[1].clone(), false)]);
-        }
-    }
-
-    #[test]
-    fn ctrl_e_needs_an_open_chat_and_no_overlay() {
+    fn find_and_search_chats_have_distinct_targets_with_a_chat_open() {
         let (_root, mut app, ids) = app_with_chats(1);
-        let ctx = egui::Context::default();
-        assert!(press(&mut app, &ctx, Key::E, Modifiers::COMMAND));
-        assert!(app.actions.is_empty(), "no chat is open");
         app.open_chat = Some(ids[0].clone());
-        app.dialog = Some(Dialog::Shortcuts);
-        assert!(press(&mut app, &ctx, Key::E, Modifiers::COMMAND));
-        app.dialog = None;
+        dispatch(&mut app, "find");
+        dispatch(&mut app, "search");
+        assert_eq!(app.actions, [Action::OpenChatSearch, Action::FocusSearch]);
+        app.actions.clear();
         app.page = Page::Settings;
-        assert!(press(&mut app, &ctx, Key::E, Modifiers::COMMAND));
-        app.page = Page::Chats;
-        assert!(press(&mut app, &ctx, Key::E, Modifiers::NONE));
-        assert!(app.actions.is_empty());
+        dispatch(&mut app, "find");
+        assert_eq!(app.actions, [Action::FocusSettingsSearch]);
     }
 
     #[test]
-    fn a_bracket_without_ctrl_and_shift_together_stays_typed() {
-        let (_root, mut app, ids) = app_with_chats(3);
-        app.open_chat = Some(ids[1].clone());
-        let ctx = egui::Context::default();
-        let typed = [
-            Modifiers::NONE,
-            Modifiers::SHIFT,
-            Modifiers::COMMAND,
-            Modifiers {
-                ctrl: true,
-                command: true,
-                ..Modifiers::NONE
-            },
-            Modifiers {
-                mac_cmd: true,
-                command: true,
-                ..Modifiers::NONE
-            },
-            Modifiers::ALT,
-            Modifiers::ALT | Modifiers::SHIFT,
-        ];
-        for modifiers in typed {
-            for key in [
-                Key::OpenBracket,
-                Key::OpenCurlyBracket,
-                Key::CloseBracket,
-                Key::CloseCurlyBracket,
-            ] {
-                app.actions.clear();
-                let survived = press(&mut app, &ctx, key, modifiers);
-                assert!(survived, "{key:?} with {modifiers:?} was consumed");
-                assert!(
-                    !app.actions
-                        .iter()
-                        .any(|action| matches!(action, Action::OpenChat(_))),
-                    "{key:?} with {modifiers:?} switched chats"
-                );
-            }
-        }
+    fn shortcut_queues_are_bound_to_the_account_and_current_view() {
+        let (_root, mut app) = app_with_two_numbers();
+        app.open_chat = Some("chat".into());
+        let (_, first) = context(&app);
+        app.active = 1;
+        assert_ne!(first, context(&app).1);
+        app.active = 0;
+        app.open_chat = Some("another".into());
+        assert_ne!(first, context(&app).1);
+        app.open_chat = Some("chat".into());
+        app.page = Page::Settings;
+        assert_ne!(first, context(&app).1);
+        app.dialog = Some(Dialog::Shortcuts);
+        assert_eq!(context(&app).0, 1);
     }
 
     #[test]
-    fn page_keys_scroll_the_open_chat_and_are_consumed() {
-        let (_root, mut app, ids) = app_with_chats(1);
-        app.open_chat = Some(ids[0].clone());
-        let ctx = egui::Context::default();
-        for (key, expected) in [
-            (Key::PageUp, Action::ScrollPage(Scroll::PageUp)),
-            (Key::PageDown, Action::ScrollPage(Scroll::PageDown)),
-            (Key::Home, Action::ScrollPage(Scroll::Top)),
-            (Key::End, Action::ScrollPage(Scroll::Bottom)),
-        ] {
+    fn account_switch_wraps_and_respects_an_active_add_flow() {
+        let (_root, mut app) = app_with_two_numbers();
+        for (current, next) in [(0, 1), (1, 0)] {
+            app.active = current;
             app.actions.clear();
-            let survived = press(&mut app, &ctx, key, Modifiers::NONE);
-            assert!(!survived, "{key:?} reached the views");
+            dispatch(&mut app, "switch");
             assert_eq!(
                 app.actions,
-                [expected],
-                "{key:?} did not push the expected action"
+                [Action::SwitchAccount(app.accounts[next].id.clone())]
             );
         }
-    }
-
-    /// The focused message list takes the arrows, Home, End and the page
-    /// keys for its cursor; unfocused, the page keys still scroll.
-    #[test]
-    fn a_focused_message_list_takes_the_navigation_keys() {
-        use crate::ui::list_nav::Step;
-        let (_root, mut app, ids) = app_with_chats(1);
-        app.open_chat = Some(ids[0].clone());
-        let ctx = egui::Context::default();
-        let list = crate::ui::conversation::messages_list_id(&ids[0]);
-        for (key, expected) in [
-            (Key::ArrowUp, Step::Previous),
-            (Key::ArrowDown, Step::Next),
-            (Key::Home, Step::First),
-            (Key::End, Step::Last),
-            (Key::PageUp, Step::PageUp(8)),
-            (Key::PageDown, Step::PageDown(8)),
-        ] {
-            app.actions.clear();
-            ctx.memory_mut(|memory| memory.request_focus(list));
-            let survived = press(&mut app, &ctx, key, Modifiers::NONE);
-            assert!(!survived, "{key:?} reached the views");
-            assert_eq!(app.actions, [Action::MessageCursor(expected)], "{key:?}");
-        }
-        // Shift+Home and the like are not list keys.
         app.actions.clear();
-        ctx.memory_mut(|memory| memory.request_focus(list));
-        assert!(press(&mut app, &ctx, Key::Home, Modifiers::SHIFT));
-        assert!(app.actions.is_empty(), "{:?}", app.actions);
-        // Unfocused, PgUp scrolls as before and the arrows are left alone.
-        ctx.memory_mut(|memory| memory.surrender_focus(list));
-        app.actions.clear();
-        assert!(!press(&mut app, &ctx, Key::PageUp, Modifiers::NONE));
-        assert_eq!(app.actions, [Action::ScrollPage(Scroll::PageUp)]);
-        app.actions.clear();
-        assert!(press(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE));
+        app.adding_account = true;
+        dispatch(&mut app, "switch");
         assert!(app.actions.is_empty());
     }
 
     #[test]
-    fn the_messages_shortcut_focuses_the_list() {
-        let (_root, mut app, ids) = app_with_chats(1);
-        app.open_chat = Some(ids[0].clone());
-        let ctx = egui::Context::default();
-        let modifiers = Modifiers::CTRL;
-        assert!(!press(&mut app, &ctx, Key::Num2, modifiers));
-        assert_eq!(app.actions, [Action::FocusMessages]);
-        // The call screen covers the list, so the shortcut leaves it be.
-        app.actions.clear();
-        app.call = Some(crate::calls::CallUpdate {
-            generation: 1,
-            chat: ids[0].clone(),
-            direction: crate::model::CallDirection::Outgoing,
-            video: false,
-            phase: crate::calls::CallPhase::Active,
-            started: Some(std::time::Instant::now()),
-            muted: false,
-            camera_on: false,
-            speaker_muted: false,
-            remote_video: false,
-            video_requested: false,
-            outcome: None,
-            peer_audio: None,
-            lost_devices: Vec::new(),
-            microphone: None,
-            speaker: None,
-            camera: None,
-            group: None,
-        });
-        press(&mut app, &ctx, Key::Num2, modifiers);
-        assert!(app.actions.is_empty(), "{:?}", app.actions);
-        // Stepped away from the call, the chats are back, and so is the key.
-        app.call_surface_hidden = true;
-        assert!(!press(&mut app, &ctx, Key::Num2, modifiers));
-        assert_eq!(app.actions, [Action::FocusMessages]);
-    }
-
-    /// The list's shortcut and the rail's Ctrl+Shift+2 (Cmd on macOS) never
-    /// take each other's keys, and Shift does not turn one into the other.
-    #[test]
-    fn the_messages_shortcut_and_the_rail_keys_stay_apart() {
-        let (_root, mut app, ids) = app_with_chats(2);
-        app.link = crate::backend::LinkStatus::Connected;
-        app.open_chat = Some(ids[0].clone());
-        let ctx = egui::Context::default();
-        let messages = Modifiers::CTRL;
-        press(&mut app, &ctx, Key::Num2, messages);
-        assert_eq!(app.actions, [Action::FocusMessages]);
-        app.actions.clear();
-        press(
-            &mut app,
-            &ctx,
-            Key::Num2,
-            Modifiers::COMMAND | Modifiers::SHIFT,
-        );
-        assert_eq!(app.actions, [Action::Open(Page::Calls)]);
-        app.actions.clear();
+    fn message_actions_stay_with_the_focused_history_and_skip_selection() {
+        let (_root, mut app, chat) = app_with(vec![("text", crate::model::Content::text("Hello"))]);
         app.page = Page::Chats;
-        press(&mut app, &ctx, Key::Num2, messages | Modifiers::SHIFT);
-        assert!(
-            !app.actions.contains(&Action::Open(Page::Calls)),
-            "{:?}",
-            app.actions
+        dispatch(&mut app, "delete");
+        assert!(app.actions.is_empty());
+        app.messages_focused = true;
+        dispatch(&mut app, "quote");
+        assert!(app.actions.is_empty());
+        dispatch(&mut app, "reply");
+        assert_eq!(
+            app.actions,
+            [Action::Reply("text".into()), Action::FocusComposer]
         );
-        assert!(
-            !app.actions.contains(&Action::FocusMessages),
-            "{:?}",
-            app.actions
-        );
-    }
-
-    #[test]
-    fn page_keys_leave_shift_and_ctrl_combinations_alone() {
-        let (_root, mut app, ids) = app_with_chats(1);
-        app.open_chat = Some(ids[0].clone());
-        let ctx = egui::Context::default();
-        for (key, modifiers) in [
-            (Key::Home, Modifiers::SHIFT),
-            (Key::PageUp, Modifiers::SHIFT),
-            (Key::Home, Modifiers::COMMAND),
-        ] {
-            app.actions.clear();
-            let survived = press(&mut app, &ctx, key, modifiers);
-            assert!(survived, "{key:?} with {modifiers:?} was consumed");
-            assert!(app.actions.is_empty(), "{key:?} with {modifiers:?} acted");
-        }
-        // Ctrl+End (Cmd+End on macOS) still jumps to the newest message.
         app.actions.clear();
-        let survived = press(&mut app, &ctx, Key::End, Modifiers::COMMAND);
-        assert!(!survived);
-        assert_eq!(app.actions, [Action::ScrollToBottom]);
+        app.selection = Some((chat, ["text".to_owned()].into_iter().collect()));
+        dispatch(&mut app, "delete");
+        assert!(app.actions.is_empty());
     }
 
     #[test]
-    fn ctrl_end_and_home_end_leave_a_field_with_text_alone() {
-        // No field focused, or an empty composer: the keys scroll the chat.
-        assert!(jump_keys_reach_chat(false, false, false));
-        assert!(jump_keys_reach_chat(true, true, true));
-        // A composer with text, or any other field (search, dialogs): the
-        // keys move the text cursor (#456).
-        assert!(!jump_keys_reach_chat(true, true, false));
-        assert!(!jump_keys_reach_chat(true, false, true));
-        assert!(!jump_keys_reach_chat(true, false, false));
-    }
-
-    #[test]
-    fn page_keys_do_nothing_without_an_open_chat_a_dialog_or_off_the_chats_page() {
-        let (_root, mut app, ids) = app_with_chats(1);
-        let ctx = egui::Context::default();
-        let keys = [Key::PageUp, Key::PageDown, Key::Home, Key::End];
-        // No chat open.
-        for key in keys {
+    fn archive_and_unarchive_are_scoped_to_the_current_chat() {
+        let (_root, mut app, ids) = app_with_chats(2);
+        app.open_chat = Some(ids[1].clone());
+        for archived in [true, false] {
+            app.chats[1].archived = archived;
             app.actions.clear();
-            assert!(
-                press(&mut app, &ctx, key, Modifiers::NONE),
-                "{key:?} survived with no chat open"
+            dispatch(&mut app, "archive");
+            assert_eq!(
+                app.actions,
+                [Action::SetArchived(ids[1].clone(), !archived)]
             );
-            assert!(app.actions.is_empty());
-        }
-        app.open_chat = Some(ids[0].clone());
-        // A dialog is open.
-        app.dialog = Some(Dialog::Shortcuts);
-        for key in keys {
-            app.actions.clear();
-            assert!(press(&mut app, &ctx, key, Modifiers::NONE));
-            assert!(app.actions.is_empty());
-        }
-        app.dialog = None;
-        // Off the Chats page.
-        app.page = Page::Settings;
-        for key in keys {
-            app.actions.clear();
-            assert!(press(&mut app, &ctx, key, Modifiers::NONE));
-            assert!(app.actions.is_empty());
-        }
-    }
-}
-
-/// Only quitting and closing the window work while locked; every other
-/// shortcut would reach what the lock hides.
-pub(super) fn locked(app: &mut App, ctx: &egui::Context) {
-    let confirming = app.app_lock.forgetting == crate::app_lock::Forgetting::Confirming;
-    ctx.input_mut(|input| {
-        if take_quit(input) {
-            app.actions.push(Action::Quit);
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::W) {
-            app.actions.push(Action::CloseWindow);
-        }
-        if confirming && input.consume_key(Modifiers::NONE, Key::Escape) {
-            app.actions.push(Action::ForgotAppPassword(false));
-        }
-    });
-}
-
-#[cfg(test)]
-mod lock_tests {
-    use super::*;
-
-    /// Runs the lock screen's keys on one Q press.
-    fn press_q(modifiers: Modifiers) -> (Vec<Action>, bool) {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            crate::settings::Settings::default(),
-        )
-        .0;
-        let ctx = egui::Context::default();
-        let mut survived = false;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: Key::Q,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
-                ..Default::default()
-            },
-            |ui| {
-                locked(&mut app, ui.ctx());
-                survived = ui.ctx().input(|input| {
-                    input
-                        .events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::Key { key: Key::Q, .. }))
-                });
-            },
-        );
-        output.textures_delta.clear();
-        (std::mem::take(&mut app.actions), survived)
-    }
-
-    /// Ctrl+Q quits the locked app, but Ctrl+Alt+Q / AltGr+Q stays for the
-    /// password field.
-    #[test]
-    fn alt_q_types_in_the_password_but_ctrl_q_quits() {
-        for command in [
-            Modifiers::COMMAND,
-            Modifiers::CTRL | Modifiers::COMMAND,
-            Modifiers::MAC_CMD | Modifiers::COMMAND,
-        ] {
-            let (actions, survived) = press_q(command);
-            assert!(actions.iter().any(|a| matches!(a, Action::Quit)));
-            assert!(!survived);
-            let (actions, survived) = press_q(command | Modifiers::ALT);
-            assert!(!actions.iter().any(|a| matches!(a, Action::Quit)));
-            assert!(survived);
         }
     }
 }

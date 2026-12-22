@@ -235,11 +235,6 @@ pub(crate) fn searching() -> bool {
     })
 }
 
-#[cfg(test)]
-pub(crate) fn media_spec() -> Option<serde_json::Value> {
-    with(|s| serde_json::from_str(&s.pending.as_ref()?.media).ok())
-}
-
 pub(crate) fn submit(frame: Frame) {
     with(|state| state.pending = Some(frame));
 }

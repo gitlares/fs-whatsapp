@@ -6,10 +6,8 @@
 // No alpha or tint is chosen here: the system decides the glass. Rust keeps
 // the draft, the caret and every action. AppKit gives the text its spell
 // checking, dictation, the emoji picker, text replacement, writing direction,
-// undo and accessibility. egui lays the capsule out, keeps the buttons' Tab
-// stops, hover and clicks (the glass lets the pointer through everywhere but
-// the text) and tells this file what to draw. The C mirror of these structs
-// lives in composer.rs.
+// undo and accessibility. The buttons are ordinary keyboard-accessible
+// NSButtons with the same SVGs. Their actions go back to the draft owner.
 
 typedef struct {
     const uint8_t *ptr;
@@ -17,9 +15,9 @@ typedef struct {
 } FSCStr;
 
 typedef struct {
-    double rect[4];  // egui points, in the window
+    double rect[4];  // logical points, in the window
     uint8_t ink[4], fill[4];
-    uint8_t circle, ring;
+    uint8_t circle, ring, action;
     double icon_size;
     FSCStr tooltip, icon;
 } FSCButton;
@@ -48,7 +46,7 @@ enum { FSCBold = 1, FSCItalic = 2, FSCStrike = 4, FSCMono = 8, FSCMarker = 16, F
 // Notification kinds.
 enum {
     FSCText = 0, FSCSelection = 1, FSCKey = 2, FSCFocusGained = 4, FSCFocusLost = 5,
-    FSCPaste = 6, FSCHeight = 7, FSCFormat = 9
+    FSCPaste = 6, FSCHeight = 7, FSCFormat = 9, FSCClick = 10
 };
 
 static NSColor *ccol(const uint8_t *c) {
@@ -62,7 +60,7 @@ static NSString *cstr(FSCStr s) {
 
 @class FSComposerView;
 
-// The text. Subclassed for the keys that cross to egui, the paste of a picture
+// The text. Subclassed for the keys that cross to Rust, the paste of a picture
 // or a file, and the placeholder.
 @interface FSComposerText : NSTextView <NSTextViewDelegate>
 @property(nonatomic) FSCNotify notifyRust;
@@ -216,12 +214,11 @@ static NSString *cstr(FSCStr s) {
     BOOL files = [board canReadObjectForClasses:@[NSURL.class]
                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     BOOL image = [board availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg"]] != nil;
-    BOOL text = [board availableTypeFromArray:@[NSPasteboardTypeString]] != nil;
     if (files || image) {
         self.pastes++;
         if (self.notifyRust) self.notifyRust(FSCPaste, NULL, 0, 0, 0);
         // A copied file or picture only carries its name as text: that stays out.
-        if (files || !text) return;
+        return;
     }
     [self pasteAsPlainText:sender];
 }
@@ -250,7 +247,7 @@ static NSString *cstr(FSCStr s) {
     if (command == @selector(insertNewline:) || command == @selector(insertLineBreak:) ||
         command == @selector(insertNewlineIgnoringFieldEditor:)) {
         BOOL plain = !shift && !alt && !cmd && !ctrl;
-        // A suggestion list takes a plain Enter first, as egui's does.
+        // A suggestion list takes a plain Enter first.
         if (self.suggestions && plain) { [self forwardKey:3 modifiers:flags]; return; }
         if (self.enterSends) {
             if (plain) { [self forwardKey:3 modifiers:flags]; return; }
@@ -275,11 +272,16 @@ static NSString *cstr(FSCStr s) {
 }
 
 // Shortcuts the text does not own belong to the window's own (Command+K,
-// Command+F, Option+Up to switch chats, ...): they cross to egui as keys.
+// Command+F, Option+Up to switch chats, ...).
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     if ((flags & NSEventModifierFlagCommand) && !self.hasMarkedText) {
         NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+        if (self.window.firstResponder == self && !self.enterSends && (event.keyCode == 36 || event.keyCode == 76) &&
+            !(flags & (NSEventModifierFlagOption | NSEventModifierFlagShift))) {
+            [self forwardKey:3 modifiers:flags];
+            return YES;
+        }
         BOOL editing = [@"acvxz" containsString:key] && key.length == 1;
         BOOL navigating = event.keyCode == 123 || event.keyCode == 124 || event.keyCode == 125 ||
                           event.keyCode == 126 || event.keyCode == 51 || event.keyCode == 117;
@@ -346,15 +348,14 @@ static NSString *cstr(FSCStr s) {
 }
 @end
 
-// A button of the capsule: only drawn here. egui keeps its hover, click, Tab
-// stop and the pointer, because the glass lets the pointer through.
-@interface FSComposerIcon : NSView
-@property(nonatomic, strong) NSImageView *image;
+@interface FSComposerIcon : NSButton
 @property(nonatomic) uint64_t iconKey;
+@property(nonatomic) FSCNotify notify;
 @end
 @implementation FSComposerIcon
-- (NSView *)hitTest:(NSPoint)point { return nil; }
-- (BOOL)isFlipped { return YES; }
+- (void)invoke:(id)sender {
+    if (self.notify) self.notify(FSCClick, NULL, 0, self.tag, 0);
+}
 @end
 
 @interface FSComposerBody : NSView
@@ -374,27 +375,24 @@ API_AVAILABLE(macos(26.0))
 @interface FSComposerGlass : NSGlassEffectView
 @end
 @implementation FSComposerGlass
-// Everything but the text goes through to egui: its buttons keep their pointer.
 - (NSView *)hitTest:(NSPoint)point {
     NSView *hit = [super hitTest:point];
-    if (!hit) return nil;
-    NSView *body = self.contentView;
-    if (hit == self || hit == body) return nil;
-    NSView *view = hit;
-    while (view && view != body) {
-        if ([view isKindOfClass:FSComposerIcon.class]) return nil;
-        view = view.superview;
-    }
-    return hit;
+    return (hit == self || hit == self.contentView) ? nil : hit;
 }
 @end
 
+static FSComposerBody *composerBody(NSView *glass) {
+    if (@available(macOS 26.0, *)) {
+        return (FSComposerBody *)((NSGlassEffectView *)glass).contentView;
+    }
+    return (FSComposerBody *)glass.subviews.firstObject;
+}
 static char composerKey;
 
 static void composer_remove(NSView *host, NSWindow *window) {
     NSView *glass = objc_getAssociatedObject(host, &composerKey);
     if (!glass) return;
-    FSComposerBody *body = (FSComposerBody *)((NSGlassEffectView *)glass).contentView;
+    FSComposerBody *body = composerBody(glass);
     body.text.notifyRust = NULL;
     body.text.spansRust = NULL;
     body.text.silent = YES;
@@ -423,8 +421,7 @@ static NSRange clamp_range(NSString *s, uint64_t start, uint64_t len) {
     return NSMakeRange(start, len);
 }
 
-// Shows, moves or removes the capsule. Returns false when this system has no
-// glass: egui keeps the field.
+// Shows, moves or removes the capsule. Older Macs use the native popover material.
 bool fs_composer(void *hostView, const FSCFrame *f, const FSCButton *buttons, size_t count, FSCNotify notify,
                  FSCSpans spans) {
     NSView *host = (__bridge NSView *)hostView;
@@ -433,176 +430,193 @@ bool fs_composer(void *hostView, const FSCFrame *f, const FSCButton *buttons, si
         composer_remove(host, window);
         return true;
     }
-    if (@available(macOS 26.0, *)) {
-        FSComposerGlass *glass = objc_getAssociatedObject(host, &composerKey);
-        FSComposerBody *body;
-        FSComposerText *text;
-        CGFloat scale = f->ppp / window.backingScaleFactor;
-        if (!glass) {
-            glass = [[FSComposerGlass alloc] initWithFrame:NSZeroRect];
-            body = [[FSComposerBody alloc] initWithFrame:NSZeroRect];
-            body.icons = [NSMutableArray new];
-            NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
-            scroll.drawsBackground = NO;
-            scroll.borderType = NSNoBorder;
-            scroll.hasVerticalScroller = YES;
-            scroll.hasHorizontalScroller = NO;
-            scroll.autohidesScrollers = YES;
-            scroll.scrollerStyle = NSScrollerStyleOverlay;
-            scroll.verticalScrollElasticity = NSScrollElasticityNone;
-            text = [[FSComposerText alloc] initWithFrame:NSMakeRect(0, 0, 100, 20)];
-            text.delegate = text;
-            text.richText = NO;
-            text.importsGraphics = NO;
-            text.allowsUndo = YES;
-            text.drawsBackground = NO;
-            text.verticallyResizable = YES;
-            text.horizontallyResizable = NO;
-            text.autoresizingMask = NSViewWidthSizable;
-            text.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
-            text.textContainer.widthTracksTextView = YES;
-            text.textContainer.lineFragmentPadding = 0;
-            text.continuousSpellCheckingEnabled = YES;
-            text.grammarCheckingEnabled = NO;
-            text.automaticQuoteSubstitutionEnabled = NO;
-            text.automaticDashSubstitutionEnabled = NO;
-            text.automaticTextReplacementEnabled = YES;
-            text.automaticLinkDetectionEnabled = NO;
-            text.automaticDataDetectionEnabled = NO;
-            text.usesFontPanel = NO;
-            text.usesRuler = NO;
-            text.smartInsertDeleteEnabled = YES;
-            text.ownUndo = [NSUndoManager new];
-            text.hostView = host;
-            scroll.documentView = text;
-            body.scroll = scroll;
-            body.text = text;
-            [body addSubview:scroll];
-            glass.contentView = body;
-            [host addSubview:glass];
-            objc_setAssociatedObject(host, &composerKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSView *glass = objc_getAssociatedObject(host, &composerKey);
+    FSComposerBody *body;
+    FSComposerText *text;
+    CGFloat scale = f->ppp / window.backingScaleFactor;
+    if (!glass) {
+        body = [[FSComposerBody alloc] initWithFrame:NSZeroRect];
+        body.icons = [NSMutableArray new];
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        scroll.drawsBackground = NO;
+        scroll.borderType = NSNoBorder;
+        scroll.hasVerticalScroller = YES;
+        scroll.hasHorizontalScroller = NO;
+        scroll.autohidesScrollers = YES;
+        scroll.scrollerStyle = NSScrollerStyleOverlay;
+        scroll.verticalScrollElasticity = NSScrollElasticityNone;
+        text = [[FSComposerText alloc] initWithFrame:NSMakeRect(0, 0, 100, 20)];
+        text.delegate = text;
+        text.richText = NO;
+        text.importsGraphics = NO;
+        text.allowsUndo = YES;
+        text.drawsBackground = NO;
+        text.verticallyResizable = YES;
+        text.horizontallyResizable = NO;
+        text.autoresizingMask = NSViewWidthSizable;
+        text.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+        text.textContainer.widthTracksTextView = YES;
+        text.textContainer.lineFragmentPadding = 0;
+        text.continuousSpellCheckingEnabled = YES;
+        text.grammarCheckingEnabled = NO;
+        text.automaticQuoteSubstitutionEnabled = NO;
+        text.automaticDashSubstitutionEnabled = NO;
+        text.automaticTextReplacementEnabled = YES;
+        text.automaticLinkDetectionEnabled = NO;
+        text.automaticDataDetectionEnabled = NO;
+        text.usesFontPanel = NO;
+        text.usesRuler = NO;
+        text.smartInsertDeleteEnabled = YES;
+        text.ownUndo = [NSUndoManager new];
+        text.hostView = host;
+        scroll.documentView = text;
+        body.scroll = scroll;
+        body.text = text;
+        [body addSubview:scroll];
+        if (@available(macOS 26.0, *)) {
+            FSComposerGlass *effect = [[FSComposerGlass alloc] initWithFrame:NSZeroRect];
+            effect.contentView = body;
+            glass = effect;
+        } else {
+            NSVisualEffectView *material = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+            material.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+            material.material = NSVisualEffectMaterialPopover;
+            material.wantsLayer = YES;
+            material.layer.masksToBounds = YES;
+            [material addSubview:body];
+            glass = material;
         }
-        body = (FSComposerBody *)glass.contentView;
-        text = body.text;
-        text.notifyRust = notify;
-        text.spansRust = spans;
-
-        NSRect pill = to_host(host, f->pill, scale);
-        if (!NSEqualRects(glass.frame, pill)) glass.frame = pill;
-        glass.cornerRadius = MIN(f->radius * scale, NSHeight(pill) / 2);
-        body.frame = NSMakeRect(0, 0, NSWidth(pill), NSHeight(pill));
-
-        // The text, in the capsule's own top-left space.
-        NSRect field = NSMakeRect((f->text[0] - f->pill[0]) * scale, (f->text[1] - f->pill[1]) * scale,
-                                  f->text[2] * scale, f->text[3] * scale);
-        if (!NSEqualRects(body.scroll.frame, field)) body.scroll.frame = field;
-
-        BOOL restyle = NO;
-        CGFloat font = f->font * scale;
-        NSColor *ink = ccol(f->ink);
-        if (text.fontSize != font || ![text.ink isEqual:ink] || text.emojiScale != f->emoji_scale) {
-            text.fontSize = font;
-            text.emojiScale = f->emoji_scale;
-            text.ink = ink;
-            text.insertionPointColor = ink;
-            restyle = YES;
-        }
-        text.dim = ccol(f->dim);
-        NSString *hint = cstr(f->hint);
-        if (![text.hint isEqualToString:hint]) { text.hint = hint; [text setNeedsDisplay:YES]; }
-        text.enterSends = f->enter_sends;
-        text.suggestions = f->suggestions;
-        NSString *label = cstr(f->label);
-        if (![text.accessibilityLabel isEqualToString:label]) [text setAccessibilityLabel:label];
-        NSArray *menu = @[cstr(f->menu[0]), cstr(f->menu[1]), cstr(f->menu[2]), cstr(f->menu[3])];
-        text.menuTitles = menu;
-        CGFloat inset = f->inset * scale;
-        if (text.textContainerInset.height != inset) text.textContainerInset = NSMakeSize(0, inset);
-        text.minSize = NSMakeSize(0, NSHeight(field));
-        if (NSWidth(text.frame) != NSWidth(field)) text.frame = NSMakeRect(0, 0, NSWidth(field), MAX(NSHeight(text.frame), NSHeight(field)));
-
-        // The draft. The text the person is composing (marked) is never replaced.
-        static const void *generationKey = &generationKey;
-        NSNumber *known = objc_getAssociatedObject(text, generationKey);
-        NSString *value = cstr(f->text_value);
-        text.programmatic = YES;
-        if (!text.hasMarkedText && ![text.string isEqualToString:value]) {
-            if (!known || known.unsignedLongLongValue != f->generation) {
-                text.string = value;
-                [text.ownUndo removeAllActions];
-            } else if ([text shouldChangeTextInRange:NSMakeRange(0, text.string.length) replacementString:value]) {
-                [text.textStorage replaceCharactersInRange:NSMakeRange(0, text.string.length) withString:value];
-                [text didChangeText];
-            }
-            restyle = YES;
-        } else if (known && known.unsignedLongLongValue != f->generation) {
-            [text.ownUndo removeAllActions];
-        }
-        objc_setAssociatedObject(text, generationKey, @(f->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (f->set_selection && !text.hasMarkedText) {
-            text.selectedRange = clamp_range(text.string, f->sel_start, f->sel_len);
-            text.lastSent = text.string;
-            text.lastSelection = text.selectedRange;
-        }
-        if (restyle) [text restyle];
-        text.programmatic = NO;
-        [text reportHeight];
-        NSString *insert = cstr(f->insert);
-        if (insert.length && !text.hasMarkedText) {
-            [text insertText:insert replacementRange:text.selectedRange];
-        }
-
-        // The buttons: pictures and a tint, drawn over the glass.
-        while (body.icons.count > count) {
-            [body.icons.lastObject removeFromSuperview];
-            [body.icons removeLastObject];
-        }
-        for (size_t i = 0; i < count; i++) {
-            const FSCButton *b = &buttons[i];
-            FSComposerIcon *icon;
-            if (i < body.icons.count) {
-                icon = body.icons[i];
-            } else {
-                icon = [[FSComposerIcon alloc] initWithFrame:NSZeroRect];
-                icon.wantsLayer = YES;
-                icon.image = [[NSImageView alloc] initWithFrame:NSZeroRect];
-                icon.image.imageScaling = NSImageScaleNone;
-                [icon addSubview:icon.image];
-                [body addSubview:icon];
-                [body.icons addObject:icon];
-            }
-            NSRect r = NSMakeRect((b->rect[0] - f->pill[0]) * scale, (b->rect[1] - f->pill[1]) * scale,
-                                  b->rect[2] * scale, b->rect[3] * scale);
-            if (!NSEqualRects(icon.frame, r)) icon.frame = r;
-            icon.image.frame = icon.bounds;
-            uint64_t key = ((uint64_t)(uintptr_t)b->icon.ptr << 8) ^ b->icon.len ^ (uint64_t)llround(b->icon_size * scale * 100);
-            if (icon.iconKey != key) {
-                NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:b->icon.ptr length:b->icon.len]];
-                image.template = YES;
-                image.size = NSMakeSize(b->icon_size * scale, b->icon_size * scale);
-                icon.image.image = image;
-                icon.iconKey = key;
-            }
-            icon.image.contentTintColor = ccol(b->ink);
-            icon.layer.backgroundColor = b->fill[3] ? ccol(b->fill).CGColor : NULL;
-            icon.layer.cornerRadius = b->circle ? MIN(r.size.width, r.size.height) / 2 : 0;
-            icon.layer.borderWidth = b->ring ? f->ring_width * scale : 0;
-            icon.layer.borderColor = b->ring ? ccol(f->accent).CGColor : NULL;
-            NSString *tip = cstr(b->tooltip);
-            if (![icon.toolTip isEqualToString:tip]) icon.toolTip = tip;
-        }
-
-        // Focus follows egui's: its Tab order and its clicks decide.
-        text.silent = YES;
-        if (f->focus) {
-            if (window.isKeyWindow && window.firstResponder != text) [window makeFirstResponder:text];
-        } else if (window.firstResponder == text) {
-            [window makeFirstResponder:host];
-        }
-        text.silent = NO;
-        return true;
+        [host addSubview:glass];
+        objc_setAssociatedObject(host, &composerKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    return false;
+    body = composerBody(glass);
+    text = body.text;
+    text.notifyRust = notify;
+    text.spansRust = spans;
+
+    NSRect pill = to_host(host, f->pill, scale);
+    if (!NSEqualRects(glass.frame, pill)) glass.frame = pill;
+    CGFloat radius = MIN(f->radius * scale, NSHeight(pill) / 2);
+    if (@available(macOS 26.0, *)) {
+        ((NSGlassEffectView *)glass).cornerRadius = radius;
+    } else {
+        glass.layer.cornerRadius = radius;
+    }
+    body.frame = NSMakeRect(0, 0, NSWidth(pill), NSHeight(pill));
+
+    // The text, in the capsule's own top-left space.
+    NSRect field = NSMakeRect((f->text[0] - f->pill[0]) * scale, (f->text[1] - f->pill[1]) * scale,
+                              f->text[2] * scale, f->text[3] * scale);
+    if (!NSEqualRects(body.scroll.frame, field)) body.scroll.frame = field;
+
+    BOOL restyle = NO;
+    CGFloat font = f->font * scale;
+    NSColor *ink = ccol(f->ink);
+    if (text.fontSize != font || ![text.ink isEqual:ink] || text.emojiScale != f->emoji_scale) {
+        text.fontSize = font;
+        text.emojiScale = f->emoji_scale;
+        text.ink = ink;
+        text.insertionPointColor = ink;
+        restyle = YES;
+    }
+    text.dim = ccol(f->dim);
+    NSString *hint = cstr(f->hint);
+    if (![text.hint isEqualToString:hint]) { text.hint = hint; [text setNeedsDisplay:YES]; }
+    text.enterSends = f->enter_sends;
+    text.suggestions = f->suggestions;
+    NSString *label = cstr(f->label);
+    if (![text.accessibilityLabel isEqualToString:label]) [text setAccessibilityLabel:label];
+    NSArray *menu = @[cstr(f->menu[0]), cstr(f->menu[1]), cstr(f->menu[2]), cstr(f->menu[3])];
+    text.menuTitles = menu;
+    CGFloat inset = f->inset * scale;
+    if (text.textContainerInset.height != inset) text.textContainerInset = NSMakeSize(0, inset);
+    text.minSize = NSMakeSize(0, NSHeight(field));
+    if (NSWidth(text.frame) != NSWidth(field)) text.frame = NSMakeRect(0, 0, NSWidth(field), MAX(NSHeight(text.frame), NSHeight(field)));
+
+    // The draft. The text the person is composing (marked) is never replaced.
+    static const void *generationKey = &generationKey;
+    NSNumber *known = objc_getAssociatedObject(text, generationKey);
+    NSString *value = cstr(f->text_value);
+    text.programmatic = YES;
+    if (!text.hasMarkedText && ![text.string isEqualToString:value]) {
+        if (!known || known.unsignedLongLongValue != f->generation) {
+            text.string = value;
+            [text.ownUndo removeAllActions];
+        } else if ([text shouldChangeTextInRange:NSMakeRange(0, text.string.length) replacementString:value]) {
+            [text.textStorage replaceCharactersInRange:NSMakeRange(0, text.string.length) withString:value];
+            [text didChangeText];
+        }
+        restyle = YES;
+    } else if (known && known.unsignedLongLongValue != f->generation) {
+        [text.ownUndo removeAllActions];
+    }
+    objc_setAssociatedObject(text, generationKey, @(f->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (f->set_selection && !text.hasMarkedText) {
+        text.selectedRange = clamp_range(text.string, f->sel_start, f->sel_len);
+        text.lastSent = text.string;
+        text.lastSelection = text.selectedRange;
+    }
+    if (restyle) [text restyle];
+    text.programmatic = NO;
+    [text reportHeight];
+    NSString *insert = cstr(f->insert);
+    if (insert.length && !text.hasMarkedText) {
+        [text insertText:insert replacementRange:text.selectedRange];
+    }
+
+    // The buttons: pictures and a tint, drawn over the glass.
+    while (body.icons.count > count) {
+        [body.icons.lastObject removeFromSuperview];
+        [body.icons removeLastObject];
+    }
+    for (size_t i = 0; i < count; i++) {
+        const FSCButton *b = &buttons[i];
+        FSComposerIcon *icon;
+        if (i < body.icons.count) {
+            icon = body.icons[i];
+        } else {
+            icon = [[FSComposerIcon alloc] initWithFrame:NSZeroRect];
+            icon.wantsLayer = YES;
+            icon.title = @"";
+            icon.bordered = NO;
+            icon.imagePosition = NSImageOnly;
+            icon.imageScaling = NSImageScaleNone;
+            icon.target = icon;
+            icon.action = @selector(invoke:);
+            [body addSubview:icon];
+            [body.icons addObject:icon];
+        }
+        NSRect r = NSMakeRect((b->rect[0] - f->pill[0]) * scale, (b->rect[1] - f->pill[1]) * scale,
+                              b->rect[2] * scale, b->rect[3] * scale);
+        if (!NSEqualRects(icon.frame, r)) icon.frame = r;
+        icon.notify = notify;
+        icon.tag = b->action;
+        uint64_t key = ((uint64_t)(uintptr_t)b->icon.ptr << 8) ^ b->icon.len ^ (uint64_t)llround(b->icon_size * scale * 100);
+        if (icon.iconKey != key) {
+            NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:b->icon.ptr length:b->icon.len]];
+            image.template = YES;
+            image.size = NSMakeSize(b->icon_size * scale, b->icon_size * scale);
+            icon.image = image;
+            icon.iconKey = key;
+        }
+        icon.contentTintColor = ccol(b->ink);
+        icon.layer.backgroundColor = b->fill[3] ? ccol(b->fill).CGColor : NULL;
+        icon.layer.cornerRadius = b->circle ? MIN(r.size.width, r.size.height) / 2 : 0;
+        icon.layer.borderWidth = b->ring ? f->ring_width * scale : 0;
+        icon.layer.borderColor = b->ring ? ccol(f->accent).CGColor : NULL;
+        NSString *tip = cstr(b->tooltip);
+        if (![icon.toolTip isEqualToString:tip]) { icon.toolTip = tip; [icon setAccessibilityLabel:tip]; }
+    }
+
+    // Respect focus that moved to a sibling control.
+    text.silent = YES;
+    if (f->focus) {
+        if (window.isKeyWindow && window.firstResponder != text) [window makeFirstResponder:text];
+    } else if (window.firstResponder == text) {
+        [window makeFirstResponder:host];
+    }
+    text.silent = NO;
+    return true;
 }
 
 // The capsule as drawn, for the demo's screenshots and probes: premultiplied
@@ -658,7 +672,7 @@ int fs_composer_probe(void *hostView, int step, char *out, size_t cap) {
     NSView *glass = objc_getAssociatedObject(host, &composerKey);
     NSWindow *window = host.window;
     if (!glass || !window) return snprintf(out, cap, "no capsule");
-    FSComposerText *text = ((FSComposerBody *)((NSGlassEffectView *)glass).contentView).text;
+    FSComposerText *text = composerBody(glass).text;
     NSMutableString *report = [NSMutableString new];
     if (step == 1) {
         [window makeKeyAndOrderFront:nil];

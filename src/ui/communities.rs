@@ -597,36 +597,13 @@ pub fn switcher_popup(app: &mut App, comm: &CommunityInfo, chat: &str, rect: [f3
     submit(SWITCHER, page);
 }
 
-pub fn info_height(
-    app: &mut App,
-    comm: &CommunityInfo,
-    chat: &str,
-    _announcements: bool,
-    width: f32,
-) -> f32 {
+/// Embed the same subgroup rows in the inspector's scroll view.
+pub(super) fn info_items(app: &mut App, comm: &CommunityInfo, chat: &str) -> (Value, Vec<Action>) {
     let page = surface(app, comm, chat, INFO);
-    let bytes = page.data.to_string();
-    // SAFETY: Swift measures the borrowed snapshot synchronously on the window thread.
-    let height = if app.window_attached {
-        unsafe { fs_community_height(bytes.as_ptr(), bytes.len(), width) }
-    } else {
-        100.0
-    };
-    submit(INFO, page);
-    height
-}
-
-pub fn info_section(rect: [f32; 4], clip: [f32; 4]) {
-    PENDING.with_borrow_mut(|pages| {
-        if let Some(page) = pages[INFO].as_mut() {
-            page.rect = rect;
-            page.clip = clip;
-        }
-    });
+    (page.data, page.actions)
 }
 
 unsafe extern "C" {
-    fn fs_community_height(data: *const u8, len: usize, width: f32) -> f32;
     fn fs_community_sync(
         host: *mut std::ffi::c_void,
         kind: i32,

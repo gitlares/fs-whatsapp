@@ -8,13 +8,16 @@ if [[ $# -eq 0 ]]; then
 fi
 for binary in "$@"; do
     nm -j "$binary" | LC_ALL=C awk -v binary="$binary" '
+        /^_fs_run_window$/ { appkit = 1 }
+        /[0-9](egui|eframe|winit)[0-9]/ { legacy = 1 }
         /FsWhatsSwift[0-9]+HistorySurfaceC5apply/ { native = 1 }
         /12conversation[0-9]+(headless|SelectionLeash|bubble_frame|album_content|typing_bubble$|bubble$)/ { legacy = 1 }
         END {
+            if (!appkit) print binary ": missing AppKit entry point" > "/dev/stderr"
             if (!native) print binary ": missing AppKit history symbols (stripped binary?)" > "/dev/stderr"
-            if (legacy) print binary ": egui transcript is still linked" > "/dev/stderr"
-            if (!native || legacy) exit 1
-            print binary ": AppKit history, no egui transcript symbols"
+            if (legacy) print binary ": retired UI is still linked" > "/dev/stderr"
+            if (!appkit || !native || legacy) exit 1
+            print binary ": AppKit window and history, no legacy UI symbols"
         }
     '
 done

@@ -647,7 +647,7 @@ fn row(slot: &Slot, message: &Message, _loaded: &[Message], context: &Context<'_
         (context.name_of)(&message.sender, message.sender_name.as_deref())
     };
     if let Content::DisappearingTimer { seconds } = &message.content {
-        // The notice names who changed the timer, as egui's chip does.
+        // The notice names who changed the timer.
         let name = if message.from_me {
             crate::i18n::gettext(context.locale, "You").into_owned()
         } else {

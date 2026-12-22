@@ -1,13 +1,17 @@
-//! One AppKit text view (`swift/History.swift`). egui lays out the screen and reserves the
-//! transcript's rectangle (the one
+//! One AppKit text view (`swift/History.swift`). Rust reserves the transcript's rectangle (the one
 //! `App::selection_view` tracks); AppKit draws the bubbles, scrolls anchored at
 //! the bottom, selects across rows and frosts the header and composer bands.
 //! The rows are plain data built from the open chat's real messages
 //! (`history_rows`). Swift keeps this document mounted under menus and sheets.
 //! Headless fixtures, the call screen and the app lock opt out.
 
-/// Synthetic, deterministic chat content shared by the native spike and the
-/// egui baseline (`--demo-page history-spike`), so both draw the same text.
+/// The font request for the native transcript. Availability is resolved by
+/// AppKit, so a missing local font never changes the saved preference.
+pub(crate) fn uses_inter(app: &crate::app::App) -> bool {
+    app.settings.font == crate::settings::FontChoice::Inter
+}
+
+/// Deterministic offline content for `--demo-page history-spike`.
 #[cfg(any(test, feature = "demo"))]
 pub mod synthetic {
     /// Messages in the whole synthetic chat.
@@ -188,9 +192,6 @@ mod native {
         band: FfiBand,
         bottom_band: FfiBand,
         hint: FfiHint,
-        toasts: *const FfiToast,
-        toast_count: usize,
-        toast_bottom: f64,
         mode: u8,
         items: *const FfiItem,
         item_count: usize,
@@ -268,12 +269,6 @@ mod native {
     }
 
     #[repr(C)]
-    struct FfiToast {
-        text: FfiStr,
-        error: u8,
-    }
-
-    #[repr(C)]
     #[derive(Default)]
     struct FfiState {
         offset: f64,
@@ -297,6 +292,7 @@ mod native {
             frame: *const FfiFrame,
             state: *mut FfiState,
             notify: Notify,
+            inter: bool,
         ) -> bool;
         fn fs_history_remove(view: *mut c_void);
         fn fs_history_window_shot_after(
@@ -308,6 +304,7 @@ mod native {
 
     #[derive(Default)]
     struct State {
+        inter: bool,
         host: usize,
         /// The chat and the rows (only the window's) the native view holds now.
         chat: String,
@@ -383,7 +380,6 @@ mod native {
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State::default());
         static HINT: RefCell<Option<super::Hint>> = const { RefCell::new(None) };
-        static TOASTS: RefCell<(Vec<(String, bool)>, f32)> = const { RefCell::new((Vec::new(), 0.0)) };
         static EVENTS: RefCell<Vec<(i32, i64)>> = const { RefCell::new(Vec::new()) };
         static CHIP: RefCell<Option<super::Chip>> = const { RefCell::new(None) };
         static BAND: RefCell<Option<super::Band>> = const { RefCell::new(None) };
@@ -453,20 +449,13 @@ mod native {
     }
 
     /// Only AppKit lays out the native transcript. Keep the screen's clipping,
-    /// scroll routing and one-shot commands without constructing egui rows.
+    /// scroll routing and one-shot commands without measuring rows twice.
     pub fn reserve(app: &mut App, chat: &str, under: f32, field_bottom: Option<f32>) {
         UNDER.set(under);
         FIELD_BOTTOM.set(field_bottom);
         let Some(conversation) = app.conversations.get_mut(chat) else {
             return;
         };
-        #[cfg(test)]
-        {
-            if conversation.rows.capacity() != 0 {
-                conversation.rows = Default::default();
-            }
-            conversation.key_scroll = None;
-        }
         // The initial request is driven by opening the chat. A pending jump
         // belongs to the first populated window, not to the loading state.
         if conversation.messages.is_empty() {
@@ -505,7 +494,7 @@ mod native {
             .filter(|d| d.chat == chat && !d.placed);
         REQUESTS.with_borrow_mut(|requests| {
             use crate::model::Scroll;
-            // egui can discard a sizing pass. Keep the request until sync.
+            // Keep the request until sync.
             requests.bottom |= forced || matches!(page, Some(Scroll::Bottom));
             if loaded {
                 requests.key = anchor.unwrap_or_default();
@@ -557,12 +546,6 @@ mod native {
         HINT.with_borrow_mut(|slot| *slot = Some(hint));
     }
 
-    /// The toasts on screen (message, is an error) and the room kept below
-    /// them for the composer, drawn natively over the history.
-    pub fn toasts(toasts: Vec<(String, bool)>, bottom: f32) {
-        TOASTS.with_borrow_mut(|slot| *slot = (toasts, bottom));
-    }
-
     /// Whether the native history is drawing over the transcript this frame.
     pub fn covering() -> bool {
         COVERING.get()
@@ -595,14 +578,6 @@ mod native {
             || app.chat_search_calendar
             || app.picker.is_some()
             || popup
-    }
-
-    /// Maximum vertical bleed for filtering the window's overlay cutouts.
-    pub(crate) fn bleed(bottom: f32) -> f32 {
-        UNDER
-            .get()
-            .max(FIELD_BOTTOM.get().unwrap_or(bottom) - bottom)
-            .max(0.)
     }
 
     pub fn sync(
@@ -688,6 +663,7 @@ mod native {
         let requests = REQUESTS.with_borrow_mut(std::mem::take);
         let (up_key, down_key) = EDGES.replace((None, None));
         let (edge_up, edge_down) = (up_key.is_some(), down_key.is_some());
+        let inter = super::uses_inter(app);
         let update = match &plan {
             Some(plan) => STATE.with_borrow_mut(|state| {
                 let new_chat = !plan.matches(state);
@@ -730,7 +706,10 @@ mod native {
                     look,
                 );
                 let ask_older = edge_up && first == 0;
-                if !new_chat && state.revision == plan.revision && state.held == Some(held) {
+                // Rebuild the visible TextKit rows on a font switch, keeping
+                // the current chat window and its reading position.
+                let reset = new_chat || state.inter != inter;
+                if !reset && state.revision == plan.revision && state.held == Some(held) {
                     return Some((0, 0, 0, ask_older, first));
                 }
                 if std::env::var_os("FS_WHATS_NATIVE_HISTORY_TEST").is_some() {
@@ -748,7 +727,8 @@ mod native {
                 };
                 state.held = Some(held);
                 state.revision = plan.revision;
-                let change = if new_chat {
+                state.inter = inter;
+                let change = if reset {
                     Change::Reset
                 } else {
                     history_rows::diff(&state.sent, &slice)
@@ -1061,14 +1041,6 @@ mod native {
                 color: [0; 4],
             },
         };
-        let (toast_list, toast_bottom) = TOASTS.with_borrow_mut(std::mem::take);
-        let toast_items: Vec<FfiToast> = toast_list
-            .iter()
-            .map(|(message, error)| FfiToast {
-                text: FfiStr::of(message),
-                error: u8::from(*error),
-            })
-            .collect();
         // Out under the header above and the composer below.
         let under = UNDER.get().max(0.0);
         let bottom = FIELD_BOTTOM
@@ -1118,9 +1090,6 @@ mod native {
             band,
             bottom_band,
             hint,
-            toasts: toast_items.as_ptr(),
-            toast_count: toast_items.len(),
-            toast_bottom: f64::from(toast_bottom),
             mode,
             items: items.as_ptr(),
             item_count: items.len(),
@@ -1170,7 +1139,7 @@ mod native {
         let mut state = FfiState::default();
         // SAFETY: the pointers name locals that outlive the call, and the view
         // is the live window's content view.
-        unsafe { fs_history(view, &raw const frame, &raw mut state, notify) };
+        unsafe { fs_history(view, &raw const frame, &raw mut state, notify, inter) };
         if state.video_visible != 0
             && let Some(id) = app.video.message()
         {
@@ -1241,7 +1210,7 @@ mod native {
     fn hide(view: *mut c_void) {
         // SAFETY: a null frame only hides the view.
         let mut state = FfiState::default();
-        unsafe { fs_history(view, std::ptr::null(), &raw mut state, notify) };
+        unsafe { fs_history(view, std::ptr::null(), &raw mut state, notify, false) };
     }
 
     fn empty_status(conversation: &crate::app::Conversation) -> &'static str {
@@ -1432,8 +1401,7 @@ mod native {
         (hasher.finish(), expiry)
     }
 
-    /// Turns what the native controls reported into the same actions egui's
-    /// widgets push.
+    /// Converts native control events into application actions.
     fn drain_events(app: &mut App) {
         use crate::model::{Action, Dialog};
         let Some(chat) = app.open_chat.clone() else {
@@ -1561,7 +1529,7 @@ mod native {
                         .collect();
                     MENU.with_borrow_mut(|menu| *menu = Some(entries));
                 }
-                // The reader scrolled away from the end: egui's list would have stopped following it too.
+                // Stop following when the reader scrolls away from the end.
                 11 => app.scroll_to_bottom = false,
                 13 => EDGES.set((Some(value as u64), EDGES.get().1)),
                 14 => EDGES.set((EDGES.get().0, Some(value as u64))),
@@ -1631,12 +1599,6 @@ mod native {
                         } else {
                             app.actions.push(Action::OpenUrl(url.clone()));
                         }
-                    }
-                }
-                2 => app.actions.push(Action::DismissToast(value as usize)),
-                3 => {
-                    if let Some(toast) = app.toasts.get(value as usize) {
-                        app.actions.push(Action::CopyText(toast.message.clone()));
                     }
                 }
                 4 => app.actions.push(Action::SetShortcutHints(false)),
@@ -1747,7 +1709,7 @@ mod native {
         entries
     }
 
-    /// The subset of egui's message menu the native history offers: an empty label is a separator,
+    /// In the native message menu an empty label is a separator,
     /// and an entry without an action is shown unavailable.
     fn message_menu(app: &App, chat: &str, id: &str) -> Option<MenuEntries> {
         use crate::i18n::gettext;
@@ -2598,7 +2560,7 @@ mod native {
     }
 
     #[test]
-    fn native_transcript_reserves_space_without_measuring_egui_rows() {
+    fn native_transcript_reserves_space_and_reveals_the_keyboard_cursor() {
         close();
         let root = tempfile::tempdir().unwrap();
         let (mut app, _events) = App::headless(
@@ -2628,19 +2590,10 @@ mod native {
             count: 30,
             placed: false,
         });
-        let conversation = app.conversations.get_mut(&chat).unwrap();
-        conversation.rows.insert(
-            "old".into(),
-            crate::app::RowHeight {
-                height: 32.,
-                pass: Some(1),
-            },
-        );
         COVERING.set(true);
         render(&mut app, false);
-        let rect = app.selection_view.lock().unwrap().unwrap();
-        assert!(rect.width() > 500. && rect.height() > 500.);
-        assert_eq!(app.conversations[&chat].rows.capacity(), 0);
+        let rect = crate::ui::conversation::visible().unwrap();
+        assert!(rect[2] > 500. && rect[3] > 500.);
         assert_eq!(
             REQUESTS.with_borrow_mut(std::mem::take).key,
             history_rows::key_of("history-date-45")
@@ -2691,15 +2644,13 @@ mod native {
             EVENTS.with_borrow_mut(|events| events.push((42, 1)));
             drain_events(&mut app);
             render(&mut app, false);
+            app.apply_actions(&crate::app::NativeHost::default());
             render(&mut app, false);
             let moved = REQUESTS.with_borrow_mut(std::mem::take);
             assert!(moved.is_cursor_jump());
             assert_eq!(moved.cursor, history_rows::key_of("history-date-29"));
-            assert_eq!(app.conversations[&chat].rows.capacity(), 0);
         }
         close();
-        render(&mut app, false);
-        assert!(!app.conversations[&chat].rows.is_empty());
     }
 
     #[test]
@@ -2767,8 +2718,7 @@ mod native {
     }
 }
 
-pub(crate) use native::bleed;
-pub use native::{band, chip, close, covering, decide, hint, reserve, sync, toasts};
+pub use native::{band, chip, close, covering, decide, hint, reserve, sync};
 pub use native::{keyboard_cursor, list_label, page_rows};
 
 /// Geometry and occlusion after layout. Rectangles are x/y/width/height in
@@ -2806,7 +2756,7 @@ pub struct Chip {
     pub dots: Vec<[u8; 4]>,
 }
 
-/// The hint row under the composer: egui lays it out, the history draws it.
+/// The hint row under the composer: Rust reserves space and the history draws it.
 pub struct Hint {
     pub row: [f32; 4],
     pub close: [f32; 4],

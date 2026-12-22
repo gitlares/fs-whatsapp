@@ -149,10 +149,6 @@ fn control(command: &Control, sent: single_instance::Sent) -> (i32, Option<Strin
 }
 
 /// Default log filter, used when `RUST_LOG` is unset.
-///
-/// `fastframe_fonts` logs, once at startup, which installed face draws each
-/// script Inter lacks, which is what a report of odd Arabic or CJK text
-/// needs first.
 fn default_log_filter(verbose: bool) -> &'static str {
     if verbose {
         "info,fs-whats=debug,whatsapp_rust=debug,wacore=debug"
@@ -160,7 +156,7 @@ fn default_log_filter(verbose: bool) -> &'static str {
         // env_logger treats '/' as a message-regex separator, so it cannot
         // select the literal target Client/AppState here. Enable Client INFO;
         // the protocol redactor reduces every such line to a fixed category.
-        "warn,fs-whats=info,fastframe_fonts=info,Client=info"
+        "warn,fs_whats=info,fs-whats=info,Client=info"
     }
 }
 
@@ -173,11 +169,11 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> anyhow::Result<()> {
     run()
 }
 
-fn run() -> eframe::Result<()> {
+fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let discovered = paths::AppDirs::discover();
     // A control command only talks to the running copy: whatever the answer,
@@ -280,13 +276,11 @@ fn run() -> eframe::Result<()> {
     // A demo's folders are throwaway; remove them when the run returns.
     let _demo_root = demo_root.map(RemoveOnDrop);
     if !demo {
-        dirs.adopt_previous_names()
-            .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+        dirs.adopt_previous_names()?;
     }
     // Do not open logs, settings, or either database unless their parent
     // directories have been created and secured successfully.
-    dirs.ensure()
-        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    dirs.ensure()?;
     let logging = fastframe_log::Logging::new("fs-whats", env!("CARGO_PKG_VERSION"))
         .filter(default_filter)
         .panic_log(dirs.panic_log())
@@ -298,14 +292,12 @@ fn run() -> eframe::Result<()> {
     } else {
         logging.file(dirs.log_file())
     };
-    logging
-        .init()
-        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    logging.init()?;
     // Moving a single-account setup into its account folder needs the
     // keyring; when it cannot finish, the log says why.
     if !demo && let Err(error) = dirs.adopt_single_account() {
         log::error!("could not move the linked account into its folder: {error}");
-        return Err(eframe::Error::AppCreation(error.into()));
+        return Err(error.into());
     }
     // The name and icon volume mixers show for every sound FS Whats plays or records; set before
     // anything opens or lists a device.
@@ -315,14 +307,12 @@ fn run() -> eframe::Result<()> {
     });
     let settings = settings::Settings::load(&dirs.settings_file());
     fs_whats::util::prepare_phone_formats();
-    let demo_persistence = demo.then(|| dirs.state.join("window.ron"));
 
     #[allow(unused_mut)]
     let mut app = if demo {
         app::App::headless(dirs, settings).0
     } else {
-        app::App::new(&waker, dirs, settings, app::AppOptions { tray: true })
-            .map_err(|error| eframe::Error::AppCreation(error.into()))?
+        app::App::new(&waker, dirs, settings, app::AppOptions { tray: true })?
     };
     if let Some(guard) = &instance {
         if let Some(error) = guard.legacy_unavailable() {
@@ -364,26 +354,18 @@ fn run() -> eframe::Result<()> {
     }
     #[cfg(feature = "demo")]
     let shot = cli.demo_shot.clone().map(|path| Shot {
+        hover: cli.demo_hover.as_deref().and_then(|pair| {
+            let (x, y) = pair.split_once(',')?;
+            Some([x.parse().ok()?, y.parse().ok()?])
+        }),
         path,
         due: std::time::Instant::now() + std::time::Duration::from_millis(cli.demo_shot_delay),
-        asked: false,
-        image: Default::default(),
-    });
-    #[cfg(feature = "demo")]
-    let demo_hover = cli.demo_hover.as_deref().and_then(|value| {
-        let (x, y) = value.split_once(',')?;
-        Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
     });
     #[cfg(feature = "demo")]
     let demo_label_menu = cli
         .demo_page
         .as_deref()
         .is_some_and(|page| page.split(',').any(|part| part.trim() == "label-menu"));
-    #[cfg(feature = "demo")]
-    let demo_popup = cli
-        .demo_page
-        .as_deref()
-        .and_then(fs_whats::demo::page_popup);
     // The link, archive, and tray outlive windows. The shell recreates a
     // window when the tray, a notification, or another launch requests one;
     // without a tray a hidden start shows the window (App::start_hidden).
@@ -393,25 +375,24 @@ fn run() -> eframe::Result<()> {
     fastframe_file::mark_ui_thread();
     let waker = app.process_waker();
     resident::run(&mut app, &waker, start_hidden, |app| {
-        let repaint = waker.clone();
-        // The latest geometry lives in the app waiting in the shell, so
-        // a reopened window (menu bar, notification, theme change) uses
-        // what the last one remembered, not what the process started
-        // with. Demo runs keep their fixed screenshot size.
-        // Decided as each window is made: it cannot become transparent
-        // later.
-        let transparent = {
-            fs_whats::backdrop::transparent_window(
-                app.palette.vibrant(),
-                app.palette.window.a() < 255,
-            )
-        };
-        fs_whats::backdrop::set_window_transparent(transparent);
-        let geometry = if demo_persistence.is_some() {
+        let geometry = if demo {
             settings::Geometry::default()
         } else {
-            app.settings.window_geometry()
+            app.settings.window_geometry().restorable()
         };
+        let [width, height] = geometry
+            .size
+            .or_else(demo_size_arg)
+            .unwrap_or([1180., 780.]);
+        let [x, y] = geometry.position.unwrap_or([f32::NAN; 2]);
+        let params = [
+            width as f64,
+            height as f64,
+            x as f64,
+            y as f64,
+            demo as u8 as f64,
+            geometry.maximized as u8 as f64,
+        ];
         #[cfg(feature = "demo")]
         let shot = shot.clone();
         #[cfg(feature = "demo")]
@@ -428,35 +409,37 @@ fn run() -> eframe::Result<()> {
                     }),
             )
         });
-        eframe::run_native(
-            "FS Whats",
-            native_options(demo_persistence.clone(), geometry, transparent),
-            Box::new(move |cc| {
-                install_dock_icon();
-                let ctx = cc.egui_ctx.clone();
-                repaint.attach(move |delay| ctx.request_repaint_after(delay));
-                if let Some(state) = &cc.wgpu_render_state {
-                    log::info!("FS Whats renderer: {:?}", state.adapter.get_info().backend);
-                }
-                app.attach(&cc.egui_ctx);
-                Ok(Box::new(Shell {
-                    app,
-                    transparent,
-                    #[cfg(feature = "demo")]
-                    shot,
-                    #[cfg(feature = "demo")]
-                    hover: demo_hover,
-                    #[cfg(feature = "demo")]
-                    probed: 0,
-                    #[cfg(feature = "demo")]
-                    open_popup: demo_popup,
-                    #[cfg(feature = "demo")]
-                    open_label_menu: demo_label_menu,
-                    #[cfg(feature = "demo")]
-                    tour,
-                }))
-            }),
-        )
+
+        let mut shell = Shell {
+            app,
+            first: true,
+            minimized: false,
+            failed: false,
+            #[cfg(feature = "demo")]
+            shot,
+            #[cfg(feature = "demo")]
+            open_label_menu: demo_label_menu,
+            #[cfg(feature = "demo")]
+            probed: 0,
+            #[cfg(feature = "demo")]
+            tour,
+        };
+        waker.attach(|delay| {
+            // SAFETY: the scheduler takes no borrowed state and enqueues on the main thread.
+            unsafe { fs_schedule_window(delay.as_secs_f64()) };
+        });
+        // SAFETY: AppKit runs synchronously on the main thread. It borrows shell
+        // only in non-reentrant callbacks and removes its observers before returning.
+        unsafe {
+            fs_run_window(
+                params.as_ptr(),
+                std::ptr::from_mut(&mut shell).cast(),
+                update,
+                finish_window,
+            )
+        };
+        anyhow::ensure!(!shell.failed, "window update failed");
+        Ok::<(), anyhow::Error>(())
     })?;
     drop(instance);
     Ok(())
@@ -497,122 +480,239 @@ fn tour_script(name: &str) -> fs_whats::demo::tour::Script {
     fs_whats::demo::tour::Script::from_name(name).unwrap_or_default()
 }
 
-fn native_options(
-    demo_persistence: Option<std::path::PathBuf>,
-    geometry: settings::Geometry,
-    transparent: bool,
-) -> eframe::NativeOptions {
-    let default_size = demo_size_arg().unwrap_or([1180.0, 780.0]);
-    let demo = demo_persistence.is_some();
-    let viewport = egui::ViewportBuilder::default()
-        .with_title(if demo { "FS Whats Demo" } else { "FS Whats" })
-        .with_app_id(if demo {
-            "fs-whats-demo".to_owned()
-        } else {
-            "fs-whats".to_owned()
-        });
-    // The remembered size and position, from the settings, over the default
-    // size. Demo runs keep their fixed screenshot size.
-    let geometry = if demo {
-        settings::Geometry::default()
-    } else {
-        geometry.restorable()
-    };
-    let mut viewport = viewport.with_inner_size(geometry.size.unwrap_or(default_size));
-    if let Some(origin) = geometry.position {
-        viewport = viewport.with_position(origin);
-    }
-    if geometry.maximized {
-        viewport = viewport.with_maximized(true);
-    }
-    let viewport = viewport
-        .with_min_inner_size([720.0, 300.0])
-        .with_icon(app_icon())
-        // macOS uses a full-size content view under the traffic lights.
-        .with_fullsize_content_view(true)
-        // Transparent where the Messages theme can show the desktop through
-        // its sidebar; every other theme paints the window opaque.
-        .with_transparent(transparent)
-        .with_titlebar_shown(false)
-        .with_title_shown(false)
-        .with_decorations(true);
-    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    setup.instance_descriptor.backends = wgpu::Backends::METAL;
-    setup.power_preference = wgpu::PowerPreference::LowPower;
-    let descriptor = setup.device_descriptor;
-    setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
-        ..descriptor(adapter)
-    });
-    eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Wgpu,
-        wgpu_options: eframe::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
-            surface: eframe::SurfaceConfig::LOW_LATENCY,
-            ..Default::default()
-        },
-        persistence_path: demo_persistence,
-        // The settings remember the window (settings::Geometry),
-        // in logical pixels. eframe's own copy is in points at the zoom of the
-        // time, and opened smaller at every launch with the interface zoomed,
-        // since its zoom comes back only once the window exists.
-        persist_window: false,
-        ..Default::default()
-    }
+#[cfg(feature = "demo")]
+use fs_whats::app::EventHost;
+use fs_whats::{app::NativeHost, macos, ui};
+use std::ffi::{CStr, c_char, c_void};
+
+unsafe extern "C" {
+    fn fs_run_window(
+        params: *const f64,
+        context: *mut c_void,
+        callback: extern "C" fn(*mut c_void, *mut c_void, *mut f64, *const c_char) -> u32,
+        finish: extern "C" fn(*mut c_void),
+    );
+    fn fs_schedule_window(delay: f64);
+    #[cfg(feature = "demo")]
+    fn fs_capture_window(path: *const c_char, x: f64, y: f64) -> bool;
 }
 
-/// A visible session borrows the app until the window loop returns.
 struct Shell<'a> {
-    transparent: bool,
     app: &'a mut app::App,
+    first: bool,
+    minimized: bool,
+    failed: bool,
     #[cfg(feature = "demo")]
     shot: Option<Shot>,
     #[cfg(feature = "demo")]
-    tour: Option<fs_whats::demo::tour::Tour>,
-    #[cfg(feature = "demo")]
-    hover: Option<egui::Pos2>,
-    /// The composer probe's last step, so each runs once.
+    open_label_menu: bool,
     #[cfg(feature = "demo")]
     probed: i32,
     #[cfg(feature = "demo")]
-    open_popup: Option<egui::Id>,
-    #[cfg(feature = "demo")]
-    open_label_menu: bool,
+    tour: Option<fs_whats::demo::tour::Tour>,
 }
 
-/// Pending screenshot request.
+extern "C" fn finish_window(context: *mut c_void) {
+    // SAFETY: Swift invokes this once after the last update, before releasing
+    // the content view borrowed by the native controls.
+    let shell = unsafe { &mut *context.cast::<Shell<'_>>() };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shell.on_exit())).is_err() {
+        shell.failed = true;
+    }
+}
+
+extern "C" fn update(
+    context: *mut c_void,
+    root: *mut c_void,
+    values: *mut f64,
+    files: *const c_char,
+) -> u32 {
+    // SAFETY: WindowSession.draw lends these for this call only. The 9 doubles
+    // carry size, scale, flags, time, input generation, pointer and next delay.
+    let (shell, host, args) = unsafe {
+        (
+            &mut *context.cast::<Shell<'_>>(),
+            macos::WindowHost::from_root(root),
+            &mut *values.cast::<[f64; 9]>(),
+        )
+    };
+    let dropped = if files.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: Swift uses withCString for the duration of this call.
+        serde_json::from_slice(unsafe { CStr::from_ptr(files) }.to_bytes()).unwrap_or_default()
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shell.draw(host, args, dropped)
+    }))
+    .unwrap_or_else(|_| {
+        shell.failed = true;
+        2
+    })
+}
+
 #[cfg(feature = "demo")]
 #[derive(Clone)]
 struct Shot {
+    hover: Option<[f64; 2]>,
     path: std::path::PathBuf,
     due: std::time::Instant,
-    asked: bool,
-    /// The picture, once the window has drawn it.
-    image: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
 }
 
 #[cfg(feature = "demo")]
-impl Shell<'_> {
-    fn demo_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if let Some(tour) = &mut self.tour {
-            tour.input(self.app, ctx, input);
-        }
-        // Moves the pointer only while it is elsewhere: each move restarts
-        // egui's tooltip delay, so a fake pointer that kept moving in place
-        // would never show one.
-        if let Some(pos) = self.hover
-            && ctx.input(|input| input.pointer.latest_pos()) != Some(pos)
-        {
-            input.events.push(egui::Event::PointerMoved(pos));
-        }
-    }
+fn capture(path: &std::path::Path, hover: Option<[f64; 2]>) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let [x, y] = hover.unwrap_or([f64::NAN; 2]);
+    // SAFETY: AppKit consumes the path synchronously while the window is live.
+    unsafe { fs_capture_window(path.as_ptr(), x, y) }
+}
 
-    fn drive_shot(&mut self, ctx: &egui::Context) {
+impl Shell<'_> {
+    fn draw(
+        &mut self,
+        host: macos::WindowHost<'_>,
+        args: &mut [f64; 9],
+        files: Vec<std::path::PathBuf>,
+    ) -> u32 {
+        let flags = args[3] as u32;
+        let zoom = self.app.settings.zoom;
+        let fullscreen = flags & 4 != 0;
+        let mut ctx = NativeHost {
+            minimized: flags & 2 != 0,
+            just_minimized: flags & 2 != 0 && !self.minimized,
+            unfocused: flags & 1 != 0,
+            dark: flags & 8 != 0,
+            closing: flags & 16 != 0,
+            user_input: flags & 64 != 0,
+            dragging: flags & 128 != 0,
+            reduce_motion: flags & 256 != 0,
+            search: flags & 512 != 0,
+            now: args[4],
+            generation: args[5] as u64,
+            live: true,
+            pressed: args[6]
+                .is_finite()
+                .then(|| [args[6] as f32 / zoom, args[7] as f32 / zoom]),
+            ..Default::default()
+        };
+        self.minimized = ctx.minimized;
+        if std::mem::take(&mut self.first) {
+            install_dock_icon();
+            self.app.attach(&ctx);
+        }
+        if flags & 32 != 0 {
+            self.app.actions.push(fs_whats::model::Action::Quit);
+        }
+        #[cfg(feature = "demo")]
+        if let Some(tour) = &mut self.tour {
+            tour.drive(self.app);
+        }
+        self.app.background_frame(&ctx);
+        ctx.closing |= ctx.command.get() & 2 != 0;
+        let measured = if fullscreen {
+            None
+        } else {
+            settings::Geometry::capture(host)
+        };
+        self.app.window_logic(&ctx, measured);
+        if !ctx.minimized && !ctx.closing {
+            let zoom = self.app.settings.zoom;
+            let ppp = args[2] as f32 * zoom;
+            let area = [0., 0., args[0] as f32 / zoom, args[1] as f32 / zoom];
+            if !fullscreen {
+                let bar = if self.app.is_linked() && !self.app.app_lock.is_locked() {
+                    ui::appkit_bar_height(fs_whats::theme::TOP_BAR_HEIGHT, zoom) * zoom
+                } else {
+                    28.
+                };
+                ctx.inset = ui::align_traffic_lights(host, bar) / zoom;
+            }
+            fs_whats::backdrop::set_window_transparent(!fullscreen);
+            fs_whats::backdrop::apply(host, &self.app.palette, !fullscreen);
+            let panes = macos::split::begin(self.app, host, area[2], zoom, false);
+            ui::background::sync(self.app, host, area, ppp);
+            macos::header::begin();
+            macos::call_controls::begin();
+            macos::composer::begin();
+            macos::photo_viewer::begin(self.app, host);
+            ui::conversation::plan_history(self.app);
+            self.app.frame_ui(&ctx, area, files);
+            let media_overlay = self.app.media_overlay_up()
+                || self.app.call_screen_up()
+                || self.app.app_lock.is_locked();
+            macos::split::finish(self.app, host);
+            let inspector = panes.inspector_host(self.app, host);
+            ui::inspector::sync(self.app, inspector, ppp, media_overlay);
+            ui::chats::sync(self.app, ppp, panes.sidebar, media_overlay);
+            fs_whats::macos::chat_list::sync(self.app, ppp, media_overlay, panes.sidebar);
+            fs_whats::ui::accounts::sync(host, ppp, media_overlay);
+            fs_whats::ui::login::sync(self.app, host, ppp);
+            fs_whats::macos::rail::sync(ppp, panes.sidebar, media_overlay);
+            fs_whats::macos::labels::sync(ppp, panes.sidebar, media_overlay);
+            #[cfg(feature = "demo")]
+            if self.open_label_menu
+                && fs_whats::ui::labels::native_menu_available(self.app)
+                && let Some(chat) = self.app.current_chat()
+            {
+                self.open_label_menu = false;
+                fs_whats::ui::labels::open_native_menu(self.app, chat);
+            }
+
+            macos::header::sync(self.app, ppp, media_overlay, panes.detail);
+            ui::conversation::sync_history(self.app, ppp, zoom, panes.detail);
+            macos::call_controls::sync(self.app, ppp, false, host);
+            ui::conversation::sync_composer(self.app, ppp, host);
+            fs_whats::macos::label_manager::sync(self.app, host);
+            fs_whats::macos::settings::sync(self.app, ppp, host);
+            fs_whats::macos::info_column::sync(ppp, panes.inspector, host, media_overlay);
+            fs_whats::macos::emoji_panel::sync(ppp, host, media_overlay);
+            fs_whats::ui::communities::sync(self.app, ppp, media_overlay, host);
+            fs_whats::ui::updates::sync(self.app, host, false);
+            fs_whats::macos::photo_viewer::sync(self.app, host);
+            fs_whats::ui::sync_playback(self.app, ppp, false, host);
+            let sheet = fs_whats::ui::native_dialogs::sheet_spec(self.app);
+            fs_whats::macos::sheet::sync(sheet.as_ref(), host);
+            fs_whats::ui::lock::sync(self.app, host, ppp);
+
+            ui::notices::sync(self.app, host, area, ppp);
+            for startup in self
+                .app
+                .accounts
+                .iter_mut()
+                .filter_map(|a| a.backend.take_startup())
+            {
+                let _ = startup.send(());
+            }
+            #[cfg(feature = "demo")]
+            {
+                if let Some(tour) = &mut self.tour {
+                    if let Some(path) = tour.observe(self.app) {
+                        self.failed |= !capture(&path, None);
+                    }
+                    if tour.finished() && tour.capturing() {
+                        ctx.close_window();
+                    }
+                } else {
+                    fs_whats::demo::tour::respond(self.app);
+                }
+                self.drive_shot(&ctx);
+            }
+        }
+        if let Some(delay) = ctx.deadline.get() {
+            args[8] = delay.as_secs_f64();
+        }
+        ctx.command.get()
+    }
+    #[cfg(feature = "demo")]
+    fn drive_shot(&mut self, ctx: &NativeHost) {
         let Some(shot) = self.shot.as_mut() else {
             return;
         };
-        ctx.request_repaint();
+
+        ctx.wake_after(std::time::Duration::from_millis(80));
         // The composer's checks drive the live capsule with real events at
         // fixed distances before the picture, and log what AppKit reports.
         if std::env::var_os("FS_WHATS_COMPOSER_PROBE").is_some() {
@@ -734,202 +834,13 @@ impl Shell<'_> {
                 );
             }
         }
-        if !shot.asked && std::time::Instant::now() >= shot.due {
-            let taken = std::sync::Arc::clone(&shot.image);
-            ctx.request_screenshot(move |image| {
-                *taken.lock().unwrap_or_else(|p| p.into_inner()) = Some(image);
-            });
-            shot.asked = true;
-        }
-        let image = shot.image.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let Some(image) = image else {
-            return;
-        };
-        let [width, height] = image.resolution().map(|side| side as u32);
-        let pixels: Vec<u8> = image
-            .pixels()
-            .iter()
-            .flat_map(|pixel| pixel.to_srgba_unmultiplied())
-            .collect();
-        match image::RgbaImage::from_raw(width, height, pixels) {
-            Some(mut buffer) => {
-                // The window's AppKit list and rail are not part of egui's frame.
-                if let Some((list, x, y)) = fs_whats::macos::chat_list::snapshot() {
-                    image::imageops::overlay(&mut buffer, &list, x, y);
-                }
-                if let Some((rail, x, y)) = fs_whats::macos::rail::snapshot() {
-                    image::imageops::overlay(&mut buffer, &rail, x, y);
-                }
-                if let Some((controls, x, y)) = fs_whats::macos::call_controls::snapshot() {
-                    image::imageops::overlay(&mut buffer, &controls, x, y);
-                }
-                if let Some((composer, x, y)) = fs_whats::macos::composer::snapshot() {
-                    image::imageops::overlay(&mut buffer, &composer, x, y);
-                }
-                for (card, x, y) in fs_whats::macos::settings::snapshot() {
-                    image::imageops::overlay(&mut buffer, &card, x, y);
-                }
-                if let Some((column, x, y)) = fs_whats::macos::info_column::snapshot() {
-                    image::imageops::overlay(&mut buffer, &column, x, y);
-                }
-                if let Some((panel, x, y)) = fs_whats::macos::emoji_panel::snapshot() {
-                    image::imageops::overlay(&mut buffer, &panel, x, y);
-                }
-                fs_whats::ui::login::overlay(&mut buffer);
-                if let Some((sheet, x, y)) = fs_whats::macos::sheet::snapshot() {
-                    image::imageops::overlay(&mut buffer, &sheet, x, y);
-                }
-                if let Some((sheet, x, y)) = fs_whats::macos::label_manager::snapshot() {
-                    image::imageops::overlay(&mut buffer, &sheet, x, y);
-                }
-                for (chips, x, y) in fs_whats::macos::labels::snapshot() {
-                    image::imageops::overlay(&mut buffer, &chips, x, y);
-                }
-                fs_whats::ui::accounts::overlay(&mut buffer);
-                match buffer.save(&shot.path) {
-                    Ok(()) => log::info!("wrote {}x{} to {}", width, height, shot.path.display()),
-                    Err(error) => log::error!("could not write {}: {error}", shot.path.display()),
-                }
-            }
-            None => log::error!("the frame buffer did not match {width}x{height}"),
-        }
-        self.shot = None;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-}
 
-fn watch_frame(phase: &str, update: impl FnOnce()) {
-    let start = std::time::Instant::now();
-    update();
-    let elapsed = start.elapsed();
-    if elapsed >= std::time::Duration::from_millis(250) {
-        log::warn!("Slow window {phase} ({elapsed:?})");
-    }
-}
-
-impl eframe::App for Shell<'_> {
-    /// What shows where the interface paints nothing: the window colour, or
-    /// nothing while the window has a material, so it shows.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if fs_whats::backdrop::active() {
-            [0.0; 4]
-        } else {
-            fs_whats::backdrop::clear_color(self.app.palette.window.to_normalized_gamma_f32())
+        if std::time::Instant::now() >= shot.due {
+            self.failed |= !capture(&shot.path, shot.hover);
+            self.shot = None;
+            ctx.close_window();
         }
     }
-
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, _input: &mut egui::RawInput) {
-        #[cfg(feature = "demo")]
-        self.demo_input(_ctx, _input);
-        fs_whats::ui::keys::control_input(self.app, _input);
-        fs_whats::ui::conversation::composer_input(_ctx, _input);
-        fs_whats::ui::keys::menu_edits(_input);
-    }
-
-    /// Does not persist egui interaction state across windows. The zoom and
-    /// the window's geometry live in the settings: egui's memory would bring
-    /// back a zoom that scales the remembered geometry a second time.
-    fn persist_egui_memory(&self) -> bool {
-        false
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let host = fs_whats::macos::WindowHost::new(frame);
-        watch_frame("logic", || self.window_logic(ctx, host));
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let host = fs_whats::macos::WindowHost::new(frame);
-        let ctx = ui.ctx();
-        let panes = fs_whats::macos::split::begin(
-            self.app,
-            host,
-            ctx.content_rect().width(),
-            ctx.zoom_factor(),
-            egui::Popup::is_any_open(ctx),
-        );
-        fs_whats::macos::header::begin();
-        fs_whats::macos::call_controls::begin();
-        fs_whats::macos::composer::begin();
-        fs_whats::macos::photo_viewer::begin(self.app, host);
-        fs_whats::ui::conversation::plan_history(self.app, ui.ctx());
-        watch_frame("draw", || self.window_ui(ui));
-        // Actions in window_ui may have opened a full-window viewer this frame.
-        let media_overlay = self.app.media_overlay_up();
-        fs_whats::macos::split::finish(self.app, host);
-        fs_whats::ui::pane::sync(
-            self.app,
-            ui.ctx().pixels_per_point(),
-            media_overlay || egui::Popup::is_any_open(ui.ctx()),
-            host,
-        );
-        fs_whats::ui::widgets::sync_search(self.app, ui.ctx(), host);
-        fs_whats::macos::new_chat::sync(
-            self.app,
-            ui.ctx().pixels_per_point(),
-            egui::Popup::is_any_open(ui.ctx()),
-            panes.sidebar,
-        );
-        fs_whats::macos::chat_list::sync(
-            self.app,
-            ui.ctx().pixels_per_point(),
-            egui::Popup::is_any_open(ui.ctx()),
-            panes.sidebar,
-        );
-        fs_whats::ui::accounts::sync(host, ui.ctx().pixels_per_point(), media_overlay);
-        fs_whats::ui::login::sync(self.app, host, ui.ctx().pixels_per_point());
-        fs_whats::macos::rail::sync(ui.ctx().pixels_per_point(), panes.sidebar, media_overlay);
-        fs_whats::macos::labels::sync(ui.ctx().pixels_per_point(), panes.sidebar, media_overlay);
-        #[cfg(feature = "demo")]
-        if self.open_label_menu
-            && fs_whats::ui::labels::native_menu_available(self.app)
-            && let Some(chat) = self.app.current_chat()
-        {
-            self.open_label_menu = false;
-            fs_whats::ui::labels::open_native_menu(self.app, chat);
-        }
-        fs_whats::macos::header::sync(
-            self.app,
-            ui.ctx().pixels_per_point(),
-            fs_whats::ui::conversation::header_covered(ui.ctx()),
-            panes.detail,
-        );
-        fs_whats::ui::conversation::sync_history(self.app, ui.ctx(), panes.detail);
-        fs_whats::macos::call_controls::sync(
-            self.app,
-            ui.ctx().pixels_per_point(),
-            egui::Popup::is_any_open(ui.ctx()),
-            host,
-        );
-        fs_whats::ui::conversation::sync_composer(self.app, ui.ctx(), host);
-        fs_whats::macos::label_manager::sync(self.app, host);
-        fs_whats::macos::settings::sync(self.app, ui.ctx().pixels_per_point(), host);
-        fs_whats::macos::info_column::sync(
-            ui.ctx().pixels_per_point(),
-            panes.inspector,
-            host,
-            media_overlay,
-        );
-        fs_whats::macos::emoji_panel::sync(ui.ctx().pixels_per_point(), host, media_overlay);
-        fs_whats::ui::communities::sync(
-            self.app,
-            ui.ctx().pixels_per_point(),
-            media_overlay || egui::Popup::is_any_open(ui.ctx()),
-            host,
-        );
-        fs_whats::ui::updates::sync(self.app, host, egui::Popup::is_any_open(ui.ctx()));
-        fs_whats::macos::photo_viewer::sync(self.app, host);
-        fs_whats::ui::sync_playback(
-            self.app,
-            ui.ctx().pixels_per_point(),
-            egui::Popup::is_any_open(ui.ctx()),
-            host,
-        );
-        let sheet = fs_whats::ui::native_dialogs::sheet_spec(self.app);
-        fs_whats::macos::sheet::sync(sheet.as_ref(), host);
-        fs_whats::ui::lock::sync(self.app, host, ui.ctx().pixels_per_point());
-    }
-
     /// Saves essential state before the window closes.
     fn on_exit(&mut self) {
         fs_whats::macos::chat_search::close();
@@ -947,87 +858,10 @@ impl eframe::App for Shell<'_> {
         fs_whats::macos::settings::close();
         fs_whats::macos::sheet::close();
         fs_whats::macos::info_column::close();
+        ui::notices::close();
         self.app.save_state();
     }
 }
-
-impl Shell<'_> {
-    fn window_logic(&mut self, ctx: &egui::Context, host: fs_whats::macos::WindowHost<'_>) {
-        let app = &mut *self.app;
-        #[cfg(feature = "demo")]
-        if let Some(tour) = self.tour.as_mut() {
-            tour.drive(app, ctx);
-        }
-        app.background_frame(ctx);
-        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-        // During transitions either report may arrive first. Never save the
-        // temporary full-screen Space as the next ordinary window.
-        let measured = if fullscreen {
-            None
-        } else {
-            settings::Geometry::capture(host)
-        };
-        app.window_logic(ctx, measured);
-        // The chat header is 60 points and zooms; the linking screen keeps
-        // AppKit's own 28-point strip.
-        let title_bar = if app.is_linked() && !app.app_lock.is_locked() {
-            fs_whats::ui::appkit_bar_height(fs_whats::theme::TOP_BAR_HEIGHT, ctx.zoom_factor())
-        } else {
-            28.0 / ctx.zoom_factor()
-        };
-        fs_whats::ui::align_traffic_lights(host, ctx, title_bar);
-        // Full-screen Spaces have no desktop behind the material. Exported
-        // frames also lack AppKit's backing view, so paint the theme's panel
-        // there instead of saving a translucent tint over an empty background.
-        let allow_material = self.transparent && !fullscreen;
-        #[cfg(feature = "demo")]
-        let allow_material = allow_material
-            && self.shot.is_none()
-            && !self
-                .tour
-                .as_ref()
-                .is_some_and(fs_whats::demo::tour::Tour::capturing);
-        fs_whats::backdrop::apply(host, &app.palette, allow_material);
-        #[cfg(feature = "demo")]
-        {
-            // Keep requesting the configured screenshot size until it is applied.
-            if self.shot.is_some()
-                && let Some([w, h]) = demo_size_arg()
-            {
-                let now = ctx.input(|input| input.raw.screen_rect.map(|rect| rect.size()));
-                if now.is_none_or(|now| (now.x - w).abs() > 1.0 || (now.y - h).abs() > 1.0) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
-                }
-            }
-            self.drive_shot(ctx);
-        }
-    }
-
-    fn window_ui(&mut self, ui: &mut egui::Ui) {
-        let app = &mut *self.app;
-        #[cfg(feature = "demo")]
-        if let Some(popup) = self.open_popup.take() {
-            egui::Popup::open_id(ui.ctx(), popup);
-        }
-        app.frame_ui(ui);
-        app.match_window_transparency(ui.ctx(), self.transparent);
-        for startup in app
-            .accounts
-            .iter_mut()
-            .filter_map(|account| account.backend.take_startup())
-        {
-            let _ = startup.send(());
-        }
-        #[cfg(feature = "demo")]
-        match self.tour.as_mut() {
-            Some(tour) => tour.observe(app, ui.ctx()),
-            // A demo without a tour still answers the interface's commands
-            // itself, since there is no backend to answer them.
-            None => fs_whats::demo::tour::respond(app),
-        }
-    }
-}
-
 /// Set the live Dock and application-switcher image after AppKit has
 /// launched. This also covers unbundled demos and stale icons after updates.
 fn install_dock_icon() {
@@ -1048,13 +882,6 @@ fn install_dock_icon() {
     // SAFETY: the image is non-null and the application retains it on the main thread.
     unsafe { app.setApplicationIconImage(Some(&icon)) };
     app.dockTile().display();
-}
-
-fn app_icon() -> egui::IconData {
-    {
-        // AppKit owns the image installed in the window creation callback.
-        egui::IconData::default()
-    }
 }
 
 #[cfg(test)]
@@ -1259,19 +1086,17 @@ mod log_filter_tests {
         )
     }
 
-    /// Every log names the face chosen for each fallback script, without
-    /// asking a reporter to start with `--verbose`.
     #[test]
-    fn the_default_log_records_the_fallback_fonts() {
+    fn the_default_log_records_application_info() {
         assert!(matches(
             default_log_filter(false),
             log::Level::Info,
-            "fastframe_fonts::system"
+            "fs_whats::app"
         ));
         assert!(!matches(
             default_log_filter(false),
             log::Level::Debug,
-            "fastframe_fonts::system"
+            "fs_whats::app"
         ));
     }
 

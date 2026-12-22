@@ -4,9 +4,8 @@
 // The open chat's header buttons (call, video, search, more, ...). On macOS 26
 // each button is the system's own Liquid Glass: an NSGlassEffectView in one
 // NSGlassEffectContainerView, so the system decides blur, tint, transparency
-// and its response to the pointer. No alpha or tint is set here. egui still
-// lays the header out and keeps each button's Tab stop; this only draws and
-// answers the pointer. The C mirror of these structs lives in header.rs.
+// and its response to the pointer. No alpha or tint is set here. Rust owns the layout.
+// The C mirror of these structs lives in header.rs.
 
 typedef struct {
     const uint8_t *ptr;
@@ -15,7 +14,7 @@ typedef struct {
 
 typedef struct {
     uint8_t id, focus;
-    double rect[4];  // the button's slot in egui points, in the window
+    double rect[4];  // the button's slot in logical points, in the window
     uint8_t color[4], hover[4];
     FSHStr tooltip, icon;
 } FSHItem;
@@ -41,7 +40,7 @@ static NSColor *hcol(const uint8_t *c) {
 @end
 
 @implementation FSHeaderButton
-- (BOOL)acceptsFirstResponder { return NO; } // egui's Tab order owns focus.
+
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)press:(id)sender { if (self.notify) self.notify(self.bid); }
@@ -99,16 +98,19 @@ static char headerKey;
 static FSHeaderStrip *stripFor(NSView *host, BOOL create) {
     FSHeaderStrip *strip = objc_getAssociatedObject(host, &headerKey);
     if (strip || !create) return strip;
-    if (@available(macOS 26.0, *)) {} else return nil;
     strip = [[FSHeaderStrip alloc] initWithFrame:NSZeroRect];
     strip.glass = [NSMutableDictionary new];
     strip.buttons = [NSMutableDictionary new];
-    NSGlassEffectContainerView *container = [[NSGlassEffectContainerView alloc] initWithFrame:NSZeroRect];
-    container.spacing = 0; // Separate circles, as before: never merged.
     FSHeaderHolder *holder = [[FSHeaderHolder alloc] initWithFrame:NSZeroRect];
-    container.contentView = holder;
-    container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [strip addSubview:container];
+    if (@available(macOS 26.0, *)) {
+        NSGlassEffectContainerView *container = [[NSGlassEffectContainerView alloc] initWithFrame:NSZeroRect];
+        container.spacing = 0;
+        container.contentView = holder;
+        container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [strip addSubview:container];
+    } else {
+        [strip addSubview:holder];
+    }
     strip.holder = holder;
     [host addSubview:strip];
     objc_setAssociatedObject(host, &headerKey, strip, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -124,8 +126,7 @@ void fs_header_remove(void *hostView) {
     objc_setAssociatedObject(host, &headerKey, nil, OBJC_ASSOCIATION_ASSIGN);
 }
 
-// Lays the buttons out, or removes them all (count 0). False when the glass
-// is not available, and egui draws the buttons.
+// Lays the buttons out or removes them all (count 0).
 bool fs_header(void *hostView, const FSHFrame *f, const FSHItem *items, size_t count, FSHEvent notify) {
     NSView *host = (__bridge NSView *)hostView;
     NSWindow *window = host.window;
@@ -135,87 +136,100 @@ bool fs_header(void *hostView, const FSHFrame *f, const FSHItem *items, size_t c
     }
     FSHeaderStrip *strip = stripFor(host, YES);
     if (!strip) return false;
-    if (@available(macOS 26.0, *)) {
-        CGFloat backing = window.backingScaleFactor, scale = f->ppp / backing;
-        CGFloat diameter = f->glass * scale;
-        // The union of the glass circles, in the host's top-left space.
-        NSRect all = NSZeroRect;
-        for (size_t i = 0; i < count; i++) {
-            const double *r = items[i].rect;
-            NSRect g = NSMakeRect((r[0] + r[2] / 2) * scale - diameter / 2, (r[1] + r[3] / 2) * scale - diameter / 2,
-                                  diameter, diameter);
-            all = i ? NSUnionRect(all, g) : g;
-        }
-        NSRect frame = all;
-        if (!host.isFlipped) frame.origin.y = NSHeight(host.bounds) - NSMaxY(frame);
-        if (!NSEqualRects(strip.frame, frame)) strip.frame = frame;
-        strip.holder.frame = NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame));
-        strip.hidden = NO;
-
-        NSMutableSet<NSNumber *> *seen = [NSMutableSet new];
-        for (size_t i = 0; i < count; i++) {
-            const FSHItem *it = &items[i];
-            NSNumber *key = @(it->id);
-            [seen addObject:key];
-            FSHeaderButton *button = strip.buttons[key];
-            NSGlassEffectView *glass = (NSGlassEffectView *)strip.glass[key];
-            if (!button) {
-                glass = [[NSGlassEffectView alloc] initWithFrame:NSZeroRect];
-                if ([glass respondsToSelector:@selector(setEffectIsInteractive:)])
-                    glass.effectIsInteractive = YES;
-                button = [[FSHeaderButton alloc] initWithFrame:NSZeroRect];
-                button.bid = it->id;
-                button.title = @"";
-                button.bordered = NO;
-                button.imagePosition = NSImageOnly;
-                button.imageScaling = NSImageScaleNone;
-                button.focusRingType = NSFocusRingTypeNone;
-                button.wantsLayer = YES;
-                button.target = button;
-                button.action = @selector(press:);
-                [(NSButtonCell *)button.cell setHighlightsBy:NSNoCellMask];
-                glass.contentView = button;
-                [strip.holder addSubview:glass];
-                strip.glass[key] = glass;
-                strip.buttons[key] = button;
-            }
-            button.notify = notify;
-            const double *r = it->rect;
-            NSRect g = NSMakeRect((r[0] + r[2] / 2) * scale - diameter / 2 - NSMinX(all),
-                                  (r[1] + r[3] / 2) * scale - diameter / 2 - NSMinY(all), diameter, diameter);
-            if (!NSEqualRects(glass.frame, g)) glass.frame = g;
-            glass.cornerRadius = diameter / 2;
-            button.layer.cornerRadius = diameter / 2;
-            uint64_t iconKey = ((uint64_t)(uintptr_t)it->icon.ptr << 8) ^ it->icon.len ^ (uint64_t)llround(f->icon * scale * 100);
-            if (button.iconKey != iconKey) {
-                NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:it->icon.ptr length:it->icon.len]];
-                if (!image.isValid) return false;
-                image.template = YES;
-                image.size = NSMakeSize(f->icon * scale, f->icon * scale);
-                button.image = image;
-                button.iconKey = iconKey;
-            }
-            NSString *name = [[NSString alloc] initWithBytes:it->tooltip.ptr length:it->tooltip.len
-                                                    encoding:NSUTF8StringEncoding] ?: @"";
-            if (![button.toolTip isEqualToString:name]) {
-                button.toolTip = name;
-                [button setAccessibilityLabel:name];
-            }
-            button.normalInk = hcol(it->color);
-            button.hoverInk = hcol(it->hover);
-            button.keyboardFocus = it->focus;
-            button.layer.borderWidth = it->focus ? f->ring_width : 0;
-            button.layer.borderColor = it->focus ? hcol(f->ring).CGColor : NULL;
-            [button updateInk];
-        }
-        for (NSNumber *key in strip.buttons.allKeys) {
-            if ([seen containsObject:key]) continue;
-            strip.buttons[key].notify = NULL;
-            [strip.glass[key] removeFromSuperview];
-            [strip.glass removeObjectForKey:key];
-            [strip.buttons removeObjectForKey:key];
-        }
-        return true;
+    CGFloat backing = window.backingScaleFactor, scale = f->ppp / backing;
+    CGFloat diameter = f->glass * scale;
+    // The union of the glass circles, in the host's top-left space.
+    NSRect all = NSZeroRect;
+    for (size_t i = 0; i < count; i++) {
+        const double *r = items[i].rect;
+        NSRect g = NSMakeRect((r[0] + r[2] / 2) * scale - diameter / 2, (r[1] + r[3] / 2) * scale - diameter / 2,
+                              diameter, diameter);
+        all = i ? NSUnionRect(all, g) : g;
     }
-    return false;
+    NSRect frame = all;
+    if (!host.isFlipped) frame.origin.y = NSHeight(host.bounds) - NSMaxY(frame);
+    if (!NSEqualRects(strip.frame, frame)) strip.frame = frame;
+    strip.holder.frame = NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame));
+    strip.hidden = NO;
+
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet new];
+    for (size_t i = 0; i < count; i++) {
+        const FSHItem *it = &items[i];
+        NSNumber *key = @(it->id);
+        [seen addObject:key];
+        FSHeaderButton *button = strip.buttons[key];
+        NSView *glass = strip.glass[key];
+        if (!button) {
+            button = [[FSHeaderButton alloc] initWithFrame:NSZeroRect];
+            button.bid = it->id;
+            button.title = @"";
+            button.bordered = NO;
+            button.imagePosition = NSImageOnly;
+            button.imageScaling = NSImageScaleNone;
+            button.focusRingType = NSFocusRingTypeExterior;
+            button.wantsLayer = YES;
+            button.target = button;
+            button.action = @selector(press:);
+            [(NSButtonCell *)button.cell setHighlightsBy:NSNoCellMask];
+            if (@available(macOS 26.0, *)) {
+                NSGlassEffectView *effect = [[NSGlassEffectView alloc] initWithFrame:NSZeroRect];
+                if ([effect respondsToSelector:@selector(setEffectIsInteractive:)])
+                    effect.effectIsInteractive = YES;
+                effect.contentView = button;
+                glass = effect;
+            } else {
+                NSVisualEffectView *material = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+                material.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+                material.material = NSVisualEffectMaterialPopover;
+                material.wantsLayer = YES;
+                material.layer.masksToBounds = YES;
+                [material addSubview:button];
+                glass = material;
+            }
+            [strip.holder addSubview:glass];
+            strip.glass[key] = glass;
+            strip.buttons[key] = button;
+        }
+        button.notify = notify;
+        const double *r = it->rect;
+        NSRect g = NSMakeRect((r[0] + r[2] / 2) * scale - diameter / 2 - NSMinX(all),
+                              (r[1] + r[3] / 2) * scale - diameter / 2 - NSMinY(all), diameter, diameter);
+        if (!NSEqualRects(glass.frame, g)) glass.frame = g;
+        if (@available(macOS 26.0, *)) {
+            ((NSGlassEffectView *)glass).cornerRadius = diameter / 2;
+        } else {
+            glass.layer.cornerRadius = diameter / 2;
+            button.frame = glass.bounds;
+        }
+        button.layer.cornerRadius = diameter / 2;
+        uint64_t iconKey = ((uint64_t)(uintptr_t)it->icon.ptr << 8) ^ it->icon.len ^ (uint64_t)llround(f->icon * scale * 100);
+        if (button.iconKey != iconKey) {
+            NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:it->icon.ptr length:it->icon.len]];
+            if (!image.isValid) return false;
+            image.template = YES;
+            image.size = NSMakeSize(f->icon * scale, f->icon * scale);
+            button.image = image;
+            button.iconKey = iconKey;
+        }
+        NSString *name = [[NSString alloc] initWithBytes:it->tooltip.ptr length:it->tooltip.len
+                                                encoding:NSUTF8StringEncoding] ?: @"";
+        if (![button.toolTip isEqualToString:name]) {
+            button.toolTip = name;
+            [button setAccessibilityLabel:name];
+        }
+        button.normalInk = hcol(it->color);
+        button.hoverInk = hcol(it->hover);
+        button.keyboardFocus = it->focus;
+        button.layer.borderWidth = it->focus ? f->ring_width : 0;
+        button.layer.borderColor = it->focus ? hcol(f->ring).CGColor : NULL;
+        [button updateInk];
+    }
+    for (NSNumber *key in strip.buttons.allKeys) {
+        if ([seen containsObject:key]) continue;
+        strip.buttons[key].notify = NULL;
+        [strip.glass[key] removeFromSuperview];
+        [strip.glass removeObjectForKey:key];
+        [strip.buttons removeObjectForKey:key];
+    }
+    return true;
 }

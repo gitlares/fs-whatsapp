@@ -1,14 +1,10 @@
-//! "What's new in 0.16": the composer's plus menu, chat search, the photo
-//! preview, videos, sticker shelves, message info, chat list chips, voice
-//! recording and speeds, multi-select, and Settings.
-
-use super::{Cue, Gesture, Target, command};
+//! Search, shared media, stickers, message info, filters and settings.
+use super::{Cue, open};
 use crate::{
     app::App,
+    model::Action,
     model::{Content, StickerShelf},
-    ui::focus::Stop as Control,
 };
-use egui::{Key as K, Modifiers, PointerButton};
 use std::time::Duration;
 
 /// Length of the tour, excluding its optional start delay.
@@ -148,146 +144,159 @@ fn videos(app: &mut App) {
 }
 
 pub(super) fn script() -> Vec<Cue> {
-    use Gesture::*;
-    use Target::*;
-    let mut cues = Vec::new();
-    let mut add = |at, gesture| cues.push(Cue { at, gesture });
-    let left = PointerButton::Primary;
-    let right = PointerButton::Secondary;
-    let esc = |label| Key(K::Escape, Modifiers::NONE, label);
-
-    // The rounded composer and its plus menu.
-    add(0.8, Move(Stop(Control::Attach)));
-    add(1.2, Click(left));
-    add(2.4, Move(Label("Create poll")));
-    add(2.8, Click(left));
-    add(5.0, esc("Esc · Cancel the poll"));
-
-    // Search inside the chat, narrowed to a day.
-    add(5.7, Key(K::F, command(), "Ctrl + F · Search this chat"));
-    add(8.6, Move(Stop(Control::ChatSearchDate)));
-    add(9.0, Click(left));
-    add(9.9, Move(NewestHitDay));
-    add(10.3, Click(left));
-    add(12.0, Move(OldestHit));
-    add(12.4, Click(left));
-    // Picking a result closes search on its own, so no Escape here: it
-    // would close the chat.
-
-    // Photos open in the app.
-    add(15.4, Key(K::End, command(), "Ctrl + End · Latest messages"));
-    add(16.2, Move(Bubble("ada-photo")));
-    add(16.6, Click(left));
-    // Use the shared shortcut. The Fit button belongs to AppKit.
-    add(18.3, Key(K::Num0, Modifiers::NONE, "0 · Fit"));
-    add(19.3, Key(K::Plus, Modifiers::NONE, "+ · Zoom in"));
-    add(21.0, esc("Esc · Close the preview"));
-
-    // Videos play in their bubble, round video messages in their circle.
-    add(21.6, Move(Label("Grace Hopper")));
-    add(22.0, Click(left));
-    add(22.9, Move(Bubble(VIDEO)));
-    add(23.3, Click(left));
-    add(26.6, Move(Bubble(NOTE)));
-    add(27.0, Click(left));
-
-    // Sticker shelves and search.
-    add(30.3, Move(Picker));
-    add(30.7, Click(left));
-    add(31.3, Move(Label("Stickers")));
-    add(31.7, Click(left));
-    add(33.0, Move(Shelf(1)));
-    add(33.4, Click(left));
-    add(34.6, Move(Shelf(2)));
-    add(35.0, Click(left));
-    add(36.2, Move(Widget("sticker-search")));
-    add(36.6, Click(left));
-    add(38.4, Press(K::Backspace, Modifiers::NONE));
-    add(40.4, esc("Esc · Close stickers"));
-
-    // Who read a group message.
-    add(41.0, Move(Label("Rust Berlin")));
-    add(41.4, Click(left));
-    add(42.2, Move(Bubble("group-poll")));
-    add(42.6, Click(right));
-    add(43.3, Move(Label("Message info")));
-    add(43.7, Click(left));
-    add(46.8, esc("Esc · Close message info"));
-
-    // AppKit tracks context menus outside this scripted frame loop.
-    // Show the second label filter here and exercise menu choices separately.
-    add(47.4, Move(Label("Favorites")));
-    add(47.8, Click(left));
-    add(49.0, Move(Label("Work")));
-    add(49.4, Click(left));
-    add(50.6, Move(Label("All")));
-    add(51.0, Click(left));
-    add(51.6, Move(Label("Follow up")));
-    add(52.0, Click(left));
-    add(53.8, Move(Label("All")));
-    add(54.2, Click(left));
-
-    // Record a voice message, then pick a playback speed.
-    add(55.6, Move(Stop(Control::Send)));
-    add(56.0, Click(left));
-    add(
-        59.0,
-        Key(K::Enter, Modifiers::NONE, "Enter · Send voice message"),
-    );
-    add(59.8, Move(Bubble("tour-voice")));
-    add(60.2, Click(right));
-    add(60.9, Move(Label("1.75x")));
-    add(61.3, Click(left));
-
-    // Hover controls, then several messages forwarded at once.
-    add(65.3, Move(Bubble("group-reply")));
-    add(66.7, Move(BubbleCorner("group-reply")));
-    add(
-        67.0,
-        ClickWith(left, command(), "Ctrl + click · Select a message"),
-    );
-    add(67.8, Move(BubbleCorner("tour-voice")));
-    add(
-        68.2,
-        ClickWith(
-            left,
-            Modifiers::SHIFT,
-            "Shift + click · Select the ones between",
-        ),
-    );
-    add(69.2, Move(Label("Forward…")));
-    add(69.6, Click(left));
-    add(71.8, esc("Esc · Close"));
-    add(72.4, esc("Esc · Cancel the selection"));
-
-    // Settings on cards: languages, search, and the light theme.
-    add(73.2, Key(K::Comma, command(), "Ctrl + , · Settings"));
-    add(74.2, Move(Label("English")));
-    add(74.6, Click(left));
-    add(75.3, Move(Label("Deutsch")));
-    add(75.7, Wheel(-160.0));
-    add(76.8, esc("Esc · Close the list"));
-    add(77.2, Key(K::F, command(), "Ctrl + F · Search settings"));
-    add(80.4, esc("Esc · Clear the search"));
-    add(81.0, Move(Label("Dark")));
-    add(81.4, Click(left));
-    add(81.9, Move(Label("Light")));
-    add(82.3, Click(left));
-    add(83.2, esc("Esc · Back to chats"));
-
-    for (start, text) in [
-        (6.1, "engine"),
-        (36.9, "🐸"),
-        (38.6, "bom dia"),
-        (77.6, "privacy"),
-    ] {
-        for (index, character) in text.chars().enumerate() {
-            cues.push(Cue {
-                at: start + index as f32 * 0.07,
-                gesture: Text(character),
-            });
-        }
-    }
-    cues.sort_by(|a, b| a.at.total_cmp(&b.at));
-    cues
+    use super::super::SAMPLES;
+    use crate::model::{ChatFilter, Dialog, Page, PickerTab};
+    vec![
+        (1.0, "Create poll", |app| {
+            app.actions
+                .push(Action::ShowDialog(Dialog::CreatePoll(SAMPLES[0].id.into())))
+        }),
+        (3.5, "Close poll", |app| {
+            app.actions.push(Action::CloseDialog)
+        }),
+        (5.0, "Search", |app| {
+            app.actions.push(Action::OpenChatSearch)
+        }),
+        (6.0, "Find engine", |app| {
+            app.actions.push(Action::ChatSearch("engine".into()))
+        }),
+        (8.0, "Calendar", |app| app.chat_search_calendar = true),
+        (9.5, "Choose day", |app| {
+            app.chat_search_calendar = false;
+            let day = app
+                .chat_search_hits
+                .last()
+                .and_then(|hit| crate::util::day_key(hit.timestamp));
+            app.actions.push(Action::SetChatSearchDay(day));
+        }),
+        (11.0, "Open hit", |app| {
+            if let Some(hit) = app.chat_search_hits.last() {
+                app.actions.push(Action::OpenMessage {
+                    chat: SAMPLES[0].id.into(),
+                    message: hit.id.clone(),
+                });
+            }
+        }),
+        (13.0, "Close search", |app| {
+            app.actions.push(Action::CloseChatSearch)
+        }),
+        (14.5, "Photo", |app| {
+            let chat = SAMPLES[0].id;
+            if let Some(path) = app
+                .media_of(chat, "ada-photo")
+                .and_then(|media| media.path.clone())
+            {
+                app.actions.push(Action::PreviewImage {
+                    path,
+                    chat: chat.into(),
+                    message: "ada-photo".into(),
+                    card: None,
+                });
+            }
+        }),
+        (16.0, "Zoom in", |app| app.actions.push(Action::ZoomImageIn)),
+        (17.5, "Fit", |app| app.actions.push(Action::FitImage)),
+        (19.0, "Close", |app| {
+            app.actions.push(Action::CloseImagePreview)
+        }),
+        (20.0, "Grace", |app| open(app, 2)),
+        (21.0, "Play video", |app| {
+            app.actions.push(Action::PlayVideo {
+                message: VIDEO.into(),
+                path: app.dirs.media_cache_dir().join("tour-video.mp4"),
+            })
+        }),
+        (24.0, "Video note", |app| {
+            app.actions.push(Action::PlayVideo {
+                message: NOTE.into(),
+                path: app.dirs.media_cache_dir().join("tour-note.mp4"),
+            })
+        }),
+        (27.0, "Stickers", |app| {
+            app.actions.push(Action::TogglePicker(PickerTab::Stickers))
+        }),
+        (28.5, "Favorites", |app| {
+            app.actions
+                .push(Action::SelectStickerShelf(StickerShelf::Favorites))
+        }),
+        (30.0, "Received", |app| {
+            app.actions
+                .push(Action::SelectStickerShelf(StickerShelf::Received))
+        }),
+        (31.5, "Search stickers", |app| {
+            app.picker_search = "duck".into()
+        }),
+        (33.5, "Close stickers", |app| {
+            app.actions.push(Action::ClosePicker)
+        }),
+        (35.0, "Rust Berlin", |app| open(app, 1)),
+        (37.0, "Message info", |app| {
+            app.actions.push(Action::ShowDialog(Dialog::MessageInfo {
+                chat: SAMPLES[1].id.into(),
+                message: "group-poll".into(),
+            }))
+        }),
+        (40.0, "Close info", |app| {
+            app.actions.push(Action::CloseDialog)
+        }),
+        (41.0, "Favorites", |app| {
+            app.actions
+                .push(Action::SetChatFilter(ChatFilter::Favorites))
+        }),
+        (43.0, "Work", |app| {
+            app.actions
+                .push(Action::SelectLabel(Some("label-work".into())))
+        }),
+        (45.0, "All", |app| {
+            app.actions.push(Action::SetChatFilter(ChatFilter::All))
+        }),
+        (47.0, "Record voice note", |app| {
+            app.actions.push(Action::StartRecording)
+        }),
+        (51.0, "Send voice note", |app| {
+            app.actions.push(Action::SendRecording)
+        }),
+        (53.0, "Playback speed", |app| {
+            app.actions.push(Action::SetVoiceSpeed(1.75))
+        }),
+        (56.0, "Select", |app| {
+            app.actions
+                .push(Action::SelectMessage("group-reply".into()))
+        }),
+        (58.0, "Select range", |app| {
+            app.actions.push(Action::SelectRange("group-poll".into()))
+        }),
+        (61.0, "Forward", |app| {
+            app.actions.push(Action::ShowDialog(Dialog::Forward {
+                chat: SAMPLES[1].id.into(),
+                messages: vec!["group-reply".into(), "group-poll".into()],
+            }))
+        }),
+        (64.0, "Close forward", |app| {
+            app.actions.push(Action::CloseDialog)
+        }),
+        (65.0, "Cancel selection", |app| {
+            app.actions.push(Action::CancelSelection)
+        }),
+        (67.0, "Settings", |app| {
+            app.actions.push(Action::Open(Page::Settings))
+        }),
+        (69.0, "Focus settings search", |app| {
+            app.actions.push(Action::FocusSettingsSearch)
+        }),
+        (71.0, "Privacy", |app| {
+            app.actions.push(Action::SearchSettings("privacy".into()))
+        }),
+        (75.0, "Clear search", |app| {
+            app.actions.push(Action::SearchSettings(String::new()))
+        }),
+        (78.0, "Light", |app| {
+            app.actions
+                .push(Action::SetTheme(crate::settings::ThemeChoice::Light))
+        }),
+        (81.0, "Chats", |app| {
+            app.actions.push(Action::Open(Page::Chats))
+        }),
+        (83.0, "Ada", |app| open(app, 0)),
+    ]
 }

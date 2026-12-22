@@ -157,3 +157,13 @@ pub fn finish(app: &App, host: WindowHost<'_>) {
         );
     }
 }
+
+impl<'a> Workspace<'a> {
+    pub fn inspector_host(&self, app: &App, root: WindowHost<'a>) -> WindowHost<'a> {
+        if app.inspector.kind == 0 {
+            root
+        } else {
+            self.inspector
+        }
+    }
+}

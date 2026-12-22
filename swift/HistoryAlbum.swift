@@ -8,7 +8,7 @@ final class HistoryAlbum: NSTextAttachmentCell {
     var hasActions: Bool { !buttons.isEmpty }
     private var extent = NSSize.zero
 
-    init(_ tiles: [HistoryMedia], frame: FSHFrame) {
+    init(_ tiles: [HistoryMedia], frame: FSHFrame, fonts: HistoryFonts = .system) {
         self.tiles = tiles
         accent = historyColor(frame.mention)
         var titles: [(Int32, String)] = []
@@ -21,7 +21,7 @@ final class HistoryAlbum: NSTextAttachmentCell {
             style.alignment = .center
             style.lineBreakMode = .byTruncatingTail
             return (code, NSAttributedString(string: title, attributes: [.foregroundColor: NSColor.white,
-                .font: NSFont.systemFont(ofSize: 12, weight: .medium), .paragraphStyle: style]))
+                .font: fonts.font(ofSize: 12, weight: .medium), .paragraphStyle: style]))
         }
         super.init(textCell: "")
     }

@@ -1,6 +1,6 @@
 // The window's dialogs as system sheets. Rust describes one dialog as JSON
 // (title, paragraphs, fields, check boxes, a searchable list, buttons) and
-// applies every answer exactly as the egui dialog did; this file owns the
+// applies every answer. This file owns the
 // NSAlert, its text fields and its table. NSAlert is the system's own sheet,
 // so macOS 26 gives it Liquid Glass and decides the transparency. The alert's
 // buttons are re-pointed at this controller so the sheet stays up until Rust
@@ -613,7 +613,7 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             [scroll.heightAnchor constraintEqualToConstant:MIN(limit, size.height)].active = YES;
         }
         // Fields that share a line (a first name and a surname) are not
-        // needed: each takes its own, as in the egui dialog's narrow width.
+        // needed. Each gets a separate row in the narrow sheet.
         for (NSDictionary *c in checks) {
             NSButton *box = [NSButton checkboxWithTitle:str(c[@"title"]) target:self action:@selector(checkChanged:)];
             box.state = [c[@"value"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;

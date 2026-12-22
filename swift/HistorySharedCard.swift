@@ -9,12 +9,12 @@ final class HistorySharedCard: NSTextAttachmentCell {
         let primary, pill: Bool
         var frame = NSRect.zero
 
-        init(_ item: FSHChoice, ink: NSColor, link: NSColor) {
+        init(_ item: FSHChoice, ink: NSColor, link: NSColor, fonts: HistoryFonts = .system) {
             code = item.code
             primary = item.kind == 18
             pill = item.kind != 20
             label = NSAttributedString(string: item.label.inline, attributes: [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: pill ? .medium : .regular),
+                .font: fonts.font(ofSize: 12.5, weight: pill ? .medium : .regular),
                 .foregroundColor: pill ? (primary ? NSColor.white : ink) : link])
         }
     }
@@ -29,7 +29,7 @@ final class HistorySharedCard: NSTextAttachmentCell {
     private var extent = NSSize.zero
 
     init(_ items: UnsafeBufferPointer<FSHChoice>, ink: NSColor, dim: NSColor,
-         accent: NSColor, link: NSColor) {
+         accent: NSColor, link: NSColor, fonts: HistoryFonts = .system) {
         let head = items[0]
         self.accent = accent
         self.dim = dim
@@ -47,18 +47,18 @@ final class HistorySharedCard: NSTextAttachmentCell {
             .applying(.init(paletteColors: [notice ? dim : accent]))
         icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
         var lines = [NSAttributedString(string: head.label.inline, attributes: [
-            .font: NSFont.systemFont(ofSize: notice ? 13.5 : 14, weight: notice ? .regular : .medium),
+            .font: fonts.font(ofSize: notice ? 13.5 : 14, weight: notice ? .regular : .medium),
             .foregroundColor: notice ? dim : ink])]
         if head.hint.len > 0 {
             lines.append(NSAttributedString(string: head.hint.inline, attributes: [
-                .font: NSFont.systemFont(ofSize: 12.5), .foregroundColor: dim]))
+                .font: fonts.font(ofSize: 12.5), .foregroundColor: dim]))
         }
         for item in items where item.kind == 17 {
             lines.append(NSAttributedString(string: item.label.inline, attributes: [
-                .font: NSFont.systemFont(ofSize: map ? 12.5 : 13.5), .foregroundColor: map ? dim : ink]))
+                .font: fonts.font(ofSize: map ? 12.5 : 13.5), .foregroundColor: map ? dim : ink]))
         }
         labels = lines
-        actions = items.filter { $0.code != 0 && $0.enabled != 0 }.map { Action($0, ink: ink, link: link) }
+        actions = items.filter { $0.code != 0 && $0.enabled != 0 }.map { Action($0, ink: ink, link: link, fonts: fonts) }
         super.init(textCell: "")
         setAccessibilityLabel(lines.map(\.string).joined(separator: ", "))
     }

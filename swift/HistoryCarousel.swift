@@ -22,7 +22,7 @@ final class HistoryCarousel: NSTextAttachmentCell {
     var offset: CGFloat = 0
 
     init(item: FSHItem, fill: NSColor, ink: NSColor, dim: NSColor, accent: NSColor,
-         link: NSColor, format: (FSHSlide) -> NSAttributedString) {
+         link: NSColor, fonts: HistoryFonts = .system, format: (FSHSlide) -> NSAttributedString) {
         let records = UnsafeBufferPointer(start: item.slides, count: item.slide_count)
         key = item.key
         self.fill = fill
@@ -30,9 +30,9 @@ final class HistoryCarousel: NSTextAttachmentCell {
         next = records[0].next.string
         slides = records.map { record in
             let photo = record.image.kind == 0 ? nil :
-                HistoryMedia(record.image, key: item.key, ink: ink, dim: dim, accent: accent)
+                HistoryMedia(record.image, key: item.key, ink: ink, dim: dim, accent: accent, fonts: fonts)
             let buttons = UnsafeBufferPointer(start: record.buttons, count: record.button_count).map {
-                HistoryChoice($0, ink: ink, dim: dim, accent: accent, link: link)
+                HistoryChoice($0, ink: ink, dim: dim, accent: accent, link: link, fonts: fonts)
             }
             return Slide(body: format(record), photo: photo, picture: record.picture,
                          pictureLabel: record.picture_label.string, choices: buttons)

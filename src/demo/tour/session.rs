@@ -460,11 +460,13 @@ fn link_preview(url: &str) -> Option<crate::model::ComposedPreview> {
                 url: url.to_owned(),
                 title: Some("spotifast.rocks".into()),
                 description: Some(
-                    "Spotify, native and fast. A lightweight Spotify client written in Rust with egui."
+                    "Spotify, native and fast. A lightweight Spotify client written in Rust."
                         .into(),
                 ),
             },
-            thumbnail: Some(super::super::stock::thumbnail(super::super::stock::SPOTIFAST)),
+            thumbnail: Some(super::super::stock::thumbnail(
+                super::super::stock::SPOTIFAST,
+            )),
         })
 }
 

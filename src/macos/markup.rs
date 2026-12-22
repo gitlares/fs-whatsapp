@@ -44,7 +44,6 @@ extern "C" fn finished(token: *mut c_void, pixels: *const u8, width: usize, heig
                 width,
                 height,
                 rgba: rgba.into(),
-                texture: None,
             })
         };
     let _ = sender.send(picture);

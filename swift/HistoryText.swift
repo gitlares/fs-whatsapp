@@ -1,4 +1,47 @@
 import AppKit
+import CoreText
+
+// One shared set of fonts per choice. Only selecting Inter loads its
+// resource. The system font remains the default for the rest of the app.
+final class HistoryFonts {
+    static let system = HistoryFonts()
+    static let inter: HistoryFonts = {
+        if let url = Bundle.main.url(forResource: "InterVariable", withExtension: "ttf") {
+            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
+        if let variable = NSFont(name: "InterVariable", size: 13.5) {
+            return HistoryFonts(.variable(variable.fontDescriptor))
+        }
+        if NSFont(name: "Inter-Regular", size: 13.5) != nil { return HistoryFonts(.installed) }
+        return HistoryFonts.system
+    }()
+
+    private enum Family { case variable(NSFontDescriptor), installed }
+    private let family: Family?
+    private struct Key: Hashable { let size, weight: CGFloat }
+    private var faces: [Key: NSFont] = [:]
+
+    private init(_ family: Family? = nil) { self.family = family }
+
+    func font(ofSize size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        guard let family else { return NSFont.systemFont(ofSize: size, weight: weight) }
+        let key = Key(size: size, weight: weight.rawValue)
+        if let existing = faces[key] { return existing }
+        let selected: NSFont?
+        if case let .variable(base) = family {
+            let axis = weight == .bold ? 700 : weight == .semibold ? 600 : weight == .medium ? 500 : 400
+            // OpenType 'wght' variation axis.
+            let face = base.addingAttributes([.variation: [NSNumber(value: 0x77676874): NSNumber(value: axis)]])
+            selected = NSFont(descriptor: face, size: size)
+        } else {
+            let style = weight == .bold ? "Bold" : weight == .semibold ? "SemiBold" : weight == .medium ? "Medium" : "Regular"
+            selected = NSFont(name: "Inter-" + style, size: size)
+        }
+        let font = selected ?? NSFont.systemFont(ofSize: size, weight: weight)
+        faces[key] = font
+        return font
+    }
+}
 
 extension FSHStr {
     // Newlines embedded in a message or a quoted preview are not row boundaries.
@@ -320,8 +363,9 @@ final class HistoryText: NSTextView {
     private var hoverKey: UInt64 = 0
     private weak var forwardControl: NSView?
     private var styles: [Int: NSParagraphStyle] = [:]
-    private let bodyFont = NSFont.systemFont(ofSize: 13.5)
-    private let timeFont = NSFont.systemFont(ofSize: 10.5)
+    var fonts = HistoryFonts.system
+    private var bodyFont: NSFont { fonts.font(ofSize: 13.5) }
+    private var timeFont: NSFont { fonts.font(ofSize: 10.5) }
     private let centered: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
         p.alignment = .center
@@ -451,7 +495,7 @@ final class HistoryText: NSTextView {
         let mention = span.flags & 16 != 0
         let mono = span.flags & 8 != 0
         var font = mono ? NSFont.monospacedSystemFont(ofSize: size * 0.95, weight: .regular)
-                        : NSFont.systemFont(ofSize: size, weight: mention || span.flags & 1 != 0 ? .bold : .regular)
+                        : fonts.font(ofSize: size, weight: mention || span.flags & 1 != 0 ? .bold : .regular)
         if span.flags & 2 != 0 { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
         let color = quoted ? ink.withAlphaComponent(0.85) : span.link != 0 ? link : mention ? accent : span.flags & 32 != 0 ? dim : ink
         var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
@@ -483,7 +527,7 @@ final class HistoryText: NSTextView {
             let key = NSNumber(value: item.key)
             if item.kind != 0 {
                 chunk.append(NSAttributedString(string: item.text.inline + "\n", attributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                    .font: fonts.font(ofSize: 11.5, weight: .semibold),
                     .foregroundColor: historyColor(f.pill_text), .paragraphStyle: centered,
                     .rowKey: key, .rowKind: 2]))
                 continue
@@ -495,7 +539,7 @@ final class HistoryText: NSTextView {
                 p.append(NSAttributedString(string: value, attributes: [.font: font, .foregroundColor: color]))
             }
             if item.name.len > 0 {
-                add(item.name.inline + "\u{2028}", .systemFont(ofSize: 12, weight: .semibold),
+                add(item.name.inline + "\u{2028}", fonts.font(ofSize: 12, weight: .semibold),
                     historyColor(item.name_rgba))
             }
             let choices = UnsafeBufferPointer(start: item.choices, count: item.choice_count)
@@ -503,7 +547,7 @@ final class HistoryText: NSTextView {
             let shared = choices.first.map { (11...16).contains($0.kind) } ?? false
             func choice(_ record: FSHChoice) {
                 hasChoices = true
-                let cell = HistoryChoice(record, ink: ink, dim: dim, accent: accent, link: link)
+                let cell = HistoryChoice(record, ink: ink, dim: dim, accent: accent, link: link, fonts: fonts)
                 cell.fit(bounds.width)
                 let attachment = NSTextAttachment(data: nil, ofType: nil)
                 attachment.attachmentCell = cell
@@ -513,14 +557,14 @@ final class HistoryText: NSTextView {
             let call = item.flags & 16 != 0
             let hasReactions = item.reactions.len > 0
             func panel(_ kind: HistoryPanel.Kind, body: NSAttributedString = NSAttributedString(string: "")) {
-                let cell = HistoryPanel(kind, item: item, frame: f, body: body)
+                let cell = HistoryPanel(kind, item: item, frame: f, body: body, fonts: fonts)
                 cell.fit(bounds.width)
                 let attachment = NSTextAttachment(data: nil, ofType: nil)
                 attachment.attachmentCell = cell
                 p.append(NSAttributedString(attachment: attachment))
             }
             if item.forwarded.len > 0 {
-                let font = NSFontManager.shared.convert(NSFont.systemFont(ofSize: 12.5), toHaveTrait: .italicFontMask)
+                let font = NSFontManager.shared.convert(fonts.font(ofSize: 12.5), toHaveTrait: .italicFontMask)
                 let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
                     .applying(.init(paletteColors: [dim]))
                 if let icon = NSImage(systemSymbolName: "arrowshape.turn.up.right", accessibilityDescription: nil)?
@@ -547,15 +591,15 @@ final class HistoryText: NSTextView {
                     let tiles = items[index..<end].compactMap { row -> HistoryMedia? in
                         guard let m = row.media else { return nil }
                         if row.key != item.key { albumParents[row.key] = item.key }
-                        return HistoryMedia(m.pointee, key: row.key, ink: ink, dim: dim, accent: accent)
+                        return HistoryMedia(m.pointee, key: row.key, ink: ink, dim: dim, accent: accent, fonts: fonts)
                     }
-                    let album = HistoryAlbum(tiles, frame: f)
+                    let album = HistoryAlbum(tiles, frame: f, fonts: fonts)
                     album.fit(bounds.width)
                     attachment.attachmentCell = album
                     if album.hasActions { controls = HistoryAlbumControls(album) }
                     next = end
                 } else {
-                    let cell = HistoryMedia(card.pointee, key: item.key, ink: ink, dim: dim, accent: accent)
+                    let cell = HistoryMedia(card.pointee, key: item.key, ink: ink, dim: dim, accent: accent, fonts: fonts)
                     cell.fit(bounds.width)
                     attachment.attachmentCell = cell
                 }
@@ -569,10 +613,10 @@ final class HistoryText: NSTextView {
                 var card: HistorySharedCard?
                 if shared {
                     hasChoices = true
-                    let cell = HistorySharedCard(choices, ink: ink, dim: dim, accent: accent, link: link)
+                    let cell = HistorySharedCard(choices, ink: ink, dim: dim, accent: accent, link: link, fonts: fonts)
                     card = cell
                 } else if item.span_count == 0 {
-                    add(item.text.inline, poll ? .systemFont(ofSize: 14, weight: .semibold) : bodyFont, ink)
+                    add(item.text.inline, poll ? fonts.font(ofSize: 14, weight: .semibold) : bodyFont, ink)
                 } else {
                     for span in UnsafeBufferPointer(start: item.spans, count: item.span_count) {
                         appendSpan(span, to: p, dim: dim, link: link, accent: accent)
@@ -593,7 +637,7 @@ final class HistoryText: NSTextView {
                 if item.slide_count > 0 {
                     hasCarousels = true
                     let cell = HistoryCarousel(item: item, fill: fills[Int(item.own)], ink: ink,
-                                               dim: dim, accent: accent, link: link) { slide in
+                                               dim: dim, accent: accent, link: link, fonts: fonts) { slide in
                         let body = NSMutableAttributedString()
                         for span in UnsafeBufferPointer(start: slide.spans, count: slide.span_count) {
                             self.appendSpan(span, to: body, dim: dim, link: link, accent: self.accent)

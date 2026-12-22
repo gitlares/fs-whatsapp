@@ -94,7 +94,7 @@ pub(super) fn select(app: &mut App, id: String) {
 }
 
 /// What AppKit's chips, chat menu and colour panel sent since the last frame,
-/// applied as the egui chips and menu rows apply their own clicks.
+/// applied to the account that owns each action.
 pub fn apply_native(app: &mut App) {
     for click in native::take_clicks() {
         match click {

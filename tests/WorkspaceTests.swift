@@ -6,7 +6,9 @@ private func submitFixture(_ target: UnsafeMutableRawPointer, _ bytes: UnsafePoi
     submissions += 1
 }
 private var newChatClicks = 0
-private func newChat() { newChatClicks += 1 }
+private func sidebarClick(_ kind: Int32, _ text: UnsafePointer<UInt8>?, _ count: Int) {
+    if kind == 2 { newChatClicks += 1 }
+}
 private var repaints = 0
 private func wake() { repaints += 1 }
 
@@ -93,22 +95,29 @@ struct WorkspaceTests {
         check(352)
 
         // The same button survives layout changes and leaves no hit target under the viewer.
-        let icon = Array(#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="20" height="20"/></svg>"#.utf8)
-        let label = Array("New chat (⌘N)".utf8)
         let ink: [UInt8] = [54, 72, 90, 255]
-        let slot = [300.0, 12, 36, 18, Double(window.backingScaleFactor)]
         for focused in [false, true] {
-            precondition(fsNewChat(sidebar!, slot, focused, ink, ink, icon, icon.count, label, label.count, newChat))
+            let header: [String: Any] = [
+                "rect": [52, 0, 300, 600], "title": "Chats", "back": false, "backTitle": "Back",
+                "symbol": "square.and.pencil", "tip": "New chat (⌘N)", "query": "Ada", "hint": "Search",
+                "search": true, "focus": focused, "clear": "Clear", "top": 160,
+                "text": ink, "secondary": ink, "fill": ink, "accent": ink
+            ]
+            let data = try! JSONSerialization.data(withJSONObject: header)
+            data.withUnsafeBytes { bytes in
+                fsChatSidebar(sidebar!, window.backingScaleFactor,
+                              bytes.bindMemory(to: UInt8.self).baseAddress, data.count, sidebarClick)
+            }
         }
-        let controls = list.subviews.compactMap { $0 as? NSButton }
+        let controls = list.subviews.flatMap { $0.subviews }.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
         precondition(controls.count == 1)
         let compose = controls[0]
-        precondition(compose.frame == NSRect(x: 300, y: 12, width: 36, height: 36))
-        precondition(compose.toolTip == "New chat (⌘N)" && compose.image?.size.width == 18)
+        precondition(compose.frame == NSRect(x: 256, y: 15, width: 30, height: 30))
+        precondition(compose.toolTip == "New chat (⌘N)" && compose.image != nil)
         compose.performClick(nil)
         precondition(newChatClicks == 1)
-        precondition(fsNewChat(sidebar!, nil, false, nil, nil, nil, 0, nil, 0, newChat))
-        precondition(compose.superview == nil)
+        fsChatSidebar(sidebar!, window.backingScaleFactor, nil, 0, sidebarClick)
+        precondition(compose.isHiddenOrHasHiddenAncestor)
 
         // Exercise the real AppKit targets, including removal on transition.
         let names = ["Locked","Enter","Password","Unlock","Forgot","Confirm","Warning","Cancel","Remove"]

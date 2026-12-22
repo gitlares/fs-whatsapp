@@ -1,11 +1,5 @@
-//! The info panel's overview as one native scrolling column
-//! (`info_column.m`). `ui::info::native` describes the page as JSON items with
-//! ids and applies a click as the actions its id stands for; `ui::info` still
-//! draws the pane's header and reserves the column's rectangle; AppKit draws
-//! and scrolls the page. Headless fixtures,
-//! an overlaid panel and every state the column has no control for (an editor
-//! open, a group's admin rows, a community's section) keep the egui page,
-//! which stays the reference.
+//! Per-window AppKit inspector. Rust owns actions and search results, AppKit
+//! owns the scroll view, controls and the bounded preview cache.
 use crate::macos::WindowHost;
 use std::{cell::RefCell, collections::HashSet, ffi::c_void};
 
@@ -24,6 +18,7 @@ unsafe extern "C" {
     ) -> bool;
     fn fs_info_column_image(key: *const std::ffi::c_char, bytes: *const u8, len: usize);
     fn fs_info_column_forget();
+    fn fs_info_column_drop_image(key: *const std::ffi::c_char);
     fn fs_info_column_remove();
     #[cfg(feature = "demo")]
     fn fs_info_column_probe(
@@ -111,22 +106,13 @@ pub fn sync(ppp: f32, inspector: WindowHost<'_>, window: WindowHost<'_>, covered
     } else {
         inspector
     };
-    let Some(view) = host.view() else {
-        return;
-    };
-    with(|state| state.host = view as usize);
+
     let Some(pending) = with(|state| state.pending.take().filter(|_| !covered)) else {
-        if with(|state| state.exists) {
-            // SAFETY: takes the column this module added off the window.
-            unsafe { fs_info_column_remove() };
-            with(|state| {
-                state.exists = false;
-                state.sent.clear();
-                state.key.clear();
-            });
-        }
+        close();
         return;
     };
+    let Some(view) = host.view() else { return };
+    with(|state| state.host = view as usize);
     if with(|state| state.key != pending.key) {
         // SAFETY: drops the pictures of the page that went.
         unsafe { fs_info_column_forget() };
@@ -135,6 +121,21 @@ pub fn sync(ppp: f32, inspector: WindowHost<'_>, window: WindowHost<'_>, covered
             state.key.clone_from(&pending.key);
         });
     }
+    // A refresh or a new search can remove images without changing the
+    // page. Compare the final snapshot only, even if the worker refreshed
+    // several times between display passes.
+    with(|state| {
+        state.sent.retain(|key| {
+            if pending.images.iter().any(|(name, _)| name == key) {
+                return true;
+            }
+            if let Ok(name) = std::ffi::CString::new(key.as_str()) {
+                // SAFETY: AppKit borrows the key until the call returns.
+                unsafe { fs_info_column_drop_image(name.as_ptr()) };
+            }
+            false
+        });
+    });
     for (key, bytes) in &pending.images {
         if with(|state| state.sent.insert(key.clone()))
             && let Ok(name) = std::ffi::CString::new(key.as_str())

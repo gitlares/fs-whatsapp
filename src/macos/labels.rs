@@ -1,10 +1,9 @@
 //! The chat list's chip rows (the built-in filters, then the labels) as AppKit
 //! views of one type, the chat menu's labels as a native menu. Rust still
-//! owns the labels, the selection and every action: `ui::labels` lays the chip
-//! row out and scrolls it as before and describes each chip as plain data, one
-//! transparent view draws them with CoreGraphics and answers the pointer, the
+//! owns the labels, selection and actions. One transparent view per row lays
+//! the chips out, draws them with CoreGraphics and handles scrolling, the pointer, the
 //! cursor and VoiceOver, and a click comes back as the label's id for the same
-//! `Action::SelectLabel` the egui chip pushed. The row's background is the
+//! `Action::SelectLabel`. The row's background is the
 //! window's own material, so the fade over the right edge is cut out of the
 //! chips instead of painted over them.
 #[cfg(test)]
@@ -31,7 +30,7 @@ pub(crate) struct Style {
 }
 
 /// One chip, or the manage button, as the view draws it. Rectangles are in
-/// egui points, in the window.
+/// logical points, in the window.
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub(crate) struct Item {
     /// The label's id; empty for the manage button.
@@ -65,7 +64,7 @@ pub(crate) struct Frame {
     pub row: Row,
     /// The row's visible part: the view covers exactly this.
     pub rect: [f32; 4],
-    /// Laid out but not shown: egui draws the chips this frame.
+    /// Laid out but not shown: the list is covered.
     pub hidden: bool,
     /// The row scrolls on past its right edge.
     pub fade: Option<f32>,
@@ -129,7 +128,6 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
 }
 
-/// Whether the row's view exists, so that a frame may leave the chips to it.
 pub(crate) fn ready(row: Row) -> bool {
     with(|state| state.exists[row as usize])
 }
@@ -205,18 +203,6 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
     }
     for row in ROWS {
         sync_row(ppp, view, row);
-    }
-}
-
-fn mark_ready(slot: usize, ok: bool) {
-    let created = with(|state| {
-        let created = ok && !state.exists[slot];
-        state.exists[slot] = ok;
-        created
-    });
-    if created {
-        // The first frame had to draw the chips itself; the next leaves them.
-        super::wake_process();
     }
 }
 
@@ -300,8 +286,10 @@ fn sync_row(ppp: f32, view: *mut c_void, row: Row) {
     }
     let ok =
         crate::swift_bridge::filter_row_host(row).present(view as u64, filter_data(frame, ppp));
-    with(|state| state.filter_frames[slot] = ok.then_some(key));
-    mark_ready(slot, ok);
+    with(|state| {
+        state.filter_frames[slot] = ok.then_some(key);
+        state.exists[slot] = ok;
+    });
 }
 
 /// Release the old window's repaint handle and the view before the shell reopens.

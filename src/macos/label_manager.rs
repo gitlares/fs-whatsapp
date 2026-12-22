@@ -57,7 +57,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
 }
 
-/// Whether the sheet is up, so the egui dialog stays out of its way.
+/// Whether the sheet currently owns the dialog.
 pub(crate) fn live() -> bool {
     with(|state| state.live)
 }
@@ -191,7 +191,7 @@ fn finish_sync(up: bool, key: (usize, u64)) {
         created
     });
     if created {
-        // The first frame drew egui's dialog; the next leaves it to the sheet.
+        // Update keyboard routing after the sheet takes focus.
         super::wake_process();
     }
 }

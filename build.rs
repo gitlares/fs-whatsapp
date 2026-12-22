@@ -13,12 +13,10 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Quartz");
     println!("cargo:rerun-if-changed=src/macos/markup.m");
     println!("cargo:rerun-if-changed=src/macos/video.m");
-    println!("cargo:rerun-if-changed=src/macos/chat_search.m");
     println!("cargo:rerun-if-changed=src/macos/chat_list.m");
     println!("cargo:rerun-if-changed=src/macos/chat_list.h");
     println!("cargo:rerun-if-changed=src/macos/rail.m");
     println!("cargo:rerun-if-changed=src/macos/header.m");
-    println!("cargo:rerun-if-changed=src/macos/call_controls.m");
     println!("cargo:rerun-if-changed=src/macos/composer.m");
     println!("cargo:rerun-if-changed=src/macos/settings.m");
     println!("cargo:rerun-if-changed=src/macos/sheet.m");
@@ -26,11 +24,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/emoji_panel.m");
     let mut native = cc::Build::new();
     native
-        .file("src/macos/chat_search.m")
         .file("src/macos/chat_list.m")
         .file("src/macos/rail.m")
         .file("src/macos/header.m")
-        .file("src/macos/call_controls.m")
         .file("src/macos/composer.m")
         .file("src/macos/settings.m")
         .file("src/macos/sheet.m")

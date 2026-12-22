@@ -412,31 +412,6 @@ pub(crate) fn inspect<R>(
     with(|state| read(state.page.as_ref().map(|(_, v)| v), &state.pending))
 }
 
-#[cfg(test)]
-pub(crate) fn press_button(title: &str) {
-    let event = inspect(|_, cards| {
-        for frame in cards.iter().flatten() {
-            for (row, settings) in frame.rows.iter().enumerate() {
-                for (ctl, control) in settings.ctls.iter().enumerate() {
-                    if control.enabled
-                        && matches!(&control.kind, Kind::Button { title: text } if text == title)
-                    {
-                        assert!(control.access.contains(title));
-                        return Event {
-                            slot: frame.slot,
-                            row,
-                            ctl,
-                            change: Change::Index(0),
-                        };
-                    }
-                }
-            }
-        }
-        panic!("missing enabled settings button {title}")
-    });
-    with(|state| state.events.push(event));
-}
-
 /// Build the entire scroll document before making a requested field first responder.
 pub fn sync(app: &crate::app::App, ppp: f32, host: WindowHost<'_>) {
     let Some(view) = host.view() else { return };

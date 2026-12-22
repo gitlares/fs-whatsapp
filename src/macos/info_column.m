@@ -1,24 +1,39 @@
-// The info panel's overview as one native scrolling column: the picture, the
-// name and details, the action buttons, the media row with its pictures, the
-// members or groups in common, and Leave. Rust describes the page as JSON
-// (items with ids), says where it goes, and applies a click as the actions
-// its id stands for; this file draws and scrolls. The column is transparent:
-// egui paints the pane's colour under it, and the window's own material shows
-// through where the window uses it. Controls are AppKit's (buttons, menus,
-// labels, symbols), so the system supplies hover, focus, VoiceOver and, on
-// macOS 26, the glass of its buttons.
-
+// The inspector shares one AppKit scroll view across contact, media,
+// administrative and notes pages. Rust resolves the events from each page.
 #import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
 
 typedef void (*FSINotify)(const uint8_t *id, size_t len);
 
 static CGFloat const kMargin = 14;
+extern void *fs_info_control(const void *, double, FSINotify);
+
+static NSView *controlView(NSDictionary *spec, CGFloat width, FSINotify notify) {
+    return CFBridgingRelease(fs_info_control((__bridge const void *)spec, width, notify));
+}
+
+// Never decode a full-resolution photo for a 110-point tile.
+static NSImage *thumbnail(CGImageSourceRef source, NSUInteger pixels) {
+    if (!source) return nil;
+    NSDictionary *options = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(pixels),
+    };
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!image) return nil;
+    NSImage *result = [[NSImage alloc] initWithCGImage:image size:NSZeroSize];
+    CGImageRelease(image);
+    return result;
+}
+
 
 // ---------------------------------------------------------------- avatar
 
 @interface FSIAvatar : NSView
 @property (nonatomic, copy) NSString *initial;
-@property (nonatomic, strong) NSImage *picture;
+@property (nonatomic, copy) NSImage *(^picture)(void);
 @property (nonatomic, strong) NSColor *tint;
 @end
 
@@ -26,10 +41,11 @@ static CGFloat const kMargin = 14;
 - (BOOL)isFlipped { return NO; }
 - (void)drawRect:(NSRect)dirty {
     NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:self.bounds];
-    if (self.picture) {
+    NSImage *image = self.picture ? self.picture() : nil;
+    if (image) {
         [NSGraphicsContext saveGraphicsState];
         [circle addClip];
-        [self.picture drawInRect:self.bounds fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
+        [image drawInRect:self.bounds fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
         [NSGraphicsContext restoreGraphicsState];
         return;
     }
@@ -83,7 +99,15 @@ static CGFloat const kMargin = 14;
     [wash setFill];
     [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, -self.bleed, 0) xRadius:6 yRadius:6] fill];
 }
-- (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)acceptsFirstResponder { return self.rid.length > 0; }
+- (void)keyDown:(NSEvent *)event {
+    if (event.keyCode == 36 || event.keyCode == 49) { [self accessibilityPerformPress]; return; }
+    [super keyDown:event];
+}
+- (BOOL)becomeFirstResponder {
+    [self scrollRectToVisible:self.bounds];
+    return [super becomeFirstResponder];
+}
 - (BOOL)isAccessibilityElement { return YES; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityButtonRole; }
 - (BOOL)accessibilityPerformPress { if (self.click) self.click(self.rid); return YES; }
@@ -91,7 +115,7 @@ static CGFloat const kMargin = 14;
 
 // The thumbnail of a picture or video.
 @interface FSIThumb : FSIRow
-@property (nonatomic, strong) NSImage *image;
+@property (nonatomic, copy) NSImage *(^picture)(void);
 @property (nonatomic, assign) BOOL video;
 @property (nonatomic, copy) NSString *seconds;
 @end
@@ -100,12 +124,13 @@ static CGFloat const kMargin = 14;
     NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:6 yRadius:6];
     [NSGraphicsContext saveGraphicsState];
     [shape addClip];
-    if (self.image) {
+    NSImage *image = self.picture ? self.picture() : nil;
+    if (image) {
         // Cover the square: the longer side is cropped at both ends.
-        NSSize s = self.image.size;
+        NSSize s = image.size;
         CGFloat side = MIN(s.width, s.height);
         NSRect from = NSMakeRect((s.width - side) / 2, (s.height - side) / 2, side, side);
-        [self.image drawInRect:self.bounds fromRect:from operation:NSCompositingOperationSourceOver fraction:1
+        [image drawInRect:self.bounds fromRect:from operation:NSCompositingOperationSourceOver fraction:1
                 respectFlipped:YES hints:nil];
     } else {
         [NSColor.quaternaryLabelColor setFill];
@@ -146,6 +171,10 @@ static CGFloat const kMargin = 14;
 @end
 
 @interface FSIColumn : NSObject <NSTextViewDelegate, NSSearchFieldDelegate>
+@property (nonatomic, strong) FSIDocument *pane;
+@property (nonatomic, strong) NSView *header;
+@property (nonatomic, copy) NSDictionary *headerSpec;
+@property (nonatomic, strong) NSView *fields;
 @property (nonatomic, strong) NSSearchField *search;
 @property (nonatomic, strong) NSScrollView *editor;
 @property (nonatomic, strong) NSScrollView *scroll;
@@ -153,6 +182,7 @@ static CGFloat const kMargin = 14;
 @property (nonatomic, assign) FSINotify notify;
 @property (nonatomic, copy) NSData *last;
 @property (nonatomic, copy) NSString *key;
+@property (nonatomic, copy) NSString *owner;
 @property (nonatomic, assign) CGFloat laidWidth;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSData *> *blobs;
 @property (nonatomic, strong) NSCache<NSString *, NSImage *> *pictures;
@@ -171,12 +201,13 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
     self.notify(d.bytes, d.length);
 }
 
-- (NSImage *)pictureAt:(NSString *)path {
+- (NSImage *)pictureAt:(NSString *)path pixels:(NSUInteger)pixels {
     if (!path.length) return nil;
-    NSImage *image = [self.pictures objectForKey:path];
+    NSString *key = [NSString stringWithFormat:@"%lu:%@", (unsigned long)pixels, path];
+    NSImage *image = [self.pictures objectForKey:key];
     if (!image) {
-        image = [[NSImage alloc] initWithContentsOfFile:path];
-        if (image) [self.pictures setObject:image forKey:path];
+        image = thumbnail(CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL), pixels);
+        if (image) [self.pictures setObject:image forKey:key];
     }
     return image;
 }
@@ -186,7 +217,7 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
     if (!data) return nil;
     NSImage *image = [self.pictures objectForKey:key];
     if (!image) {
-        image = [[NSImage alloc] initWithData:data];
+        image = thumbnail(CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL), 256);
         if (image) [self.pictures setObject:image forKey:key];
     }
     return image;
@@ -211,6 +242,10 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
     button.bezelStyle = NSBezelStyleRounded;
     button.controlSize = NSControlSizeLarge;
     button.identifier = str(b[@"id"]);
+    if ([b[@"selected"] boolValue]) {
+        button.bezelColor = NSColor.controlAccentColor;
+        button.accessibilityValue = @YES;
+    }
     button.enabled = b[@"enabled"] ? [b[@"enabled"] boolValue] : YES;
     button.accessibilityLabel = str(b[@"title"]);
     [button sizeToFit];
@@ -222,6 +257,7 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
 - (FSIRow *)rowAt:(CGFloat)y width:(CGFloat)w height:(CGFloat)h id:(NSString *)rid label:(NSString *)label {
     FSIRow *row = [[FSIRow alloc] initWithFrame:NSMakeRect(kMargin, y, w - 2 * kMargin, h)];
     row.rid = rid;
+    row.identifier = rid;
     row.bleed = 6;
     __weak FSIColumn *weak = self;
     row.click = ^(NSString *r) { [weak send:r]; };
@@ -242,17 +278,26 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
         [self send:[view.identifier stringByAppendingString:view.string]];
 }
 
+// Links carry only page-local action identifiers. Let the app decide
+// whether a target may be opened, even after a chat switch.
+- (BOOL)textView:(NSTextView *)view clickedOnLink:(id)link atIndex:(NSUInteger)index {
+    [self send:str(link)];
+    return YES;
+}
+
 // Lays the page out for `width`. Returns the height.
 - (CGFloat)layout:(NSDictionary *)model width:(CGFloat)w {
     // Keep the actual editor and field editor mounted while results arrive,
     // including during marked-text input and while resizing the pane.
     NSDictionary *first = [model[@"items"] firstObject];
     NSString *control = str(first[@"id"]);
+    if (![self.fields.identifier isEqual:control]) self.fields = nil;
     if (![self.search.identifier isEqual:control]) self.search = nil;
     if (![self.editor.identifier isEqual:control]) self.editor = nil;
     for (NSView *v in [self.doc.subviews copy]) {
-        if (v != self.search && v != self.editor) [v removeFromSuperview];
+        if (v != self.search && v != self.editor && v != self.fields) [v removeFromSuperview];
     }
+    __weak FSIColumn *provider = self;
     CGFloat y = 12;
     CGFloat inner = MAX(1, w - 2 * kMargin);
     CGFloat gap = 8;
@@ -260,7 +305,21 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
         NSString *t = str(item[@"t"]);
         CGFloat extra = [item[@"space"] doubleValue];
         y += extra;
-        if ([t isEqual:@"search"]) {
+        if ([t isEqual:@"fields"]) {
+            BOOL fresh = !self.fields;
+            if (fresh) {
+                self.fields = controlView(item, inner, self.notify);
+                [self.doc addSubview:self.fields];
+            }
+            self.fields.frame = NSMakeRect(kMargin, y, inner, NSHeight(self.fields.frame));
+            if (fresh) [self.fields.window makeFirstResponder:self.fields.subviews.firstObject];
+            y += NSHeight(self.fields.frame) + gap;
+        } else if ([t isEqual:@"permission"]) {
+            NSView *toggle = controlView(item, inner, self.notify);
+            [toggle setFrameOrigin:NSMakePoint(kMargin, y)];
+            [self.doc addSubview:toggle];
+            y += NSHeight(toggle.frame) + gap;
+        } else if ([t isEqual:@"search"]) {
             if (!self.search) {
                 self.search = [[NSSearchField alloc] initWithFrame:NSZeroRect];
                 self.search.identifier = control;
@@ -328,7 +387,8 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
             NSString *name = str(item[@"name"]);
             avatar.initial = name.length ? [[name substringToIndex:[name rangeOfComposedCharacterSequenceAtIndex:0].length] uppercaseString] : @"";
             avatar.tint = [NSColor colorWithHue:(str(item[@"seed"]).hash % 360) / 360.0 saturation:0.55 brightness:0.72 alpha:1];
-            avatar.picture = [self pictureAt:str(item[@"path"])];
+            NSString *path = str(item[@"path"]);
+            avatar.picture = ^{ return [provider pictureAt:path pixels:400]; };
             [self.doc addSubview:avatar];
             NSString *action = str(item[@"id"]);
             if (action.length) {
@@ -452,18 +512,35 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
             [self.doc addSubview:l];
             y += 16 + 4;
         } else if ([t isEqual:@"description"]) {
-            NSString *text = str(item[@"text"]);
-            NSTextField *l = [NSTextField wrappingLabelWithString:text];
-            l.font = [NSFont systemFontOfSize:13.5];
+            NSTextView *l = [[NSTextView alloc] initWithFrame:NSMakeRect(kMargin, y, inner, 1)];
+            l.drawsBackground = NO;
+            l.editable = NO;
             l.selectable = YES;
-            l.preferredMaxLayoutWidth = inner;
-            NSSize full = [l sizeThatFits:NSMakeSize(inner, CGFLOAT_MAX)];
-            NSInteger lines = [item[@"lines"] integerValue];
-            BOOL expanded = [item[@"expanded"] boolValue];
-            CGFloat line = ceil([l.font ascender] - [l.font descender] + [l.font leading]);
-            BOOL clamped = !expanded && lines > 0 && full.height > line * lines + 1;
-            CGFloat height = clamped ? ceil(line * lines) : ceil(full.height);
-            if (clamped) { l.maximumNumberOfLines = lines; l.lineBreakMode = NSLineBreakByTruncatingTail; }
+            l.delegate = self;
+            l.textContainerInset = NSZeroSize;
+            l.textContainer.lineFragmentPadding = 0;
+            l.textContainer.containerSize = NSMakeSize(inner, CGFLOAT_MAX);
+            for (NSDictionary *run in item[@"runs"]) {
+                NSFontWeight weight = [run[@"bold"] boolValue] ? NSFontWeightSemibold : NSFontWeightRegular;
+                NSFont *font = [run[@"mono"] boolValue] ? [NSFont monospacedSystemFontOfSize:13.5 weight:weight] :
+                    [NSFont systemFontOfSize:13.5 weight:weight];
+                if ([run[@"italic"] boolValue]) font = [NSFontManager.sharedFontManager convertFont:font toHaveTrait:NSItalicFontMask];
+                NSMutableDictionary *attrs = [@{NSFontAttributeName:font, NSForegroundColorAttributeName:NSColor.labelColor} mutableCopy];
+                if ([run[@"strike"] boolValue]) attrs[NSStrikethroughStyleAttributeName] = @(NSUnderlineStyleSingle);
+                if (str(run[@"link"]).length) attrs[NSLinkAttributeName] = str(run[@"link"]);
+                [l.textStorage appendAttributedString:[[NSAttributedString alloc] initWithString:str(run[@"text"]) attributes:attrs]];
+            }
+            NSLayoutManager *manager = l.layoutManager;
+            [manager ensureLayoutForTextContainer:l.textContainer];
+            CGFloat height = ceil([manager usedRectForTextContainer:l.textContainer].size.height);
+            CGFloat maxHeight = [manager defaultLineHeightForFont:[NSFont systemFontOfSize:13.5]] * [item[@"lines"] integerValue];
+            BOOL clamped = ![item[@"expanded"] boolValue] && height > maxHeight + 1;
+            if (clamped) {
+                l.textContainer.maximumNumberOfLines = [item[@"lines"] integerValue];
+                l.textContainer.lineBreakMode = NSLineBreakByTruncatingTail;
+                height = ceil(maxHeight);
+            }
+            l.verticallyResizable = NO;
             l.frame = NSMakeRect(kMargin, y, inner, height);
             [self.doc addSubview:l];
             y += height + 4;
@@ -478,25 +555,27 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
                 [self.doc addSubview:more];
                 y += 20 + 4;
             }
-        } else if ([t isEqual:@"media"]) {
-            FSIRow *row = [self rowAt:y width:w height:36 id:str(item[@"id"]) label:str(item[@"title"])];
-            NSTextField *title = [self label:str(item[@"title"]) size:13.5 weight:NSFontWeightRegular colour:NSColor.secondaryLabelColor];
-            title.frame = NSMakeRect(0, 9, row.frame.size.width - 60, 18);
-            NSImageView *chevron = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"chevron.right" accessibilityDescription:nil]];
-            chevron.contentTintColor = NSColor.tertiaryLabelColor;
-            chevron.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightSemibold];
-            chevron.frame = NSMakeRect(row.frame.size.width - 16, 9, 16, 18);
-            [row addSubview:title];
-            [row addSubview:chevron];
-            NSString *detail = str(item[@"detail"]);
-            if (detail.length) {
-                NSTextField *count = [self label:detail size:13 weight:NSFontWeightRegular colour:NSColor.tertiaryLabelColor];
-                count.alignment = NSTextAlignmentRight;
-                count.frame = NSMakeRect(row.frame.size.width - 16 - 52, 9, 50, 18);
-                [row addSubview:count];
+        } else if ([t isEqual:@"media"] || [t isEqual:@"grid"]) {
+            if ([t isEqual:@"media"]) {
+                FSIRow *row = [self rowAt:y width:w height:36 id:str(item[@"id"]) label:str(item[@"title"])];
+                NSTextField *title = [self label:str(item[@"title"]) size:13.5 weight:NSFontWeightRegular colour:NSColor.secondaryLabelColor];
+                title.frame = NSMakeRect(0, 9, row.frame.size.width - 60, 18);
+                NSImageView *chevron = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"chevron.right" accessibilityDescription:nil]];
+                chevron.contentTintColor = NSColor.tertiaryLabelColor;
+                chevron.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightSemibold];
+                chevron.frame = NSMakeRect(row.frame.size.width - 16, 9, 16, 18);
+                [row addSubview:title];
+                [row addSubview:chevron];
+                NSString *detail = str(item[@"detail"]);
+                if (detail.length) {
+                    NSTextField *count = [self label:detail size:13 weight:NSFontWeightRegular colour:NSColor.tertiaryLabelColor];
+                    count.alignment = NSTextAlignmentRight;
+                    count.frame = NSMakeRect(row.frame.size.width - 16 - 52, 9, 50, 18);
+                    [row addSubview:count];
+                }
+                [self.doc addSubview:row];
+                y += 36 + gap;
             }
-            [self.doc addSubview:row];
-            y += 36 + gap;
             NSArray *thumbs = item[@"thumbs"];
             if (thumbs.count) {
                 CGFloat cell = MIN((inner - 2 * 4) / 3.0, 110);
@@ -506,7 +585,10 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
                     thumb.rid = str(th[@"id"]);
                     __weak FSIColumn *weak = self;
                     thumb.click = ^(NSString *r) { [weak send:r]; };
-                    thumb.image = str(th[@"path"]).length ? [self pictureAt:str(th[@"path"])] : [self blobNamed:str(th[@"key"])];
+                    // Resolve only thumbnails that enter the viewport. Views
+                    // never pin a decoded image after the cache evicts it.
+                    NSString *path = str(th[@"path"]), *key = str(th[@"key"]);
+                    thumb.picture = ^{ return path.length ? [provider pictureAt:path pixels:256] : [provider blobNamed:key]; };
                     thumb.video = [th[@"video"] boolValue];
                     thumb.seconds = str(th[@"seconds"]);
                     thumb.accessibilityLabel = str(th[@"label"]);
@@ -524,9 +606,16 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
                 NSString *trimmed = [name hasPrefix:@"~"] ? [name substringFromIndex:1] : name;
                 avatar.initial = trimmed.length ? [[trimmed substringToIndex:[trimmed rangeOfComposedCharacterSequenceAtIndex:0].length] uppercaseString] : @"";
                 avatar.tint = [NSColor colorWithHue:(str(r[@"seed"]).hash % 360) / 360.0 saturation:0.55 brightness:0.72 alpha:1];
-                avatar.picture = [self pictureAt:str(r[@"avatar"])];
+                NSString *path = str(r[@"avatar"]);
+                avatar.picture = ^{ return [provider pictureAt:path pixels:64]; };
                 [row addSubview:avatar];
                 CGFloat end = row.frame.size.width - 4;
+                NSView *menu = nil;
+                if ([r[@"choices"] count]) {
+                    end -= 30;
+                    menu = controlView(@{@"t":@"menu", @"choices":r[@"choices"], @"label":name}, 30, self.notify);
+                    [menu setFrameOrigin:NSMakePoint(kMargin + end, y)];
+                }
                 NSString *tag = str(r[@"tag"]);
                 if (tag.length) {
                     NSTextField *pill = [self label:tag size:11.5 weight:NSFontWeightRegular colour:NSColor.controlAccentColor];
@@ -545,6 +634,7 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
                 label.frame = NSMakeRect(34, 6, MAX(20, end - 34), 18);
                 [row addSubview:label];
                 [self.doc addSubview:row];
+                if (menu) [self.doc addSubview:menu];
                 y += 30;
             }
             y += gap - 4;
@@ -560,7 +650,14 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class] ? v : @""; 
             glyph.frame = NSMakeRect(6, 6, 20, 20);
             [tile addSubview:glyph];
             NSTextField *label = [self label:str(item[@"title"]) size:13.5 weight:NSFontWeightMedium colour:NSColor.labelColor];
-            label.frame = NSMakeRect(42, 11, row.frame.size.width - 70, 18);
+            NSString *detail = str(item[@"detail"]);
+            label.frame = NSMakeRect(42, detail.length ? 2 : 11, row.frame.size.width - 70, 18);
+            if (detail.length) {
+                NSTextField *secondary = [self label:detail size:12 weight:NSFontWeightRegular colour:NSColor.secondaryLabelColor];
+                secondary.frame = NSMakeRect(42, 21, row.frame.size.width - 70, 16);
+                [row addSubview:secondary];
+                row.accessibilityHelp = detail;
+            }
             NSImageView *chevron = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"chevron.right" accessibilityDescription:nil]];
             chevron.contentTintColor = NSColor.tertiaryLabelColor;
             chevron.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightSemibold];
@@ -595,12 +692,15 @@ static FSIColumn *ensureColumn(void) {
     scroll.documentView = column.doc;
     scroll.hidden = YES;
     scroll.accessibilityLabel = @"Info";
+    column.pane = [[FSIDocument alloc] initWithFrame:NSZeroRect];
+    column.pane.wantsLayer = YES;
+    [column.pane addSubview:scroll];
     column.scroll = scroll;
     return column;
 }
 
 // Describes the column: shows, moves, rebuilds or hides it. `json` is the page,
-// `rect` and `clip` are in egui points (x, y, width, height), `ppp` its zoom.
+// Geometry is in global logical points. The canvas already offsets the inspector.
 bool fs_info_column(void *hostPtr, const uint8_t *json, size_t len, const double *rect, const double *clip,
                     double ppp, bool hidden, FSINotify notify) {
     NSView *host = (__bridge NSView *)hostPtr;
@@ -608,19 +708,26 @@ bool fs_info_column(void *hostPtr, const uint8_t *json, size_t len, const double
     column.notify = notify;
     NSScrollView *scroll = column.scroll;
     if (hidden || !json) {
-        scroll.hidden = YES;
-        return scroll.superview != nil;
+        column.pane.hidden = YES;
+        return column.pane.superview != nil;
     }
     if (!host.window) return false;
-    if (scroll.superview != host) [host addSubview:scroll positioned:NSWindowAbove relativeTo:nil];
+    if (column.pane.superview != host) [host addSubview:column.pane positioned:NSWindowAbove relativeTo:nil];
     CGFloat scale = ppp / host.window.backingScaleFactor;
     double r[4], c[4];
     for (int i = 0; i < 4; i++) { r[i] = rect[i] * scale; c[i] = clip[i] * scale; }
     CGFloat x0 = MAX(r[0], c[0]), y0 = MAX(r[1], c[1]);
     CGFloat x1 = MIN(r[0] + r[2], c[0] + c[2]), y1 = MIN(r[1] + r[3], c[1] + c[3]);
-    if (x1 <= x0 || y1 <= y0) { scroll.hidden = YES; return true; }
+    if (x1 <= x0 || y1 <= y0) { column.pane.hidden = YES; return true; }
     NSRect visible = NSMakeRect(x0, y0, x1 - x0, y1 - y0);
     if (!host.isFlipped) visible.origin.y = NSHeight(host.bounds) - NSMaxY(visible);
+    if (!NSEqualRects(column.pane.frame, visible)) column.pane.frame = visible;
+    column.pane.hidden = NO;
+    // The canvas uses physical AppKit points, its controls use the same
+    // application zoom as the transcript and the search inspector.
+    NSRect logical = NSMakeRect(0, 0, visible.size.width / scale, visible.size.height / scale);
+    if (!NSEqualRects(column.pane.bounds, logical)) column.pane.bounds = logical;
+    visible = NSMakeRect(0, 60, logical.size.width, MAX(0, logical.size.height - 60));
     if (!NSEqualRects(scroll.frame, visible)) scroll.frame = visible;
     scroll.hidden = NO;
     NSData *data = [NSData dataWithBytes:json length:len];
@@ -628,12 +735,31 @@ bool fs_info_column(void *hostPtr, const uint8_t *json, size_t len, const double
     if ([column.last isEqualToData:data] && fabs(column.laidWidth - width) < 0.01) return true;
     NSDictionary *model = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![model isKindOfClass:NSDictionary.class]) return true;
+    NSArray *panel = model[@"panel"];
+    if (panel.count == 4) {
+        column.pane.layer.backgroundColor = [NSColor colorWithSRGBRed:[panel[0] doubleValue]/255
+            green:[panel[1] doubleValue]/255 blue:[panel[2] doubleValue]/255 alpha:[panel[3] doubleValue]/255].CGColor;
+    }
     NSString *key = str(model[@"key"]);
     NSString *title = str(model[@"title"]);
     scroll.accessibilityLabel = title.length ? title : @"Info";
     NSPoint at = scroll.contentView.bounds.origin;
     column.last = data;
     column.laidWidth = width;
+    BOOL changedOwner = ![model[@"owner"] isEqual:column.owner];
+    if (changedOwner) {
+        column.fields = nil;
+        column.search = nil;
+        column.editor = nil;
+    }
+    column.owner = str(model[@"owner"]);
+    if (changedOwner || ![column.headerSpec isEqual:model[@"header"]] || fabs(NSWidth(column.header.frame) + 2 * kMargin - width) > 0.01) {
+        [column.header removeFromSuperview];
+        column.headerSpec = model[@"header"];
+        column.header = controlView(column.headerSpec, MAX(1, width - 2 * kMargin), notify);
+        [column.header setFrameOrigin:NSMakePoint(kMargin, 0)];
+        [column.pane addSubview:column.header];
+    }
     CGFloat height = [column layout:model width:width];
     column.doc.frame = NSMakeRect(0, 0, width, MAX(height, visible.size.height));
     if (![column.key isEqual:key]) {
@@ -644,6 +770,13 @@ bool fs_info_column(void *hostPtr, const uint8_t *json, size_t len, const double
         [scroll.contentView scrollToPoint:NSMakePoint(0, MIN(at.y, maxY))];
     }
     [scroll reflectScrolledClipView:scroll.contentView];
+    NSString *focus = str(model[@"focus"]);
+    if ([focus isEqual:@"back"]) [host.window makeFirstResponder:column.header.subviews.firstObject];
+    else if (focus.length) {
+        for (NSView *v in column.doc.subviews) {
+            if ([v.identifier isEqual:focus]) { [host.window makeFirstResponder:v]; break; }
+        }
+    }
     return true;
 }
 
@@ -656,6 +789,13 @@ void fs_info_column_image(const char *key, const uint8_t *bytes, size_t len) {
     column.last = nil;
 }
 
+void fs_info_column_drop_image(const char *key) {
+    NSString *name = [NSString stringWithUTF8String:key];
+    [column.blobs removeObjectForKey:name];
+    [column.pictures removeObjectForKey:name];
+    column.last = nil;
+}
+
 void fs_info_column_forget(void) {
     if (!column) return;
     [column.blobs removeAllObjects];
@@ -664,7 +804,7 @@ void fs_info_column_forget(void) {
 
 void fs_info_column_remove(void) {
     if (!column) return;
-    [column.scroll removeFromSuperview];
+    [column.pane removeFromSuperview];
     // Never retain the previous chat's note editor, draft or snapshots.
     column = nil;
 }
@@ -686,12 +826,12 @@ static BOOL pressById(NSView *v, NSString *want) {
 // For the demo's checks: 1 reports the layout, 2 presses the id `arg` names in
 // the page's items (buttons, rows, thumbnails), 3 scrolls to the end.
 bool fs_info_column_probe(int step, const char *target, char *out, size_t cap) {
-    if (!column || !column.scroll.superview) { snprintf(out, cap, "no column"); return false; }
+    if (!column || !column.pane.superview) { snprintf(out, cap, "no column"); return false; }
     NSScrollView *s = column.scroll;
     switch (step) {
     case 2: {
         NSString *want = [NSString stringWithUTF8String:target];
-        BOOL found = pressById(column.doc, want);
+        BOOL found = pressById(column.pane, want);
         snprintf(out, cap, "press %s found=%d", target, found);
         return found;
     }
@@ -711,9 +851,9 @@ bool fs_info_column_probe(int step, const char *target, char *out, size_t cap) {
 }
 
 bool fs_info_column_snapshot(uint8_t **rgba, int *width, int *height, int *x, int *y, void *hostPtr) {
-    if (!column || !column.scroll.superview || column.scroll.hidden) return false;
+    if (!column || !column.pane.superview || column.pane.hidden) return false;
     NSView *host = (__bridge NSView *)hostPtr;
-    NSView *view = column.scroll;
+    NSView *view = column.pane;
     NSRect b = view.bounds;
     NSBitmapImageRep *rep = [view bitmapImageRepForCachingDisplayInRect:b];
     [view cacheDisplayInRect:b toBitmapImageRep:rep];

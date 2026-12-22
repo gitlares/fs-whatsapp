@@ -57,6 +57,8 @@ PYICON
 
 # The notification plays FS Whats's built-in sounds from the bundle by name, so
 # Do Not Disturb and Focus silence them (src/notify/macos.rs).
+fonts="$here/../../assets/fonts"
+cp "$fonts/InterVariable.ttf" "$fonts/Inter-LICENSE.txt" "$app/Contents/Resources/"
 sounds="$here/../../assets/sounds"
 cp "$sounds/fieltro/message-received.wav" "$app/Contents/Resources/fs-whats-receive.wav"
 cp "$sounds/alert.wav" "$app/Contents/Resources/fs-whats-alert.wav"

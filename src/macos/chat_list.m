@@ -7,8 +7,8 @@
 // The main chat list: an NSScrollView holding an NSTableView whose rows are
 // reused. Rust owns the chats, the selection and every action. This file only
 // draws the rows it is handed, in the measures of ui/chats.rs (`row_layout`),
-// and reports clicks and keys. Lengths are egui points: a row view scales its
-// context by `scale` (egui points to view points) before it draws.
+// and reports clicks and keys. Lengths are logical points: a row view scales its
+// context by `scale` (logical points to view points) before it draws.
 
 static const CGFloat kDividerHeight = 9, kLinkHeight = 36, kButtonSide = 34, kButtonInset = 30;
 static const CGFloat kRowHeight = 68, kAvatar = 48, kAvatarCenter = 38, kTextLeft = 76,
@@ -56,10 +56,15 @@ static CGFloat drawLine(CGContextRef cg, NSAttributedString *text, CGFloat x, CG
     }
     if (!measureOnly) {
         CGContextSaveGState(cg);
+        // AppKit can leave a vertically flipped text matrix after drawing
+        // another native control. Core Text needs just the row's baseline flip.
+        CGAffineTransform inherited = CGContextGetTextMatrix(cg);
         CGContextTranslateCTM(cg, x, top + ascent);
         CGContextScaleCTM(cg, 1, -1);
+        CGContextSetTextMatrix(cg, CGAffineTransformIdentity);
         CGContextSetTextPosition(cg, 0, 0);
         CTLineDraw(line, cg);
+        CGContextSetTextMatrix(cg, inherited);
         CGContextRestoreGState(cg);
     }
     CFRelease(line);
@@ -78,7 +83,8 @@ static NSAttributedString *plain(NSString *s, CGFloat size, int weight, NSColor 
 @property(nonatomic, strong) NSAttributedString *preview;
 @property(nonatomic, strong) NSColor *avatarFill, *nameInk, *stampInk, *communityInk, *tickInk;
 @property(nonatomic) uint8_t placeholder, flags, badge, tick, kind, extra, glyph, button;
-@property(nonatomic, copy) NSString *voiceTip, *buttonTip, *tail;
+@property(nonatomic, copy) NSString *voiceTip, *buttonTip, *tail, *accountPicture, *accountName;
+@property(nonatomic, strong) NSColor *accountFill;
 @property(nonatomic, strong) NSColor *ringInk, *glyphInk, *tailInk, *buttonInk, *buttonHoverInk;
 // The labels the chat wears: each one's name and colour, in order.
 @property(nonatomic, copy) NSArray<NSString *> *dotNames;
@@ -111,6 +117,9 @@ static FSRowData *makeRow(const FSRow *r) {
     d.extra = r->extra;
     d.glyph = r->glyph;
     d.button = r->button;
+    d.accountName = str(r->account_name);
+    d.accountPicture = str(r->account_picture);
+    d.accountFill = col(r->account_fill);
     d.voiceTip = str(r->voice_tip);
     d.buttonTip = str(r->button_tip);
     d.tail = str(r->tail);
@@ -209,7 +218,7 @@ static NSImage *avatarImage(NSString *path, CGFloat pixels, void (^loaded)(void)
 @property(nonatomic, strong) FSRowData *data;
 @property(nonatomic, weak) FSListController *owner;
 @property(nonatomic) BOOL hovered, selected, pressed;
-// Where the label dots were last drawn, in egui points, with what a tooltip over each says.
+// Where the label dots were last drawn, in logical points, with what a tooltip over each says.
 @property(nonatomic, strong) NSMutableArray<NSValue *> *dotRects;
 @property(nonatomic, strong) NSMutableArray<NSString *> *dotTips;
 @property(nonatomic, copy) NSString *tipSignature;
@@ -243,9 +252,10 @@ static NSImage *avatarImage(NSString *path, CGFloat pixels, void (^loaded)(void)
 @property(nonatomic, weak) NSView *host;
 @property(nonatomic) NSInteger lastFirst, lastCount;
 @property(nonatomic) NSUInteger kindSignature;
+@property(nonatomic) NSUInteger chatsHeading, messagesHeading, contactsHeading;
 - (void)emit:(int)kind text:(NSString *)text a:(double)a b:(double)b;
 - (CGImageRef)maskForIcon:(int)icon pixels:(CGFloat)pixels;
-- (NSPoint)eguiPoint:(NSEvent *)event;
+- (NSPoint)logicalPoint:(NSEvent *)event;
 - (void)visibleFirst:(NSInteger *)first count:(NSInteger *)count;
 - (void)avatarLoaded;
 @end
@@ -264,7 +274,7 @@ static void fillPill(CGContextRef cg, CGRect rect, CGFloat radius, NSColor *colo
 }
 
 static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) {
-    // The 24-unit grid fastframe-ui paints its message marks on.
+    // Message marks use the same 24-unit grid as the row icons.
     static const CGPoint one[] = {{4.75, 13}, {9.25, 17.5}, {19.25, 6.5}};
     static const CGPoint twoA[] = {{1.5, 13}, {6, 17.5}, {16, 6.5}};
     static const CGPoint twoB[] = {{11.2, 16.2}, {12.5, 17.5}, {22.5, 6.5}};
@@ -361,7 +371,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     return button;
 }
 
-// The trailing button's square, in egui points, or empty when the row has none.
+// The trailing button's square, in logical points, or empty when the row has none.
 - (CGRect)buttonRect {
     if (!self.data.button) return CGRectZero;
     CGFloat s = self.owner.scale ?: 1, W = NSWidth(self.bounds) / s;
@@ -454,7 +464,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 }
 - (void)rightMouseDown:(NSEvent *)event {
     if (self.data.kind != 0) return;
-    NSPoint p = [self.owner eguiPoint:event];
+    NSPoint p = [self.owner logicalPoint:event];
     [self.owner emit:2 text:self.data.rid a:p.x b:p.y];
 }
 - (BOOL)accessibilityPerformPress {
@@ -581,6 +591,25 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
         [self drawIcon:2 in:CGRectMake(c.x - side / 2, c.y - side / 2, side, side) color:accent context:cg];
     }
 
+    if (d.accountName.length) {
+        CGPoint c = CGPointMake(CGRectGetMaxX(avatar) - 4, CGRectGetMaxY(avatar) - 4);
+        CGRect badge = CGRectMake(c.x - 10, c.y - 10, 20, 20);
+        fillCircle(cg, c, 12, col(st.surface));
+        __weak FSListController *weak = o;
+        NSImage *image = d.accountPicture.length ?
+            avatarImage(d.accountPicture, ceil(20 * s * o.backing), ^{ [weak avatarLoaded]; }) : nil;
+        if (image) {
+            CGContextSaveGState(cg);
+            CGContextAddEllipseInRect(cg, badge);
+            CGContextClip(cg);
+            [image drawInRect:badge fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+                     fraction:1 respectFlipped:YES hints:nil];
+            CGContextRestoreGState(cg);
+        } else {
+            fillCircle(cg, c, 10, d.accountFill);
+            [self drawIcon:1 in:CGRectInset(badge, 4, 4) color:NSColor.whiteColor context:cg];
+        }
+    }
     // The time, the name and its community badge.
     CGFloat left = kTextLeft, right = W - (d.kind == 4 ? 92 : d.button ? kButtonInset + kButtonSide / 2 + 6 : kRightInset), nameTop = kNameTop;
     NSFont *stampFont = font(kStampSize, 0);
@@ -761,7 +790,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     FSListController *o = self.owner;
     // The picker has one Tab stop. Arrows move between contacts and
     // their two buttons. Return alone, without a target, cannot call.
-    if (o.rows.firstObject.kind == 3 && !option && !shift &&
+    if (o.rows.firstObject.kind == 3 && o.rows.lastObject.kind == 4 && !option && !shift &&
         (navigation || key == NSLeftArrowFunctionKey || key == NSRightArrowFunctionKey ||
          key == '\r' || key == 3 || key == ' ')) {
         NSInteger at = -1;
@@ -802,8 +831,8 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     else if (key == NSPageDownFunctionKey) [o emit:6 text:nil a:1 b:0];
     else if (key == '\r' || key == 3) [o emit:7 text:nil a:0 b:0];
     else if (key == 0x1b) [o emit:14 text:nil a:0 b:0];
-    else if (key == 0x19 || (key == '\t' && shift)) [o emit:10 text:nil a:0 b:0];
-    else if (key == '\t') [o emit:9 text:nil a:0 b:0];
+    else if (key == 0x19 || (key == '\t' && shift)) [self.window selectPreviousKeyView:self];
+    else if (key == '\t') [self.window selectNextKeyView:self];
     else if (key == ' ') [o emit:7 text:nil a:0 b:0];
     else {
         NSString *typed = event.characters;
@@ -825,7 +854,7 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
     self.notify(kind, (const uint8_t *)bytes, bytes ? strlen(bytes) : 0, a, b);
 }
 
-- (NSPoint)eguiPoint:(NSEvent *)event {
+- (NSPoint)logicalPoint:(NSEvent *)event {
     NSView *host = self.host;
     NSPoint p = [host convertPoint:event.locationInWindow fromView:nil];
     if (!host.isFlipped) p.y = NSHeight(host.bounds) - p.y;
@@ -857,6 +886,10 @@ static void strokeTicks(CGContextRef cg, CGRect rect, int tick, NSColor *color) 
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView { return self.total; }
 - (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row {
+    NSUInteger position = (NSUInteger)row + 1;
+    if (position == self.chatsHeading || position == self.messagesHeading || position == self.contactsHeading) {
+        return kLinkHeight * self.scale;
+    }
     FSRowData *d = [self dataAtRow:row];
     return (d.kind == 1 ? kDividerHeight : (d.kind == 2 || d.kind == 3) ? kLinkHeight : kRowHeight) * self.scale;
 }
@@ -1029,7 +1062,14 @@ bool fs_chat_list(void *view, const FSListFrame *f, FSListState *out, FSListEven
             if (row.kind == 4 && [c.table.contact isEqualToString:row.rid]) keepsContact = YES;
             mixed |= f->rows[i].kind != 0;
         }
-        if (mixed)
+        if (c.chatsHeading != f->headings[0] || c.messagesHeading != f->headings[1] ||
+            c.contactsHeading != f->headings[2]) {
+            c.chatsHeading = f->headings[0];
+            c.messagesHeading = f->headings[1];
+            c.contactsHeading = f->headings[2];
+            reload = YES;
+        }
+        if (mixed && !c.chatsHeading && !c.messagesHeading && !c.contactsHeading)
             for (size_t i = 0; i < f->row_count; i++) signature = signature * 31 + f->rows[i].kind + 1;
         // Rows of other heights (dividers, links) need the table laid out again.
         if (signature != c.kindSignature) { c.kindSignature = signature; reload = YES; }

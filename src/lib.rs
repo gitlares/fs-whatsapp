@@ -13,7 +13,7 @@ pub mod backdrop;
 pub use fs_whats_core::backend;
 pub mod bidi;
 pub use fs_whats_core::blocking;
-pub mod bounded_image;
+
 pub use fs_whats_core::call_audio;
 pub use fs_whats_core::call_diag;
 pub mod call_tones;
@@ -27,7 +27,7 @@ pub mod emoji;
 pub mod geo;
 pub use fs_whats_core::group_admin;
 pub use fs_whats_core::i18n;
-pub mod image_cache;
+
 pub mod image_preview;
 pub use fs_whats_core::lottie;
 pub mod macos;
@@ -55,8 +55,9 @@ pub mod sticker_search;
 pub mod target;
 pub mod theme;
 pub use fs_whats_core::timestretch;
-pub mod transcript;
+
 pub use fs_whats_core::transport;
+mod transcript;
 pub mod ui;
 pub mod util;
 pub mod video;

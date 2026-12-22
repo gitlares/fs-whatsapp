@@ -18,6 +18,8 @@ private struct SearchSnapshot: Decodable {
         let days: [Day]
     }
     let revision, title, close, filter, clear, hint: String
+    let query, placeholder, clearQuery, subject: String
+    let panel, ink, secondary, surface, accent: [UInt8]
     let day, footer: String?
     let calendar: Month?
     let loading: Bool
@@ -30,7 +32,18 @@ private class SearchCanvas: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
 }
 
-private final class SearchInspector: SearchCanvas, NSTableViewDataSource, NSTableViewDelegate, NSPopoverDelegate {
+typealias InspectorQuery = @convention(c) (UnsafePointer<UInt8>?, Int, Int32) -> Void
+
+// A single field editor stays mounted across result reloads, scrolling and
+// date changes. The text cell has no extra system search-icon inset.
+private final class SearchInspector: SearchCanvas, NSTableViewDataSource, NSTableViewDelegate, NSPopoverDelegate, NSTextFieldDelegate {
+    static weak var mounted: SearchInspector?
+    let query = NSTextField()
+    let capsule = NSView()
+    let magnifier = NSImageView()
+    let clearQuery = NSButton()
+    var edit: InspectorQuery?
+
     let canvas = SearchCanvas()
     let scroll = NSScrollView()
     let table = NSTableView()
@@ -42,12 +55,35 @@ private final class SearchInspector: SearchCanvas, NSTableViewDataSource, NSTabl
     var scale: CGFloat = 1
     var pending: Int32 = 0
     var wake: (@convention(c) () -> Void)?
-    var field = NSRect.zero
-    let accent = NSColor(srgbRed: 0, green: 0.5, blue: 0.41, alpha: 1)
+    var accent = NSColor(srgbRed: 0, green: 0.5, blue: 0.41, alpha: 1)
 
     func mount() {
         clipsToBounds = true
         addSubview(canvas)
+        canvas.wantsLayer = true
+        capsule.wantsLayer = true
+        canvas.addSubview(capsule)
+        query.isBordered = false
+        query.isBezeled = false
+        query.drawsBackground = false
+        query.cell?.usesSingleLineMode = true
+        query.cell?.isScrollable = true
+        query.identifier = NSUserInterfaceItemIdentifier("conversation-search")
+        query.focusRingType = .none
+        query.delegate = self
+        query.setAccessibilitySubrole(.searchField)
+        magnifier.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
+        magnifier.contentTintColor = .secondaryLabelColor
+        clearQuery.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
+        clearQuery.contentTintColor = .secondaryLabelColor
+        clearQuery.isBordered = false
+        clearQuery.imagePosition = .imageOnly
+        clearQuery.action = #selector(clearText)
+        clearQuery.target = self
+        capsule.addSubview(magnifier)
+        capsule.addSubview(query)
+        capsule.addSubview(clearQuery)
+        updateColors()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.autohidesScrollers = true
@@ -67,10 +103,63 @@ private final class SearchInspector: SearchCanvas, NSTableViewDataSource, NSTabl
         calendar.delegate = self
     }
 
-    // The query field is mounted separately by the shared search editor.
+    private func updateColors() {
+        guard let page else { return }
+        func color(_ bytes: [UInt8]) -> NSColor {
+            guard bytes.count == 4 else { return .labelColor }
+            return NSColor(srgbRed: CGFloat(bytes[0])/255, green: CGFloat(bytes[1])/255,
+                           blue: CGFloat(bytes[2])/255, alpha: CGFloat(bytes[3])/255)
+        }
+        canvas.layer?.backgroundColor = color(page.panel).cgColor
+        capsule.layer?.backgroundColor = color(page.surface).cgColor
+        query.textColor = color(page.ink)
+        let secondary = color(page.secondary)
+        query.placeholderAttributedString = NSAttributedString(string: page.placeholder, attributes: [.foregroundColor: secondary])
+        magnifier.contentTintColor = secondary
+        clearQuery.contentTintColor = secondary
+        accent = color(page.accent)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        if field.contains(canvas.convert(point, from: superview)) { return nil }
-        return super.hitTest(point)
+        let hit = super.hitTest(point)
+        return hit == magnifier || hit == capsule ? query : hit
+    }
+
+    func focusQuery() {
+        guard query.currentEditor() == nil, window?.makeFirstResponder(query) == true else { return }
+        let editor = query.currentEditor() as? NSTextView
+        editor?.setSelectedRange(NSRange(location: (query.stringValue as NSString).length, length: 0))
+    }
+
+    @objc private func clearText() {
+        query.stringValue = ""
+        clearQuery.isHidden = true
+        edit?(nil, 0, 0)
+        focusQuery()
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let editor = query.currentEditor() as? NSTextView, !editor.hasMarkedText() else { return }
+        clearQuery.isHidden = editor.string.isEmpty
+        let data = Array(editor.string.utf8)
+        data.withUnsafeBufferPointer { edit?($0.baseAddress, $0.count, 0) }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+        guard !textView.hasMarkedText() else { return false }
+        switch command {
+        case #selector(NSResponder.moveUp(_:)): edit?(nil, 0, 1)
+        case #selector(NSResponder.moveDown(_:)): edit?(nil, 0, 2)
+        case #selector(NSResponder.insertNewline(_:)): edit?(nil, 0, 3)
+        case #selector(NSResponder.cancelOperation(_:)): send(calendar.isShown ? 5 : 1)
+        default: return false // AppKit owns Tab traversal and normal editing.
+        }
+        return true
     }
 
     func send(_ code: Int) {
@@ -205,14 +294,28 @@ private final class SearchInspector: SearchCanvas, NSTableViewDataSource, NSTabl
         scale = s
         let w = canvas.bounds.width
         spinner.stopAnimation(nil)
-        for child in canvas.subviews where child !== scroll { child.removeFromSuperview() }
+        for child in canvas.subviews where child !== scroll && child !== capsule { child.removeFromSuperview() }
         button(canvas, 1, model.close, "xmark", NSRect(x: 14*s, y: 14*s, width: 32*s, height: 32*s))
         let title = NSTextField(labelWithString: model.title)
         title.font = .systemFont(ofSize: 16*s, weight: .semibold)
         title.frame = NSRect(x: 58*s, y: 19*s, width: w-72*s, height: 24*s)
         canvas.addSubview(title)
         let anchor = button(canvas, 2, model.filter, "calendar", NSRect(x: 14*s, y: 63*s, width: 32*s, height: 32*s))
-        field = NSRect(x: 58*s, y: 62*s, width: w-72*s, height: 34*s)
+        capsule.frame = NSRect(x: 58*s, y: 62*s, width: max(1, w-72*s), height: 34*s)
+        capsule.layer?.cornerRadius = 17*s
+        query.font = .systemFont(ofSize: 14*s)
+        query.frame = NSRect(x: 36*s, y: 7*s, width: max(1, capsule.bounds.width-70*s), height: 20*s)
+        updateColors()
+        query.setAccessibilityLabel(model.placeholder)
+        let editor = query.currentEditor() as? NSTextView
+        if editor?.hasMarkedText() != true && (editor?.string ?? query.stringValue) != model.query {
+            query.stringValue = model.query
+            editor?.string = model.query
+        }
+        magnifier.frame = NSRect(x: 10*s, y: 8*s, width: 18*s, height: 18*s)
+        clearQuery.frame = NSRect(x: capsule.bounds.width-31*s, y: 3*s, width: 28*s, height: 28*s)
+        clearQuery.isHidden = model.query.isEmpty
+        clearQuery.setAccessibilityLabel(model.clearQuery)
         if model.day != nil || model.calendar != nil { anchor.contentTintColor = accent }
         if let day = model.day {
             let chip = button(canvas, 4, day, nil, NSRect(x: 14*s, y: 105*s, width: 114*s, height: 28*s))
@@ -259,9 +362,10 @@ private final class SearchInspector: SearchCanvas, NSTableViewDataSource, NSTabl
 @_cdecl("fs_chat_results")
 func fsChatResults(_ raw: UnsafeMutableRawPointer, _ ppp: Float, _ rect: UnsafePointer<Float>,
                    _ clip: UnsafePointer<Float>, _ ptr: UnsafePointer<UInt8>, _ count: Int,
-                   _ wake: @escaping @convention(c) () -> Void) -> Int32 {
+                   _ wake: @escaping @convention(c) () -> Void,
+                   _ edit: @escaping InspectorQuery, _ focus: Bool) -> Int32 {
     let root = Unmanaged<NSView>.fromOpaque(raw).takeUnretainedValue()
-    let old = root.subviews.first { $0 is SearchInspector } as? SearchInspector
+    let old = SearchInspector.mounted
     guard count > 0, let window = root.window else { old?.dismiss(); return 0 }
     let s = CGFloat(ppp)/window.backingScaleFactor
     func box(_ v: UnsafePointer<Float>) -> NSRect {
@@ -273,9 +377,13 @@ func fsChatResults(_ raw: UnsafeMutableRawPointer, _ ppp: Float, _ rect: UnsafeP
     let view = old ?? SearchInspector()
     if old == nil {
         view.mount()
-        root.addSubview(view)
+        SearchInspector.mounted = view
         view.wake = wake
+        view.edit = edit
     }
+    let moving = view.superview !== root
+    let editing = view.query.currentEditor() != nil
+    if moving { root.addSubview(view, positioned: .above, relativeTo: nil) }
     let frame = NSRect(x: full.minX-visible.minX, y: full.minY-visible.minY, width: full.width, height: full.height)
     if !root.isFlipped { visible.origin.y = root.bounds.height-visible.maxY }
     view.frame = visible
@@ -287,8 +395,12 @@ func fsChatResults(_ raw: UnsafeMutableRawPointer, _ ppp: Float, _ rect: UnsafeP
     view.pending = 0
     if changed || resized || view.scale != s {
         guard let model = try? JSONDecoder().decode(SearchSnapshot.self, from: data) else { view.dismiss(); return 0 }
+        if view.page?.subject != model.subject && view.query.currentEditor() != nil {
+            window.makeFirstResponder(nil)
+        }
         view.bytes = data
         view.render(model, scale: s)
     }
+    if focus || (moving && editing) { view.focusQuery() }
     return pending
 }

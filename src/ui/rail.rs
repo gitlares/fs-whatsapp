@@ -9,10 +9,9 @@ use crate::macos::rail as native;
 use crate::model::{Action, Page};
 use crate::theme::{self, Icon, Palette};
 
-use super::focus::Stop;
 use super::widgets;
 
-/// Width of the rail, on every platform.
+/// Width of the navigation rail.
 pub const WIDTH: f32 = 52.0;
 /// The lit square behind a destination's icon.
 const PLATE: f32 = 36.0;
@@ -28,16 +27,6 @@ pub(super) const GAP: f32 = 8.0;
 const BADGE_MARGIN: f32 = 2.0;
 /// The left margin of the chat list's and the conversation's headers.
 const HEADER_MARGIN: f32 = 14.0;
-
-#[cfg(test)]
-pub(crate) use super::{badge_rect_id, destination_id, rect_id};
-
-/// How far the macOS traffic lights reach past the rail: what a header
-/// beside the rail leaves free at its left. Zero elsewhere and in full
-/// screen.
-pub fn lights_overhang(inset: f32) -> f32 {
-    lights_past(inset, WIDTH)
-}
 
 /// How far the macOS traffic lights reach into a header that starts `left`
 /// points from the window's edge, past the header's own margin. Their
@@ -188,35 +177,17 @@ impl Destination {
     }
 }
 
-/// Only the window owns the shared focus order. The native item snapshot
-/// determines layout, pointer hit targets, and the keyboard slots.
-pub(super) fn minimum(app: &App) -> f32 {
-    let count = Destination::BOTTOM
-        .into_iter()
-        .filter(|d| d.offered(app))
-        .count();
-    minimum_height(Destination::TOP.len(), count)
-}
-
 fn enabled(popup: bool, dialog: bool) -> bool {
     !popup && !dialog
 }
 
-pub(super) fn show(
-    app: &mut App,
-    content: [f32; 4],
-    clip: [f32; 4],
-    popup: bool,
-    mut slot: impl FnMut(&mut App, [f32; 4], Stop, &native::Item) -> (bool, bool),
-) {
+pub(super) fn show(app: &mut App, content: [f32; 4], clip: [f32; 4], popup: bool) {
     let palette = app.palette;
     let active = enabled(popup, app.dialog.is_some() || app.call_screen_up());
     for id in native::take_clicks().into_iter().filter(|_| active) {
         match id {
             native::AVATAR_ID => app.account_menu = true,
-            native::WHEEL_NEXT | native::WHEEL_BACK
-                if app.has_several_accounts() && !app.scroll_route.busy() =>
-            {
+            native::WHEEL_NEXT | native::WHEEL_BACK if app.has_several_accounts() => {
                 let step = if id == native::WHEEL_NEXT { 1 } else { -1 };
                 app.actions.push(Action::CycleAccount(step));
             }
@@ -233,21 +204,21 @@ pub(super) fn show(
         .collect();
     let [x, top, width, height] = content;
     let mut items = Vec::with_capacity(Destination::TOP.len() + bottom.len() + 1);
-    let mut y = top;
+    // The native view scrolls its bounds when the stack is taller than the clip.
+    let height = height.max(minimum_height(Destination::TOP.len(), bottom.len()));
+    let mut y = top + GAP;
     for destination in Destination::TOP.into_iter().chain(bottom.iter().copied()) {
         if bottom.first() == Some(&destination) {
             y = top + height - foot_height(bottom.len()) + GAP;
         }
         let plate = [x + (width - PLATE) / 2.0, y, PLATE, PLATE];
         y += PLATE + GAP;
-        let (mut item, stop) = destination_item(app, destination, plate, x + width - BADGE_MARGIN);
-        let (focus, clicked) = slot(app, plate, stop, &item);
-        item.focus = focus;
-        items.push(item);
-        if active && clicked {
-            let actions = destination.actions(app);
-            app.actions.extend(actions);
-        }
+        items.push(destination_item(
+            app,
+            destination,
+            plate,
+            x + width - BADGE_MARGIN,
+        ));
     }
     let plate = [
         x + (width - AVATAR) / 2.0,
@@ -255,12 +226,11 @@ pub(super) fn show(
         AVATAR,
         AVATAR,
     ];
-    let mut profile = avatar_item(app, plate);
-    let (focus, clicked) = slot(app, plate, Stop::Profile, &profile);
-    profile.focus = focus;
-    items.push(profile);
+    items.push(avatar_item(app, plate));
     if app.window_attached {
-        super::accounts::update(app, plate, active && clicked);
+        let mut anchor = plate;
+        anchor[1] = anchor[1].min(clip[1] + clip[3] - GAP - AVATAR).max(clip[1]);
+        super::accounts::update(app, anchor, false);
         native::submit(native::Frame {
             rect: clip,
             disabled: !active,
@@ -304,7 +274,6 @@ fn avatar_item(app: &mut App, plate: [f32; 4]) -> native::Item {
     native::Item {
         id: native::AVATAR_ID,
         lit: false,
-        focus: false,
         plate: crate::macos::pack(plate),
         badge: None,
         tooltip,
@@ -319,14 +288,13 @@ fn destination_item(
     destination: Destination,
     plate: [f32; 4],
     edge: f32,
-) -> (native::Item, Stop) {
+) -> native::Item {
     let palette = app.palette;
     let lit = destination.lit(app);
     let mut badge = 0;
-    let (icon, stop, label) = match destination {
+    let (icon, label) = match destination {
         Destination::Chats => (
             Icon::MessageCircle,
-            Stop::Chats,
             format!(
                 "{} ({})",
                 gettext(app.locale, "Chats"),
@@ -335,7 +303,6 @@ fn destination_item(
         ),
         Destination::Calls => (
             Icon::Phone,
-            Stop::Calls,
             format!(
                 "{} ({})",
                 gettext(app.locale, "Calls"),
@@ -344,7 +311,6 @@ fn destination_item(
         ),
         Destination::Updates => (
             Icon::CircleDashed,
-            Stop::Updates,
             format!(
                 "{} ({})",
                 gettext(app.locale, "Updates"),
@@ -359,7 +325,6 @@ fn destination_item(
                 .sum::<usize>() as u32;
             (
                 Icon::Users,
-                Stop::Communities,
                 format!(
                     "{} ({})",
                     gettext(app.locale, "Communities"),
@@ -372,29 +337,19 @@ fn destination_item(
             badge = app.unread_chat_count_everywhere();
             (
                 Icon::Inbox,
-                Stop::AllUnread,
                 gettext(app.locale, "Unread in every account").into_owned(),
             )
         }
         Destination::Starred => (
             Icon::Star,
-            Stop::Starred,
             gettext(app.locale, "Starred messages").into_owned(),
         ),
         Destination::Archived => {
             // The count the Archived chip carried: archived chats unread.
             badge = app.archived_unread() as u32;
-            (
-                Icon::Archive,
-                Stop::Archived,
-                gettext(app.locale, "Archived").into_owned(),
-            )
+            (Icon::Archive, gettext(app.locale, "Archived").into_owned())
         }
-        Destination::Locked => (
-            Icon::Lock,
-            Stop::Locked,
-            gettext(app.locale, "Locked").into_owned(),
-        ),
+        Destination::Locked => (Icon::Lock, gettext(app.locale, "Locked").into_owned()),
         // Same as before the rail: the label says what the click does now.
         Destination::Settings => {
             let text = if lit {
@@ -402,7 +357,7 @@ fn destination_item(
             } else {
                 crate::i18n::gettext(app.locale, "Settings (Ctrl+,)")
             };
-            (Icon::Settings, Stop::Settings, super::keys::label(&text))
+            (Icon::Settings, super::keys::label(&text))
         }
     };
     let access = spoken(&label, badge);
@@ -425,20 +380,16 @@ fn destination_item(
             ),
         }
     });
-    (
-        native::Item {
-            id: destination.id(),
-            lit,
-            focus: false,
-            plate: crate::macos::pack(plate),
-            badge,
-            tooltip: label,
-            access,
-            icon: icon.bytes(),
-            avatar: None,
-        },
-        stop,
-    )
+    native::Item {
+        id: destination.id(),
+        lit,
+        plate: crate::macos::pack(plate),
+        badge,
+        tooltip: label,
+        access,
+        icon: icon.bytes(),
+        avatar: None,
+    }
 }
 
 /// What a screen reader says: the name, then the count when there is one.
@@ -466,7 +417,7 @@ fn foot_height(bottom: usize) -> f32 {
 
 /// The least height that shows every plate and the avatar.
 fn minimum_height(top: usize, bottom: usize) -> f32 {
-    top as f32 * PLATE + (top.max(1) - 1) as f32 * GAP + foot_height(bottom)
+    top as f32 * (PLATE + GAP) + foot_height(bottom)
 }
 
 /// Anchor the count over the icon's corner and keep the outer ring in the rail.
@@ -724,12 +675,12 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_needs_the_height_it_always_did() {
-        // Four top plates, three gaps, then the foot: a gap, each bottom
+    fn the_first_plate_has_the_same_gap_above_and_beside_it() {
+        // Four top plates, four gaps, then the foot: a gap, each bottom
         // plate and its gap, the avatar and a gap.
         assert_eq!(
             minimum_height(4, 0),
-            4.0 * 36.0 + 3.0 * 8.0 + 8.0 + 32.0 + 8.0
+            4.0 * 36.0 + 4.0 * 8.0 + 8.0 + 32.0 + 8.0
         );
         assert_eq!(
             minimum_height(4, 5) - minimum_height(4, 0),

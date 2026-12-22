@@ -236,7 +236,7 @@ pub mod draft_flags {
 }
 
 /// The styled UTF-8 byte ranges of a draft, in order and disjoint, from the
-/// same rules `style_draft` gives the egui editor. Marks stay in the text.
+/// same rules used in the composer. Marks stay in the text.
 pub fn draft_runs(text: &str) -> Vec<(Range<usize>, u8)> {
     use draft_flags::*;
     const MARKERS: [char; 4] = ['*', '_', '~', '`'];

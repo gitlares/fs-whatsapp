@@ -115,7 +115,7 @@ pub fn home_region(account: &str) -> Option<phonenumber::country::Id> {
 }
 
 /// File-loader identifier for a native path.
-/// Keep native characters: egui's loader does not percent-decode URLs.
+/// The cache key preserves the native path without percent encoding.
 pub fn image_uri(path: &std::path::Path) -> String {
     image_uri_for_platform(&path.to_string_lossy())
 }

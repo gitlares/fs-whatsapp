@@ -240,14 +240,11 @@ impl App {
     fn drop_call_frames(&mut self) {
         self.call_local_frame = None;
         self.call_remote_frame = None;
-        self.call_local_texture = None;
-        self.call_remote_texture = None;
         self.call_member_frames.clear();
-        self.call_member_textures.clear();
     }
 
     /// A video call's newest pictures, from the account the call is on.
-    pub(crate) fn handle_call_video<T: Into<crate::ui::call::CallFrame>>(
+    pub(crate) fn handle_call_video<T: Into<std::sync::Arc<crate::model::RgbaImage>>>(
         &mut self,
         local: Option<T>,
         remote: Option<T>,
@@ -346,8 +343,6 @@ impl App {
             .map(|person| person.id.as_str())
             .collect();
         self.call_member_frames
-            .retain(|member, _| sending.contains(&member.as_str()));
-        self.call_member_textures
             .retain(|member, _| sending.contains(&member.as_str()));
         let was_active = !other_account
             && self.call.as_ref().is_some_and(|current| {

@@ -1,87 +1,27 @@
-//! A repeatable tour driven through the real pointer and keyboard handlers.
+//! Offline tours use the same action queue the native window drains.
 
 mod calls;
-mod capture;
 mod feeds;
 pub(super) mod media;
 mod session;
 mod whats_new;
 mod whats_new_21;
 
-pub use capture::Capture;
 pub use session::respond;
 
 use crate::{
     app::App,
-    model::{Content, Page},
+    model::{Action, Content, Dialog, Page, PickerTab},
     settings::ThemeChoice,
-    ui::focus::Stop,
 };
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
-use serde::Serialize;
 use std::{
-    collections::HashMap,
+    cell::Cell,
     path::PathBuf,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
-/// Headless tours have no AppKit view tree. Expose the same scripted targets
-/// to their pointer driver and dispatch through the actual inspector commands.
-pub(crate) fn chat_search_fixture(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
-    let origin = ui.available_rect_before_wrap().min;
-    let title = crate::i18n::gettext(app.locale, "Search messages");
-    ui.painter().text(
-        origin + vec2(58.0, 20.0),
-        egui::Align2::LEFT_TOP,
-        title,
-        crate::theme::semibold(16.0),
-        app.palette.text,
-    );
-    let mut click = None;
-    if app.chat_search_calendar {
-        let month = app.chat_search_month.first_of_month();
-        let lead = i32::from(month.weekday().to_monday_zero_offset());
-        for day in 1..=month.days_in_month() {
-            let i = lead + i32::from(day) - 1;
-            let id = egui::Id::unique(("chat-search-day", month.year(), month.month(), day));
-            let rect = Rect::from_min_size(
-                origin + vec2(14.0 + (i % 7) as f32 * 30.0, 144.0 + (i / 7) as f32 * 30.0),
-                vec2(30.0, 30.0),
-            );
-            if ui.interact(rect, id, egui::Sense::click()).clicked() {
-                click = Some(100 + i32::from(day));
-            }
-        }
-    } else {
-        for (index, hit) in app.chat_search_hits.iter().enumerate() {
-            let id = egui::Id::unique(("chat-search-hit", &hit.id));
-            let rect = Rect::from_min_size(
-                origin + vec2(14.0, 144.0 + index as f32 * 60.0),
-                vec2(ui.available_width() - 28.0, 60.0),
-            );
-            let line = hit
-                .text_matching(app.chat_search.trim())
-                .unwrap_or_else(|| hit.summary());
-            ui.painter().text(
-                rect.left_center(),
-                egui::Align2::LEFT_CENTER,
-                line,
-                crate::theme::regular(13.5),
-                app.palette.text,
-            );
-            if ui.interact(rect, id, egui::Sense::click()).clicked() {
-                click = Some(1000 + index as i32);
-            }
-        }
-    }
-    if let Some(code) = click {
-        crate::ui::pane::command(app, code, overlay);
-    }
-}
-
 const PHOTO_CAPTION: &str = "Launch day ⚡";
-/// Length of the input-driven launch tour, excluding its optional start delay.
+/// Length of the launch tour, excluding its optional start delay.
 pub const DURATION: Duration = Duration::from_secs(41);
 
 /// Which scripted tour to play.
@@ -139,14 +79,6 @@ impl Script {
             Self::WhatsNew => whats_new::script(),
             Self::Calls => calls::script(),
             Self::WhatsNew21 => whats_new_21::script(),
-        }
-    }
-
-    /// Wheel scrolls over the transcript: from, until, and points a second.
-    fn scrolls(self) -> &'static [(f32, f32, f32)] {
-        match self {
-            Self::Launch => &[(3.6, 4.6, 340.0)],
-            Self::WhatsNew | Self::Calls | Self::WhatsNew21 => &[],
         }
     }
 }
@@ -256,2135 +188,404 @@ fn show_photos(app: &mut App, photo: super::stock::Photo, caption: &str) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Target {
-    Label(&'static str),
-    Widget(&'static str),
-    Bubble(&'static str),
-    /// Inside a bubble's lower corner, in its margin, clear of the text and
-    /// media that take clicks for themselves.
-    BubbleCorner(&'static str),
-    Picker,
-    Gif,
-    Sticker,
-    /// An icon control without text, by its place in the Tab order.
-    Stop(Stop),
-    /// The chat search calendar's day of the newest result.
-    NewestHitDay,
-    /// The oldest result in the chat search pane.
-    OldestHit,
-    /// A sticker shelf tab: 0 recent, 1 favorites, then the packs.
-    Shelf(usize),
-    /// An icon button without text, by its tooltip.
-    Button(&'static str),
-    /// The reactions under a message in the open chat.
-    Reactions(&'static str),
+type Cue = (f32, &'static str, fn(&mut App));
+
+fn open(app: &mut App, index: usize) {
+    app.actions
+        .push(Action::OpenChat(super::SAMPLES[index].id.into()));
 }
 
-enum Gesture {
-    Key(Key, Modifiers, &'static str),
-    /// A key without a caption, for editing text.
-    Press(Key, Modifiers),
-    Text(char),
-    Move(Target),
-    Click(PointerButton),
-    /// A click with modifiers held, captioned.
-    ClickWith(PointerButton, Modifiers, &'static str),
-    /// Turns the wheel where the pointer is, by points; negative scrolls down.
-    Wheel(f32),
-    /// What the other side of a call or the network does, which no input
-    /// here causes: the demo backend's part, delivered as the worker would.
-    Remote(fn(&mut App)),
-    /// Drops files from the tour's media folder where the pointer is,
-    /// captioned.
-    Drop(&'static [&'static str], &'static str),
-}
-
-struct Cue {
-    at: f32,
-    gesture: Gesture,
-}
-
-fn command() -> Modifiers {
-    Modifiers {
-        command: true,
-        ctrl: false,
-        mac_cmd: true,
-        ..Modifiers::NONE
-    }
+fn send(app: &mut App) {
+    let Some(chat) = app.open_chat.clone() else {
+        return;
+    };
+    let text = std::mem::take(&mut app.composer);
+    let quoting = app.reply_to.take();
+    app.actions.push(Action::SendText {
+        chat,
+        text,
+        quoting,
+    });
 }
 
 fn script() -> Vec<Cue> {
-    use Gesture::*;
-    use Target::*;
-    let mut cues = Vec::new();
-    let mut add = |at, gesture| cues.push(Cue { at, gesture });
-    let left = PointerButton::Primary;
-    add(0.0, Key(egui::Key::K, command(), "Ctrl + K · Search chats"));
-    add(0.8, Move(Label("Rust Berlin")));
-    add(1.15, Click(left));
-    add(
-        1.7,
-        Key(
-            egui::Key::Escape,
-            Modifiers::NONE,
-            "Esc · Return to the chat",
-        ),
-    );
-    add(
-        2.1,
-        Key(
-            egui::Key::ArrowUp,
-            Modifiers::ALT,
-            "Alt + ↑ · Previous chat",
-        ),
-    );
-    add(
-        2.6,
-        Key(egui::Key::ArrowDown, Modifiers::ALT, "Alt + ↓ · Next chat"),
-    );
-    add(
-        3.1,
-        Key(
-            egui::Key::ArrowUp,
-            Modifiers::ALT,
-            "Alt + ↑ · Previous chat",
-        ),
-    );
-    add(
-        4.8,
-        Key(egui::Key::End, command(), "Ctrl + End · Latest messages"),
-    );
-    add(5.4, Move(Bubble("ada-voice")));
-    add(5.8, Click(PointerButton::Secondary));
-    add(6.25, Move(Label("Reply")));
-    add(6.7, Click(left));
-    add(
-        8.1,
-        Key(egui::Key::Enter, Modifiers::NONE, "Enter · Complete emoji"),
-    );
-    add(
-        8.7,
-        Key(egui::Key::Enter, Modifiers::NONE, "Enter · Send reply"),
-    );
-    add(9.4, Move(Picker));
-    add(9.8, Click(left));
-    add(10.5, Move(Label("GIF")));
-    add(10.9, Click(left));
-    add(11.5, Move(Widget("gif-search")));
-    add(11.9, Click(left));
-    add(
-        12.6,
-        Key(egui::Key::Enter, Modifiers::NONE, "Enter · Search GIFs"),
-    );
-    add(13.3, Move(Gif));
-    add(
-        13.8,
-        Key(egui::Key::Escape, Modifiers::NONE, "Esc · Close GIF search"),
-    );
-    add(15.9, Move(Picker));
-    add(16.3, Click(left));
-    add(17.0, Move(Label("Stickers")));
-    add(17.4, Click(left));
-    add(18.0, Move(Sticker));
-    add(18.5, Click(left));
-    add(19.4, Press(egui::Key::Escape, Modifiers::NONE));
-    add(
-        20.2,
-        Key(egui::Key::ArrowDown, Modifiers::ALT, "Alt + ↓ · Next chat"),
-    );
-    add(
-        21.6,
-        Key(
-            egui::Key::Enter,
-            Modifiers::NONE,
-            "Enter · Complete mention",
-        ),
-    );
-    add(
-        23.0,
-        Key(egui::Key::Enter, Modifiers::NONE, "Enter · Send message"),
-    );
-    add(26.0, Move(Label("Rust Berlin")));
-    add(26.5, Click(left));
-    add(
-        28.0,
-        Key(egui::Key::Escape, Modifiers::NONE, "Esc · Close group info"),
-    );
-    add(
-        28.6,
-        Key(egui::Key::Slash, command(), "Ctrl + / · Keyboard shortcuts"),
-    );
-    add(
-        31.8,
-        Key(egui::Key::Escape, Modifiers::NONE, "Esc · Close shortcuts"),
-    );
-    add(
-        32.5,
-        Key(egui::Key::Comma, command(), "Ctrl + , · Settings"),
-    );
-    add(33.0, Move(Label("Dark")));
-    add(33.35, Click(left));
-    add(33.5, Move(Label("Light")));
-    add(33.85, Click(left));
-    add(
-        34.5,
-        Key(egui::Key::Escape, Modifiers::NONE, "Esc · Back to chats"),
-    );
-    add(
-        36.0,
-        Key(
-            egui::Key::ArrowUp,
-            Modifiers::ALT,
-            "Alt + ↑ · Previous chat",
-        ),
-    );
-    add(
-        37.5,
-        Key(egui::Key::Comma, command(), "Ctrl + , · Settings"),
-    );
-    add(38.0, Move(Label("Light")));
-    add(38.35, Click(left));
-    add(38.5, Move(Label("Dark")));
-    add(38.85, Click(left));
-    add(
-        39.2,
-        Key(egui::Key::Escape, Modifiers::NONE, "Esc · Back to chats"),
-    );
-    for (start, text) in [
-        (0.2, "Rust"),
-        (7.1, "See you tonight! :smile"),
-        (12.1, "party"),
-        (20.8, "@mi"),
-        (21.9, " see you in the front row!"),
-    ] {
-        for (index, character) in text.chars().enumerate() {
-            cues.push(Cue {
-                at: start + index as f32 * 0.025,
-                gesture: Text(character),
-            });
-        }
+    vec![
+        (1.0, "Search chats", |app| {
+            app.actions.push(Action::FocusSearch)
+        }),
+        (1.6, "Search Rust", |app| {
+            app.actions.push(Action::Search("Rust".into()))
+        }),
+        (2.8, "Open group", |app| open(app, 1)),
+        (3.6, "Earlier messages", |app| {
+            app.actions.push(Action::ScrollTo("group-photo".into()))
+        }),
+        (5.0, "Open Ada", |app| open(app, 0)),
+        (6.0, "Quote", |app| {
+            app.actions.push(Action::Reply("ada-voice".into()))
+        }),
+        (7.1, "Draft", |app| {
+            app.composer = "See you tonight! :smile".into();
+            app.emoji_start = app.composer.find(':');
+        }),
+        (8.1, "Complete emoji", |app| {
+            if let Some(start) = app.emoji_start {
+                app.actions.push(Action::InsertEmojiCompletion {
+                    emoji: "😄".into(),
+                    start,
+                    end: app.composer.len(),
+                });
+            }
+        }),
+        (8.7, "Send reply", send),
+        (9.8, "Emoji picker", |app| {
+            app.actions.push(Action::TogglePicker(PickerTab::Emoji))
+        }),
+        (10.9, "GIFs", |app| {
+            app.actions.push(Action::TogglePicker(PickerTab::Gifs))
+        }),
+        (12.1, "Find a GIF", |app| {
+            app.picker_search = "party".into();
+            app.actions.push(Action::SearchGifs("party".into()));
+        }),
+        (13.8, "Close picker", |app| {
+            app.actions.push(Action::ClosePicker)
+        }),
+        (16.3, "Open picker", |app| {
+            app.actions.push(Action::TogglePicker(PickerTab::Emoji))
+        }),
+        (17.4, "Stickers", |app| {
+            app.actions.push(Action::TogglePicker(PickerTab::Stickers))
+        }),
+        (18.5, "Send sticker", |app| {
+            if let Some(path) = app.stickers_saved.first().cloned() {
+                app.actions.push(Action::SendSticker(path));
+            }
+        }),
+        (19.4, "Close picker", |app| {
+            app.actions.push(Action::ClosePicker)
+        }),
+        (20.2, "Open Rust Berlin", |app| open(app, 1)),
+        (20.8, "Mention", |app| {
+            app.composer = "@mi".into();
+            app.mention_start = Some(0);
+        }),
+        (21.6, "Complete mention", |app| {
+            app.actions.push(Action::InsertMention {
+                id: "491702222222@s.whatsapp.net".into(),
+                name: "Mira".into(),
+                start: 0,
+                end: 3,
+            })
+        }),
+        (22.0, "Group draft", |app| {
+            app.composer.push_str("see you in the front row!")
+        }),
+        (23.0, "Send", send),
+        (24.5, "Group info", |app| {
+            app.actions
+                .push(Action::OpenInfo(super::SAMPLES[1].id.into()))
+        }),
+        (27.0, "Close group info", |app| {
+            app.actions.push(Action::CloseInfo)
+        }),
+        (28.0, "Shortcuts", |app| {
+            app.actions.push(Action::ShowDialog(Dialog::Shortcuts))
+        }),
+        (30.5, "Close shortcuts", |app| {
+            app.actions.push(Action::CloseDialog)
+        }),
+        (31.5, "Settings", |app| {
+            app.actions.push(Action::Open(Page::Settings))
+        }),
+        (33.0, "Light", |app| {
+            app.actions.push(Action::SetTheme(ThemeChoice::Light))
+        }),
+        (35.0, "Chats", |app| {
+            app.actions.push(Action::Open(Page::Chats))
+        }),
+        (36.0, "Ada", |app| open(app, 0)),
+        (37.5, "Settings", |app| {
+            app.actions.push(Action::Open(Page::Settings))
+        }),
+        (38.85, "Dark", |app| {
+            app.actions.push(Action::SetTheme(ThemeChoice::Dark))
+        }),
+        (39.2, "Chats", |app| {
+            app.actions.push(Action::Open(Page::Chats))
+        }),
+    ]
+}
+
+pub struct Capture {
+    pub dir: PathBuf,
+    pub fps: u32,
+}
+
+thread_local! {
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static START: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn waiting() -> bool {
+    ARMED.get()
+}
+pub(crate) fn start() {
+    if ARMED.take() {
+        START.set(true);
     }
-    cues.sort_by(|a, b| a.at.total_cmp(&b.at));
-    cues
 }
 
-#[derive(Serialize)]
-struct Trace {
-    at: f32,
-    #[serde(flatten)]
-    event: TraceEvent,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum TraceEvent {
-    Pointer {
-        x: f32,
-        y: f32,
-    },
-    Click {
-        x: f32,
-        y: f32,
-        button: &'static str,
-    },
-    Keys {
-        label: String,
-    },
-}
-
-/// Supplies ordinary egui input. The optional trace is rendered onto video later.
 pub struct Tour {
     script: Script,
     delay: Option<Duration>,
-    start: Option<Instant>,
+    began: Option<Instant>,
     cues: Vec<Cue>,
     next: usize,
-    previous: f32,
-    pointer: Pos2,
-    motion: Option<(f32, Pos2, Pos2)>,
-    settings_target: Option<&'static str>,
-    settings_menu: bool,
-    labels: HashMap<String, Pos2>,
-    trace: Vec<Trace>,
+    finished: bool,
     trace_path: Option<PathBuf>,
-    saved: bool,
-    failed: bool,
-    capture: Option<capture::Frames>,
-    /// The capture's tour time for the frame in progress.
-    capture_at: Option<f32>,
-    /// Modifier keys held for a click, with its button until released.
-    holding: Option<(Option<PointerButton>, Modifiers)>,
-    /// What a video call's tiles show.
+    capture: Option<Capture>,
+    frame: u64,
+    capture_ready: bool,
     feeds: feeds::Feeds,
 }
 
+impl Drop for Tour {
+    fn drop(&mut self) {
+        ARMED.set(false);
+        START.set(false);
+    }
+}
+
 impl Tour {
-    /// Exported frames contain only the renderer's pixels, without AppKit's desktop material.
-    pub fn capturing(&self) -> bool {
-        self.capture.is_some()
-    }
-
-    /// The launch tour.
-    pub fn new(delay: Option<Duration>, trace_path: Option<PathBuf>) -> Self {
-        Self::scripted(Script::Launch, delay, trace_path, None)
-    }
-
-    /// `script`, started by Space or after `delay`, or with `capture`, played
-    /// on a virtual clock and saved frame by frame.
     pub fn scripted(
         script: Script,
         delay: Option<Duration>,
         trace_path: Option<PathBuf>,
         capture: Option<Capture>,
     ) -> Self {
-        let capture = capture.and_then(|capture| match capture::Frames::new(capture) {
-            Ok(frames) => Some(frames),
-            Err(error) => {
-                log::error!("could not start the frame capture: {error:#}");
-                None
+        let mut finished = false;
+        let delay = if let Some(capture) = capture.as_ref() {
+            if let Err(error) = std::fs::create_dir_all(&capture.dir) {
+                log::error!("Could not create tour capture directory: {error}");
+                finished = true;
             }
-        });
+            Some(delay.unwrap_or(Duration::from_millis(500)))
+        } else {
+            delay
+        };
+        ARMED.set(capture.is_none());
+        START.set(false);
         Self {
             script,
             delay,
-            start: None,
+            began: None,
             cues: script.cues(),
             next: 0,
-            previous: 0.0,
-            pointer: pos2(680.0, 440.0),
-            motion: None,
-            settings_target: None,
-            settings_menu: false,
-            labels: HashMap::new(),
-            trace: Vec::new(),
+            finished,
             trace_path,
-            saved: false,
-            failed: false,
             capture,
-            capture_at: None,
-            holding: None,
+            frame: 0,
+            capture_ready: false,
             feeds: feeds::Feeds::from_env(),
         }
     }
 
-    pub fn input(&mut self, app: &mut App, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if let Some(frames) = self.capture.as_mut() {
-            self.capture_at = frames.begin(input);
-            if let Some(at) = self.capture_at {
-                self.input_at(app, ctx, input, at);
-            }
-            return;
-        }
-        let replay = input.events.iter().any(|event| {
-            matches!(event,
-            Event::Key { key: Key::Space, pressed: true, repeat: false, modifiers, .. }
-                if modifiers.is_none())
-        });
-        if replay {
-            input.events.retain(|event| {
-                !matches!(
-                    event,
-                    Event::Key {
-                        key: Key::Space,
-                        ..
-                    } | Event::Text(_)
-                )
-            });
+    pub fn capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Before the native frame. An idle tour does not keep the window awake.
+    pub fn drive(&mut self, app: &mut App) {
+        assert!(app.backend.is_offline(), "a tour requires an offline app");
+        let now = Instant::now();
+        if START.take() {
             super::populate(app);
             self.script.prepare(app);
-            self.start = Some(Instant::now());
-            self.delay = None;
+            self.began = Some(now);
             self.next = 0;
-            self.previous = 0.0;
-            self.motion = None;
-            self.settings_target = None;
-            self.settings_menu = false;
-            self.trace.clear();
-            self.saved = false;
-            self.failed = false;
+            self.finished = false;
         }
-        if let Some(start) = self.start
-            && Instant::now() >= start
-        {
-            self.input_at(app, ctx, input, start.elapsed().as_secs_f32());
-        }
-    }
-
-    fn target(&self, target: Target, app: &App, ctx: &egui::Context) -> Option<Pos2> {
-        match target {
-            Target::Label(label @ ("GIF" | "Stickers" | "Emoji")) if app.picker.is_some() => {
-                let [x, y, w, h] = crate::ui::picker::bounds()?;
-                let dx = match label {
-                    "GIF" => 0.,
-                    "Stickers" => 76.,
-                    _ => -76.,
-                };
-                Some(pos2(x + w / 2. + dx, y + h - 22.))
-            }
-            Target::Label("Load more" | "Retry")
-                if app.picker == Some(crate::model::PickerTab::Gifs) =>
-            {
-                let [x, y, w, h] = crate::ui::picker::bounds()?;
-                Some(pos2(x + w / 2., y + h - 57.))
-            }
-            Target::Widget("gif-search" | "sticker-search" | "emoji-search") => {
-                let [x, y, ..] = crate::ui::picker::bounds()?;
-                Some(pos2(x + 60., y + 25.))
-            }
-            Target::Label(label) => self.labels.get(label).copied(),
-            Target::Widget(id) => ctx
-                .read_response(egui::Id::unique(id))
-                .map(|r| r.rect.center()),
-            Target::Bubble(message) => Self::bubble(app, ctx, message).map(|rect| rect.center()),
-            Target::BubbleCorner(message) => {
-                let rect = Self::bubble(app, ctx, message)?;
-                Some(rect.right_bottom() - vec2(5.0, 2.0))
-            }
-            Target::Picker => app.picker_anchor.map(|rect| rect.center()),
-            Target::Gif | Target::Sticker => {
-                let [x, y, ..] = crate::ui::picker::bounds()?;
-                Some(if matches!(target, Target::Gif) {
-                    pos2(x + 80., y + 120.)
-                } else {
-                    pos2(x + 52., y + 132.)
-                })
-            }
-            Target::Stop(stop) => ctx
-                .read_response(crate::ui::focus::control(ctx, stop)?)
-                .map(|r| r.rect.center()),
-            Target::NewestHitDay => {
-                let day = crate::util::day_key(app.chat_search_hits.first()?.timestamp)?;
-                let id = egui::Id::unique(("chat-search-day", day.year(), day.month(), day.day()));
-                ctx.read_response(id).map(|r| r.rect.center())
-            }
-            // The pane's row for the oldest result, by where it was drawn
-            // rather than by its text, which another font may lay out apart.
-            Target::OldestHit => {
-                let row = egui::Id::unique(("chat-search-hit", &app.chat_search_hits.last()?.id));
-                ctx.read_response(row).map(|r| r.rect.center())
-            }
-            Target::Shelf(index) => {
-                let [x, y, ..] = crate::ui::picker::bounds()?;
-                let slot = if index < 2 { index } else { index + 1 };
-                Some(pos2(x + 28. + 36. * slot as f32, y + 67.))
-            }
-            Target::Button(tooltip) => ctx
-                .read_response(crate::ui::focus::named_button(ctx, tooltip)?)
-                .map(|r| r.rect.center()),
-            Target::Reactions(message) => {
-                let id = crate::ui::conversation::bubble_id(app.open_chat.as_deref()?, message)
-                    .with("reactions");
-                ctx.read_response(id).map(|r| r.rect.center())
-            }
-        }
-    }
-
-    /// The part of a bubble in the open chat that the transcript shows.
-    fn bubble(app: &App, ctx: &egui::Context, message: &str) -> Option<Rect> {
-        let id =
-            crate::ui::conversation::bubble_id(app.open_chat.as_deref()?, message).with("rect");
-        let rect = ctx.data(|d| d.get_temp::<Rect>(id))?;
-        let view = (*app.selection_view.lock().unwrap_or_else(|p| p.into_inner()))?;
-        let rect = rect.intersect(view);
-        rect.is_positive().then_some(rect)
-    }
-
-    fn input_at(
-        &mut self,
-        app: &mut App,
-        ctx: &egui::Context,
-        input: &mut egui::RawInput,
-        at: f32,
-    ) {
-        if self.failed {
+        if self.finished {
             return;
         }
-        // The button comes up a frame after it went down, and the keys a
-        // frame after that, so the click reads them where it lands.
-        match self.holding.take() {
-            Some((Some(button), modifiers)) => {
-                input.events.push(Event::PointerButton {
-                    pos: self.pointer,
-                    button,
-                    pressed: false,
-                    modifiers,
-                });
-                self.holding = Some((None, modifiers));
-            }
-            Some((None, _)) => input.events.push(Event::ModifiersChanged(Modifiers::NONE)),
-            None => {}
+        if self.began.is_none() {
+            self.began = self.delay.take().and_then(|d| now.checked_add(d));
         }
-        while self.next < self.cues.len() && at >= self.cues[self.next].at {
-            match self.cues[self.next].gesture {
-                Gesture::Move(Target::Label(label)) if app.page == Page::Settings => {
-                    if !crate::ui::settings::menu_choice(app, label, false) {
-                        self.failed = true;
-                        return;
-                    }
-                    self.settings_target = Some(label);
-                }
-                Gesture::Click(PointerButton::Primary)
-                    if app.page == Page::Settings && self.settings_target.is_some() =>
-                {
-                    let label = self.settings_target.take().unwrap();
-                    if !crate::ui::settings::menu_choice(app, label, self.settings_menu) {
-                        self.failed = true;
-                        return;
-                    }
-                    self.settings_menu = !self.settings_menu;
-                }
-                Gesture::Key(Key::Escape, _, label) if self.settings_menu => {
-                    self.settings_menu = false;
-                    self.settings_target = None;
-                    self.caption(at, label);
-                }
-                Gesture::Text(character) if app.page == Page::Settings => {
-                    let mut value = app.settings_search.clone();
-                    value.push(character);
-                    app.actions
-                        .push(crate::model::Action::SearchSettings(value));
-                }
-                Gesture::Move(target) => {
-                    let Some(end) = self.target(target, app, ctx) else {
-                        self.failed = true;
-                        log::error!("tour stopped: missing UI target at step {}", self.next);
-                        return;
-                    };
-                    self.motion = Some((at, self.pointer, end));
-                }
-                Gesture::Click(button) => self.click(input, at, button),
-                Gesture::ClickWith(button, modifiers, label) => {
-                    // The click reads the held keys from the input state,
-                    // which keeps them until the next change. Pressed and
-                    // released in one frame, it would not count as a click
-                    // on a message.
-                    input.events.push(Event::ModifiersChanged(modifiers));
-                    input.events.push(Event::PointerButton {
-                        pos: self.pointer,
-                        button,
-                        pressed: true,
-                        modifiers,
-                    });
-                    self.holding = Some((Some(button), modifiers));
-                    self.trace_click(at, button);
-                    self.caption(at, label);
-                }
-                Gesture::Press(key, modifiers) => press(input, key, modifiers),
-                Gesture::Key(key, modifiers, label) => {
-                    press(input, key, modifiers);
-                    self.caption(at, label);
-                }
-                Gesture::Text(character) => input.events.push(Event::Text(character.to_string())),
-                Gesture::Wheel(points) => input.events.push(Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, points),
-                    modifiers: Modifiers::NONE,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                }),
-                Gesture::Remote(act) => act(app),
-                Gesture::Drop(names, label) => {
-                    let dir = media::dir(app);
-                    input.dropped_files.extend(names.iter().map(|name| {
-                        Arc::new(Dropped(dir.join(name)))
-                            as Arc<dyn egui::DroppedFile + Send + Sync>
-                    }));
-                    self.caption(at, label);
-                }
-            }
-            self.next += 1;
-        }
-        self.feeds.show(app, at);
-        if let Some((began, from, to)) = self.motion {
-            let t = ((at - began) / 0.28).clamp(0.0, 1.0);
-            self.pointer = from.lerp(to, t * t * (3.0 - 2.0 * t));
-            if t == 1.0 {
-                self.motion = None;
-            }
-        }
-        for &(from, until, speed) in self.script.scrolls() {
-            let scroll = (at.min(until) - self.previous.max(from)).max(0.0) * speed;
-            if scroll > 0.0
-                && let Some(view) = *app.selection_view.lock().unwrap_or_else(|p| p.into_inner())
-            {
-                self.pointer = view.center();
-                input.events.push(Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, scroll),
-                    modifiers: Modifiers::NONE,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                });
-            }
-        }
-        input.events.insert(0, Event::PointerMoved(self.pointer));
-        if self.trace.last().is_none_or(|event| {
-            !matches!(event.event,
-            TraceEvent::Pointer { x, y } if x == self.pointer.x && y == self.pointer.y)
-        }) {
-            self.trace.push(Trace {
-                at,
-                event: TraceEvent::Pointer {
-                    x: self.pointer.x,
-                    y: self.pointer.y,
-                },
-            });
-        }
-        self.previous = at;
-    }
-
-    fn click(&mut self, input: &mut egui::RawInput, at: f32, button: PointerButton) {
-        for pressed in [true, false] {
-            input.events.push(Event::PointerButton {
-                pos: self.pointer,
-                button,
-                pressed,
-                modifiers: Modifiers::NONE,
-            });
-        }
-        self.trace_click(at, button);
-    }
-
-    fn trace_click(&mut self, at: f32, button: PointerButton) {
-        self.trace.push(Trace {
-            at,
-            event: TraceEvent::Click {
-                x: self.pointer.x,
-                y: self.pointer.y,
-                button: if button == PointerButton::Secondary {
-                    "right"
-                } else {
-                    "left"
-                },
-            },
-        });
-    }
-
-    fn caption(&mut self, at: f32, label: &str) {
-        self.trace.push(Trace {
-            at,
-            event: TraceEvent::Keys {
-                label: crate::ui::keys::label(label),
-            },
-        });
-    }
-
-    pub fn drive(&mut self, _app: &mut App, ctx: &egui::Context) {
-        if let Some(frames) = self.capture.as_mut() {
-            let duration = self.script.duration().as_secs_f32();
-            if frames.end(ctx, self.capture_at, duration, self.failed) {
-                self.save_trace(ctx);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            return;
-        }
-        let now = Instant::now();
-        if let Some(delay) = self.delay.take() {
-            self.start = Some(now + delay);
-        }
-        let Some(start) = self.start else {
+        let Some(began) = self.began else {
             return;
         };
-        if now < start {
-            ctx.request_repaint_after(start - now);
-        } else if start.elapsed() < self.script.duration() && !self.failed {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else {
-            self.save_trace(ctx);
-        }
-    }
-
-    fn save_trace(&mut self, ctx: &egui::Context) {
-        if std::mem::replace(&mut self.saved, true) {
+        if now < began {
+            app.process_waker().wake_after(began - now);
             return;
         }
-        if let Some(path) = &self.trace_path {
-            let data = serde_json::json!({ "width": ctx.content_rect().width(),
-                "height": ctx.content_rect().height(),
-                "duration": self.script.duration().as_secs(),
-                "complete": !self.failed, "events": self.trace });
-            if let Err(error) = std::fs::write(path, data.to_string()) {
-                log::error!("could not write tour input trace: {error}");
+        ARMED.set(false);
+        let at = if let Some(capture) = &self.capture {
+            self.frame as f32 / capture.fps.max(1) as f32
+        } else {
+            now.duration_since(began).as_secs_f32()
+        };
+        self.advance(app, at);
+        if self.finished {
+            return;
+        }
+        self.capture_ready = self.capturing();
+        let delay = if self.capturing() {
+            Duration::ZERO
+        } else if self.script == Script::Calls
+            && app
+                .call
+                .as_ref()
+                .is_some_and(|call| call.video && call.phase.is_live())
+        {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_secs_f32(
+                (self
+                    .cues
+                    .get(self.next)
+                    .map(|cue| cue.0)
+                    .unwrap_or(self.script.duration().as_secs_f32())
+                    - at)
+                    .max(0.0),
+            )
+        };
+        app.process_waker().wake_after(delay);
+    }
+
+    fn advance(&mut self, app: &mut App, at: f32) {
+        while let Some(&(when, _, run)) = self.cues.get(self.next) {
+            if when > at {
+                break;
+            }
+            run(app);
+            self.next += 1;
+        }
+        if self.script == Script::Calls {
+            self.feeds.show(app, at);
+        }
+        if at >= self.script.duration().as_secs_f32() {
+            self.finished = true;
+            ARMED.set(!self.capturing());
+            if let Some(path) = &self.trace_path {
+                let events: Vec<_> = self.cues[..self.next]
+                    .iter()
+                    .map(
+                        |(at, label, _)| serde_json::json!({"at":at,"kind":"action","label":label}),
+                    )
+                    .collect();
+                let trace = serde_json::json!({"duration":self.script.duration().as_secs(),"events":events,"complete":self.next==self.cues.len()});
+                if let Err(e) = std::fs::write(path, trace.to_string()) {
+                    log::error!("Could not save tour trace: {e}");
+                }
             }
         }
     }
 
-    /// Finds click targets in the actual painted UI; no view-specific hooks or
-    /// hard-coded menu coordinates are needed. Called after frame_ui.
-    pub fn observe(&mut self, app: &mut App, ctx: &egui::Context) {
+    /// After rendering. The window owner saves its actual composed image,
+    /// including AppKit subviews, before advancing the recording clock.
+    pub fn observe(&mut self, app: &mut App) -> Option<PathBuf> {
         session::respond(app);
-        self.labels.clear();
-        let layers: Vec<_> = ctx.memory(|memory| memory.layer_ids().collect());
-        for layer in layers {
-            let transform = ctx.layer_transform_to_global(layer).unwrap_or_default();
-            ctx.graphics(|graphics| {
-                if let Some(list) = graphics.get(layer) {
-                    for clipped in list.all_entries() {
-                        if let egui::Shape::Text(text) = &clipped.shape {
-                            let rect = Rect::from_min_size(text.pos, text.galley.size());
-                            if rect.intersects(clipped.clip_rect) {
-                                let spot = transform * rect.center();
-                                self.labels.insert(text.galley.text().to_owned(), spot);
-                            }
-                        }
-                    }
-                }
-            });
+        if !std::mem::take(&mut self.capture_ready) {
+            return None;
         }
-    }
-}
-
-/// A file the tour drops on the window, from its own media folder.
-#[derive(Debug)]
-struct Dropped(PathBuf);
-
-impl egui::DroppedFile for Dropped {
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.0).map_err(|error| error.to_string())
-    }
-}
-
-/// Presses and releases `key`.
-fn press(input: &mut egui::RawInput, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        input.events.push(Event::Key {
-            key,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers,
-        });
+        let path = self
+            .capture
+            .as_ref()?
+            .dir
+            .join(format!("frame-{:05}.png", self.frame));
+        self.frame += 1;
+        Some(path)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::StickerShelf;
-    use crate::model::{Dialog, Page, PickerTab};
-
-    fn frame(app: &mut App, tour: &mut Tour, ctx: &egui::Context, events: Vec<Event>) {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 780.0))),
-            events,
-            ..Default::default()
-        };
-        let mut output = ctx.run_ui(input, |ui| {
-            app.background_frame(ctx);
-            app.frame_ui(ui);
-            tour.observe(app, ctx);
-        });
-        output.textures_delta.clear();
-    }
-    fn click(app: &mut App, tour: &mut Tour, ctx: &egui::Context, label: &str) {
-        let pos = *tour
-            .labels
-            .get(label)
-            .unwrap_or_else(|| panic!("missing {label}"));
-        for pressed in [true, false] {
-            frame(
-                app,
-                tour,
-                ctx,
-                vec![
-                    Event::PointerMoved(pos),
-                    Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            );
-        }
-        frame(app, tour, ctx, Vec::new());
-    }
-
-    /// The starred panel lists the message itself, and the open chat knows
-    /// which messages are starred, which is what its footer paints from.
     #[test]
-    fn the_starred_list_shows_the_message_and_the_mark() {
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        let chat = app.open_chat.clone().expect("a chat is open");
-        let source = app.conversations[&chat]
-            .messages
-            .first()
-            .expect("the chat has messages")
-            .clone();
-        let body = source.content.full_summary();
-        // The star reaches the open chat: this is what the footer paints from.
-        app.stars
-            .insert(chat.clone(), [source.id.clone()].into_iter().collect());
-        app.show_starred = true;
-        app.starred = vec![crate::archive::Starred {
-            message: source.clone(),
-            starred_at: crate::util::now(),
-        }];
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        // The header's title shows only where it fits beside its buttons, as
-        // every list title does, so the row is what names where the star is.
-        assert!(
-            tour.labels.contains_key(&app.chat_title_of(&chat)),
-            "the row names the chat by its title"
-        );
-        assert!(
-            tour.labels.contains_key(&body),
-            "the row shows the starred message itself"
-        );
-        assert!(
-            app.stars[&chat].contains(&source.id),
-            "the open chat knows which messages are starred"
-        );
-    }
-
-    #[test]
-    fn the_chat_search_pane_lists_hits_and_opens_one() {
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let open = super::super::sample_ids()[0].to_owned();
-        let other = super::super::sample_ids()[1].to_owned();
-        app.actions.push(crate::model::Action::OpenChat(open));
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        app.actions.push(crate::model::Action::OpenChatSearch);
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        app.chat_search = "engine".into();
-        // Hits from another chat, so their text is painted only in the pane
-        // and the click lands on the row rather than on a bubble.
-        app.chat_search_hits = app
-            .conversations
-            .get(&other)
-            .map(|conversation| conversation.messages.clone())
-            .unwrap_or_default();
-        for _ in 0..12 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        // The pane's copy is translated, and the interface language follows
-        // the system when Settings carries no choice of its own.
-        let title = crate::i18n::gettext(app.locale, "Search messages").to_string();
-        assert!(tour.labels.contains_key(&title), "the pane names itself");
-        let hit = app.chat_search_hits.first().cloned().expect("a hit");
-        // The row previews the line the query matched, not the message's first
-        // line, so that is the text the click lands on.
-        let preview = hit.text_matching("engine").unwrap_or_else(|| hit.summary());
-        click(&mut app, &mut tour, &ctx, &preview);
-        assert_eq!(
-            app.open_chat.as_deref(),
-            Some(hit.chat.as_str()),
-            "clicking a hit opens the chat it belongs to"
-        );
-        // The jump is consumed by the frame that scrolls to it, so the flash
-        // it leaves behind is what says the message was the one asked for.
-        assert_eq!(
-            app.jump_highlight
-                .as_ref()
-                .map(|jump| (jump.chat.as_str(), jump.message.as_str())),
-            Some((hit.chat.as_str(), hit.id.as_str())),
-            "and brings that message into view"
-        );
-    }
-
-    #[test]
-    fn the_keyboard_walks_the_chat_search_results_and_escape_closes_the_pane() {
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let open = super::super::sample_ids()[0].to_owned();
-        app.actions
-            .push(crate::model::Action::OpenChat(open.clone()));
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        app.actions.push(crate::model::Action::OpenChatSearch);
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        app.chat_search = "e".into();
-        // Newest first, as the archive answers.
-        app.chat_search_hits = app.conversations[&open]
-            .messages
-            .iter()
-            .rev()
-            .take(3)
-            .cloned()
-            .collect();
-        assert_eq!(app.chat_search_hits.len(), 3);
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        let field = egui::Id::unique("chat-message-search");
-        assert!(ctx.memory(|memory| memory.has_focus(field)));
-        let key = |key: egui::Key| Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        frame(&mut app, &mut tour, &ctx, vec![key(egui::Key::ArrowDown)]);
-        frame(&mut app, &mut tour, &ctx, vec![key(egui::Key::ArrowDown)]);
-        frame(&mut app, &mut tour, &ctx, vec![key(egui::Key::ArrowDown)]);
-        frame(&mut app, &mut tour, &ctx, vec![key(egui::Key::ArrowDown)]);
-        assert_eq!(app.chat_search_selected, Some(2), "stops at the last");
-        frame(&mut app, &mut tour, &ctx, vec![key(egui::Key::ArrowUp)]);
-        frame(&mut app, &mut tour, &ctx, vec![key(egui::Key::Enter)]);
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        let second = app.chat_search_hits[1].id.clone();
-        assert_eq!(
-            app.jump_highlight
-                .as_ref()
-                .map(|jump| jump.message.as_str()),
-            Some(second.as_str()),
-            "Enter jumps to the result reached"
-        );
-        assert!(
-            ctx.memory(|memory| memory.has_focus(field)),
-            "and the field keeps the keyboard for the next one"
-        );
-        assert!(app.chat_search_open);
-        frame(&mut app, &mut tour, &ctx, vec![key(egui::Key::Escape)]);
-        for _ in 0..12 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        assert!(!app.chat_search_open, "Escape closes the pane");
-        assert_eq!(
-            app.open_chat.as_deref(),
-            Some(open.as_str()),
-            "not the chat"
-        );
-        assert!(app.chat_search.is_empty());
-    }
-
-    #[test]
-    fn a_narrow_window_lays_the_search_pane_over_the_chat_and_folds_it_on_a_pick() {
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let narrow = |app: &mut App, tour: &mut Tour, events: Vec<Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 600.0))),
-                events,
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-                tour.observe(app, &ctx);
-            });
-            output.textures_delta.clear();
-        };
-        let open = super::super::sample_ids()[0].to_owned();
-        app.actions
-            .push(crate::model::Action::OpenChat(open.clone()));
-        narrow(&mut app, &mut tour, Vec::new());
-        app.actions.push(crate::model::Action::OpenChatSearch);
-        narrow(&mut app, &mut tour, Vec::new());
-        app.chat_search = "e".into();
-        app.chat_search_hits = app.conversations[&open]
-            .messages
-            .iter()
-            .rev()
-            .take(2)
-            .cloned()
-            .collect();
-        narrow(&mut app, &mut tour, Vec::new());
-        // The chat list leaves too little room to share, so the pane lies
-        // over the conversation rather than squeezing it.
-        let overlay = ctx.memory(|memory| {
-            memory
-                .layer_ids()
-                .any(|layer| layer.id == egui::Id::unique("chat-search-overlay"))
-        });
-        assert!(overlay, "the pane is laid over the chat");
-        let enter = Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        narrow(&mut app, &mut tour, vec![enter]);
-        narrow(&mut app, &mut tour, Vec::new());
-        let newest = app.chat_search_hits[0].id.clone();
-        assert_eq!(
-            app.jump_highlight
-                .as_ref()
-                .map(|jump| jump.message.as_str()),
-            Some(newest.as_str())
-        );
-        assert!(!app.chat_search_open, "folded so the message shows");
-        assert_eq!(app.chat_search, "e", "with the search kept for later");
-        app.actions.push(crate::model::Action::OpenChatSearch);
-        narrow(&mut app, &mut tour, Vec::new());
-        assert!(app.chat_search_open);
-        assert_eq!(app.chat_search_hits.len(), 2, "as it was");
-    }
-
-    /// A frame at `size` that also reports the address the frame asked the
-    /// browser to open, if any.
-    fn frame_sized(
-        app: &mut App,
-        tour: &mut Tour,
-        ctx: &egui::Context,
-        size: egui::Vec2,
-        events: Vec<Event>,
-    ) -> Option<String> {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-            events,
-            ..Default::default()
-        };
-        let mut output = ctx.run_ui(input, |ui| {
-            app.background_frame(ctx);
-            app.frame_ui(ui);
-            tour.observe(app, ctx);
-        });
-        output.textures_delta.clear();
-        output
-            .platform_output
-            .commands
-            .into_iter()
-            .find_map(|command| match command {
-                egui::OutputCommand::OpenUrl(open) => Some(open.url),
-                _ => None,
-            })
-    }
-
-    /// Presses and releases the pointer on the painted `label`, and reports
-    /// the address the frames asked the browser to open, if any.
-    fn click_sized(
-        app: &mut App,
-        tour: &mut Tour,
-        ctx: &egui::Context,
-        size: egui::Vec2,
-        label: &str,
-    ) -> Option<String> {
-        let pos = *tour
-            .labels
-            .get(label)
-            .unwrap_or_else(|| panic!("missing {label}"));
-        let mut opened = None;
-        for pressed in [true, false] {
-            opened = opened.or(frame_sized(
-                app,
-                tour,
-                ctx,
-                size,
-                vec![
-                    Event::PointerMoved(pos),
-                    Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-            ));
-        }
-        opened.or(frame_sized(app, tour, ctx, size, Vec::new()))
-    }
-
-    /// Every way in opens the panel beside the chat, never a modal: the chat
-    /// header, the header menu's Info, a sender's name in a group, and the
-    /// chat list's Info, which also opens that chat.
-    #[test]
-    fn every_entry_opens_the_info_panel_beside_the_chat() {
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let ada = super::super::sample_ids()[0].to_owned();
-        let group = super::super::sample_ids()[1].to_owned();
-        let shown = |app: &App| app.info.as_ref().map(|info| info.chat.clone());
-        app.actions
-            .push(crate::model::Action::OpenChat(ada.clone()));
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        // The header's name is painted after the chat list's, so the click
-        // lands on the header.
-        click(&mut app, &mut tour, &ctx, "Ada Lovelace");
-        assert_eq!(shown(&app), Some(ada.clone()), "the header opens it");
-        assert!(app.dialog.is_none(), "as a panel, not a modal");
-        app.actions.push(crate::model::Action::CloseInfo);
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        app.open_header_menu = Some(ada.clone());
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        click(&mut app, &mut tour, &ctx, "Info");
-        assert_eq!(shown(&app), Some(ada.clone()), "the header menu opens it");
-        app.open_header_menu = None;
-        app.actions
-            .push(crate::model::Action::OpenChat(group.clone()));
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        assert_eq!(shown(&app), None, "another chat closes it");
-        // Mira's name over her message in the group opens her own panel,
-        // over the group that stays open.
-        let mira = "491702222222@s.whatsapp.net";
-        click(&mut app, &mut tour, &ctx, "Mira");
-        assert_eq!(shown(&app), Some(mira.to_owned()), "a sender opens theirs");
-        assert_eq!(app.open_chat.as_deref(), Some(group.as_str()));
-        // The chat list's Info opens that chat and its panel together.
-        let menu = crate::ui::chats::chat_menu(&app, app.chat(&ada).unwrap());
-        let info = menu
-            .items
-            .iter()
-            .position(|item| item.title == "Info")
-            .unwrap();
-        menu.apply(&mut app, info);
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        assert_eq!(app.open_chat.as_deref(), Some(ada.as_str()));
-        assert_eq!(shown(&app), Some(ada), "the chat list's Info opens both");
-    }
-
-    /// The overview's media row opens the media view, whose tabs list the
-    /// chat's pictures, documents and links; a document goes to its message
-    /// and a link opens in the browser.
-    #[test]
-    fn the_media_row_opens_the_media_view_with_its_tabs_and_items() {
-        use crate::model::{InfoView, MediaTab};
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let size = vec2(1280.0, 800.0);
-        let ada = super::super::sample_ids()[0].to_owned();
-        app.actions
-            .push(crate::model::Action::OpenChat(ada.clone()));
-        frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        super::super::apply_flags(&mut app, Some("info"));
-        for _ in 0..12 {
-            frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        }
-        let view = |app: &App| app.info.as_ref().map(|info| info.view);
-        // The panel's copy is translated, and the interface language
-        // follows the system when Settings carries no choice of its own.
-        let locale = app.locale;
-        let media_title = crate::i18n::gettext(locale, "Media, links and docs").to_string();
-        click_sized(&mut app, &mut tour, &ctx, size, &media_title);
-        assert_eq!(view(&app), Some(InfoView::Media(MediaTab::Media)));
-        let docs = crate::ui::info::tab_label(&app, MediaTab::Docs);
-        click_sized(&mut app, &mut tour, &ctx, size, &docs);
-        assert_eq!(view(&app), Some(InfoView::Media(MediaTab::Docs)));
-        // The bubble under the panel paints the same file name and title, so
-        // the clicks land on the rows' detail lines, which carry the day.
-        let doc = app.conversations[&ada]
-            .message("ada-doc")
-            .cloned()
-            .expect("the sample document");
-        let crate::model::Content::Document { media, pages, .. } = &doc.content else {
-            panic!("a document");
-        };
-        let pages = pages.expect("pages");
-        let detail = format!(
-            "{} · {} · {}",
-            crate::i18n::ngettext(locale, "{} page", "{} pages", pages)
-                .replace("{}", &pages.to_string()),
-            crate::util::bytes(media.size),
-            crate::util::chat_stamp(locale, doc.timestamp)
-        );
-        click_sized(&mut app, &mut tour, &ctx, size, &detail);
-        assert_eq!(
-            app.jump_highlight
-                .as_ref()
-                .map(|jump| jump.message.as_str()),
-            Some("ada-doc"),
-            "a document goes to its message"
-        );
-        assert!(app.info.is_some(), "and the panel stays");
-        let links = crate::ui::info::tab_label(&app, MediaTab::Links);
-        click_sized(&mut app, &mut tour, &ctx, size, &links);
-        assert_eq!(view(&app), Some(InfoView::Media(MediaTab::Links)));
-        // The newest link the listing found, whichever the tour's sample
-        // put there.
-        let link = app
-            .info_media
-            .as_ref()
-            .and_then(|media| media.links.first())
-            .cloned()
-            .expect("a link in the sample");
-        let detail = format!(
-            "{} · {}",
-            crate::ui::info::domain(&link.url),
-            crate::util::chat_stamp(app.locale, link.timestamp)
-        );
-        let opened = click_sized(&mut app, &mut tour, &ctx, size, &detail);
-        // The safety check hands the browser a normalised address.
-        assert_eq!(
-            opened.as_deref().map(|url| url.trim_end_matches('/')),
-            Some(link.url.trim_end_matches('/')),
-            "a link opens in the browser"
-        );
-        // Escape walks back: the overview first, then the panel closes.
-        let escape = Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        frame_sized(&mut app, &mut tour, &ctx, size, vec![escape.clone()]);
-        assert_eq!(view(&app), Some(InfoView::Overview));
-        frame_sized(&mut app, &mut tour, &ctx, size, vec![escape]);
-        for _ in 0..12 {
-            frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        }
-        assert!(app.info.is_none());
-    }
-
-    /// The Tab key stays inside the panel's name fields while one is being
-    /// typed in: the main cycle would otherwise jump to the composer.
-    #[test]
-    fn tab_moves_from_the_first_name_to_the_surname() {
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let size = vec2(1280.0, 800.0);
-        let ada = super::super::sample_ids()[0].to_owned();
-        app.actions
-            .push(crate::model::Action::OpenChat(ada.clone()));
-        frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        super::super::apply_flags(&mut app, Some("info"));
-        app.actions.push(crate::model::Action::EditContact {
-            id: ada,
-            name: "Ada Lovelace".into(),
-        });
-        for _ in 0..3 {
-            frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        }
-        let first = egui::Id::unique("contact-first");
-        let last = egui::Id::unique("contact-last");
-        ctx.memory_mut(|memory| memory.request_focus(first));
-        frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        assert!(ctx.memory(|memory| memory.has_focus(first)));
-        let tab = Event::Key {
-            key: egui::Key::Tab,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        frame_sized(&mut app, &mut tour, &ctx, size, vec![tab]);
-        frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        assert!(
-            ctx.memory(|memory| memory.has_focus(last)),
-            "Tab reaches the surname, focus is on {:?}",
-            ctx.memory(|memory| memory.focused())
-        );
-        assert!(app.contact_edit.is_some(), "the edit is still open");
-    }
-
-    /// Enter on the "Media, links and docs" row opens the media view with
-    /// the keyboard on Back, and Back puts it back on the row.
-    #[test]
-    fn enter_on_the_media_row_keeps_the_keyboard_in_the_panel() {
-        use crate::model::{InfoView, MediaTab};
-        use crate::ui::focus::{Stop, control};
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let size = vec2(1280.0, 800.0);
-        let ada = super::super::sample_ids()[0].to_owned();
-        app.actions.push(crate::model::Action::OpenChat(ada));
-        frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        super::super::apply_flags(&mut app, Some("info"));
-        for _ in 0..3 {
-            frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        }
-        let row = control(&ctx, Stop::InfoControl(crate::ui::info::MEDIA_ROW_STOP))
-            .expect("the media row is a stop");
-        ctx.memory_mut(|memory| memory.request_focus(row));
-        let enter = || Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        frame_sized(&mut app, &mut tour, &ctx, size, vec![enter()]);
-        for _ in 0..2 {
-            frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        }
-        assert_eq!(
-            app.info.as_ref().map(|info| info.view),
-            Some(InfoView::Media(MediaTab::Media))
-        );
-        let back = control(&ctx, Stop::InfoClose).expect("the Back button");
-        assert!(
-            ctx.memory(|memory| memory.has_focus(back)),
-            "Back has the keyboard, not {:?}",
-            ctx.memory(|memory| memory.focused())
-        );
-        frame_sized(&mut app, &mut tour, &ctx, size, vec![enter()]);
-        for _ in 0..2 {
-            frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        }
-        assert_eq!(
-            app.info.as_ref().map(|info| info.view),
-            Some(InfoView::Overview)
-        );
-        let row = control(&ctx, Stop::InfoControl(crate::ui::info::MEDIA_ROW_STOP))
-            .expect("the media row again");
-        assert!(ctx.memory(|memory| memory.has_focus(row)));
-    }
-
-    /// Over a narrow chat the panel would hide the message an item goes
-    /// to, so it closes, as the search pane folds.
-    #[test]
-    fn an_item_opened_from_the_overlay_closes_the_panel() {
-        use crate::model::{InfoView, MediaTab};
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let size = vec2(560.0, 600.0);
-        let ada = super::super::sample_ids()[0].to_owned();
-        app.actions
-            .push(crate::model::Action::OpenChat(ada.clone()));
-        frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        super::super::apply_flags(&mut app, Some("info-docs"));
-        for _ in 0..3 {
-            frame_sized(&mut app, &mut tour, &ctx, size, Vec::new());
-        }
-        assert_eq!(
-            app.info.as_ref().map(|info| info.view),
-            Some(InfoView::Media(MediaTab::Docs))
-        );
-        let locale = app.locale;
-        let doc = app.conversations[&ada]
-            .message("ada-doc")
-            .cloned()
-            .expect("the sample document");
-        let crate::model::Content::Document { media, pages, .. } = &doc.content else {
-            panic!("a document");
-        };
-        let pages = pages.expect("pages");
-        let detail = format!(
-            "{} · {} · {}",
-            crate::i18n::ngettext(locale, "{} page", "{} pages", pages)
-                .replace("{}", &pages.to_string()),
-            crate::util::bytes(media.size),
-            crate::util::chat_stamp(locale, doc.timestamp)
-        );
-        click_sized(&mut app, &mut tour, &ctx, size, &detail);
-        assert_eq!(
-            app.jump_highlight
-                .as_ref()
-                .map(|jump| jump.message.as_str()),
-            Some("ada-doc")
-        );
-        assert!(
-            app.info.is_none(),
-            "the panel folds away over a narrow chat"
-        );
-    }
-
-    /// A member whose private chat is locked shows who they are, and no
-    /// media section: what was shared with them stays in the locked folder.
-    #[test]
-    fn a_locked_members_panel_has_no_media_section() {
-        use crate::backend::Command;
-        let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        app.backend.record_demo_commands();
-        let mut tour = Tour::new(None, None);
-        let group = super::super::sample_ids()[1].to_owned();
-        let mira = "491702222222@s.whatsapp.net";
-        let mut private = crate::model::Chat::new(mira.into(), "Mira".into());
-        private.locked = true;
-        app.chats.push(private);
-        app.actions.push(crate::model::Action::OpenChat(group));
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        app.backend.take_demo_commands();
-        click(&mut app, &mut tour, &ctx, "Mira");
-        for _ in 0..2 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        assert_eq!(app.info.as_ref().map(|info| info.chat.as_str()), Some(mira));
-        let title = crate::i18n::gettext(app.locale, "Media, links and docs").to_string();
-        assert!(
-            !tour.labels.contains_key(&title),
-            "no media section for a locked chat"
-        );
-        assert!(
-            !app.backend
-                .take_demo_commands()
-                .iter()
-                .any(|command| matches!(command, Command::ListChatShared { .. })),
-            "and nothing is asked for it"
-        );
-    }
-
-    #[test]
-    fn leaving_is_offered_for_a_group_and_for_a_channel() {
-        for (index, leave, title, archive) in [
-            (
-                1usize,
-                "Leave group",
-                "Leave this group?",
-                "Leave group and archive",
-            ),
-            (
-                9usize,
-                "Leave channel",
-                "Leave this channel?",
-                "Leave channel and archive",
-            ),
-        ] {
-            let mut app = super::super::tests::app();
-            prepare(&mut app);
-            let ctx = egui::Context::default();
-            app.attach(&ctx);
-            let mut tour = Tour::new(None, None);
-            let id = super::super::sample_ids()[index].to_owned();
-            app.open_chat = Some(id.clone());
-            app.info = Some(crate::model::InfoPanel {
-                chat: id.clone(),
-                view: crate::model::InfoView::Overview,
-            });
-            for _ in 0..3 {
-                frame(&mut app, &mut tour, &ctx, Vec::new());
-            }
-            // Leave closes the panel's list: scroll to its end, past a
-            // group's members, link and Add members, as a reader would.
-            let over_panel = Pos2::new(1100.0, 400.0);
-            for _ in 0..4 {
-                frame(
-                    &mut app,
-                    &mut tour,
-                    &ctx,
-                    vec![
-                        Event::PointerMoved(over_panel),
-                        Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: vec2(0.0, -2000.0),
-                            modifiers: Modifiers::NONE,
-                            phase: egui::TouchPhase::Move,
-                            source: egui::MouseWheelSource::Unknown,
-                        },
-                    ],
-                );
-            }
-            for _ in 0..3 {
-                frame(&mut app, &mut tour, &ctx, Vec::new());
-            }
-            // The controls are announced in the interface language, which
-            // follows the system when Settings carries no choice of its own.
-            let locale = app.locale;
-            let leave = crate::i18n::gettext(locale, leave).to_string();
-            let title = crate::i18n::gettext(locale, title).to_string();
-            let archive = crate::i18n::gettext(locale, archive).to_string();
-            assert!(tour.labels.contains_key(&leave), "chat info offers {leave}");
-            click(&mut app, &mut tour, &ctx, &leave);
+    fn script_times_are_ordered_and_reachable() {
+        for name in Script::NAMES {
+            let script = Script::from_name(name).unwrap();
+            let cues = script.cues();
+            assert!(!cues.is_empty());
+            assert!(cues.windows(2).all(|w| w[0].0 < w[1].0), "{name}");
             assert!(
-                matches!(
-                    app.dialog,
-                    Some(crate::model::Dialog::ConfirmLeaveGroup(ref open)) if *open == id
-                ),
-                "the button opens the confirm dialog for {id}"
-            );
-            for _ in 0..3 {
-                frame(&mut app, &mut tour, &ctx, Vec::new());
-            }
-            assert!(tour.labels.contains_key(&title), "the dialog asks {title}");
-            assert!(
-                tour.labels.contains_key(&leave),
-                "the dialog offers {leave}"
-            );
-            assert!(
-                tour.labels.contains_key(&archive),
-                "the dialog offers archiving in the same step"
-            );
-            // Cancelling leaves the chat alone.
-            let cancel = crate::i18n::gettext(locale, "Cancel").to_string();
-            click(&mut app, &mut tour, &ctx, &cancel);
-            assert!(app.dialog.is_none(), "cancel closes the dialog");
-            let chat = app.chat(&id).expect("chat");
-            assert!(!chat.read_only, "cancelling does not leave the chat");
-            assert!(chat.can_leave(&app.our_ids()), "and it stays leaveable");
-        }
-    }
-
-    #[test]
-    fn polls_are_created_and_voted_through_real_controls() {
-        let mut app = super::super::tests::app();
-        app.backend.record_demo_commands();
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let chat = app.open_chat.clone().unwrap();
-        for multiple in [false, true] {
-            app.actions
-                .push(crate::model::Action::ShowDialog(Dialog::CreatePoll(
-                    chat.clone(),
-                )));
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-            app.poll_draft = crate::model::PollDraft {
-                question: "Lunch?".into(),
-                options: vec!["Pizza".into(), "Pasta".into()],
-                multiple,
-            };
-            for _ in 0..3 {
-                frame(&mut app, &mut tour, &ctx, Vec::new());
-            }
-            click(&mut app, &mut tour, &ctx, "Send poll");
-            assert!(app.dialog.is_none());
-            assert!(!app.poll_creating);
-            for _ in 0..3 {
-                frame(&mut app, &mut tour, &ctx, Vec::new());
-            }
-            click(&mut app, &mut tour, &ctx, "Pizza");
-            click(&mut app, &mut tour, &ctx, "Pasta");
-            let Content::Poll { state, .. } =
-                &app.conversations[&chat].messages.last().unwrap().content
-            else {
-                panic!("poll")
-            };
-            assert_eq!(state.selected, if multiple { vec![0, 1] } else { vec![1] });
-            assert_eq!(state.voters, 1);
-            click(&mut app, &mut tour, &ctx, "Pasta");
-            if multiple {
-                click(&mut app, &mut tour, &ctx, "Pizza");
-            }
-            let Content::Poll { state, .. } =
-                &app.conversations[&chat].messages.last().unwrap().content
-            else {
-                panic!("poll")
-            };
-            assert!(state.selected.is_empty());
-            assert_eq!(state.counts, vec![0, 0]);
-            assert_eq!(state.voters, 0);
-            assert!(app.poll_voting.is_empty());
-        }
-    }
-
-    fn settings_labels() -> Vec<String> {
-        crate::macos::settings::inspect(|_, cards| {
-            let mut labels = Vec::new();
-            for card in cards.iter().flatten() {
-                labels.push(card.title.clone());
-                labels.extend(card.rows.iter().map(|row| row.title.clone()));
-            }
-            labels
-        })
-    }
-
-    fn has_setting(title: &str) -> bool {
-        settings_labels().iter().any(|label| label == title)
-    }
-
-    #[test]
-    fn the_settings_search_finds_account_privacy_rows() {
-        let mut app = super::super::tests::app();
-        app.page = Page::Settings;
-        app.settings_search = "profile photo".into();
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        assert!(has_setting("Profile photo"));
-        assert!(!has_setting("Last seen"));
-        assert!(!has_setting("Enter sends"));
-        // The section title keeps every row in it.
-        app.settings_search = "privacy".into();
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        assert!(has_setting("Last seen"));
-        assert!(has_setting("Send read receipts"));
-    }
-
-    #[test]
-    fn receipts_and_typing_sit_in_settings_privacy() {
-        let mut app = super::super::tests::app();
-        app.page = Page::Settings;
-        // The section headings are translated, so pin the interface language
-        // rather than reading whatever this machine is set to.
-        app.settings.interface_language = Some(crate::i18n::Locale::English);
-        app.locale = crate::i18n::Locale::English;
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        let labels = settings_labels();
-        let pos = |name: &str| labels.iter().position(|label| label == name).unwrap();
-        let privacy = pos("Privacy");
-        let last_seen = pos("Last seen");
-        let receipts = pos("Send read receipts");
-        let typing = pos("Show when you are typing");
-        assert!(privacy < receipts && receipts < last_seen);
-        assert!(privacy < typing && typing < last_seen);
-    }
-
-    #[test]
-    fn the_theme_dropdown_selects_spotifast_palettes_and_returns_to_follow_system() {
-        let mut app = super::super::tests::app();
-        // Keep Follow system unique to the open menu while scrolling its choices.
-        app.settings.theme = ThemeChoice::Dark;
-        app.page = Page::Settings;
-        app.custom_themes =
-            crate::theme::Catalog::preview(crate::theme::presets().collect(), false);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        for name in [
-            "Follow system",
-            "Light",
-            "Dark",
-            "Alucard",
-            "Catppuccin Latte",
-            "Catppuccin",
-            "Dracula",
-            "Nord",
-            "Ristretto",
-            "Tokyo Night",
-            "Rose Pine",
-            "Rose Pine Moon",
-            "Rose Pine Dawn",
-        ] {
-            assert!(
-                crate::ui::settings::menu_choice(&mut app, name, false),
-                "missing theme choice {name}"
+                cues.iter()
+                    .all(|(at, _, _)| (0.0..script.duration().as_secs_f32()).contains(at))
             );
         }
-        assert!(crate::ui::settings::menu_choice(
-            &mut app,
-            "Catppuccin",
-            true
-        ));
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        assert_eq!(
-            app.settings.custom_theme.as_deref(),
-            Some("Catppuccin.json")
-        );
-        assert_eq!(
-            app.palette.window,
-            egui::Color32::from_rgb(0x1e, 0x1e, 0x2e)
-        );
-        assert!(crate::ui::settings::menu_choice(
-            &mut app,
-            "Follow system",
-            true
-        ));
-        for _ in 0..3 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        assert!(app.settings.custom_theme.is_none());
-        assert_eq!(app.settings.theme, ThemeChoice::System);
     }
 
     #[test]
-    fn the_whats_new_tour_reaches_every_feature_through_real_input() {
+    fn a_manual_tour_sleeps_until_space_and_rearms_at_end() {
         let mut app = super::super::tests::app();
-        Script::WhatsNew.prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::scripted(Script::WhatsNew, None, None, None);
-        let features = [
-            "plus menu",
-            "poll dialog",
-            "chat search results",
-            "day calendar",
-            "day filter",
-            "jump to a result",
-            "photo preview",
-            "zoomed photo",
-            "video in its bubble",
-            "round video message",
-            "favorite stickers",
-            "sticker pack",
-            "sticker search by emoji",
-            "sticker search by pack",
-            "message info with receipts",
-            "favorites chip",
-            "label chip",
-            "follow-up filter",
-            "voice recorder",
-            "sent voice message",
-            "playback speed",
-            "hover reply control",
-            "multi-select",
-            "forward dialog",
-            "language list",
-            "settings search",
-            "light theme",
-        ];
-        let mut seen = [false; 27];
-        let duration = Script::WhatsNew.duration().as_secs_f32();
-        let group = super::super::SAMPLES[1].id;
-        for frame in 0..=((duration + 1.0) * 60.0) as usize {
-            let at = frame as f32 / 60.0;
-            // The recorder hears in real time; give it three real seconds.
-            if (55.9..59.1).contains(&at) {
-                std::thread::sleep(Duration::from_millis(16));
-            }
-            let mut input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
-                time: Some(at as f64),
-                ..Default::default()
-            };
-            if frame > 0 {
-                tour.input_at(&mut app, &ctx, &mut input, at);
-            }
-            let mut output = ctx.run_ui(input, |ui| {
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-                tour.observe(&mut app, &ctx);
-                let hovered = Tour::bubble(&app, &ctx, "group-reply")
-                    .is_some_and(|rect| rect.contains(tour.pointer));
-                let checks = [
-                    app.composer_tools_open,
-                    matches!(app.dialog, Some(Dialog::CreatePoll(_))),
-                    app.chat_search_open && app.chat_search_hits.len() >= 3,
-                    app.chat_search_calendar,
-                    app.chat_search_day.is_some() && !app.chat_search_hits.is_empty(),
-                    app.jump_highlight.is_some(),
-                    app.image_preview.is_some(),
-                    app.image_preview
-                        .as_ref()
-                        .is_some_and(|preview| !preview.is_fit()),
-                    app.video.status(whats_new::VIDEO).is_some(),
-                    app.video.status(whats_new::NOTE).is_some(),
-                    app.picker == Some(PickerTab::Stickers)
-                        && app.sticker_shelf == StickerShelf::Favorites,
-                    app.picker == Some(PickerTab::Stickers)
-                        && matches!(app.sticker_shelf, StickerShelf::Pack(_)),
-                    app.sticker_search == "🐸",
-                    app.sticker_search == "bom dia",
-                    matches!(app.dialog, Some(Dialog::MessageInfo { .. }))
-                        && app.message_receipts.is_some(),
-                    app.chat_filter == crate::model::ChatFilter::Favorites,
-                    app.label_filter.as_deref() == Some("label-work"),
-                    app.label_filter.as_deref() == Some("label-follow-up"),
-                    app.recording.is_some(),
-                    app.conversations[group].message("tour-voice").is_some(),
-                    app.player.speed() == 1.75,
-                    hovered && app.selection.is_none(),
-                    app.selection
-                        .as_ref()
-                        .is_some_and(|(_, selected)| selected.len() >= 2),
-                    matches!(app.dialog, Some(Dialog::Forward { .. })),
-                    app.page == Page::Settings
-                        && crate::ui::settings::menu_choice(&mut app, "Русский", false),
-                    app.settings_search == "privacy" && has_setting("Last seen"),
-                    app.settings.theme == ThemeChoice::Light,
-                ];
-                for (seen, check) in seen.iter_mut().zip(checks) {
-                    *seen |= check;
-                }
-            });
-            output.textures_delta.clear();
-            assert!(
-                !tour.failed,
-                "missing target at {at:.2}s, cue {}",
-                tour.next
-            );
-        }
-        let missing: Vec<_> = features
-            .iter()
-            .zip(seen)
-            .filter(|(_, seen)| !seen)
-            .map(|(feature, _)| *feature)
-            .collect();
-        assert!(missing.is_empty(), "never shown: {missing:?}");
-        // It ends in the light theme, back in the chats, in English, with
-        // nothing left open.
-        assert_eq!(app.page, Page::Chats);
-        assert_eq!(app.open_chat.as_deref(), Some(group));
-        assert_eq!(app.settings.theme, ThemeChoice::Light);
-        assert_eq!(
-            app.settings.interface_language,
-            Some(crate::i18n::Locale::English)
-        );
-        assert!(app.dialog.is_none());
-        assert!(app.selection.is_none());
-        assert!(app.recording.is_none());
-        assert!(app.image_preview.is_none());
-        assert!(app.backend.is_offline());
+        let mut tour = Tour::scripted(Script::Launch, None, None, None);
+        tour.drive(&mut app);
+        assert!(waiting() && tour.began.is_none());
+        start();
+        tour.drive(&mut app);
+        assert!(!waiting() && tour.began.is_some());
+        tour.advance(&mut app, 1.1);
+        assert_eq!(tour.next, 1);
+        tour.advance(&mut app, DURATION.as_secs_f32());
+        assert!(tour.finished() && waiting());
+        drop(tour);
+        assert!(!waiting());
     }
 
-    /// A click on the info panel's timer row opens its choices, and one
-    /// picked asks for that timer.
     #[test]
-    fn a_click_opens_the_disappearing_timer_menu() {
+    fn launch_tour_dispatches_emoji_quotes_stickers_and_mentions_offline() {
         let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        app.backend.record_demo_commands();
-        let mut tour = Tour::new(None, None);
-        let ada = super::super::sample_ids()[0].to_owned();
-        app.actions
-            .push(crate::model::Action::OpenChat(ada.clone()));
-        frame(&mut app, &mut tour, &ctx, Vec::new());
-        app.actions
-            .push(crate::model::Action::OpenInfo(ada.clone()));
-        for _ in 0..12 {
-            frame(&mut app, &mut tour, &ctx, Vec::new());
-        }
-        let row = crate::i18n::gettext(app.locale, "Disappearing messages").to_string();
-        click(&mut app, &mut tour, &ctx, &row);
-        let week = crate::i18n::gettext(app.locale, "7 days").to_string();
-        assert!(tour.labels.contains_key(&week), "the choices show");
-        click(&mut app, &mut tour, &ctx, &week);
-        assert_eq!(
-            app.chat(&ada).and_then(|chat| chat.ephemeral_expiration),
-            Some(604_800),
-            "the pick goes out and the reply sets it"
-        );
-    }
-
-    /// Plays `script` at 60 frames a second at the capture's size, calling
-    /// `each` after every frame, and fails at the first missing target.
-    fn play(script: Script, mut each: impl FnMut(&mut App, &Tour, &egui::Context)) -> App {
-        let mut app = super::super::tests::app();
-        script.prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::scripted(script, None, None, None);
-        let duration = script.duration().as_secs_f32();
-        for frame in 0..=((duration + 1.0) * 60.0) as usize {
-            let at = frame as f32 / 60.0;
-            let mut input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 780.0))),
-                time: Some(at as f64),
-                ..Default::default()
-            };
-            if frame > 0 {
-                tour.input_at(&mut app, &ctx, &mut input, at);
-            }
-            let mut output = ctx.run_ui(input, |ui| {
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-                tour.observe(&mut app, &ctx);
-            });
-            output.textures_delta.clear();
-            each(&mut app, &tour, &ctx);
-            assert!(
-                !tour.failed,
-                "missing target at {at:.2}s, cue {}",
-                tour.next
-            );
-        }
-        app
-    }
-
-    /// Reports which of `features` `checks` never saw.
-    fn never_shown(features: &[&str], seen: &[bool]) {
-        let missing: Vec<_> = features
-            .iter()
-            .zip(seen)
-            .filter(|(_, seen)| !**seen)
-            .map(|(feature, _)| *feature)
-            .collect();
-        assert!(missing.is_empty(), "never shown: {missing:?}");
-    }
-
-    #[test]
-    fn the_calls_tour_places_answers_and_hangs_up_through_real_input() {
-        use crate::calls::CallPhase;
-        let features = [
-            "placing",
-            "calling",
-            "ringing",
-            "video call with both pictures",
-            "muted",
-            "device menu",
-            "entry in the chat",
-            "incoming voice call",
-            "voice call answered",
-            "everyone invited",
-            "group video call, three cameras and Tom without",
-            "call history",
-        ];
-        let mut seen = [false; 12];
-        let ada = super::super::SAMPLES[0].id;
-        let grace = super::super::SAMPLES[2].id;
-        let group = super::super::SAMPLES[1].id;
-        let filed = |app: &App, chat: &str| {
-            app.conversations[chat]
-                .messages
-                .iter()
-                .any(|row| row.id.starts_with(calls::ENTRY))
-        };
-        let app = play(Script::Calls, |app, _, _| {
-            let call = app.call.as_ref();
-            let phase = call.map(|call| call.phase);
-            let group_call = call.and_then(|call| call.group.as_ref());
-            let checks = [
-                phase == Some(CallPhase::Placing),
-                phase == Some(CallPhase::Dialing) && app.call_local_frame.is_some(),
-                phase == Some(CallPhase::Ringing),
-                phase == Some(CallPhase::Active)
-                    && group_call.is_none()
-                    && app.call_remote_frame.is_some()
-                    && app.call_local_frame.is_some(),
-                call.is_some_and(|call| call.muted),
-                app.call_device_menu_open,
-                app.call.is_none() && filed(app, ada),
-                phase == Some(CallPhase::Incoming) && call.is_some_and(|call| call.chat == grace),
-                phase == Some(CallPhase::Active)
-                    && call.is_some_and(|call| !call.video && call.chat == grace),
-                group_call.is_some_and(|group| {
-                    !group.participants.is_empty()
-                        && group.participants.iter().all(|person| !person.joined)
-                }),
-                group_call.is_some_and(|group| {
-                    group.participants.iter().all(|person| person.joined)
-                        && group
-                            .participants
-                            .iter()
-                            .filter(|person| person.video)
-                            .count()
-                            == 3
-                }) && app.call_member_frames.len() == 3
-                    && app.call_local_frame.is_some(),
-                app.page == Page::Calls
-                    && app
-                        .call_log
-                        .iter()
-                        .filter(|row| row.id.starts_with(calls::ENTRY))
-                        .count()
-                        == 3,
-            ];
-            for (seen, check) in seen.iter_mut().zip(checks) {
-                *seen |= check;
-            }
-        });
-        never_shown(&features, &seen);
-        assert!(app.call.is_none(), "every call hung up");
-        assert!(filed(&app, grace) && filed(&app, group));
-        assert!(!app.call_device_menu_open);
-        assert!(app.backend.is_offline());
-    }
-
-    #[test]
-    fn the_whats_new_21_tour_reaches_every_feature_through_real_input() {
-        use crate::model::Content;
-        let features = [
-            "link card above the field",
-            "link card on the sent bubble",
-            "two photos under review",
-            "caption typed",
-            "two upload strips",
-            "one upload cancelled",
-            "photo sent",
-            "who reacted",
-            "format menu",
-            "bold word sent",
-            "GIF results",
-            "more GIFs loaded",
-            "disappearing messages on",
-            "contact blocked",
-            "export dialog",
-            "attachments ticked and unticked",
-            "account muted",
-        ];
-        let mut seen = [false; 17];
+        Script::Launch.prepare(&mut app);
+        let host = crate::app::NativeHost::default();
+        let mut tour = Tour::scripted(Script::Launch, None, None, None);
         let ada = super::super::SAMPLES[0].id;
         let group = super::super::SAMPLES[1].id;
-        let katherine = super::super::SAMPLES[3].id;
-        let mut first_gifs = None;
-        let mut exports = [false; 2];
-        let app = play(Script::WhatsNew21, |app, tour, ctx| {
-            let last_text = |chat: &str| {
-                app.conversations[chat]
-                    .messages
-                    .last()
-                    .map(|row| row.content.full_summary())
-                    .unwrap_or_default()
-            };
-            let gifs = app.gif_results.len();
-            if app.picker == Some(PickerTab::Gifs) {
-                first_gifs.get_or_insert(gifs);
+        let before = app.conversations[ada].messages.len();
+        while let Some(&(at, _, _)) = tour.cues.get(tour.next) {
+            if at > 23.0 {
+                break;
             }
-            if let Some(Dialog::ExportChat { include_media, .. }) = &app.dialog {
-                exports[usize::from(*include_media)] = true;
-            }
-            let reactions =
-                crate::ui::conversation::bubble_id(group, "group-photo").with("reaction-list");
-            let checks = [
-                matches!(
-                    app.composer_preview.as_ref().map(|preview| &preview.state),
-                    Some(crate::app::LinkPreviewState::Ready(_))
-                ),
-                app.conversations[ada].messages.iter().any(|row| {
-                    row.id.starts_with("tour-")
-                        && matches!(
-                            &row.content,
-                            Content::Text {
-                                preview: Some(_),
-                                ..
-                            }
-                        )
-                }),
-                // Files on disk, so the review shows the pictures.
-                app.pending.len() == 2
-                    && app.pending.iter().all(|staged| {
-                        matches!(&staged.item, crate::app::Pending::File(path) if path.is_file())
-                    }),
-                app.pending.len() == 2 && app.composer == whats_new_21::CAPTION,
-                app.uploads.len() == 2,
-                app.uploads.len() == 1 && app.uploads[0].percent >= 71,
-                app.conversations[ada].message("tour-photo").is_some(),
-                egui::Popup::is_id_open(ctx, reactions),
-                tour.labels.contains_key("Bold")
-                    && tour.labels.contains_key("Monospace")
-                    && egui::Popup::is_any_open(ctx),
-                last_text(group).contains("*tonight*"),
-                app.picker == Some(PickerTab::Gifs) && gifs > 0,
-                first_gifs.is_some_and(|first| gifs > first)
-                    && app.gif_results.iter().all(|gif| {
-                        gif.animated.as_ref().is_some_and(|path| path.is_file())
-                    })
-                    && app.gif_results[..6]
-                        .iter()
-                        .map(|gif| gif.animated.clone())
-                        .collect::<std::collections::HashSet<_>>()
-                        .len()
-                        == 6,
-                app.chat(katherine)
-                    .and_then(|chat| chat.ephemeral_expiration)
-                    == Some(604_800),
-                app.blocklist.contains(katherine),
-                exports.iter().any(|seen| *seen),
-                exports == [true; 2],
-                app.accounts.len() > 1 && !app.accounts[1].settings.notifications,
-            ];
-            for (seen, check) in seen.iter_mut().zip(checks) {
-                *seen |= check;
-            }
-        });
-        never_shown(&features, &seen);
-        assert_eq!(app.page, Page::Chats);
-        assert_eq!(app.open_chat.as_deref(), Some(katherine));
-        assert!(app.dialog.is_none());
-        assert!(app.uploads.is_empty());
-        assert!(app.backend.is_offline());
+            tour.advance(&mut app, at);
+            app.apply_actions(&host);
+            respond(&mut app);
+        }
+        let rows = &app.conversations[ada].messages[before..];
+        assert_eq!(rows[0].quoted.as_ref().unwrap().id, "ada-voice");
+        assert_eq!(rows[0].summary(), "See you tonight! 😄");
+        assert!(matches!(
+            rows.last().unwrap().content,
+            Content::Sticker { .. }
+        ));
+        let last = app.conversations[group].messages.last().unwrap();
+        assert!(
+            last.mentions
+                .iter()
+                .any(|mention| mention.id == "491702222222@s.whatsapp.net")
+        );
     }
 
     #[test]
-    fn real_input_opens_menus_completes_text_and_sends_offline_media() {
+    fn capture_only_advances_on_observed_frames() {
         let mut app = super::super::tests::app();
-        prepare(&mut app);
-        let ctx = egui::Context::default();
-        app.attach(&ctx);
-        let mut tour = Tour::new(None, None);
-        let mut seen = [false; 7];
-        for frame in 0..=42 * 60 {
-            let at = frame as f32 / 60.0;
-            let mut input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
-                time: Some(at as f64),
-                ..Default::default()
-            };
-            // Give the first screen a frame to establish its hit targets.
-            if frame > 0 {
-                tour.input_at(&mut app, &ctx, &mut input, at);
-            }
-            let mut output = ctx.run_ui(input, |ui| {
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-                tour.observe(&mut app, &ctx);
-                seen[0] |= egui::Popup::is_any_open(&ctx);
-                seen[1] |= app.reply_to.is_some();
-                seen[2] |= app.picker == Some(PickerTab::Gifs);
-                seen[3] |= app.picker == Some(PickerTab::Stickers);
-                seen[4] |= app.info.is_some();
-                seen[5] |= matches!(app.dialog, Some(Dialog::Shortcuts));
-                seen[6] |= app.settings.theme == ThemeChoice::Light;
-            });
-            output.textures_delta.clear();
-            assert!(
-                !tour.failed,
-                "missing target at {at:.2}s, cue {}",
-                tour.next
+        let root = tempfile::tempdir().unwrap();
+        let capture = Capture {
+            dir: root.path().to_owned(),
+            fps: 30,
+        };
+        let mut tour = Tour::scripted(Script::Launch, Some(Duration::ZERO), None, Some(capture));
+        assert!(!waiting());
+        assert!(tour.observe(&mut app).is_none());
+        for i in 0..2 {
+            tour.drive(&mut app);
+            assert_eq!(
+                tour.observe(&mut app),
+                Some(root.path().join(format!("frame-{i:05}.png")))
             );
+            assert!(tour.observe(&mut app).is_none());
         }
-        assert_eq!(
-            seen, [true; 7],
-            "every advertised interaction must be visible"
-        );
-        let ada = &app.conversations[super::super::SAMPLES[0].id];
-        let sent: Vec<_> = ada
-            .messages
-            .iter()
-            .filter(|row| row.id.starts_with("tour-"))
-            .collect();
-        assert_eq!(
-            sent.len(),
-            2,
-            "reply and still sticker through real send commands"
-        );
-        assert!(sent[0].quoted.is_some());
-        assert!(matches!(&sent[0].content, Content::Text { text, .. }
-            if text.starts_with("See you tonight! ") && !text.contains(':')));
-        assert!(
-            matches!(&sent[1].content, Content::Sticker { animated: false, media, .. }
-            if media.path.as_ref().unwrap().is_file())
-        );
-        for row in &ada.messages {
-            assert!(!matches!(
-                row.content,
-                Content::Sticker { animated: true, .. }
-            ));
-        }
-        let group = &app.conversations[super::super::SAMPLES[1].id];
-        assert_eq!(group.messages.last().unwrap().mentions.len(), 1);
-        assert_eq!(app.settings.theme, ThemeChoice::Dark);
-        assert!(app.backend.is_offline());
-        assert!(app.composer.is_empty());
-        assert!(app.dialog.is_none());
-
-        let mut input = egui::RawInput::default();
-        input.events.push(Event::Key {
-            key: Key::Space,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        });
-        input.events.push(Event::Text(" ".into()));
-        tour.input(&mut app, &ctx, &mut input);
-        assert_eq!(tour.next, 1, "replay immediately runs the first shortcut");
-        assert!(
-            app.conversations[super::super::SAMPLES[0].id]
-                .messages
-                .iter()
-                .all(|row| !row.id.starts_with("tour-"))
-        );
     }
 }

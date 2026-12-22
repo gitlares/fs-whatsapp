@@ -377,6 +377,14 @@ fn read_legacy_line(stream: &mut TcpStream) -> Option<String> {
 mod tests {
     use super::*;
 
+    // macOS limits the entire Unix socket path to 103 bytes. A private
+    // build workspace can already be that long. Use its relative spelling
+    // when Cargo runs us from the parent checkout, without changing cwd.
+    fn socket_home(home: &tempfile::TempDir) -> &Path {
+        let cwd = std::env::current_dir().unwrap();
+        home.path().strip_prefix(cwd).unwrap_or(home.path())
+    }
+
     #[test]
     fn only_our_own_verbs_are_understood() {
         assert_eq!(parse("show"), Some(ControlCommand::Show));
@@ -421,7 +429,7 @@ mod tests {
     #[test]
     fn a_copy_that_declines_the_verb_is_brought_forward() {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("runtime");
+        let dir = socket_home(&home).join("runtime");
         let seen = Seen::default();
         let record = Arc::clone(&seen);
         let fastframe_instance::Claim::First(older) = slot(&dir).claim("show", move |request| {
@@ -446,7 +454,7 @@ mod tests {
     fn a_copy_that_ignores_the_verb_is_brought_forward() {
         use std::io::BufRead;
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("runtime");
+        let dir = socket_home(&home).join("runtime");
         std::fs::create_dir_all(&dir).unwrap();
         let lock = std::fs::File::create(dir.join("instance.lock")).unwrap();
         lock.try_lock().expect("the older copy's lock");
@@ -575,7 +583,7 @@ mod tests {
     #[test]
     fn a_second_launch_reaches_the_queue_on_the_old_wire() {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("runtime");
+        let dir = socket_home(&home).join("runtime");
         let waker = crate::backend::Waker::default();
         let commands = Queue::default();
         let fastframe_instance::Claim::First(first) = claim(&dir, "show", &commands, &waker) else {
@@ -621,7 +629,7 @@ mod tests {
     #[test]
     fn a_copy_that_declines_quit_is_reported_as_older() {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("runtime");
+        let dir = socket_home(&home).join("runtime");
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&asked);
         // The handler of a copy that knows only `show` and `ping`.
@@ -642,14 +650,14 @@ mod tests {
     #[test]
     fn a_copy_that_ignores_quit_is_reported_as_older() {
         let home = tempfile::tempdir().unwrap();
-        let socket = home.path().join("instance.sock");
+        let socket = socket_home(&home).join("instance.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let older = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut line = [0u8; 64];
             let _ = stream.read(&mut line);
         });
-        assert!(matches!(send(home.path(), "quit"), Sent::Older));
+        assert!(matches!(send(socket_home(&home), "quit"), Sent::Older));
         older.join().unwrap();
     }
 

@@ -7,7 +7,7 @@
 //! same `Destination::actions` it always did. Our account avatar at the foot
 //! is one more item of the same view (a circle, with the dot for unread chats
 //! elsewhere); its click opens the switcher and a mouse wheel over it cycles
-//! the accounts. The background stays with egui: it is the palette's tint over
+//! the accounts. The background stays with the window: it is the palette's tint over
 //! the window's system material (see `macos::vibrancy`).
 #[cfg(test)]
 use crate::macos::pack;
@@ -46,7 +46,6 @@ impl FfiStr {
 struct FfiItem {
     id: u8,
     lit: u8,
-    focus: u8,
     has_badge: u8,
     plate: [f64; 4],
     badge: [f64; 4],
@@ -115,14 +114,12 @@ unsafe extern "C" {
     fn fs_rail_free(rgba: *mut u8);
 }
 
-/// One destination, as the view draws it. Rectangles are in egui points, in
+/// One destination, as the view draws it. Rectangles are in logical points, in
 /// the window; a colour with no alpha is no ring.
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub(crate) struct Item {
     pub id: u8,
     pub lit: bool,
-    /// Keyboard focus: drawn as the pointer's hover is.
-    pub focus: bool,
     pub plate: [u32; 4],
     pub badge: Option<Badge>,
     pub tooltip: String,
@@ -237,7 +234,6 @@ pub fn sync(ppp: f32, host: WindowHost<'_>, covered: bool) {
             FfiItem {
                 id: item.id,
                 lit: u8::from(item.lit),
-                focus: u8::from(item.focus),
                 has_badge: u8::from(badge.is_some()),
                 plate: unpack(item.plate),
                 badge: badge.map_or([0.0; 4], |badge| unpack(badge.pill)),
@@ -345,7 +341,6 @@ mod tests {
         Item {
             id: 1,
             lit,
-            focus: false,
             plate: pack([8.0, 8.0, 36.0, 36.0]),
             badge: None,
             tooltip: "Calls".into(),

@@ -176,7 +176,7 @@ fn spec(app: &mut App) -> Option<Spec> {
             title: "FS Whats".into(),
             paragraphs: vec![
                 gettext(locale, "Version {version}").replace("{version}", env!("CARGO_PKG_VERSION")),
-                gettext(locale, "A native WhatsApp client built with Rust, egui, fastframe and whatsapp-rust. Messages are end-to-end encrypted on this device.").into_owned(),
+                gettext(locale, "A native WhatsApp client built with Swift, AppKit, Rust and whatsapp-rust. Messages are end-to-end encrypted on this device.").into_owned(),
                 gettext(locale, "This is an unofficial client. Using it may be against WhatsApp's terms of service and could get an account suspended.").into_owned(),
             ],
             buttons: vec![
@@ -1054,7 +1054,7 @@ fn press(app: &mut App, dialog: &Dialog, index: usize) {
             if lock_ready(app, setup) {
                 let code = std::mem::take(&mut app.chat_lock_entry);
                 app.chat_lock_confirm.clear();
-                // The fields empty, as the egui ones do once the code is taken.
+                // Clear the fields once the code is taken.
                 sheet::reset_fields();
                 app.actions.push(if setup {
                     Action::CreateChatLockCode(code)
@@ -1149,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmation_sheet_carries_the_egui_words_and_actions() {
+    fn a_confirmation_sheet_carries_the_prompt_and_actions() {
         let (mut app, _dir) = app();
         for dialog in [
             Dialog::ConfirmUnlink,
@@ -1180,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn the_buttons_of_a_confirmation_queue_what_the_egui_ones_did() {
+    fn the_buttons_of_a_confirmation_queue_the_expected_actions() {
         let (mut app, _dir) = app();
         app.dialog = Some(Dialog::ConfirmUnlink);
         let mut pressed = event(&key(&Dialog::ConfirmUnlink), "button");
@@ -1356,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn the_forward_picker_toggles_and_reviews_like_the_egui_one() {
+    fn the_forward_picker_toggles_and_reviews_the_selection() {
         let (mut app, _dir) = app();
         let dialog = Dialog::Forward {
             chat: "a@s.whatsapp.net".into(),

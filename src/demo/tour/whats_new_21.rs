@@ -1,35 +1,11 @@
-//! "What's new in 0.21": link previews, reviewing attachments at full size,
-//! upload progress with cancel, compact reactions, the composer's format
-//! menu, more GIFs as you scroll, disappearing messages, blocking, chat
-//! export, and muting an account.
-//!
-//! Every step is real pointer and keyboard input. What the network does (an
-//! upload going out) arrives as the worker's events at set times.
-//!
-//! | Seconds     | What happens                                                   |
-//! |-------------|----------------------------------------------------------------|
-//! | 0.0 - 4.4   | Ada's chat: a message with a link, its card above the field    |
-//! | 4.4 - 5.4   | Sent: the bubble carries the card                              |
-//! | 5.8 - 10.4  | Two photos dropped: full-size review, the tile strip, the      |
-//! |             | second photo picked, a caption typed                           |
-//! | 10.4 - 14.8 | Sent: a progress strip for each, one cancelled, the other      |
-//! |             | arrives                                                        |
-//! | 15.2 - 18.8 | Rust Berlin: the photo's compact reactions, then who reacted   |
-//! | 19.2 - 25.0 | The field's right-click menu makes a word bold; sent           |
-//! | 25.4 - 31.0 | The GIF picker: animated results, scrolled, Load more          |
-//! | 31.8 - 36.2 | Katherine Johnson's info: disappearing messages set to 7 days  |
-//! | 36.8 - 40.0 | The chat menu: Block contact, confirmed                        |
-//! | 40.6 - 44.0 | The chat menu: Export chat, with attachments, then Cancel      |
-//! | 45.0 - 48.0 | The account switcher: the second account's notifications muted |
-
-use super::{Cue, Gesture, Target, session};
+//! Link previews, attachments, uploads, group drafts and account controls.
+use super::{Cue, open, session};
 use crate::{
     app::App,
     backend::Event,
+    model::Action,
     model::{Content, UploadGate},
-    ui::focus::Stop as Control,
 };
-use egui::{Key as K, Modifiers, PointerButton};
 use std::time::Duration;
 
 /// Length of the tour, excluding its optional start delay.
@@ -134,122 +110,92 @@ fn uploaded(app: &mut App) {
 }
 
 pub(super) fn script() -> Vec<Cue> {
-    use Gesture::*;
-    use Target::*;
-    let mut cues = Vec::new();
-    let mut add = |at, gesture| cues.push(Cue { at, gesture });
-    let left = PointerButton::Primary;
-    let right = PointerButton::Secondary;
-    let enter = |label| Key(K::Enter, Modifiers::NONE, label);
-    let esc = |label| Key(K::Escape, Modifiers::NONE, label);
-
-    // A link's card, above the field and on the sent bubble.
-    add(0.5, Move(Stop(Control::Composer)));
-    add(0.9, Click(left));
-    add(4.4, enter("Enter · Send"));
-
-    // Two photos dropped: reviewed at full size, captioned, sent.
-    add(5.2, Move(Stop(Control::Messages)));
-    add(5.8, Drop(DROPPED, "Drop two photos"));
-    add(6.8, Move(Stop(Control::ReviewFile(1))));
-    add(7.2, Click(left));
-    add(8.2, Move(Stop(Control::Composer)));
-    add(8.6, Click(left));
-    add(10.4, enter("Enter · Send"));
-    add(10.5, Remote(start_uploads));
-
-    // Each upload shows how far it got; one is cancelled.
-    add(11.0, Remote(progress_early));
-    add(11.8, Remote(progress_late));
-    add(12.0, Move(Button("Cancel sending venue.jpg")));
-    add(12.6, Click(left));
-    add(13.2, Remote(progress_done));
-    add(13.6, Remote(uploaded));
-
-    // Reactions take little room; a click says who reacted.
-    add(14.8, Move(Label("Rust Berlin")));
-    add(15.2, Click(left));
-    add(16.0, Move(Reactions("group-photo")));
-    add(16.4, Click(left));
-    add(18.4, Move(Stop(Control::Composer)));
-    add(18.8, Click(left));
-
-    // The field's right-click menu formats the selected word.
-    // A word is Option on a Mac, where Command goes to the line's start.
-    add(
-        21.0,
-        Key(
-            K::ArrowLeft,
-            Modifiers::ALT | Modifiers::SHIFT,
-            "Option + Shift + ← · Select a word",
-        ),
-    );
-    add(21.8, Click(right));
-    add(22.6, Move(Label("Bold")));
-    add(23.0, Click(left));
-    add(23.8, enter("Enter · Send"));
-
-    // GIF results animate, and more load at the end.
-    add(25.0, Move(Picker));
-    add(25.4, Click(left));
-    add(26.0, Move(Label("GIF")));
-    add(26.4, Click(left));
-    add(27.4, Move(Gif));
-    add(27.8, Wheel(-800.0));
-    add(28.8, Move(Label("Load more")));
-    add(29.2, Click(left));
-    add(29.8, Move(Gif));
-    add(30.0, Wheel(-800.0));
-    add(30.8, esc("Esc · Close GIFs"));
-
-    // Disappearing messages from the info panel.
-    add(31.4, Move(Label("Katherine Johnson")));
-    add(31.8, Click(left));
-    add(32.6, Move(Label("Katherine Johnson")));
-    add(33.0, Click(left));
-    add(34.0, Move(Label("Disappearing messages")));
-    add(34.4, Click(left));
-    add(35.0, Move(Label("7 days")));
-    add(35.4, Click(left));
-    add(36.2, esc("Esc · Close info"));
-
-    // Block the contact.
-    add(36.8, Move(Button("More")));
-    add(37.2, Click(left));
-    add(37.9, Move(Label("Block contact")));
-    add(38.3, Click(left));
-    add(39.0, Move(Label("Block")));
-    add(39.4, Click(left));
-
-    // Export the chat: the dialog, with attachments, then Cancel.
-    add(40.2, Move(Button("More")));
-    add(40.6, Click(left));
-    add(41.2, Move(Label("Export chat…")));
-    add(41.6, Click(left));
-    add(42.4, Move(Label("Include downloaded attachments (ZIP)")));
-    add(42.8, Click(left));
-    add(43.6, Move(Label("Cancel")));
-    add(44.0, Click(left));
-
-    // Mute one account from the switcher.
-    add(44.6, Move(Button("Switch account")));
-    add(45.0, Click(left));
-    add(45.8, Move(Button("Mute notifications")));
-    add(46.2, Click(left));
-    add(47.6, esc("Esc · Close"));
-
-    for (start, text) in [
-        (1.2, "Have you seen https://spotifast.rocks yet?"),
-        (8.9, CAPTION),
-        (19.2, "See you at the meetup tonight"),
-    ] {
-        for (index, character) in text.chars().enumerate() {
-            cues.push(Cue {
-                at: start + index as f32 * 0.035,
-                gesture: Text(character),
+    use super::super::SAMPLES;
+    use crate::model::{Dialog, PickerTab};
+    vec![
+        (1.0, "Link", |app| {
+            app.composer = "https://spotifast.rocks/".into()
+        }),
+        (3.0, "Send link", super::send),
+        (5.0, "Attach photos", |app| {
+            let dir = super::media::dir(app);
+            for &name in DROPPED {
+                app.stage(crate::app::Pending::File(dir.join(name)));
+            }
+        }),
+        (7.0, "Caption", |app| app.composer = CAPTION.into()),
+        (8.5, "Send photos", |app| {
+            let account = app.account().id.clone();
+            app.actions.push(Action::SendPending {
+                account,
+                chat: SAMPLES[0].id.into(),
+                caption: CAPTION.into(),
+                mentions: Vec::new(),
             });
-        }
-    }
-    cues.sort_by(|a, b| a.at.total_cmp(&b.at));
-    cues
+        }),
+        (9.0, "Uploading", start_uploads),
+        (10.0, "Progress", progress_early),
+        (11.0, "Cancel one", |app| {
+            app.actions.push(Action::CancelUpload(UPLOADS[1]))
+        }),
+        (12.0, "Almost done", progress_late),
+        (13.0, "Complete", progress_done),
+        (13.5, "Photo", uploaded),
+        (15.0, "Rust Berlin", |app| open(app, 1)),
+        (16.0, "Formatting", |app| {
+            app.composer = "*Launch day* _tonight_ ~tomorrow~".into()
+        }),
+        (18.5, "Send", super::send),
+        (20.0, "GIFs", |app| {
+            app.actions.push(Action::TogglePicker(PickerTab::Gifs))
+        }),
+        (22.0, "Load more", |app| app.actions.push(Action::MoreGifs)),
+        (26.0, "Close GIFs", |app| {
+            app.actions.push(Action::ClosePicker)
+        }),
+        (27.0, "Section 8", |app| open(app, 3)),
+        (29.0, "Info", |app| {
+            app.actions.push(Action::OpenInfo(SAMPLES[3].id.into()))
+        }),
+        (31.0, "One week", |app| {
+            app.actions.push(Action::SetDisappearingTimer {
+                chat: SAMPLES[3].id.into(),
+                seconds: 604800,
+            })
+        }),
+        (34.0, "Close info", |app| {
+            app.actions.push(Action::CloseInfo)
+        }),
+        (36.0, "Block", |app| {
+            app.actions.push(Action::ShowDialog(Dialog::ConfirmBlock {
+                chat: SAMPLES[3].id.into(),
+                blocked: true,
+                from_list: false,
+            }))
+        }),
+        (38.0, "Confirm block", |app| {
+            app.actions.push(Action::SetBlocked {
+                chat: SAMPLES[3].id.into(),
+                blocked: true,
+            })
+        }),
+        (39.0, "Close dialog", |app| {
+            app.actions.push(Action::CloseDialog)
+        }),
+        (40.6, "Export", |app| {
+            app.actions.push(Action::ShowDialog(Dialog::ExportChat {
+                chat: SAMPLES[3].id.into(),
+                include_media: true,
+            }))
+        }),
+        (44.0, "Cancel", |app| app.actions.push(Action::CloseDialog)),
+        (45.0, "Accounts", |app| app.account_menu = true),
+        (46.0, "Mute second account", |app| {
+            if let Some(account) = app.accounts.get(1) {
+                app.actions
+                    .push(Action::SetAccountNotifications(account.id.clone(), false))
+            }
+        }),
+        (48.0, "Close accounts", |app| app.account_menu = false),
+    ]
 }

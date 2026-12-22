@@ -14,7 +14,7 @@ final class HistoryPanel: NSTextAttachmentCell {
     private let own: Bool
     private var extent = NSSize.zero
 
-    init(_ kind: Kind, item: FSHItem, frame: FSHFrame, body: NSAttributedString) {
+    init(_ kind: Kind, item: FSHItem, frame: FSHFrame, body: NSAttributedString, fonts: HistoryFonts = .system) {
         self.kind = kind
         own = item.own != 0
         let ink = historyColor(frame.text)
@@ -23,7 +23,7 @@ final class HistoryPanel: NSTextAttachmentCell {
         func line(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSAttributedString {
             let style = NSMutableParagraphStyle()
             style.lineBreakMode = .byTruncatingTail
-            return NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight),
+            return NSAttributedString(string: text, attributes: [.font: fonts.font(ofSize: size, weight: weight),
                 .foregroundColor: color, .paragraphStyle: style])
         }
         time = line(item.footer.string, size: 10.5, weight: .regular, color: dim)

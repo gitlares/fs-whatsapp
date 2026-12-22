@@ -1,0 +1,37 @@
+#!/bin/bash
+# Smoke-test the real AppKit window on a Mac with an unlocked display.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ -z "${FS_WHATS_WORK:-}" ]]; then
+    exec scripts/with-build bash scripts/check-native-demo
+fi
+cargo build --locked --features demo --bin fs-whats
+binary="$CARGO_TARGET_DIR/debug/fs-whats"
+scripts/check-native-history "$binary"
+python3 -B - "$binary" <<'PY'
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+for page in ("history-rich", "chat", "stickers", "chat-search-day", "settings", "login", "info", "preview"):
+    with tempfile.TemporaryDirectory(dir=os.environ["FS_WHATS_WORK"]) as home:
+        image = Path(home) / "window.png"
+        args = [sys.argv[1], "--demo", "--demo-page", page, "--demo-size", "1096x781",
+                "--demo-shot", str(image), "--demo-shot-delay", "1100"]
+        if page == "preview":
+            args.extend(["--demo-hover", "590,450"])
+        # A crash while releasing the view after a successful capture fails the test too.
+        subprocess.run(args, check=True, timeout=30,
+                       env=dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, TMPDIR=home))
+        with image.open("rb") as output:
+            header = output.read(24)
+        if not header.startswith(b"\x89PNG\r\n\x1a\n") or len(header) != 24:
+            sys.exit(f"{page}: invalid screenshot")
+        width, height = struct.unpack(">II", header[16:])
+        if width < 1096 or height < 781 or width * 781 != height * 1096:
+            sys.exit(f"{page}: unexpected window size {width}x{height}")
+        print(f"{page} {width}x{height} OK", flush=True)
+PY

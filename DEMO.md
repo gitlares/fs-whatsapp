@@ -12,30 +12,14 @@ draw at most once every five seconds and never wakes an idle window. The
 sample contains only numbers, with no paths, account IDs or chat content.
 
 Use `footprint_bytes` for the process footprint. Metal allocations
-(`metal_bytes`), egui managed textures (`textures`, `texture_bytes`) and
-image cache estimates (`visible_est_bytes`, `idle_est_bytes`) overlap.
-Do not sum them. Zero for an unavailable native counter means the reading
-was unavailable or empty. `display_frames` counts queued frames for playback
-and resizing, excluding the decoder channel and AVFoundation's own pool.
-The glyph atlas (`atlas_bytes`) is part of `texture_bytes`. The conversation
-counters aggregate all accounts. `message_rows` counts loaded messages and
-`row_capacity_bytes` measures their vector allocations, excluding separately
-allocated strings and thumbnails. `markup_est_bytes` estimates the retained
-parsed text and formatting. The 512 KiB cleanup threshold protects the two
-most recent frames, so visible messages can exceed it.
-Compare the same build profile, window size, page and time since launch.
+(`metal_bytes`) may overlap with that figure. Zero means unavailable or empty.
+`display_frames` counts queued frames for playback and resizing, excluding
+the decoder channel and AVFoundation's own pool. Compare the same build
+profile, window size, page and time since launch.
 
-The ignored library tests `inactive_conversation_footprint` and
-`parsed_message_footprint` generate their own data. Run each in a separate
-test process. Sample the final two seconds to measure retained memory after
-switching chats or scrolling past long formatted messages.
-
-For isolated measurements use synthetic files in `$FS_WHATS_WORK` and
-run the ignored `thumbnail_footprint` and `playback_footprint` library tests
-inside the same `scripts/with-build` session. Set `FS_WHATS_TEST_JPEG` to a
-960 × 720 or larger 4:3 JPEG and `FS_WHATS_TEST_CLIP` to an H.264 MP4
-with at least two seconds of video. The tests print scratch capacity and
-frame count. Measure each test process separately.
+Run the ignored `inactive_conversation_footprint` and `playback_footprint`
+tests separately. For the latter, set `FS_WHATS_TEST_CLIP` to a synthetic
+H.264 MP4 of at least two seconds in `$FS_WHATS_WORK`.
 
 ## Demo commands
 
@@ -45,8 +29,7 @@ scripts/with-build cargo run --features demo -- --demo-page login # or settings,
 scripts/with-build cargo run --features demo -- --demo-shot shot.png --demo-page chat,light
 scripts/with-build cargo run --features demo -- --demo-tour      # Space starts/replays a 41-second tour
 scripts/with-build cargo run --features demo -- --demo-tour --demo-tour-script whats-new # what 0.16 added
-scripts/with-build cargo run --features demo -- --demo-hover 900,400 # holds a fake pointer there
-scripts/with-build cargo test --all-features                      # includes a headless layout of every screen
+scripts/with-build cargo test --all-features                      # checks fixtures and native action routing
 scripts/with-build cargo clippy --all-targets --all-features -- -D warnings
 ```
 

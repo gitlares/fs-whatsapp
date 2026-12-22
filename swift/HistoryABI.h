@@ -67,14 +67,12 @@ typedef struct {
 } FSHChip;
 typedef struct { uint8_t shown; double rect[4], ease; uint8_t veil[4]; } FSHBand;
 typedef struct { uint8_t shown; double row[4], close[4], keys[4]; FSHStr text; uint8_t color[4]; } FSHHint;
-typedef struct { FSHStr text; uint8_t error; } FSHToast;
 typedef struct {
     double x, y, w, h, ppp, inset_top, inset_bottom;
     uint8_t hidden;
     FSHChip chip;
     FSHBand band, bottom_band;
     FSHHint hint;
-    const FSHToast *toasts; size_t toast_count; double toast_bottom;
     uint8_t mode;
     const FSHItem *items; size_t item_count;
     uint8_t scroll_bottom; uint64_t scroll_key; int8_t page;

@@ -35,11 +35,11 @@ El camino es transitivo: cada cambio debe acercar a esta arquitectura.
 - El menú de etiquetas usa `NSMenu` en Swift. Rust conserva la cuenta y el chat de origen. Al aceptar, cancelar o reemplazar una solicitud se invalida su identificador.
 - `scripts/check` ejecuta `scripts/swift-bindings --check` para detectar cambios del contrato UniFFI sin regenerar archivos del repositorio.
 
-## Pendiente, en orden
+## Estado de la migración
 
 6. **Contrato hacia Swift, en curso.** El gestor y el menú de etiquetas ya usan `labels::Action`, `labels::dispatch` y `labels::Snapshot` del núcleo. El host conserva traducciones, color inicial, foco y cierre. Cada edición lleva la cuenta de origen. Los filtros y las etiquetas reciben `FilterRowSnapshot` y devuelven el identificador pulsado o la acción de gestionar etiquetas. El núcleo calcula los contadores con un recorrido de los chats por fila. Falta separar las demás acciones de dominio de las de interfaz y definir cómo enviar el historial y las imágenes en bloques compactos.
-7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El menú contextual de la lista de chats y sus submenús de etiquetas, silencio, sonido y velocidad usan un árbol de `NSMenu` en `swift/LabelMenu.swift`. Al abrirlo, la tabla de AppKit sigue visible. El clic directo en los puntos de la cabecera conserva su acceso a las etiquetas. El menú contextual de mensajes de texto del historial usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El historial de texto con formato, enlaces, menciones, citas, reacciones, reenvíos, adjuntos individuales, álbumes, stickers con y sin sonido, GIF, fotos con movimiento, notas de vídeo y vídeo dentro del chat también está en Swift. La ventana y la distribución general siguen en egui. El tipo de mensaje ya no cambia el motor de la conversación.
-8. **Cambio de entrada en curso.** AppKit ya gestiona la espera sin ventana. La ventana visible aún entra por `eframe::run_native`. Falta que `NSApplication` aloje también la ventana visible, sustituir la composición y el foco restantes y retirar egui, eframe, winit y el renderizador anterior.
+7. **Vistas en Swift**, una a una, con el mismo contrato y comparando con la versión actual. Las filas de filtros y etiquetas usan vistas independientes de `swift/FilterRow.swift`. Cada una conserva su desplazamiento y envía datos a Swift solo cuando cambian. El menú contextual de la lista de chats y sus submenús de etiquetas, silencio, sonido y velocidad usan un árbol de `NSMenu` en `swift/LabelMenu.swift`. Al abrirlo, la tabla de AppKit sigue visible. El clic directo en los puntos de la cabecera conserva su acceso a las etiquetas. El menú contextual de mensajes de texto del historial usa `swift/HistoryMenu.swift`. Rust decide qué acciones admite el mensaje y resuelve la selección. El historial de texto con formato, enlaces, menciones, citas, reacciones, reenvíos, adjuntos individuales, álbumes, stickers con y sin sonido, GIF, fotos con movimiento, notas de vídeo y vídeo dentro del chat también está en Swift. Swift aloja la ventana y Rust calcula la distribución de los paneles. El tipo de mensaje ya no cambia el motor de la conversación.
+8. **Ventana nativa.** `swift/Application.swift` administra la ventana visible, la espera entre eventos y la retirada de las vistas antes de liberar la ventana. El núcleo conserva las cuentas al reabrir.
 9. **Memoria y rendimiento.** Medir el cliente completamente nativo en uso y en reposo. Priorizar las optimizaciones según el coste observado y repetir las mediciones con el mismo contenido.
 
 ## Cómo medir la retirada de egui
@@ -48,22 +48,11 @@ Ejecutar `scripts/egui-status --list` desde el repositorio. La base fija es `17c
 
 Dentro de `scripts/with-build`, después de compilar sin `demo`, usar `scripts/egui-status --dep-info "$CARGO_TARGET_DIR/debug/fs-whats.d"` para contrastar el conjunto de archivos con Cargo. Verificar las dependencias del ejecutable por separado.
 
-El 21 de diciembre, al comparar con `7e1167d` mediante `scripts/egui-status --base 7e1167d --list`, el host pasó de 66 de 108 archivos a 13 de 106. Se eliminaron dos módulos, el filtro gráfico de desenfoque y la conversión intermedia de imágenes. Parte del trabajo concentró adaptadores en la ventana y los controles compartidos. El informe también cuenta líneas con referencias para distinguir ese trabajo de la eliminación de código. La demo y las pruebas pasaron de 10 de 13 a 17 de 20. Incluyen un adaptador de diálogos que permite comprobar la entrada de teclado sin ventana.
-
 ## Estado del host de macOS
 
-| Zona | Ya funciona con AppKit | Qué depende todavía de egui |
-| --- | --- | --- |
-| Conversación | Historial, selección, teclado, menús, burbujas, medios, chat vacío y aviso de arrastre sobre los mensajes | Reserva de espacio, foco de teclado y coordinación con los demás paneles |
-| Galería | Fotos, vídeo, controles, zoom y tira de miniaturas | Límite modal del host y traducción de algunos atajos |
-| Etiquetas | Hoja, selector de color, menú y filas de filtros | Distribución, desplazamiento y foco de las filas |
-| Lista y navegación | Tabla de chats, menú contextual con submenús, barra de navegación, campos de búsqueda, controles del encabezado y divisor de la lista, vista de comunidad, selector e inspector | Distribución interna de cada columna, resultados, destacados y carpeta bloqueada |
-| Escritura y paneles | Campo de escritura en macOS 26, controles de información y ajustes, resultados y calendario de búsqueda, ajustes de fondo, emojis, reacciones, GIF y stickers | Animación de los paneles, reserva de espacio y coordinación del foco |
-| Acceso y cuentas | Vinculación, QR, selector de cuenta y contraseña con `NSSecureTextField` | Coordinación del foco y bloqueo de acciones |
-| Medios y diálogos | Cámara, barra de voz, adjuntos, edición, notas, grupos, encuestas, ubicación, exportación, atajos, invitaciones, listas interactivas y fotogramas de vídeo, editor de stickers y estados | Marco de la llamada y vídeo de participantes |
-| Ventana | Espera sin ventana, menú, material del sistema, semáforos, arrastre, nuevo chat y tres columnas de `NSSplitView` | Entrada por `eframe::run_native`, zonas de arrastre, foco y composición de las vistas restantes |
+El 21 de diciembre, `scripts/egui-status --base ecd762e` pasó de 13 a 0 archivos del host con referencias directas y de 17 a 0 en la demo y las pruebas. Se retiraron las 2376 líneas del host con referencias directas. El recuento mide dependencias en código. La paridad funcional se revisa por separado.
 
-La verificación del núcleo y la del ejecutable son independientes. Eliminar una vista significa retirar su implementación antigua y comprobar sus interacciones en el reemplazo. Una línea que menciona egui puede corresponder a una prueba, una conversión de geometría o una vista entera.
+Swift aloja el bucle de eventos, el fondo, las llamadas y los controles de AppKit. Quedan adaptadores de Objective-C y lógica de presentación en Rust. La aplicación y la demo comparten la misma ventana. Las pruebas de modelos y acciones no sustituyen las pruebas de teclado y accesibilidad en una ventana real.
 
 ### Distribución nativa de la ventana
 
@@ -73,9 +62,7 @@ La verificación del núcleo y la del ejecutable son independientes. Eliminar un
 
 El proceso conserva las cuentas al cerrar y volver a abrir la ventana. `src/resident.rs` usa `swift/BackgroundWait.swift` para esperar a los avisos del backend y a los temporizadores de AppKit. `App::headless_frame` despacha eventos y acciones sin iniciar un cuadro gráfico. La ventana visible conserva el adaptador gráfico de `EventHost`.
 
-El menú de aplicación, los buscadores, la tabla, el selector de emojis, las etiquetas, la galería y las hojas de AppKit ya no guardan el contexto de egui. El botón de nuevo chat se implementa en `swift/NewChat.swift`. La interfaz todavía reserva el espacio y coordina el foco mediante egui. La demo sigue el mismo camino que la aplicación para estos controles.
-
-Se retiraron `fastframe-shell`, `fastframe-scroll`, `fastframe-text`, `egui_extras` y la ruta OpenGL. Los iconos usan el rasterizador SVG existente. Los archivos de imagen se leen en el mismo grupo de dos hilos que los decodifica. `cargo tree --locked -p fs-whats -e normal` sigue mostrando egui y eframe. El criterio de cierre sigue siendo compilar y probar la aplicación completa sin esas dependencias.
+El botón de nuevo chat y el buscador forman parte de `swift/ChatSidebar.swift`. El historial, los menús y el campo de escritura se coordinan con los eventos de AppKit. La captura de la demo toma la vista montada en la ventana.
 
 `scripts/check` incluye `tests/WorkspaceTests.swift`. Cubre los dos gestos de regresión de #239 con eventos de AppKit, la recuperación de pantalla, el zoom, ambos divisores, la separación de los anchos de búsqueda e información y el bloqueo de controles bajo el visor. Revisar las escenas `history-rich`, `chat-search`, `info` y `preview` con datos ficticios.
 
@@ -84,21 +71,11 @@ Comparación del 21 de diciembre de 2026, anterior `c4da7dd` y compilación de d
 - Base primero. 152,06 MiB y 0,3 % de CPU. Nueva 152,91 MiB y 0,1 %. Los picos fueron 360,64 y 359,02 MiB respectivamente. El binario de la demo pasó de 210 092 104 a 199 298 088 bytes.
 - En una pasada anterior con los tres paneles y antes de mover la recuperación de ventana a Swift, nueva primero, se midieron 152,95 MiB frente a 152,67 MiB de la base. En ambas pasadas la diferencia fue inferior a 1 MiB. No se acredita una reducción del consumo de RAM.
 
-## Próximos pasos para retirar egui
+## Comprobaciones antes de publicar
 
-Los 13 archivos pendientes se agrupan por el trabajo que debe asumir AppKit. El recuento incluye pruebas internas. Por ejemplo, `ui/menu.rs` ya no nombra tipos de egui pero todavía utiliza `fastframe-ui`. Hay que retirar también estas dependencias indirectas.
-
-| Bloque | Archivos de `src/` con referencias directas | Comprobación de salida |
-| --- | --- | --- |
-| Controles compartidos y texto (5) | `ui/widgets.rs`, `ui/look.rs`, `ui/keys.rs`, `theme.rs`, `markup.rs` | Foco, teclado, menús, estilos de texto y accesibilidad con controles nativos |
-| Imágenes (1) | `bounded_image.rs` | Retirar la última carga de texturas al migrar los controles que las consumen |
-| Columnas y conversación (3) | `ui/chats.rs`, `ui/conversation.rs`, `ui/info.rs` | Búsqueda, escritura, desplazamiento, redimensionado y apertura y cierre de paneles |
-| Llamadas (1) | `ui/call.rs` | Presentación nativa de participantes, cámara y llamadas entrantes |
-| Ventana y eventos (3) | `app.rs`, `main.rs`, `ui/mod.rs` | Arranque, cierre y reapertura desde AppKit, sin eframe ni winit |
-
-1. Llevar a las pruebas AppKit los casos que aún usan coordenadas de egui para la selección, la accesibilidad, los menús y los saltos desde búsqueda. Borrar la referencia de pruebas `src/ui/conversation/headless.rs` y las estructuras de geometría que conserva `test-support` al cubrir esos casos.
-2. Pasar a AppKit la distribución interna de cada columna, sus atajos y el foco. Retirar la reserva de espacio en Rust cuando los controles dejen de recibir rectángulos de egui. La lista de chats permanece visible y redimensionable.
-3. Completar las llamadas, los controles compartidos y la gestión de imágenes y texto. Cambiar el punto de entrada y verificar el árbol de dependencias del ejecutable.
+1. Ejecutar `scripts/check` y comprobar los símbolos de ambos ejecutables de desarrollo. Con la pantalla desbloqueada, `scripts/check-native-demo` verifica la captura y el cierre de ocho escenas de AppKit.
+2. Verificar en una ventana real el teclado, VoiceOver, el cambio de cuenta, el bloqueo, la reapertura, las llamadas y el visor. Revisar las escenas de la demo que antes inyectaban eventos de puntero.
+3. Medir la huella física y la CPU con perfiles equivalentes antes de fijar el presupuesto de memoria.
 
 Para comparar versiones, ejecutar dos binarios de revisiones distintas. Las variables de selección de historial, visor y etiquetas de los ensayos históricos ya no tienen efecto. La opción de Cargo `swift` se acepta por compatibilidad y no cambia el ejecutable.
 
@@ -106,13 +83,11 @@ Para comparar versiones, ejecutar dos binarios de revisiones distintas. Las vari
 
 - El ejecutable de distribución y la demo deben iniciar en `NSApplication` y ofrecer la interfaz completa sin selectores de motor.
 - Revisar fuentes, pruebas, manifiestos, archivo de bloqueo y scripts. Eliminar el código anterior incluso si está desactivado por una característica de compilación. Conservar en Swift o en el núcleo las pruebas de comportamiento.
-- Verificar con `scripts/with-build cargo tree --locked -p fs-whats --edges normal,build --prefix none` y repetir con las características de distribución y demo. Deben desaparecer egui, eframe y winit, incluidas dependencias transitivas. Llevar esta comprobación a `scripts/check` cuando se retire la ventana antigua.
+- Verificar con `scripts/with-build cargo tree --locked -p fs-whats --edges normal,build --prefix none` y repetir con las características de distribución y demo. Deben desaparecer egui, eframe y winit, incluidas dependencias transitivas. `scripts/check` comprueba ambos árboles de dependencias.
 
 ### Comprobación del historial en el ejecutable
 
-La aplicación y la demo dibujan el historial exclusivamente en AppKit. El módulo `headless` se compila solo con `cfg(test)`. Las pruebas de Rust que usan esa referencia conservan el comportamiento anterior como comparación. Para verificar la vista que se entrega, ejecutar también las pruebas de AppKit de este documento. Estas cubren el cambio a una conversación vacía, la llegada del primer mensaje y la posición de lectura durante el arrastre de archivos.
-
-Comprobar ambos ejecutables de desarrollo antes de quitar los símbolos. La prueba falla si falta la superficie nativa o si encuentra el dibujo de egui o su controlador de selección. El resto de la ventana todavía enlaza egui.
+Comprobar ambos ejecutables de desarrollo antes de quitar los símbolos. La prueba busca el punto de entrada de AppKit, el historial Swift y cualquier símbolo del renderizador anterior.
 
 ```sh
 scripts/with-build sh -ec '
@@ -122,6 +97,10 @@ scripts/with-build sh -ec '
   scripts/check-native-history "$CARGO_TARGET_DIR/debug/fs-whats"
 '
 ```
+
+## Registro histórico de mediciones
+
+Los apartados siguientes describen cada revisión en la fecha del ensayo.
 
 ### Medición al retirar el dibujo alternativo del historial
 

@@ -4,7 +4,7 @@
 use crate::model::RgbaImage;
 pub use fs_whats_core::wallpaper::*;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 /// The default doodle tile: line drawings of the Yucatan, stored as an 8-bit
 /// grey mask (940 px square, 32 levels, under 90 KB) whose brightness is how
@@ -14,7 +14,7 @@ const DEFAULT_TILE: &[u8] = include_bytes!("../assets/wallpaper.png");
 
 /// The tile is drawn at twice the density of the points it covers, so a
 /// Retina screen shows it pixel for pixel and a 940 px file covers 470 points.
-const TILE_SCALE: f32 = 2.0;
+pub(crate) const TILE_SCALE: f32 = 2.0;
 
 /// What the conversation shows behind its bubbles.
 #[derive(Clone)]
@@ -87,33 +87,32 @@ pub fn cover_uv(image: [f32; 2], area: [f32; 2]) -> [[f32; 2]; 2] {
 }
 
 /// UV corners for a single repeating tile anchored to the window origin.
+#[cfg(test)]
 pub(crate) fn tile_uv(tile: [f32; 2], [x, y, w, h]: [f32; 4]) -> [[f32; 2]; 2] {
     let [tw, th] = tile.map(|pixels| pixels / TILE_SCALE);
     [[x / tw, y / th], [(x + w) / tw, (y + h) / th]]
 }
 
-/// A premultiplied white pixel has all four channels equal to coverage.
-/// Expand the grayscale mask straight into the final aligned pixel buffer.
-pub(crate) fn rasterize() -> Option<RgbaImage> {
+/// Apply the premultiplied ink once when its colour changes. The window
+/// repeats this single tile, without a full-sized intermediate surface.
+pub(crate) fn rasterize(ink: [u8; 4]) -> Option<RgbaImage> {
     let mask = image::load_from_memory_with_format(DEFAULT_TILE, image::ImageFormat::Png)
         .ok()?
         .into_luma8();
+    // One lookup per pixel on the main thread. An 8-bit mask has only
+    // 256 possible coverage values even on a Retina screen.
+    let lookup: [u32; 256] = std::array::from_fn(|coverage| {
+        let rgba = ink.map(|v| ((u16::from(v) * coverage as u16 + 127) / 255) as u8);
+        u32::from_ne_bytes(rgba)
+    });
     Some(RgbaImage {
         size: [mask.width() as usize, mask.height() as usize],
         words: mask
             .as_raw()
             .iter()
-            .map(|&ink| u32::from_ne_bytes([ink; 4]))
+            .map(|&c| lookup[usize::from(c)])
             .collect(),
     })
-}
-
-#[derive(Default)]
-enum Stage {
-    #[default]
-    Empty,
-    Ready(RgbaImage),
-    Submitted,
 }
 
 /// The wallpaper image named in the settings, decoded off the interface
@@ -123,10 +122,10 @@ enum Stage {
 pub struct CustomImage {
     /// The file last asked for.
     path: Option<PathBuf>,
-    /// Bumped for every new file, so a window's texture of an earlier one is
+    /// Bumped for every new file, so a window's layer with an earlier one is
     /// replaced even when the copy kept its name.
     generation: u64,
-    image: Stage,
+    image: Option<Arc<RgbaImage>>,
     pending: Option<mpsc::Receiver<Result<RgbaImage, String>>>,
 }
 
@@ -137,7 +136,7 @@ impl CustomImage {
         if self.path.as_deref() != wanted {
             self.path = wanted.map(Path::to_path_buf);
             self.generation += 1;
-            self.image = Stage::Empty;
+            self.image = None;
             self.pending = None;
             if let Some(path) = self.path.clone() {
                 let (sender, receiver) = mpsc::channel();
@@ -159,7 +158,7 @@ impl CustomImage {
         };
         match pending.try_recv() {
             Ok(Ok(image)) => {
-                self.image = Stage::Ready(image);
+                self.image = Some(Arc::new(image));
                 self.pending = None;
             }
             Ok(Err(error)) => {
@@ -182,37 +181,23 @@ impl CustomImage {
     pub fn reload(&mut self) {
         self.path = None;
         self.pending = None;
-        self.image = Stage::Empty;
+        self.image = None;
     }
 
-    /// The active generation survives the handoff of its pixels.
     pub fn ready(&self) -> Option<u64> {
-        (!matches!(self.image, Stage::Empty)).then_some(self.generation)
+        self.image.as_ref().map(|_| self.generation)
     }
 
-    /// Borrow an existing decode for the AppKit preview before ownership
-    /// passes to the chat renderer. The offline fixture has no backing file.
+    /// Preview and chat share one decode even if the window is recreated.
     pub(crate) fn preview_pixels(&self) -> Option<&RgbaImage> {
-        match &self.image {
-            Stage::Ready(image) => Some(image),
-            _ => None,
-        }
+        self.image.as_deref()
     }
 
-    /// Called only on a renderer cache miss. Move the only decoded buffer
-    /// into the upload. If the window was recreated after that handoff,
-    /// schedule a fresh decode on the next sync instead of retaining a copy.
-    pub(crate) fn take_pixels(&mut self, generation: u64) -> Option<RgbaImage> {
-        if self.ready() != Some(generation) {
-            return None;
-        }
-        match std::mem::replace(&mut self.image, Stage::Submitted) {
-            Stage::Ready(image) => Some(image),
-            _ => {
-                self.reload();
-                None
-            }
-        }
+    pub(crate) fn shared_pixels(&self, generation: u64) -> Option<Arc<RgbaImage>> {
+        self.image
+            .as_ref()
+            .filter(|_| self.generation == generation)
+            .cloned()
     }
 
     /// Shows `image` for `path` at once, for demos and layout tests.
@@ -220,7 +205,7 @@ impl CustomImage {
     pub fn show_now(&mut self, path: &Path, image: RgbaImage) {
         self.path = Some(path.to_path_buf());
         self.generation += 1;
-        self.image = Stage::Ready(image);
+        self.image = Some(Arc::new(image));
         self.pending = None;
     }
 }
@@ -244,7 +229,7 @@ mod tests {
 
     #[test]
     fn default_tile_keeps_its_intrinsic_dimensions() {
-        let image = rasterize().expect("default wallpaper tile decodes");
+        let image = rasterize([255; 4]).expect("default wallpaper tile decodes");
         assert_eq!(image.size, [940, 940]);
         assert!(image.pixels().iter().any(|pixel| pixel[3] != 0));
         // Mostly paper: the doodles take a small share of the tile.
@@ -463,8 +448,8 @@ mod tests {
         custom.show_now(path, replacement);
         let new = custom.ready().unwrap();
         assert_ne!(old, new);
-        assert!(custom.take_pixels(old).is_none());
-        let image = custom.take_pixels(new).unwrap();
+        assert!(custom.shared_pixels(old).is_none());
+        let image = custom.shared_pixels(new).unwrap();
         assert_eq!(image.words.as_ptr(), buffer);
         assert_eq!(image.pixels(), &[[255; 4]]);
     }
@@ -483,16 +468,27 @@ mod tests {
             custom.sync(Some(&path), &waker);
         }
         let generation = custom.ready().expect("decoded");
-        assert!(custom.take_pixels(generation + 1).is_none());
-        let image = custom.take_pixels(generation).expect("upload");
+        assert!(custom.shared_pixels(generation + 1).is_none());
+        let image = custom.shared_pixels(generation).expect("native image");
         assert_eq!(custom.ready(), Some(generation));
-        assert!(matches!(custom.image, Stage::Submitted));
         assert_eq!(image.size, [20, 10]);
-        assert!(custom.take_pixels(generation).is_none());
-        assert!(custom.ready().is_none(), "a lost surface triggers a reload");
+        assert_eq!(
+            image.words.as_ptr(),
+            custom.preview_pixels().unwrap().words.as_ptr()
+        );
         custom.sync(Some(&path), &waker);
-        assert!(custom.ready().is_none_or(|next| next > generation));
+        let remounted = custom.shared_pixels(generation).unwrap();
+        assert!(
+            Arc::ptr_eq(&remounted, &image),
+            "no second decode on remount"
+        );
+        drop(remounted);
         custom.sync(None, &waker);
         assert!(custom.ready().is_none());
+        assert_eq!(
+            Arc::strong_count(&image),
+            1,
+            "only the native provider remains"
+        );
     }
 }

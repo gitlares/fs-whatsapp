@@ -113,6 +113,7 @@ pub fn begin() {
     });
 }
 
+#[cfg(test)]
 pub(crate) fn available() -> bool {
     with(|state| state.active)
 }
@@ -174,7 +175,7 @@ pub fn sync(app: &App, ppp: f32, covered: bool, host: WindowHost<'_>) {
         state.failed = !ok;
     });
     if !ok {
-        // SAFETY: no partially installed targets may cover the fallback.
+        // SAFETY: do not leave partially installed targets after a decoding failure.
         unsafe { fs_header_remove(view) };
         super::wake_process();
     }

@@ -5,12 +5,6 @@ use crate::macos::sheet::{Button, Event, Field, Picker, Role, Row, Spec};
 use crate::model::{Action, Dialog, GROUP_NAME_LIMIT};
 use crate::new_group::Stage;
 
-#[cfg(test)]
-#[path = "../demo/new_group_fixture.rs"]
-mod fixture;
-#[cfg(test)]
-pub(crate) use fixture::{member_row_id, name_field_id, show};
-
 pub(super) fn active(app: &App, dialog: &Dialog) -> bool {
     matches!(dialog, Dialog::NewChat | Dialog::AddGroupMembers(_)) && app.new_group.is_some()
 }

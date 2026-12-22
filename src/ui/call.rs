@@ -1,496 +1,406 @@
-//! The call surface: the screen of a live call, the prompt of one that
-//! rings, and the strip a call the reader stepped away from keeps at the
-//! bottom of the window.
-//!
-//! Nothing here decides what a call is doing. The phase, the point the
-//! duration counts from, the mute state and the devices all come from
-//! [`crate::calls::CallUpdate`], which the worker fills from the protocol's
-//! own events. This module draws them and pushes [`Action`]s.
+//! Native call presentation. The worker owns call state. Only a control still
+//! offered by the same account and call generation can dispatch an action.
+use super::widgets::{Placeholder, placeholder};
+use crate::{
+    app::{App, CallPerson},
+    calls::{CallOutcome, CallPhase, CallUpdate, DeviceKind, PeerAudio, SilenceReason},
+    i18n::{Locale, gettext},
+    macos::call_controls as native,
+    model::{AccountId, Action, RgbaImage},
+    theme::{self, Color32, Icon, Palette},
+};
+use serde::Serialize;
+use std::{path::Path, sync::Arc, time::Instant};
+type Box4 = [f32; 4];
+const CONTROL: f32 = 56.;
+const GAP: f32 = 16.;
+const PAD: f32 = 24.;
+const MAX_TILES: usize = 12;
+const TILE_GAP: f32 = 10.;
+const TILE_ASPECT_MIN: f32 = 3. / 4.;
+const TILE_ASPECT_MAX: f32 = 16. / 9.;
 
-use std::sync::Arc;
-use std::time::Instant;
-
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, TextureOptions, Vec2, vec2};
-
-use crate::app::{App, CallPerson};
-use crate::calls::{CallOutcome, CallPhase, CallUpdate, DeviceKind, PeerAudio, SilenceReason};
-use crate::i18n::{Locale, gettext};
-use crate::macos::call_controls::{self, Kind, Look, Menu};
-use crate::model::Action;
-use crate::theme::{self, Icon, Palette};
-use crate::ui::widgets;
-
-/// Hold the worker's allocation until this participant actually gets a
-/// visible tile. After the first presentation, both the frame and texture
-/// share the same image, including across a window reattachment.
-pub struct CallFrame {
-    raw: Option<Arc<crate::model::RgbaImage>>,
-    displayed: Option<Arc<egui::ColorImage>>,
+fn rgba(color: Color32) -> u32 {
+    u32::from_be_bytes(color.to_srgba_unmultiplied())
+}
+fn svg(icon: Icon) -> &'static str {
+    std::str::from_utf8(icon.bytes()).expect("embedded SVG")
 }
 
-impl From<Arc<crate::model::RgbaImage>> for CallFrame {
-    fn from(image: Arc<crate::model::RgbaImage>) -> Self {
-        Self {
-            raw: Some(image),
-            displayed: None,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum Kind {
+    Mute = 1,
+    Camera,
+    Speaker,
+    HangUp,
+    MicrophoneMenu,
+    CameraMenu,
+    SpeakerMenu,
+    Back,
+    Fullscreen,
+    Decline,
+    Accept,
+    Return,
 }
 
-// The tour supplies already prepared stills and clips.
-#[cfg(any(test, feature = "demo"))]
-impl From<Arc<egui::ColorImage>> for CallFrame {
-    fn from(image: Arc<egui::ColorImage>) -> Self {
-        Self {
-            raw: None,
-            displayed: Some(image),
-        }
-    }
-}
-
-impl CallFrame {
-    pub(crate) fn present(&mut self) -> Arc<egui::ColorImage> {
-        let image = self.displayed.get_or_insert_with(|| {
-            let raw = self.raw.take().expect("a fresh frame owns its pixels");
-            Arc::new(crate::bounded_image::texture_image(Arc::unwrap_or_clone(
-                raw,
-            )))
-        });
-        Arc::clone(image)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resolution(&self) -> [usize; 2] {
-        if let Some(image) = &self.raw {
-            image.size
-        } else {
-            self.displayed
-                .as_ref()
-                .expect("the frame has been presented")
-                .resolution()
-        }
+impl Serialize for Kind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i32(*self as i32)
     }
 }
 
-/// The area's id, so the surface keeps its place in the layer order.
-const SURFACE: &str = "fs-whats-call-surface";
-/// Padding between the window edge and everything the surface draws.
-const PADDING: f32 = 24.0;
-/// The round controls along the bottom.
-const CONTROL: f32 = 56.0;
-/// The gap between them.
-const CONTROL_GAP: f32 = 16.0;
-/// How much of the surface the corner preview of our own camera may take.
-const PREVIEW_SHARE: f32 = 0.24;
-/// The plate under words drawn over a video picture: dark in either theme,
-/// because the picture is not themed.
-const VIDEO_SCRIM: Color32 = Color32::from_black_alpha(150);
-
-/// Draws the call surface over the window, when a call wants the screen.
-/// A call the reader stepped away from is drawn by [`strip`] instead.
-pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(call) = app.call.clone() else {
-        return;
-    };
-    if app.call_surface_hidden {
-        return;
-    }
-    let palette = app.palette;
-    // A fixture can hold the old menu open for a screenshot.
-    #[cfg(any(test, feature = "demo"))]
-    if app.open_call_device_menu.is_some() {
-        call_controls::suspend();
-    }
-    if app.dialog.is_some() || app.app_lock.is_locked() || egui::Popup::is_any_open(ctx) {
-        call_controls::suspend();
-    }
-    let peer = app.call_name();
-    let picture = app.call_avatar();
-    let people = app.call_people();
-    let me = app.call_self();
-    let caller = app.call_caller_name();
-    // The whole window, minus the strip macOS keeps for the traffic lights.
-    let screen = ctx.content_rect();
-    let screen = screen.with_min_y(screen.top() + theme::titlebar_inset(ctx));
-    egui::Area::new(egui::Id::unique(SURFACE))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            ui.set_min_size(screen.size());
-            // A peer's picture is letterboxed in black, as any video is.
-            let backdrop = if call.video && call.remote_video && app.call_remote_frame.is_some() {
-                Color32::BLACK
-            } else {
-                palette.window
-            };
-            ui.painter().rect_filled(screen, 0.0, backdrop);
-            // Clicks and scrolling stop here rather than reaching the chat
-            // drawn underneath.
-            ui.interact(
-                screen,
-                egui::Id::unique(SURFACE).with("backdrop"),
-                egui::Sense::click_and_drag(),
-            );
-            let inner = screen.shrink(PADDING);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                let picture = picture.as_deref();
-                let who = Who {
-                    peer: &peer,
-                    picture,
-                    caller: caller.as_deref(),
-                    people: &people,
-                    me: me.as_ref(),
-                };
-                if call.phase == CallPhase::Incoming {
-                    ringing(ui, app, &call, &who, &palette, inner);
-                } else if call.group.is_some() && !people.is_empty() {
-                    group_live(ui, app, &call, &who, &palette, inner);
-                } else {
-                    live(ui, app, &call, &peer, picture, &palette, inner);
-                }
-            });
-        });
+#[derive(PartialEq, Serialize)]
+struct Menu {
+    title: String,
+    items: Vec<String>,
+    checked: usize,
+    // The id corresponding to each menu row remains on the Rust side.
+    #[serde(skip)]
+    ids: Vec<String>,
 }
 
-/// The strip a call keeps at the bottom of the window while the reader is
-/// elsewhere: who is on it, how long it has been up, and the way back.
-pub fn strip(app: &mut App, ui: &mut egui::Ui) {
-    let Some(call) = app.call.clone() else {
-        return;
-    };
-    if !app.call_surface_hidden {
-        return;
-    }
-    let palette = app.palette;
-    let peer = app.call_name();
-    let status = status(app.locale, &call);
-    egui::Panel::bottom("call-strip")
-        .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(palette.accent)
-                .inner_margin(Margin::symmetric(14, 6)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let icon = if call.video { Icon::Video } else { Icon::Phone };
-                theme::icon(ui, icon, 15.0, palette.on_accent);
-                theme::text(ui, peer, theme::semibold(13.0), palette.on_accent);
-                theme::text(ui, status, theme::medium(13.0), palette.on_accent);
-                if !call.phase.is_live() {
-                    return;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let locale = app.locale;
-                    let hang_up = gettext(locale, "Hang up").into_owned();
-                    if theme::icon_button(
-                        ui,
-                        Icon::PhoneOff,
-                        16.0,
-                        palette.on_accent,
-                        palette.on_accent,
-                        &hang_up,
-                    )
-                    .clicked()
-                    {
-                        app.actions.push(Action::HangupCall);
-                    }
-                    let back = gettext(locale, "Return to the call").into_owned();
-                    let response = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(&back)
-                                .font(theme::semibold(13.0))
-                                .color(palette.on_accent),
-                        )
-                        .frame(false),
-                    );
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        app.actions.push(Action::ReturnToCall);
-                    }
-                });
-            });
-        });
-}
-
-/// A call that is up, coming up, or just over.
-fn live(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    call: &CallUpdate,
-    peer: &str,
-    picture: Option<&std::path::Path>,
-    palette: &Palette,
-    area: Rect,
-) {
-    let locale = app.locale;
-    let screen = area.expand(PADDING);
-    // The peer's picture fills the window when there is one, and everything
-    // else is drawn over it.
-    let remote = (call.video && call.remote_video)
-        .then(|| app.call_remote_frame.as_mut().map(CallFrame::present))
-        .flatten();
-    if let Some(image) = &remote {
-        let at = fit_inside(screen, image_size(image));
-        let texture = call_texture(
-            ui,
-            &mut app.call_remote_texture,
-            "fs-whats-call-remote",
-            image,
-        );
-        egui::Image::new((texture, at.size())).paint_at(ui, at);
-    }
-    // Our own camera sits in the top corner at its own shape.
-    own_preview(ui, app, call, palette, area);
-    if remote.is_none() {
-        ui.vertical_centered(|ui| {
-            ui.add_space(area.height() * 0.16);
-            let size = (area.height() * 0.26).clamp(96.0, 168.0);
-            if call.group.as_ref().is_some_and(|group| group.link) {
-                // A call link has no chat and no face: its own sign instead.
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-                paint_link_avatar(ui, palette, rect);
-            } else {
-                widgets::avatar(ui, palette, peer, &call.chat, size, picture);
-            }
-            ui.add_space(18.0);
-            theme::text(ui, peer, theme::bold(26.0), palette.text);
-            ui.add_space(6.0);
-            theme::text(
-                ui,
-                status(locale, call),
-                theme::medium(15.0),
-                status_color(call, palette),
-            );
-            if call.video_requested {
-                // The camera button below answers it.
-                ui.add_space(4.0);
-                theme::text(
-                    ui,
-                    gettext(
-                        locale,
-                        "Wants to switch to video: turn on your camera to answer",
-                    ),
-                    theme::medium(12.5),
-                    palette.accent,
-                );
-            }
-            if call.video && call.phase == CallPhase::Active && !call.remote_video {
-                ui.add_space(4.0);
-                theme::text(
-                    ui,
-                    gettext(locale, "Their camera is off"),
-                    theme::medium(12.5),
-                    palette.secondary,
-                );
-            }
-            notes(ui, locale, call, palette);
-        });
-    } else {
-        // Over a picture, the name and the length sit on a plate of their own,
-        // as wide as they are.
-        let name =
-            ui.painter()
-                .layout_no_wrap(peer.to_owned(), theme::semibold(15.0), Color32::WHITE);
-        let line =
-            ui.painter()
-                .layout_no_wrap(status(locale, call), theme::medium(13.0), Color32::WHITE);
-        let inner = vec2(
-            name.size().x.max(line.size().x),
-            name.size().y + line.size().y,
-        );
-        let plate = Rect::from_center_size(
-            egui::pos2(area.center().x, area.top() + 4.0 + inner.y / 2.0 + 6.0),
-            inner + vec2(28.0, 12.0),
-        );
-        ui.painter()
-            .rect_filled(plate, CornerRadius::same(14), VIDEO_SCRIM);
-        let top = plate.top() + 6.0;
-        ui.painter().galley(
-            egui::pos2(plate.center().x - name.size().x / 2.0, top),
-            name.clone(),
-            Color32::WHITE,
-        );
-        ui.painter().galley(
-            egui::pos2(plate.center().x - line.size().x / 2.0, top + name.size().y),
-            line,
-            Color32::WHITE,
-        );
-        let below = Rect::from_min_max(
-            egui::pos2(area.left(), plate.bottom() + 6.0),
-            egui::pos2(area.right(), plate.bottom() + 60.0),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(below), |ui| {
-            ui.vertical_centered(|ui| notes(ui, locale, call, palette));
-        });
-    }
-
-    corner_buttons(ui, app, call, area, remote.is_some());
-
-    bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
-}
-
-/// Stepping back to the chat and full screen, along the top: neither ends
-/// the call. Over a picture they are white, as the plate's words are.
-fn corner_buttons(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    call: &CallUpdate,
-    area: Rect,
-    over_picture: bool,
-) {
-    let locale = app.locale;
-    let palette = app.palette;
-    let (corner_tint, corner_hover) = if over_picture {
-        (Color32::from_white_alpha(200), Color32::WHITE)
-    } else {
-        (palette.secondary, palette.text)
-    };
-    let corner = Rect::from_min_size(area.min, vec2(area.width(), 40.0));
-    let ring = palette.accent;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(corner), |ui| {
-        ui.horizontal(|ui| {
-            if call.phase.is_live() {
-                let back = gettext(locale, "Hide the call screen").into_owned();
-                if corner_button(
-                    ui,
-                    Kind::Back,
-                    Icon::ArrowLeft,
-                    20.0,
-                    (corner_tint, corner_hover),
-                    &back,
-                    ring,
-                ) {
-                    app.actions.push(Action::LeaveCallSurface);
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (icon, tip) = if app.call_fullscreen {
-                    (Icon::Minimize, gettext(locale, "Exit full screen"))
-                } else {
-                    (Icon::Maximize, gettext(locale, "Full screen"))
-                };
-                if corner_button(
-                    ui,
-                    Kind::Fullscreen,
-                    icon,
-                    18.0,
-                    (corner_tint, corner_hover),
-                    &tip,
-                    ring,
-                ) {
-                    app.actions.push(Action::ToggleCallFullscreen);
-                }
-            });
-        });
-    });
-}
-
-/// Reserve keyboard traversal and the button position for the AppKit strip.
-/// Only the window layout needs the response. The native control receives
-/// logical bounds and a focus flag, and returns one-shot events by kind.
-fn native_control(
-    ui: &mut egui::Ui,
-    size: Vec2,
-    look: Look,
-    ring: Color32,
-) -> Option<(egui::Response, call_controls::Input)> {
-    if !call_controls::available() {
-        return None;
-    }
-    let sense = if look.enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    theme::reveal_focus(&response);
-    theme::focus_outline(ui, response.id, Rect::NOTHING, 0.0);
-    #[cfg(any(test, feature = "demo"))]
-    crate::ui::focus::name_button(ui.ctx(), &look.tooltip, response.id);
-    let keyboard = ui.ctx().data(|data| {
-        data.get_temp::<bool>(theme::keyboard_focus_id())
-            .unwrap_or(false)
-    });
-    let input = call_controls::place(
-        look,
-        super::bounds(rect),
-        keyboard && ui.ctx().memory(|m| m.has_focus(response.id)),
-        ring.to_srgba_unmultiplied(),
-    );
-    Some((response, input))
-}
-
-/// One of the two small buttons along the top: the system's glass when
-/// AppKit hosts it, else egui's frameless icon. True when it was clicked.
-fn corner_button(
-    ui: &mut egui::Ui,
-    kind: Kind,
-    icon: Icon,
+#[derive(PartialEq, Serialize)]
+pub(crate) struct Control {
+    pub(crate) kind: Kind,
+    pub(crate) rect: Box4,
+    svg: &'static str,
     size: f32,
-    (tint, hover): (Color32, Color32),
-    tooltip: &str,
-    ring: Color32,
-) -> bool {
-    let look = Look::new(
-        kind,
-        crate::macos::header::GLASS,
-        size,
+    ink: u32,
+    tint: Option<u32>,
+    label: String,
+    enabled: bool,
+    menu: Option<Menu>,
+}
+
+impl Control {
+    fn action(&self, call: &CallUpdate, index: i32) -> Option<Action> {
+        if !self.enabled {
+            return None;
+        }
+        let device = match &self.menu {
+            Some(menu) => match usize::try_from(index).ok()? {
+                0 => None,
+                i => Some(menu.ids.get(i - 1)?.clone()),
+            },
+            None if index == -1 => None,
+            None => return None,
+        };
+        Some(match self.kind {
+            Kind::Mute => Action::SetCallMuted(!call.muted),
+            Kind::Camera => Action::SetCallCamera(!call.camera_on),
+            Kind::Speaker => Action::SetCallSpeakerMuted(!call.speaker_muted),
+            Kind::HangUp => Action::HangupCall,
+            Kind::MicrophoneMenu => Action::SetCallMicrophone(device),
+            Kind::CameraMenu => Action::SetCallCameraDevice(device),
+            Kind::SpeakerMenu => Action::SetCallSpeaker(device),
+            Kind::Back => Action::LeaveCallSurface,
+            Kind::Fullscreen => Action::ToggleCallFullscreen,
+            Kind::Decline => Action::DeclineCall,
+            Kind::Accept => Action::AnswerCall,
+            Kind::Return => Action::ReturnToCall,
+        })
+    }
+}
+
+#[derive(Serialize, PartialEq)]
+struct Face {
+    name: String,
+    path: Option<String>,
+    fill: u32,
+    initials: String,
+    icon: Option<&'static str>,
+}
+
+fn face(p: &Palette, id: &str, name: &str, picture: Option<&Path>) -> Face {
+    let (initials, icon) = match placeholder(name, id) {
+        Placeholder::Initials(value) => (value, None),
+        Placeholder::Icon(icon) => (String::new(), Some(svg(icon))),
+    };
+    Face {
+        name: name.to_owned(),
+        path: picture.and_then(Path::to_str).map(str::to_owned),
+        fill: rgba(p.avatar(crate::util::hue(id))),
+        initials,
         icon,
-        tint.to_srgba_unmultiplied(),
-        None,
-        tooltip,
-        true,
-    );
-    let slot_size = Vec2::splat(size + theme::ICON_BUTTON_PAD);
-    match native_control(ui, slot_size, look, ring) {
-        Some((response, input)) => input.pressed || response.clicked(),
-        None => theme::icon_button(ui, icon, size, tint, hover, tooltip).clicked(),
     }
 }
 
-/// Our own camera, in the top corner at its own shape and mirrored.
-fn own_preview(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette, area: Rect) {
-    if call.video
-        && call.camera_on
-        && let Some(image) = app.call_local_frame.as_mut().map(CallFrame::present)
+#[derive(Serialize, PartialEq)]
+struct Tile {
+    rect: Box4,
+    face: Option<Face>,
+    invited: bool,
+    muted: bool,
+    extra: usize,
+    video: bool,
+}
+
+#[derive(Serialize, PartialEq)]
+struct Picture {
+    rect: Box4,
+    // Normalized crop bounds, reversed horizontally only for self preview.
+    uv: Box4,
+    radius: f32,
+}
+
+#[derive(Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Surface {
+    #[serde(skip)]
+    owner: Option<AccountId>,
+    #[serde(skip)]
+    generation: u64,
+    #[serde(skip)]
+    chat: String,
+    pub(crate) strip: bool,
+    pub(crate) rect: Box4,
+    colors: [u32; 11],
+    peer: Face,
+    status: String,
+    status_ink: u32,
+    notes: Vec<String>,
+    hint: String,
+    fullscreen: bool,
+    ringing: bool,
+    video: bool,
+    link: bool,
+    remote: bool,
+    faces: Vec<Face>,
+    extra: usize,
+    tiles: Vec<Tile>,
+    invited: String,
+    images: Vec<Picture>,
+    pub(crate) controls: Vec<Control>,
+    open_menu: Option<Kind>,
+}
+
+impl Surface {
+    pub(crate) fn matches(&self, app: &App) -> bool {
+        self.owner == app.call_account
+            && self.strip == app.call_surface_hidden
+            && app
+                .call
+                .as_ref()
+                .is_some_and(|call| call.generation == self.generation && call.chat == self.chat)
+    }
+
+    pub(crate) fn action(&self, previous: &Self, app: &App, id: i32, index: i32) -> Option<Action> {
+        if !previous.matches(app) || !self.matches(app) {
+            return None;
+        }
+        let current = self
+            .controls
+            .iter()
+            .find(|button| button.kind as i32 == id)?;
+        if !previous.controls.contains(current) {
+            return None;
+        }
+        current.action(app.call.as_ref()?, index)
+    }
+}
+
+pub fn show(app: &mut App, rect: Box4) {
+    present(app, rect, false)
+}
+pub fn strip(app: &mut App, rect: Box4) {
+    present(app, rect, true)
+}
+
+fn present(app: &mut App, rect: Box4, strip: bool) {
+    if app.call_surface_hidden != strip
+        || app.call.is_none()
+        || app.app_lock.is_locked()
+        || app.dialog.is_some()
     {
-        let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
-        let size = fit_inside(Rect::from_min_size(area.min, bounds), image_size(&image)).size();
-        let at = Rect::from_min_size(egui::pos2(area.right() - size.x, area.top() + 48.0), size);
-        let texture = call_texture(
-            ui,
-            &mut app.call_local_texture,
-            "fs-whats-call-local",
-            &image,
-        );
-        egui::Image::new((texture, size))
-            .uv(mirrored(WHOLE_PICTURE))
-            .corner_radius(CornerRadius::same(12))
-            .paint_at(ui, at);
-        ui.painter().rect_stroke(
-            at,
-            CornerRadius::same(12),
-            egui::Stroke::new(1.0, palette.outline),
-            egui::StrokeKind::Outside,
-        );
+        return;
     }
+    let (screen, pixels) = surface(app, rect);
+    native::submit(app, screen, pixels);
 }
 
-/// Lays `add` out as a row of `height` along the bottom of `area` and
-/// returns where it went. Placed by rectangle rather than by layout, so the
-/// controls keep their place whatever the column above them holds.
-fn bottom_row(ui: &mut egui::Ui, area: Rect, height: f32, add: impl FnOnce(&mut egui::Ui)) -> Rect {
-    let rect = Rect::from_min_max(egui::pos2(area.left(), area.bottom() - height), area.max);
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::left_to_right(Align::Center)),
-        add,
-    );
-    rect
+fn surface(app: &mut App, rect: Box4) -> (Surface, Vec<Arc<RgbaImage>>) {
+    let peer = app.call_name();
+    let private = app.call_is_private();
+    let photo = (!app.call_surface_hidden)
+        .then(|| app.call_avatar())
+        .flatten();
+    let caller = app.call_caller_name();
+    let strip = app.call_surface_hidden;
+    let people = if strip { Vec::new() } else { app.call_people() };
+    let me = if people.is_empty() {
+        None
+    } else {
+        app.call_self()
+    };
+    let call = app.call.as_ref().expect("call presentation");
+    let p = &app.palette;
+    let locale = app.locale;
+    let tr = |s: &'static str| gettext(locale, s).into_owned();
+    let ringing = call.phase == CallPhase::Incoming;
+    let group = !people.is_empty() && !ringing;
+    let mut frames = Vec::new();
+    let mut screen = Surface {
+        owner: app.call_account.clone(),
+        generation: call.generation,
+        chat: call.chat.clone(),
+        strip,
+        rect,
+        colors: [
+            p.window,
+            p.text,
+            p.secondary,
+            p.dim,
+            p.accent,
+            p.on_accent,
+            p.danger,
+            p.warning,
+            theme::blend(p.window, p.text, if p.dark { 0.08 } else { 0.06 }),
+            p.surface_active,
+            p.outline,
+        ]
+        .map(rgba),
+        peer: face(
+            p,
+            if private { "" } else { &call.chat },
+            &peer,
+            photo.as_deref(),
+        ),
+        status: if ringing {
+            incoming_text(locale, call, caller.as_deref())
+        } else {
+            status(locale, call)
+        },
+        status_ink: rgba(match call.phase {
+            CallPhase::Failed => p.danger,
+            CallPhase::Ended | CallPhase::Incoming => p.secondary,
+            _ => p.accent,
+        }),
+        notes: notes(locale, call),
+        hint: String::new(),
+        fullscreen: app.call_fullscreen,
+        ringing,
+        video: call.video,
+        link: call.group.as_ref().is_some_and(|g| g.link),
+        remote: false,
+        faces: vec![],
+        extra: 0,
+        tiles: vec![],
+        invited: tr("Invited"),
+        images: vec![],
+        controls: controls(app, call, rect),
+        #[cfg(any(test, feature = "demo"))]
+        open_menu: app.open_call_device_menu.map(menu_kind),
+        #[cfg(not(any(test, feature = "demo")))]
+        open_menu: None,
+    };
+    if strip {
+        return (screen, frames);
+    }
+    let [_, _, w, h] = rect;
+    let camera = app
+        .call_local_frame
+        .as_ref()
+        .filter(|_| call.video && call.camera_on && !private);
+    let mut video = |image: &Arc<RgbaImage>, rect: Box4, radius: f32, mirror: bool| {
+        let mut uv = cover_uv(image.size, [rect[2], rect[3]]);
+        if mirror {
+            uv.swap(0, 2);
+        }
+        screen.images.push(Picture { rect, uv, radius });
+        frames.push(Arc::clone(image));
+    };
+    if ringing {
+        let joined = people.iter().filter(|person| person.joined);
+        screen.extra = joined.clone().count().saturating_sub(5);
+        screen.faces = joined
+            .take(5)
+            .map(|person| face(p, &person.id, &person.name, person.picture.as_deref()))
+            .collect();
+    } else if group {
+        let mut tiles: Vec<(&CallPerson, bool)> = people
+            .iter()
+            .filter(|p| p.joined)
+            .map(|p| (p, false))
+            .chain(me.as_ref().map(|p| (p, true)))
+            .chain(people.iter().filter(|p| !p.joined).map(|p| (p, false)))
+            .collect();
+        let n = tiles.len().min(MAX_TILES);
+        let extra = if tiles.len() > MAX_TILES {
+            tiles.len() - MAX_TILES + 1
+        } else {
+            0
+        };
+        tiles.truncate(n - usize::from(extra > 0));
+        let notes_height = if screen.notes.is_empty() {
+            0.
+        } else {
+            22. * screen.notes.len() as f32 + 8.
+        };
+        let bounds = [
+            PAD,
+            PAD + 64.,
+            w - 2. * PAD,
+            (h - 2. * PAD - 64. - CONTROL - 20. - notes_height).max(48.),
+        ];
+        for (i, rect) in tile_grid(n, bounds, TILE_GAP).into_iter().enumerate() {
+            let Some(&(person, mine)) = tiles.get(i) else {
+                screen.tiles.push(Tile {
+                    rect,
+                    face: None,
+                    invited: false,
+                    muted: false,
+                    extra,
+                    video: false,
+                });
+                continue;
+            };
+            let image = if mine {
+                camera
+            } else {
+                app.call_member_frames
+                    .get(&person.id)
+                    .filter(|_| person.video)
+            };
+            if let Some(image) = image {
+                video(image, rect, 14., mine);
+            }
+            screen.tiles.push(Tile {
+                rect,
+                face: Some(face(p, &person.id, &person.name, person.picture.as_deref())),
+                invited: !person.joined,
+                muted: mine && call.muted,
+                extra: 0,
+                video: image.is_some(),
+            });
+        }
+    } else {
+        if let Some(image) = app
+            .call_remote_frame
+            .as_ref()
+            .filter(|_| call.video && call.remote_video && !private)
+        {
+            screen.remote = true;
+            video(image, fit(w, h, image.size), 0., false);
+        }
+        if let Some(image) = camera {
+            let [_, _, width, height] =
+                fit((w - 2. * PAD) * 0.24, (h - 2. * PAD) * 0.24, image.size);
+            video(
+                image,
+                [w - PAD - width, PAD + 48., width, height],
+                12.,
+                true,
+            );
+        }
+        if call.video_requested {
+            screen.hint = tr("Wants to switch to video: turn on your camera to answer");
+        }
+        if call.video && call.phase == CallPhase::Active && !call.remote_video {
+            screen.notes.insert(0, tr("Their camera is off"));
+        }
+    }
+    (screen, frames)
 }
 
 /// The line under the peer's name, from the backend's phase and nothing else.
@@ -539,48 +449,6 @@ fn outcome_text(locale: Locale, outcome: CallOutcome, phase: CallPhase) -> Strin
     }
 }
 
-fn status_color(call: &CallUpdate, palette: &Palette) -> Color32 {
-    match call.phase {
-        CallPhase::Failed => palette.danger,
-        CallPhase::Ended => palette.secondary,
-        _ => palette.accent,
-    }
-}
-
-/// What moved under the call: a device that went away, or the peer's audio
-/// not arriving, said rather than swallowed.
-fn notes(ui: &mut egui::Ui, locale: Locale, call: &CallUpdate, palette: &Palette) {
-    for lost in &call.lost_devices {
-        ui.add_space(4.0);
-        let template = match lost.kind {
-            crate::calls::DeviceKind::Microphone => gettext(
-                locale,
-                "Microphone “{name}” is not available; using the system default",
-            ),
-            crate::calls::DeviceKind::Speaker => gettext(
-                locale,
-                "Speaker “{name}” is not available; using the system default",
-            ),
-            crate::calls::DeviceKind::Camera => gettext(locale, "Camera “{name}” is not available"),
-        };
-        theme::text(
-            ui,
-            template.replace("{name}", &lost.name),
-            theme::medium(12.5),
-            palette.warning,
-        );
-    }
-    if let Some(audio) = call.peer_audio {
-        ui.add_space(4.0);
-        theme::text(
-            ui,
-            peer_audio_text(locale, audio),
-            theme::medium(12.5),
-            palette.warning,
-        );
-    }
-}
-
 /// What the engine says about the peer's audio, in the reader's language.
 fn peer_audio_text(locale: Locale, audio: PeerAudio) -> String {
     match audio {
@@ -603,381 +471,6 @@ fn elapsed(started: Instant) -> String {
     crate::util::call_duration(started.elapsed().as_secs())
 }
 
-/// One round control, and whether it was pressed.
-struct Control {
-    response: egui::Response,
-    clicked: bool,
-}
-
-impl Control {
-    fn clicked(&self) -> bool {
-        self.clicked
-    }
-}
-
-/// One round control; a control that does not apply yet still reads as one.
-/// With AppKit hosting it is the system's glass: the neutral fill is the glass
-/// itself, and a fill that means something (hang up, accept, an engaged
-/// toggle) is its tint.
-#[allow(clippy::too_many_arguments)]
-fn control(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    kind: Kind,
-    icon: Icon,
-    fill: Color32,
-    tint: Color32,
-    tooltip: &str,
-    enabled: bool,
-) -> Control {
-    let neutral = fill == palette.surface_active;
-    let look = Look::new(
-        kind,
-        CONTROL,
-        CONTROL * 0.46,
-        icon,
-        tint.to_srgba_unmultiplied(),
-        (!neutral).then(|| fill.to_srgba_unmultiplied()),
-        tooltip,
-        enabled,
-    );
-    if let Some((response, input)) = native_control(ui, Vec2::splat(CONTROL), look, palette.accent)
-    {
-        let clicked = input.pressed || response.clicked();
-        return Control { response, clicked };
-    }
-    let response = ui
-        .add_enabled_ui(enabled, |ui| {
-            let hover = theme::blend(fill, tint, 0.12);
-            let fill = if enabled {
-                fill
-            } else {
-                fill.gamma_multiply(0.6)
-            };
-            theme::circle_button(ui, icon, CONTROL, fill, hover, tint, tooltip)
-        })
-        .inner;
-    let clicked = response.clicked();
-    Control { response, clicked }
-}
-
-/// Mute, the camera and the speaker, each with its device menu, and hang up.
-fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
-    let locale = app.locale;
-    app.call_device_menu_open = false;
-    let live = call.phase.is_live();
-    // A group call takes video only when it began as a video call: the
-    // library refuses to turn a group's voice call into one, so no button
-    // offers it.
-    let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 4.0 } else { 3.0 };
-    {
-        ui.spacing_mut().item_spacing.x = CONTROL_GAP;
-        let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-
-        // The engine's own mute, which also tells the peer.
-        let (icon, tip, fill, tint) = if call.muted {
-            (
-                Icon::MicOff,
-                gettext(locale, "Unmute"),
-                palette.text,
-                palette.window,
-            )
-        } else {
-            (
-                Icon::Mic,
-                gettext(locale, "Mute"),
-                palette.surface_active,
-                palette.text,
-            )
-        };
-        let mute = control(
-            ui,
-            palette,
-            Kind::Mute,
-            icon,
-            fill,
-            tint,
-            &tip,
-            call.phase.is_connected(),
-        );
-        if mute.clicked() {
-            app.actions.push(Action::SetCallMuted(!call.muted));
-        }
-        device_menu(
-            ui,
-            app,
-            &mute.response,
-            DeviceKind::Microphone,
-            call,
-            palette,
-        );
-
-        // The camera: starts video on a voice call, and stops or starts
-        // sending our picture on a video call.
-        let (icon, tip, fill, tint) = if !call.video {
-            (
-                Icon::Video,
-                gettext(locale, "Start video"),
-                palette.surface_active,
-                palette.text,
-            )
-        } else if call.camera_on {
-            (
-                Icon::Video,
-                gettext(locale, "Turn the camera off"),
-                palette.surface_active,
-                palette.text,
-            )
-        } else {
-            (
-                Icon::VideoOff,
-                gettext(locale, "Turn the camera on"),
-                palette.text,
-                palette.window,
-            )
-        };
-        if camera {
-            let toggle = control(
-                ui,
-                palette,
-                Kind::Camera,
-                icon,
-                fill,
-                tint,
-                &tip,
-                call.phase.is_connected(),
-            );
-            if toggle.clicked() {
-                app.actions.push(Action::SetCallCamera(!call.camera_on));
-            }
-            device_menu(ui, app, &toggle.response, DeviceKind::Camera, call, palette);
-        }
-
-        // The speaker: silences what this computer plays of the call, or
-        // lets it play again, without telling the peer. Its arrow picks the
-        // device.
-        let (icon, tip, fill, tint) = if call.speaker_muted {
-            (
-                Icon::VolumeX,
-                gettext(locale, "Turn the speaker on"),
-                palette.text,
-                palette.window,
-            )
-        } else {
-            (
-                Icon::Volume2,
-                gettext(locale, "Turn the speaker off"),
-                palette.surface_active,
-                palette.text,
-            )
-        };
-        let speaker = control(
-            ui,
-            palette,
-            Kind::Speaker,
-            icon,
-            fill,
-            tint,
-            &tip,
-            call.phase.is_connected(),
-        );
-        if speaker.clicked() {
-            app.actions
-                .push(Action::SetCallSpeakerMuted(!call.speaker_muted));
-        }
-        device_menu(
-            ui,
-            app,
-            &speaker.response,
-            DeviceKind::Speaker,
-            call,
-            palette,
-        );
-
-        let tip = gettext(locale, "Hang up");
-        if control(
-            ui,
-            palette,
-            Kind::HangUp,
-            Icon::PhoneOff,
-            palette.danger,
-            Color32::WHITE,
-            &tip,
-            live,
-        )
-        .clicked()
-        {
-            app.actions.push(Action::HangupCall);
-        }
-    }
-}
-
-/// The diameter of the arrow on a control's corner that opens its device menu.
-const MENU_ARROW: f32 = 22.0;
-
-/// The arrow on the microphone's, the speaker's or the camera's control, and
-/// the menu it opens: the devices of that kind, with the one the call uses
-/// checked. It is the call screen's one way to pick a device. Picking one moves
-/// the running call to it, without changing Settings; in a voice call the
-/// camera picked is the one turning video on opens.
-fn device_menu(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    control: &egui::Response,
-    kind: DeviceKind,
-    call: &CallUpdate,
-    palette: &Palette,
-) {
-    let locale = app.locale;
-    let pairs = |found: Vec<(&String, &String)>| -> Vec<(String, String)> {
-        found
-            .into_iter()
-            .map(|(id, label)| (id.clone(), label.clone()))
-            .collect()
-    };
-    let list = &app.call_devices;
-    let (title, default_label, current, devices) = match kind {
-        DeviceKind::Microphone => (
-            gettext(locale, "Microphone"),
-            gettext(locale, "System default"),
-            call.microphone.as_deref(),
-            pairs(list.microphones.iter().map(|d| (&d.id, &d.label)).collect()),
-        ),
-        DeviceKind::Camera => (
-            gettext(locale, "Camera"),
-            gettext(locale, "First camera"),
-            // A voice call has no camera yet: turning video on opens the one
-            // picked in Settings unless another is picked here.
-            call.camera
-                .as_deref()
-                .or(app.settings.devices.camera.as_deref()),
-            pairs(list.cameras.iter().map(|d| (&d.id, &d.label)).collect()),
-        ),
-        DeviceKind::Speaker => (
-            gettext(locale, "Speaker"),
-            gettext(locale, "System default"),
-            call.speaker.as_deref(),
-            pairs(list.speakers.iter().map(|d| (&d.id, &d.label)).collect()),
-        ),
-    };
-    let current = current.map(str::to_owned);
-    let center = control.rect.right_top() + vec2(-MENU_ARROW / 4.0, MENU_ARROW / 4.0);
-    let rect = Rect::from_center_size(center, Vec2::splat(MENU_ARROW));
-    let tip = match kind {
-        DeviceKind::Microphone => gettext(locale, "Choose a microphone"),
-        DeviceKind::Speaker => gettext(locale, "Choose a speaker"),
-        DeviceKind::Camera => gettext(locale, "Choose a camera"),
-    };
-    let enabled = call.phase.is_live();
-    // A child of its own, placed over the control's corner without taking
-    // room in the row: allocated in the row, the arrow reaching above it made
-    // the row taller and moved each control after it up.
-    let mut corner = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
-    );
-    // AppKit's glass arrow, and its `NSMenu` of the same entries.
-    let look = Look::new(
-        match kind {
-            DeviceKind::Microphone => Kind::MicrophoneMenu,
-            DeviceKind::Speaker => Kind::SpeakerMenu,
-            DeviceKind::Camera => Kind::CameraMenu,
-        },
-        MENU_ARROW,
-        MENU_ARROW * 0.46,
-        Icon::ChevronUp,
-        palette.text.to_srgba_unmultiplied(),
-        None,
-        &tip,
-        enabled,
-    )
-    .menu(Menu {
-        title: title.to_string(),
-        items: std::iter::once(default_label.to_string())
-            .chain(devices.iter().map(|(_, name)| name.clone()))
-            .collect(),
-        checked: Some(
-            current
-                .as_deref()
-                .and_then(|id| devices.iter().position(|(device, _)| device == id))
-                .map_or(0, |index| index + 1),
-        ),
-    });
-    if let Some((_, input)) =
-        native_control(&mut corner, Vec2::splat(MENU_ARROW), look, palette.accent)
-    {
-        if let Some(pick) = input.picked {
-            let device = pick
-                .checked_sub(1)
-                .and_then(|index| devices.get(index))
-                .map(|(id, _)| id.clone());
-            app.actions.push(match kind {
-                DeviceKind::Microphone => Action::SetCallMicrophone(device),
-                DeviceKind::Speaker => Action::SetCallSpeaker(device),
-                DeviceKind::Camera => Action::SetCallCameraDevice(device),
-            });
-        }
-        return;
-    }
-    if !enabled {
-        corner.disable();
-    }
-    let arrow = theme::circle_button(
-        &mut corner,
-        Icon::ChevronUp,
-        MENU_ARROW,
-        palette.surface,
-        theme::blend(palette.surface, palette.text, 0.12),
-        palette.text,
-        &tip,
-    );
-    let menu = arrow.id.with("popup");
-    // Demo/test: hold this menu open for a screenshot.
-    #[cfg(any(test, feature = "demo"))]
-    if app.open_call_device_menu == Some(kind) {
-        egui::Popup::open_id(ui.ctx(), menu);
-    }
-    let mut actions = Vec::new();
-    egui::Popup::menu(&arrow)
-        .width(260.0)
-        .frame(widgets::menu_frame(palette))
-        .show(|ui| {
-            theme::text(ui, title.as_ref(), theme::medium(12.0), palette.secondary);
-            let check = |selected: bool| selected.then_some(Icon::Check);
-            if widgets::menu_item(ui, palette, check(current.is_none()), &default_label) {
-                actions.push(None);
-            }
-            for (id, name) in &devices {
-                let selected = current.as_deref() == Some(id.as_str());
-                if widgets::menu_item(ui, palette, check(selected), name) {
-                    actions.push(Some(id.clone()));
-                }
-            }
-        });
-    app.call_device_menu_open |= egui::Popup::is_id_open(ui.ctx(), menu);
-    for device in actions {
-        app.actions.push(match kind {
-            DeviceKind::Microphone => Action::SetCallMicrophone(device),
-            DeviceKind::Speaker => Action::SetCallSpeaker(device),
-            DeviceKind::Camera => Action::SetCallCameraDevice(device),
-        });
-    }
-}
-
-/// Who a call is with, as the surface names them: the chat (a group's own
-/// name for a group call), and for a group call who rang and who is on it.
-struct Who<'a> {
-    peer: &'a str,
-    picture: Option<&'a std::path::Path>,
-    caller: Option<&'a str>,
-    people: &'a [CallPerson],
-    /// Ourselves, as our own tile on a group call shows us.
-    me: Option<&'a CallPerson>,
-}
-
 /// What a ringing call says it is: a one-to-one call its kind, a group call
 /// also who is calling, as WhatsApp's own prompt does. The desktop
 /// notification says the same.
@@ -996,681 +489,541 @@ pub(crate) fn incoming_text(locale: Locale, call: &CallUpdate, caller: Option<&s
     }
 }
 
-/// A call that rings: who it is, and the two answers.
-fn ringing(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    call: &CallUpdate,
-    who: &Who<'_>,
-    palette: &Palette,
-    area: Rect,
-) {
-    let locale = app.locale;
-    ui.vertical_centered(|ui| {
-        ui.add_space(area.height() * 0.18);
-        let size = (area.height() * 0.24).clamp(96.0, 160.0);
-        widgets::avatar(ui, palette, who.peer, &call.chat, size, who.picture);
-        ui.add_space(18.0);
-        theme::text(ui, who.peer, theme::bold(26.0), palette.text);
-        ui.add_space(6.0);
-        theme::text(
-            ui,
-            incoming_text(locale, call, who.caller),
-            theme::medium(15.0),
-            palette.secondary,
-        );
-        // Who is on the group call already, by their pictures.
-        let joined: Vec<&CallPerson> = who.people.iter().filter(|person| person.joined).collect();
-        if !joined.is_empty() {
-            ui.add_space(16.0);
-            faces(ui, palette, &joined);
+fn notes(locale: Locale, call: &CallUpdate) -> Vec<String> {
+    let mut notes = Vec::new();
+    for lost in &call.lost_devices {
+        let template = match lost.kind {
+            crate::calls::DeviceKind::Microphone => gettext(
+                locale,
+                "Microphone “{name}” is not available; using the system default",
+            ),
+            crate::calls::DeviceKind::Speaker => gettext(
+                locale,
+                "Speaker “{name}” is not available; using the system default",
+            ),
+            crate::calls::DeviceKind::Camera => gettext(locale, "Camera “{name}” is not available"),
+        };
+
+        notes.push(template.replace("{name}", &lost.name));
+    }
+    if let Some(audio) = call.peer_audio {
+        notes.push(peer_audio_text(locale, audio));
+    }
+    notes
+}
+
+fn menu_kind(kind: DeviceKind) -> Kind {
+    match kind {
+        DeviceKind::Camera => Kind::CameraMenu,
+        DeviceKind::Microphone => Kind::MicrophoneMenu,
+        DeviceKind::Speaker => Kind::SpeakerMenu,
+    }
+}
+
+fn devices(app: &App, call: &CallUpdate, kind: DeviceKind) -> Menu {
+    let list = &app.call_devices;
+    let (title, default, current, devices): (_, _, _, Vec<_>) = match kind {
+        DeviceKind::Camera => (
+            "Camera",
+            "First camera",
+            call.camera
+                .as_ref()
+                .or(app.settings.devices.camera.as_ref()),
+            list.cameras.iter().map(|d| (&d.id, &d.label)).collect(),
+        ),
+        DeviceKind::Speaker => (
+            "Speaker",
+            "System default",
+            call.speaker.as_ref(),
+            list.speakers.iter().map(|d| (&d.id, &d.label)).collect(),
+        ),
+        DeviceKind::Microphone => (
+            "Microphone",
+            "System default",
+            call.microphone.as_ref(),
+            list.microphones.iter().map(|d| (&d.id, &d.label)).collect(),
+        ),
+    };
+    let mut items = vec![gettext(app.locale, default).into_owned()];
+    let mut ids = Vec::new();
+    let mut checked = 0;
+    for (id, label) in devices {
+        if current == Some(id) {
+            checked = items.len();
         }
-    });
-    bottom_row(ui, area, CONTROL + 26.0, |ui| {
-        let gap = 72.0;
-        ui.spacing_mut().item_spacing.x = gap;
-        let width = 2.0 * CONTROL + gap;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-        let decline = gettext(locale, "Decline");
-        if answer(
-            ui,
+        ids.push(id.clone());
+        items.push(label.clone());
+    }
+    Menu {
+        title: gettext(app.locale, title).into_owned(),
+        items,
+        ids,
+        checked,
+    }
+}
+
+fn controls(app: &App, call: &CallUpdate, [_, _, w, h]: Box4) -> Vec<Control> {
+    let p = &app.palette;
+    let live = call.phase.is_live();
+    let mut buttons = Vec::with_capacity(9);
+    let mut add =
+        |kind, rect, icon, size, ink, tint: Option<Color32>, label: &'static str, enabled, menu| {
+            buttons.push(Control {
+                kind,
+                rect,
+                svg: svg(icon),
+                size,
+                ink: rgba(ink),
+                tint: tint.map(rgba),
+                label: gettext(app.locale, label).into_owned(),
+                enabled,
+                menu,
+            });
+        };
+    if app.call_surface_hidden {
+        if live {
+            add(
+                Kind::Return,
+                [w - 224., 0., 172., h],
+                Icon::ArrowLeft,
+                14.,
+                p.on_accent,
+                None,
+                "Return to the call",
+                true,
+                None,
+            );
+            add(
+                Kind::HangUp,
+                [w - 48., (h - 32.) / 2., 32., 32.],
+                Icon::PhoneOff,
+                16.,
+                p.on_accent,
+                None,
+                "Hang up",
+                true,
+                None,
+            );
+        }
+    } else if call.phase == CallPhase::Incoming {
+        let y = h - PAD - CONTROL - 26.;
+        add(
             Kind::Decline,
+            [w / 2. - CONTROL - 36., y, CONTROL, CONTROL],
             Icon::PhoneOff,
-            palette.danger,
+            25.76,
             Color32::WHITE,
-            &decline,
-            palette,
+            Some(p.danger),
+            "Decline",
             true,
-        )
-        .clicked()
-        {
-            app.actions.push(Action::DeclineCall);
-        }
-        let accept = gettext(locale, "Accept");
-        if answer(
-            ui,
+            None,
+        );
+        add(
             Kind::Accept,
+            [w / 2. + 36., y, CONTROL, CONTROL],
             Icon::Phone,
-            palette.accent,
-            palette.on_accent,
-            &accept,
-            palette,
-            // Answering takes a few seconds; a second click would only ask again.
+            25.76,
+            p.on_accent,
+            Some(p.accent),
+            "Accept",
             !app.call_being_answered(),
-        )
-        .clicked()
-        {
-            app.actions.push(Action::AnswerCall);
+            None,
+        );
+    } else {
+        let over = call.video
+            && call.remote_video
+            && app.call_remote_frame.is_some()
+            && !app.call_is_private();
+        let ink = if over { Color32::WHITE } else { p.secondary };
+        if live {
+            add(
+                Kind::Back,
+                [PAD, PAD, 36., 36.],
+                Icon::ArrowLeft,
+                20.,
+                ink,
+                None,
+                "Hide the call screen",
+                true,
+                None,
+            );
         }
-    });
+        let (icon, tip) = if app.call_fullscreen {
+            (Icon::Minimize, "Exit full screen")
+        } else {
+            (Icon::Maximize, "Full screen")
+        };
+        add(
+            Kind::Fullscreen,
+            [w - PAD - 36., PAD, 36., 36.],
+            icon,
+            18.,
+            ink,
+            None,
+            tip,
+            true,
+            None,
+        );
+
+        let camera = call.group.is_none() || call.video;
+        let n = if camera { 4. } else { 3. };
+        let mut x = (w - n * CONTROL - (n - 1.) * GAP) / 2.;
+        let y = h - PAD - CONTROL;
+        for (device, kind, selected, icon, tip, choose) in [
+            (
+                DeviceKind::Microphone,
+                Kind::Mute,
+                call.muted,
+                if call.muted { Icon::MicOff } else { Icon::Mic },
+                if call.muted { "Unmute" } else { "Mute" },
+                "Choose a microphone",
+            ),
+            (
+                DeviceKind::Camera,
+                Kind::Camera,
+                call.video && !call.camera_on,
+                if call.video && !call.camera_on {
+                    Icon::VideoOff
+                } else {
+                    Icon::Video
+                },
+                if !call.video {
+                    "Start video"
+                } else if call.camera_on {
+                    "Turn the camera off"
+                } else {
+                    "Turn the camera on"
+                },
+                "Choose a camera",
+            ),
+            (
+                DeviceKind::Speaker,
+                Kind::Speaker,
+                call.speaker_muted,
+                if call.speaker_muted {
+                    Icon::VolumeX
+                } else {
+                    Icon::Volume2
+                },
+                if call.speaker_muted {
+                    "Turn the speaker on"
+                } else {
+                    "Turn the speaker off"
+                },
+                "Choose a speaker",
+            ),
+        ] {
+            if device == DeviceKind::Camera && !camera {
+                continue;
+            }
+            add(
+                kind,
+                [x, y, CONTROL, CONTROL],
+                icon,
+                CONTROL * 0.46,
+                if selected { p.window } else { p.text },
+                selected.then_some(p.text),
+                tip,
+                call.phase.is_connected(),
+                None,
+            );
+            add(
+                menu_kind(device),
+                [x + CONTROL - 16.5, y - 5.5, 22., 22.],
+                Icon::ChevronUp,
+                10.12,
+                p.text,
+                None,
+                choose,
+                live,
+                Some(devices(app, call, device)),
+            );
+            x += CONTROL + GAP;
+        }
+        add(
+            Kind::HangUp,
+            [x, y, CONTROL, CONTROL],
+            Icon::PhoneOff,
+            25.76,
+            Color32::WHITE,
+            Some(p.danger),
+            "Hang up",
+            live,
+            None,
+        );
+    }
+    buttons
 }
 
-/// How many faces the ringing prompt shows before it counts the rest.
-const FACES: usize = 5;
-/// The size of one of them.
-const FACE: f32 = 36.0;
-
-/// A row of the pictures of the people on a group call, overlapping as
-/// WhatsApp draws them, and "+N" for those past the first few.
-fn faces(ui: &mut egui::Ui, palette: &Palette, people: &[&CallPerson]) {
-    let shown = people.len().min(FACES);
-    let extra = people.len() - shown;
-    let step = FACE * 0.72;
-    let count = shown + usize::from(extra > 0);
-    let width = FACE + step * (count.saturating_sub(1)) as f32;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, FACE), egui::Sense::hover());
-    for (index, person) in people.iter().take(shown).enumerate() {
-        let at = Rect::from_min_size(
-            egui::pos2(rect.left() + step * index as f32, rect.top()),
-            Vec2::splat(FACE),
-        );
-        // A ring of the window's colour keeps overlapping faces apart.
-        ui.painter()
-            .circle_filled(at.center(), FACE / 2.0 + 2.0, palette.window);
-        widgets::paint_avatar(
-            ui,
-            palette,
-            at,
-            &person.name,
-            &person.id,
-            person.picture.as_deref(),
-        );
-    }
-    if extra > 0 {
-        let at = Rect::from_min_size(
-            egui::pos2(rect.left() + step * shown as f32, rect.top()),
-            Vec2::splat(FACE),
-        );
-        ui.painter()
-            .circle_filled(at.center(), FACE / 2.0 + 2.0, palette.window);
-        ui.painter()
-            .circle_filled(at.center(), FACE / 2.0, palette.surface_active);
-        ui.painter().text(
-            at.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("+{extra}"),
-            theme::semibold(13.0),
-            palette.text,
-        );
-    }
+fn fit(w: f32, h: f32, [iw, ih]: [usize; 2]) -> Box4 {
+    let (iw, ih) = (iw.max(1) as f32, ih.max(1) as f32);
+    let s = (w / iw).min(h / ih).max(0.);
+    [(w - iw * s) / 2., (h - ih * s) / 2., iw * s, ih * s]
 }
 
-/// The most tiles a group call lays out; the rest are counted on the last.
-const MAX_TILES: usize = 12;
-/// The gap between tiles.
-const TILE_GAP: f32 = 10.0;
-/// The narrowest and the widest a tile may be. A tile fills its cell between
-/// the two, and each picture covers its tile from its middle: a phone's
-/// upright picture and a computer's wide one both fit, and the grid no longer
-/// leaves most of the room empty around 4:3 tiles, as a three-person call did.
-const TILE_ASPECT_MIN: f32 = 3.0 / 4.0;
-const TILE_ASPECT_MAX: f32 = 16.0 / 9.0;
-
-/// Lays out `count` tiles in `area`, as large as they fit: each fills its
-/// cell within [`TILE_ASPECT_MIN`] and [`TILE_ASPECT_MAX`], the column count
-/// that leaves the biggest tile wins, the grid sits in the middle, and a short
-/// last row is centred under the others.
-pub(crate) fn tile_grid(count: usize, area: Rect, gap: f32) -> Vec<Rect> {
-    if count == 0 || area.width() <= 0.0 || area.height() <= 0.0 {
-        return Vec::new();
+fn cover_uv([iw, ih]: [usize; 2], [w, h]: [f32; 2]) -> Box4 {
+    if iw == 0 || ih == 0 || w <= 0. || h <= 0. {
+        return [0., 0., 1., 1.];
     }
-    let mut best: Option<(usize, Vec2)> = None;
-    for columns in 1..=count {
-        let rows = count.div_ceil(columns);
-        let cell = vec2(
-            (area.width() - gap * (columns - 1) as f32) / columns as f32,
-            (area.height() - gap * (rows - 1) as f32) / rows as f32,
-        );
-        if cell.x <= 0.0 || cell.y <= 0.0 {
+    let ratio = (w / h) / (iw as f32 / ih as f32);
+    let x = (1. - ratio.min(1.)) / 2.;
+    let y = (1. - ratio.recip().min(1.)) / 2.;
+    [x, y, 1. - x, 1. - y]
+}
+
+/// Maximise the visible area while keeping the last row centred.
+fn tile_grid(count: usize, [x, y, width, height]: Box4, gap: f32) -> Vec<Box4> {
+    let mut best = None;
+    let mut area = 0.;
+    for cols in 1..=count {
+        let rows = count.div_ceil(cols);
+        let w = (width - gap * (cols - 1) as f32) / cols as f32;
+        let h = (height - gap * (rows - 1) as f32) / rows as f32;
+        if w <= 0. || h <= 0. {
             continue;
         }
-        let aspect = cell.x / cell.y;
-        let tile = if aspect > TILE_ASPECT_MAX {
-            vec2(cell.y * TILE_ASPECT_MAX, cell.y)
-        } else if aspect < TILE_ASPECT_MIN {
-            vec2(cell.x, cell.x / TILE_ASPECT_MIN)
-        } else {
-            cell
-        };
-        if best.is_none_or(|(_, size)| tile.x * tile.y > size.x * size.y) {
-            best = Some((columns, tile));
+        let (w, h) = (w.min(h * TILE_ASPECT_MAX), h.min(w / TILE_ASPECT_MIN));
+        if w * h > area {
+            best = Some((cols, rows, w, h));
+            area = w * h;
         }
     }
-    let Some((columns, tile)) = best else {
-        return Vec::new();
+    let Some((cols, rows, w, h)) = best else {
+        return vec![];
     };
-    let rows = count.div_ceil(columns);
-    let height = rows as f32 * tile.y + gap * (rows - 1) as f32;
-    let top = area.center().y - height / 2.0;
+    let top = y + (height - h * rows as f32 - gap * (rows - 1) as f32) / 2.;
     (0..count)
-        .map(|index| {
-            let (row, column) = (index / columns, index % columns);
-            let in_row = if row == rows - 1 {
-                count - row * columns
-            } else {
-                columns
-            };
-            let width = in_row as f32 * tile.x + gap * (in_row - 1) as f32;
-            let left = area.center().x - width / 2.0;
-            Rect::from_min_size(
-                egui::pos2(
-                    left + column as f32 * (tile.x + gap),
-                    top + row as f32 * (tile.y + gap),
-                ),
-                tile,
-            )
+        .map(|i| {
+            let row = i / cols;
+            let n = cols.min(count - row * cols);
+            let left = x + (width - w * n as f32 - gap * (n - 1) as f32) / 2.;
+            [
+                left + (i % cols) as f32 * (w + gap),
+                top + row as f32 * (h + gap),
+                w,
+                h,
+            ]
         })
         .collect()
-}
-
-/// A group call that is up, coming up, or just over: the group's name and
-/// the call's length on top, a tile for each person on it, and the controls.
-fn group_live(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    call: &CallUpdate,
-    who: &Who<'_>,
-    palette: &Palette,
-    area: Rect,
-) {
-    let locale = app.locale;
-    // The group's name and how the call is going, over the tiles.
-    // Inset past the corner buttons on either side.
-    let header = Rect::from_min_size(area.min, vec2(area.width(), 52.0)).shrink2(vec2(56.0, 0.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(header), |ui| {
-        ui.vertical_centered(|ui| {
-            theme::text(ui, who.peer, theme::bold(19.0), palette.text);
-            ui.add_space(2.0);
-            theme::text(
-                ui,
-                status(locale, call),
-                theme::medium(13.5),
-                status_color(call, palette),
-            );
-        });
-    });
-    corner_buttons(ui, app, call, area, false);
-
-    let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
-    let mut bottom = controls_row.top() - 20.0;
-    // What moved under the call, between the tiles and the controls.
-    let notes_height = notes_height(call);
-    if notes_height > 0.0 {
-        let room = Rect::from_min_max(
-            egui::pos2(area.left(), bottom - notes_height),
-            egui::pos2(area.right(), bottom),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
-            ui.vertical_centered(|ui| notes(ui, locale, call, palette));
-        });
-        bottom -= notes_height + 8.0;
-    }
-
-    // Those in the call first, then our own camera while it runs, then those
-    // only asked to it; past the most a grid holds, the last tile counts the
-    // rest.
-    let camera = app
-        .call_local_frame
-        .as_mut()
-        .filter(|_| call.video && call.camera_on);
-    let mut tiles: Vec<Tile<'_>> = who
-        .people
-        .iter()
-        .filter(|person| person.joined)
-        .map(Tile::Person)
-        .collect();
-    // Our own tile, in a voice call as in a video one: our camera while it
-    // runs, else our photo.
-    match (camera, who.me) {
-        (Some(image), _) => tiles.push(Tile::Me(image)),
-        (None, Some(me)) => tiles.push(Tile::MyPhoto(me)),
-        (None, None) => {}
-    }
-    tiles.extend(
-        who.people
-            .iter()
-            .filter(|person| !person.joined)
-            .map(Tile::Person),
-    );
-    if tiles.len() > MAX_TILES {
-        let rest = tiles.len() - (MAX_TILES - 1);
-        tiles.truncate(MAX_TILES - 1);
-        tiles.push(Tile::More(rest));
-    }
-    let grid = Rect::from_min_max(
-        egui::pos2(area.left(), header.bottom() + 12.0),
-        egui::pos2(area.right(), bottom.max(header.bottom() + 60.0)),
-    );
-    let rects = tile_grid(tiles.len(), grid, TILE_GAP);
-    let you = gettext(locale, "You").into_owned();
-    for (tile, rect) in tiles.into_iter().zip(rects) {
-        match tile {
-            // A member whose camera is on fills their tile with it; anyone
-            // else keeps their photo, so nobody leaves the grid by turning it
-            // off.
-            Tile::Person(person) => match person
-                .video
-                .then(|| {
-                    app.call_member_frames
-                        .get_mut(&person.id)
-                        .map(CallFrame::present)
-                })
-                .flatten()
-            {
-                Some(image) => {
-                    let mut kept = app.call_member_textures.remove(&person.id);
-                    let texture = call_texture(ui, &mut kept, "fs-whats-call-member", &image);
-                    if let Some(kept) = kept {
-                        app.call_member_textures.insert(person.id.clone(), kept);
-                    }
-                    let uv = cover_uv(image_size(&image), rect.size());
-                    video_tile(ui, &person.name, texture, uv, rect);
-                }
-                None => person_tile(ui, locale, palette, person, rect),
-            },
-            // Our own camera takes a tile of its own beside the others rather
-            // than floating over one of them.
-            Tile::Me(frame) => {
-                let image = frame.present();
-                let texture = call_texture(
-                    ui,
-                    &mut app.call_local_texture,
-                    "fs-whats-call-local",
-                    &image,
-                );
-                let uv = mirrored(cover_uv(image_size(&image), rect.size()));
-                video_tile(ui, &you, texture, uv, rect);
-                if call.muted {
-                    muted_badge(ui, palette, rect);
-                }
-            }
-            Tile::MyPhoto(me) => {
-                person_tile(ui, locale, palette, me, rect);
-                if call.muted {
-                    muted_badge(ui, palette, rect);
-                }
-            }
-            Tile::More(rest) => {
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(14), tile_fill(palette));
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("+{rest}"),
-                    theme::bold(24.0),
-                    palette.secondary,
-                );
-            }
-        }
-    }
-}
-
-/// One tile of a group call's grid.
-enum Tile<'a> {
-    Person(&'a CallPerson),
-    /// Our own camera's picture.
-    Me(&'a mut CallFrame),
-    /// Ourselves while our camera is off, or on a voice call.
-    MyPhoto(&'a CallPerson),
-    /// How many more are on the call than the grid holds.
-    More(usize),
-}
-
-/// The sign a muted microphone wears in the corner of our own tile: only
-/// ours, since the library says nothing of anyone else's.
-fn muted_badge(ui: &egui::Ui, palette: &Palette, tile: Rect) {
-    let size = 30.0;
-    let at = Rect::from_min_size(
-        egui::pos2(tile.right() - size - 10.0, tile.top() + 10.0),
-        Vec2::splat(size),
-    );
-    ui.painter()
-        .circle_filled(at.center(), size / 2.0, palette.danger);
-    theme::paint_icon(ui, Icon::MicOff, at, 16.0, Color32::WHITE);
-}
-
-/// A call link's picture: a link on a plain disc, where a chat would have
-/// its photo.
-pub(crate) fn paint_link_avatar(ui: &egui::Ui, palette: &Palette, rect: Rect) {
-    ui.painter()
-        .circle_filled(rect.center(), rect.width() / 2.0, palette.surface_active);
-    theme::paint_icon(ui, Icon::Link, rect, rect.width() * 0.45, palette.text);
-}
-
-/// A tile's ground: a shade off the window in either theme, where a light
-/// theme's surface is the window's own colour.
-fn tile_fill(palette: &Palette) -> Color32 {
-    theme::blend(
-        palette.window,
-        palette.text,
-        if palette.dark { 0.08 } else { 0.06 },
-    )
-}
-
-/// The room the notes under a call take, so a group call's tiles leave it.
-fn notes_height(call: &CallUpdate) -> f32 {
-    let lines = call.lost_devices.len() + usize::from(call.peer_audio.is_some());
-    lines as f32 * 22.0
-}
-
-/// A member's tile while their camera is on: the part of the picture `uv`
-/// names fills it, cropped to its shape as WhatsApp's grid does, with their
-/// name on a plate in the corner.
-fn video_tile(ui: &mut egui::Ui, name: &str, texture: egui::TextureId, uv: Rect, rect: Rect) {
-    egui::Image::new((texture, rect.size()))
-        .uv(uv)
-        .corner_radius(CornerRadius::same(14))
-        .paint_at(ui, rect);
-    let label = ui
-        .painter()
-        .layout_no_wrap(name.to_owned(), theme::semibold(13.0), Color32::WHITE);
-    let width = label.size().x.min(rect.width() - 36.0).max(0.0);
-    let plate = Rect::from_min_size(
-        egui::pos2(
-            rect.left() + 10.0,
-            rect.bottom() - 10.0 - label.size().y - 8.0,
-        ),
-        vec2(width + 16.0, label.size().y + 8.0),
-    );
-    ui.painter()
-        .rect_filled(plate, CornerRadius::same(8), VIDEO_SCRIM);
-    let clip = ui.painter().with_clip_rect(plate.shrink2(vec2(8.0, 0.0)));
-    clip.galley(
-        egui::pos2(plate.left() + 8.0, plate.top() + 4.0),
-        label,
-        Color32::WHITE,
-    );
-}
-
-/// The texture coordinates of a picture shown whole.
-const WHOLE_PICTURE: Rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-
-/// `uv` with its left and right swapped: our own camera shows us as a mirror
-/// does, so moving to one side moves the picture to that side. Only what we
-/// see turns; the video sent to the others is never mirrored.
-fn mirrored(uv: Rect) -> Rect {
-    Rect::from_min_max(
-        egui::pos2(uv.right(), uv.top()),
-        egui::pos2(uv.left(), uv.bottom()),
-    )
-}
-
-/// The part of a picture of `image` size that covers a tile of `tile` size:
-/// the middle of it, cut down on whichever side is too long.
-fn cover_uv(image: Vec2, tile: Vec2) -> Rect {
-    if image.x <= 0.0 || image.y <= 0.0 || tile.x <= 0.0 || tile.y <= 0.0 {
-        return WHOLE_PICTURE;
-    }
-    let (picture, frame) = (image.x / image.y, tile.x / tile.y);
-    if picture > frame {
-        let keep = frame / picture;
-        Rect::from_min_max(
-            egui::pos2((1.0 - keep) / 2.0, 0.0),
-            egui::pos2((1.0 + keep) / 2.0, 1.0),
-        )
-    } else {
-        let keep = picture / frame;
-        Rect::from_min_max(
-            egui::pos2(0.0, (1.0 - keep) / 2.0),
-            egui::pos2(1.0, (1.0 + keep) / 2.0),
-        )
-    }
-}
-
-/// One person's tile on a group call: their picture and name, dimmed while
-/// they are only asked to the call rather than in it.
-fn person_tile(
-    ui: &mut egui::Ui,
-    locale: Locale,
-    palette: &Palette,
-    person: &CallPerson,
-    rect: Rect,
-) {
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(14), tile_fill(palette));
-    let label_height = if person.joined { 22.0 } else { 40.0 };
-    let size = (rect.height() - label_height - 24.0)
-        .min(rect.width() * 0.5)
-        .clamp(28.0, 120.0);
-    let block = size + 8.0 + label_height;
-    let top = rect.center().y - block / 2.0;
-    let face = Rect::from_center_size(
-        egui::pos2(rect.center().x, top + size / 2.0),
-        Vec2::splat(size),
-    );
-    widgets::paint_avatar(
-        ui,
-        palette,
-        face,
-        &person.name,
-        &person.id,
-        person.picture.as_deref(),
-    );
-    if !person.joined {
-        // Asked, not in yet: the face waits behind a veil.
-        ui.painter().circle_filled(
-            face.center(),
-            size / 2.0,
-            tile_fill(palette).gamma_multiply(0.55),
-        );
-    }
-    let label = Rect::from_min_size(
-        egui::pos2(rect.left() + 10.0, face.bottom() + 8.0),
-        vec2(rect.width() - 20.0, label_height),
-    );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(label), |ui| {
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let color = if person.joined {
-                palette.text
-            } else {
-                palette.secondary
-            };
-            theme::text(ui, &person.name, theme::semibold(14.0), color);
-            if !person.joined {
-                theme::text(
-                    ui,
-                    gettext(locale, "Invited"),
-                    theme::medium(12.0),
-                    palette.dim,
-                );
-            }
-        });
-    });
-}
-
-/// One of a ringing call's two answers, its word under it.
-#[allow(clippy::too_many_arguments)]
-fn answer(
-    ui: &mut egui::Ui,
-    kind: Kind,
-    icon: Icon,
-    fill: Color32,
-    tint: Color32,
-    label: &str,
-    palette: &Palette,
-    enabled: bool,
-) -> Control {
-    ui.allocate_ui_with_layout(
-        vec2(CONTROL, CONTROL + 26.0),
-        Layout::top_down(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            let pressed = control(ui, palette, kind, icon, fill, tint, label, enabled);
-            theme::text(ui, label, theme::medium(13.0), palette.secondary);
-            pressed
-        },
-    )
-    .inner
-}
-
-/// A picture's size as a vector.
-fn image_size(image: &egui::ColorImage) -> Vec2 {
-    vec2(image.width() as f32, image.height() as f32)
-}
-
-/// The largest rect with `size`'s shape that fits inside `area`, centred.
-pub(crate) fn fit_inside(area: Rect, size: Vec2) -> Rect {
-    if size.x <= 0.0 || size.y <= 0.0 {
-        return area;
-    }
-    let scale = (area.width() / size.x).min(area.height() / size.y);
-    Rect::from_center_size(area.center(), size * scale)
-}
-
-/// Draws `image` through the kept texture, uploaded only when a new frame
-/// arrived and then in place: the surface also repaints for its timer, and a
-/// texture per repaint would churn GPU memory.
-pub(crate) fn call_texture(
-    ui: &egui::Ui,
-    kept: &mut Option<crate::app::CallTexture>,
-    name: &str,
-    image: &std::sync::Arc<egui::ColorImage>,
-) -> egui::TextureId {
-    match kept {
-        Some(kept) if std::sync::Arc::ptr_eq(&kept.frame, image) => kept.texture.id(),
-        Some(kept) => {
-            kept.texture
-                .set(std::sync::Arc::clone(image), TextureOptions::LINEAR);
-            kept.frame = std::sync::Arc::clone(image);
-            kept.texture.id()
-        }
-        None => {
-            let texture =
-                ui.ctx()
-                    .load_texture(name, std::sync::Arc::clone(image), TextureOptions::LINEAR);
-            let id = texture.id();
-            *kept = Some(crate::app::CallTexture {
-                texture,
-                frame: std::sync::Arc::clone(image),
-            });
-            id
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{demo, paths::AppDirs, settings::Settings};
+    const AREA: Box4 = [0., 32., 1180., 748.];
 
-    #[test]
-    fn only_presentation_consumes_a_worker_frame_and_reuses_its_allocation() {
-        let image = Arc::new(crate::model::RgbaImage::filled([4, 2], [1, 2, 3, 255]));
-        let pixels = image.words.as_ptr().cast::<u8>();
-        let mut frame = CallFrame::from(image);
-        assert!(frame.displayed.is_none());
-        assert_eq!(frame.resolution(), [4, 2]);
-        let first = frame.present();
-        assert!(frame.raw.is_none());
-        assert_eq!(first.as_raw().as_ptr(), pixels);
-        assert!(Arc::ptr_eq(&first, &frame.present()));
-    }
-
-    #[test]
-    fn the_native_slot_matches_the_control_size() {
-        let ctx = egui::Context::default();
-        let palette = Palette::messages_light();
-        theme::apply(&ctx, &palette);
-        call_controls::close();
-        for native in [false, true] {
-            if native {
-                call_controls::begin();
-            }
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let look = Look::new(
-                    Kind::Mute,
-                    CONTROL,
-                    25.0,
-                    Icon::Mic,
-                    palette.text.to_srgba_unmultiplied(),
-                    None,
-                    "Mute",
-                    true,
-                );
-                let slot = native_control(ui, Vec2::splat(CONTROL), look, palette.accent);
-                assert_eq!(slot.is_some(), native);
-                if let Some((response, input)) = slot {
-                    assert_eq!(response.rect.size(), Vec2::splat(CONTROL));
-                    assert!(!input.pressed);
-                }
-            });
-            output.textures_delta.clear();
-        }
-        call_controls::close();
+    fn app() -> (tempfile::TempDir, App) {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        demo::populate(&mut app);
+        app.locale = Locale::English;
+        (root, app)
     }
 
     #[test]
     fn tiles_fill_the_room_without_overlapping() {
-        let area = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1200.0, 600.0));
-        for count in 1..=MAX_TILES {
-            let tiles = tile_grid(count, area, TILE_GAP);
-            assert_eq!(tiles.len(), count);
-            for (index, tile) in tiles.iter().enumerate() {
-                assert!(
-                    area.expand(0.5).contains_rect(*tile),
-                    "{count} tiles: {tile:?} leaves the room"
-                );
-                let aspect = tile.width() / tile.height();
-                assert!((TILE_ASPECT_MIN - 0.01..=TILE_ASPECT_MAX + 0.01).contains(&aspect));
-                for other in &tiles[index + 1..] {
-                    assert!(
-                        !tile.shrink(0.5).intersects(other.shrink(0.5)),
-                        "{count} tiles overlap"
-                    );
+        let area = [0., 0., 1200., 600.];
+        for n in 1..=MAX_TILES {
+            let tiles = tile_grid(n, area, TILE_GAP);
+            assert_eq!(tiles.len(), n);
+            for (i, &[x, y, w, h]) in tiles.iter().enumerate() {
+                assert!(x >= -0.5 && y >= -0.5 && x + w <= 1200.5 && y + h <= 600.5);
+                assert!((TILE_ASPECT_MIN - 0.01..=TILE_ASPECT_MAX + 0.01).contains(&(w / h)));
+                for &[l, t, a, b] in &tiles[i + 1..] {
+                    assert!(l >= x + w || x >= l + a || t >= y + h || y >= t + b);
                 }
             }
         }
-        // Two people on a wide window sit side by side, as large as fits.
         let two = tile_grid(2, area, TILE_GAP);
-        assert!((two[0].center().y - two[1].center().y).abs() < 0.5);
-        // Five are three over two, the short row centred.
+        assert_eq!(two[0][1], two[1][1]);
         let five = tile_grid(5, area, TILE_GAP);
-        let middle = (five[3].left() + five[4].right()) / 2.0;
-        assert!((middle - area.center().x).abs() < 0.5);
+        assert!((five[3][0] + five[4][0] + five[4][2] - 1200.).abs() < 0.5);
         assert!(tile_grid(0, area, TILE_GAP).is_empty());
-    }
-
-    /// Three people in a call screen beside the chat list: the tiles take the
-    /// room's height instead of shrinking to 4:3 strips across its middle.
-    #[test]
-    fn three_tiles_use_most_of_the_room() {
-        let area = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(800.0, 700.0));
-        let tiles = tile_grid(3, area, TILE_GAP);
-        let used: f32 = tiles.iter().map(|tile| tile.area()).sum();
-        assert!(used > area.area() * 0.7, "{used} of {}", area.area());
+        let used: f32 = tile_grid(3, [0., 0., 800., 700.], TILE_GAP)
+            .iter()
+            .map(|r| r[2] * r[3])
+            .sum();
+        assert!(used > 800. * 700. * 0.7);
     }
 
     #[test]
     fn a_members_picture_covers_their_tile_from_its_middle() {
-        // A wide picture in a 4:3 tile loses its sides.
-        let wide = cover_uv(vec2(1600.0, 900.0), vec2(400.0, 300.0));
-        assert!((wide.top() - 0.0).abs() < 1e-6 && (wide.bottom() - 1.0).abs() < 1e-6);
-        assert!((wide.center().x - 0.5).abs() < 1e-6);
-        assert!((wide.width() - (4.0 / 3.0) / (16.0 / 9.0)).abs() < 1e-4);
-        // A portrait one loses its top and bottom.
-        let tall = cover_uv(vec2(720.0, 1280.0), vec2(400.0, 300.0));
-        assert!((tall.width() - 1.0).abs() < 1e-6);
-        assert!((tall.center().y - 0.5).abs() < 1e-6);
-        assert!(tall.height() < 1.0);
+        let [left, top, right, bottom] = cover_uv([1600, 900], [400., 300.]);
+        assert_eq!((top, bottom), (0., 1.));
+        assert!((left + right - 1.).abs() < 1e-6);
+        assert!((right - left - 0.75).abs() < 1e-6);
+        let [left, top, right, bottom] = cover_uv([720, 1280], [400., 300.]);
+        assert_eq!((left, right), (0., 1.));
+        assert!((top + bottom - 1.).abs() < 1e-6 && top > 0.);
+    }
+
+    #[test]
+    fn visible_cameras_borrow_the_worker_frame_and_only_ours_is_mirrored() {
+        let (_dir, mut app) = app();
+        demo::call_sample(&mut app, false, true);
+        assert_eq!(app.call_remote_frame.as_ref().unwrap().size, [540, 720]);
+        for group in [false, true] {
+            if group {
+                demo::group_call_sample(&mut app, false, true);
+            }
+            let (view, pixels) = surface(&mut app, AREA);
+            assert_eq!(pixels.len(), if group { 4 } else { 2 });
+            assert_eq!(view.images.len(), pixels.len());
+            let mut local = 0;
+            for (placement, image) in view.images.iter().zip(pixels) {
+                let [left, top, right, bottom] = placement.uv;
+                let ours = Arc::ptr_eq(&image, app.call_local_frame.as_ref().unwrap());
+                assert_eq!(left > right, ours);
+                assert!(top < bottom);
+                if ours {
+                    local += 1;
+                } else if group {
+                    assert!(
+                        app.call_member_frames
+                            .values()
+                            .any(|f| Arc::ptr_eq(f, &image))
+                    );
+                } else {
+                    assert!(Arc::ptr_eq(app.call_remote_frame.as_ref().unwrap(), &image));
+                }
+            }
+            assert_eq!(local, 1);
+        }
+        app.call_surface_hidden = true;
+        assert!(surface(&mut app, AREA).1.is_empty());
+    }
+
+    #[test]
+    fn native_buttons_keep_their_labels_and_obey_call_phase() {
+        let (_dir, mut app) = app();
+        demo::call_sample(&mut app, false, false);
+        let (view, _) = surface(&mut app, AREA);
+        for expected in [
+            "Hide the call screen",
+            "Full screen",
+            "Mute",
+            "Start video",
+            "Turn the speaker off",
+            "Choose a microphone",
+            "Choose a camera",
+            "Choose a speaker",
+            "Hang up",
+        ] {
+            assert!(
+                view.controls
+                    .iter()
+                    .any(|button| button.enabled && button.label == expected),
+                "{expected}"
+            );
+        }
+        let mute = view.controls.iter().find(|b| b.kind == Kind::Mute).unwrap();
+        assert_eq!(&mute.rect[2..], &[CONTROL, CONTROL]);
+        assert!(matches!(
+            view.action(&view, &app, Kind::Mute as i32, -1),
+            Some(Action::SetCallMuted(true))
+        ));
+        app.call_fullscreen = true;
+        assert!(
+            surface(&mut app, AREA)
+                .0
+                .controls
+                .iter()
+                .any(|b| b.label == "Exit full screen")
+        );
+        app.call_fullscreen = false;
+        app.call_surface_hidden = true;
+        let (bar, _) = surface(&mut app, AREA);
+        assert_eq!(bar.controls[0].label, "Return to the call");
+        assert!(matches!(
+            bar.action(&bar, &app, Kind::Return as i32, -1),
+            Some(Action::ReturnToCall)
+        ));
+        app.call.as_mut().unwrap().phase = CallPhase::Ended;
+        assert!(surface(&mut app, AREA).0.controls.is_empty());
+        app.call_surface_hidden = false;
+        let (ended, _) = surface(&mut app, AREA);
+        for k in [Kind::Mute, Kind::HangUp, Kind::SpeakerMenu] {
+            assert!(!ended.controls.iter().find(|b| b.kind == k).unwrap().enabled);
+        }
+        demo::call_sample(&mut app, true, false);
+        let (ringing, _) = surface(&mut app, AREA);
+        assert_eq!(
+            ringing
+                .controls
+                .iter()
+                .map(|b| b.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Decline", "Accept"]
+        );
+        assert!(matches!(
+            ringing.action(&ringing, &app, Kind::Accept as i32, -1),
+            Some(Action::AnswerCall)
+        ));
+        demo::group_call_sample(&mut app, true, false);
+        let (ringing, _) = surface(&mut app, AREA);
+        assert_eq!(ringing.status, "Group voice call from Jonas");
+        assert_eq!(ringing.faces.len(), 4);
+        demo::group_call_sample(&mut app, false, false);
+        let (group, _) = surface(&mut app, AREA);
+        assert!(
+            !group
+                .controls
+                .iter()
+                .any(|b| matches!(b.kind, Kind::Camera | Kind::CameraMenu))
+        );
+        assert!(group.tiles.last().unwrap().invited);
+    }
+
+    #[test]
+    fn stale_device_picks_never_move_the_call_to_another_device_or_account() {
+        let (_dir, mut app) = app();
+        demo::call_sample(&mut app, false, false);
+        app.call_devices.microphones = vec![crate::calls::AudioDevice {
+            id: "original".into(),
+            label: "Mic".into(),
+        }];
+        app.call.as_mut().unwrap().microphone = Some("original".into());
+        let (first, _) = surface(&mut app, AREA);
+        let kind = Kind::MicrophoneMenu as i32;
+        let menu = first
+            .controls
+            .iter()
+            .find(|b| b.kind as i32 == kind)
+            .unwrap()
+            .menu
+            .as_ref()
+            .unwrap();
+        assert_eq!(menu.items, ["System default", "Mic"]);
+        assert_eq!(menu.checked, 1);
+        assert!(
+            matches!(first.action(&first,&app,kind,1),Some(Action::SetCallMicrophone(Some(id))) if id=="original")
+        );
+        assert!(matches!(
+            first.action(&first, &app, kind, 0),
+            Some(Action::SetCallMicrophone(None))
+        ));
+        assert!(first.action(&first, &app, kind, 2).is_none());
+        assert!(first.action(&first, &app, kind, -1).is_none());
+        app.call_devices.microphones[0].id = "replacement".into();
+        assert!(
+            surface(&mut app, AREA)
+                .0
+                .action(&first, &app, kind, 1)
+                .is_none()
+        );
+        app.call.as_mut().unwrap().generation += 1;
+        assert!(
+            first
+                .action(&first, &app, Kind::HangUp as i32, -1)
+                .is_none()
+        );
+        app.call.as_mut().unwrap().generation -= 1;
+        app.call_account = AccountId::parse("2");
+        assert!(
+            first
+                .action(&first, &app, Kind::HangUp as i32, -1)
+                .is_none()
+        );
     }
 }

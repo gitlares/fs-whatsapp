@@ -17,7 +17,7 @@ final class HistoryChoice: NSTextAttachmentCell {
     private var textSize = NSSize.zero
     var requested = false
 
-    init(_ item: FSHChoice, ink: NSColor, dim: NSColor, accent: NSColor, link: NSColor) {
+    init(_ item: FSHChoice, ink: NSColor, dim: NSColor, accent: NSColor, link: NSColor, fonts: HistoryFonts = .system) {
         kind = item.kind
         code = item.code
         available = item.enabled != 0
@@ -29,10 +29,10 @@ final class HistoryChoice: NSTextAttachmentCell {
         color = option ? (selected ? accent : dim) : (action && available ? (kind == 4 ? link : accent) : dim)
         let size: CGFloat = option ? 13.5 : (kind == 3 ? 11 : (kind == 1 ? 11.5 : 12))
         label = NSAttributedString(string: item.label.inline, attributes: [
-            .font: NSFont.systemFont(ofSize: size, weight: .regular),
+            .font: fonts.font(ofSize: size, weight: .regular),
             .foregroundColor: option ? ink : color])
         tally = NSAttributedString(string: option ? String(item.count) : "", attributes: [
-            .font: NSFont.systemFont(ofSize: 12), .foregroundColor: dim])
+            .font: fonts.font(ofSize: 12), .foregroundColor: dim])
         let name: String?
         switch kind {
         case 2: name = selected ? "checkmark.circle.fill" : "circle"

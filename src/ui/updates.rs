@@ -578,11 +578,6 @@ pub fn sync(app: &App, host: WindowHost<'_>, popup: bool) {
 }
 
 #[cfg(test)]
-pub(crate) fn snapshot() -> Value {
-    PANE.with_borrow(|s| s.pending.clone().expect("Updates snapshot"))
-}
-
-#[cfg(test)]
 mod tests {
     #[test]
     fn a_tall_clip_keeps_room_for_its_controls() {

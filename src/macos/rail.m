@@ -14,8 +14,8 @@ typedef struct {
 } FSRStr;
 
 typedef struct {
-    uint8_t id, lit, focus, has_badge;
-    // x, y, w, h in egui points, in the window.
+    uint8_t id, lit, has_badge;
+    // x, y, w, h in logical points, in the window.
     double plate[4], badge[4], outer[4];
     uint8_t ring_rest[4], ring_hover[4], ring_lit[4];
     FSRStr badge_text, tooltip, access, icon;
@@ -63,7 +63,7 @@ static NSString *rstr(FSRStr s) {
     uint8_t ringRest[4], ringHover[4], ringLit[4], fill[4], ring[4];
 }
 @property(nonatomic) int rid;
-@property(nonatomic) BOOL lit, focus, hasBadge;
+@property(nonatomic) BOOL lit, hasBadge;
 @property(nonatomic) CGRect plate, badge, outer;
 @property(nonatomic, copy) NSString *badgeText, *tooltip, *access, *picture, *initials;
 @property(nonatomic) BOOL avatar, hasDot;
@@ -87,7 +87,7 @@ static NSString *rstr(FSRStr s) {
 @property(nonatomic) CGFloat scale, backing;
 @property(nonatomic) CGPoint origin;
 @property(nonatomic) uint64_t signature;
-@property(nonatomic) NSInteger hovered, pressed;
+@property(nonatomic) NSInteger hovered, pressed, keyboardIndex;
 @property(nonatomic) NSMutableDictionary<NSString *, id> *masks;
 @property(nonatomic) NSMutableDictionary<NSNumber *, NSData *> *icons;
 @property(nonatomic) NSArray<FSRailButton *> *buttons;
@@ -96,6 +96,7 @@ static NSString *rstr(FSRStr s) {
 - (CGRect)plateAt:(NSInteger)index;
 - (NSInteger)indexAt:(NSPoint)point;
 - (void)emit:(NSInteger)index;
+- (void)reveal:(NSInteger)index;
 - (NSRect)screenRectAt:(NSInteger)index;
 @end
 
@@ -113,6 +114,7 @@ static NSString *rstr(FSRStr s) {
 - (BOOL)isAccessibilityEnabled { return !self.owner.disabled && !self.owner.hidden; }
 - (BOOL)accessibilityPerformPress {
     if (![self isAccessibilityEnabled]) return NO;
+    [self.owner reveal:self.index];
     [self.owner emit:self.index];
     return YES;
 }
@@ -131,6 +133,7 @@ static NSString *rstr(FSRStr s) {
 }
 
 - (NSInteger)indexAt:(NSPoint)point {
+    if (!NSPointInRect(point, self.bounds)) return -1;
     for (NSInteger i = 0; i < (NSInteger)self.items.count; i++)
         if (CGRectContainsPoint([self plateAt:i], point)) return i;
     return -1;
@@ -140,6 +143,7 @@ static NSString *rstr(FSRStr s) {
 - (NSView *)hitTest:(NSPoint)point {
     if (self.hidden || self.disabled) return nil;
     NSPoint local = [self convertPoint:point fromView:self.superview];
+    if (NSApp.currentEvent.type == NSEventTypeScrollWheel && NSPointInRect(local, self.bounds)) return self;
     return [self indexAt:local] >= 0 ? self : nil;
 }
 
@@ -205,12 +209,83 @@ static NSString *rstr(FSRStr s) {
     [self setNeedsDisplay:YES];
 }
 
-// A mouse wheel turned over our avatar cycles the accounts, as the egui avatar
-// did. A touchpad's gesture passes on to the window, as it did there.
+// Bounds scrolling keeps the same logical item rectangles for painting,
+// pointer events, tooltips, VoiceOver and keyboard navigation.
+- (CGFloat)maximumOffset {
+    if (!self.items.count) return 0;
+    CGRect last = [self plateAt:(NSInteger)self.items.count - 1];
+    return MAX(0, CGRectGetMaxY(last) + 8 * self.scale - NSHeight(self.bounds));
+}
+
+- (void)scrollToOffset:(CGFloat)offset {
+    CGFloat y = MIN(MAX(0, offset), [self maximumOffset]);
+    if (fabs(NSMinY(self.bounds) - y) < 0.001) return;
+    [self setBoundsOrigin:NSMakePoint(0, y)];
+    [self.window invalidateCursorRectsForView:self];
+    [self trackPointer];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)reveal:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.items.count) return;
+    NSRect plate = NSInsetRect([self plateAt:index], 0, -8 * self.scale);
+    [self scrollToOffset:MIN(NSMinY(plate), MAX(NSMinY(self.bounds), NSMaxY(plate) - NSHeight(self.bounds)))];
+}
+
+- (BOOL)acceptsFirstResponder { return !self.disabled && !self.hidden && self.items.count > 0; }
+
+- (BOOL)becomeFirstResponder {
+    if (![super becomeFirstResponder]) return NO;
+    self.keyboardIndex = self.window.keyViewSelectionDirection == NSSelectingPrevious ? (NSInteger)self.items.count - 1 : 0;
+    [self reveal:self.keyboardIndex];
+    [self setNeedsDisplay:YES];
+    return YES;
+}
+
+- (BOOL)resignFirstResponder {
+    [self setNeedsDisplay:YES];
+    return [super resignFirstResponder];
+}
+
+- (void)keyDown:(NSEvent *)event {
+    if (self.disabled || !self.items.count || (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) {
+        [super keyDown:event];
+        return;
+    }
+    NSInteger next = self.keyboardIndex;
+    switch (event.keyCode) {
+        case 126: next--; break;
+        case 125: next++; break;
+        case 115: next = 0; break;
+        case 119: next = (NSInteger)self.items.count - 1; break;
+        case 48:
+            if (event.modifierFlags & NSEventModifierFlagShift) next--;
+            else next++;
+            break;
+        case 36: case 49: case 76:
+            if (!event.isARepeat) [self emit:next];
+            return;
+        default: [super keyDown:event]; return;
+    }
+    if (next < 0) { [self.window selectPreviousKeyView:self]; return; }
+    if (next >= (NSInteger)self.items.count) { [self.window selectNextKeyView:self]; return; }
+    self.keyboardIndex = next;
+    [self reveal:next];
+    [self setNeedsDisplay:YES];
+    NSAccessibilityPostNotification([self accessibilityChildren][next], NSAccessibilityFocusedUIElementChangedNotification);
+}
+
+// A discrete wheel over the avatar still cycles accounts. Trackpad gestures
+// over any plate, and the wheel elsewhere, scroll a short rail.
 - (void)scrollWheel:(NSEvent *)event {
     NSInteger index = [self indexAt:[self convertPoint:event.locationInWindow fromView:nil]];
     if (!self.hidden && !self.disabled && index >= 0 && self.items[index].avatar && !event.hasPreciseScrollingDeltas && event.scrollingDeltaY != 0) {
         if (self.notify) self.notify(event.scrollingDeltaY < 0 ? kWheelNext : kWheelBack);
+        return;
+    }
+    if (!self.disabled && [self maximumOffset] > 0) {
+        CGFloat step = event.hasPreciseScrollingDeltas ? 1 : 24 * self.scale;
+        [self scrollToOffset:NSMinY(self.bounds) - event.scrollingDeltaY * step];
         return;
     }
     [super scrollWheel:event];
@@ -367,8 +442,9 @@ static void fillPill(CGContextRef cg, CGRect rect, CGFloat radius, NSColor *colo
         FSRailData *d = self.items[i];
         CGRect plate = CGRectMake(d.plate.origin.x - self.origin.x, d.plate.origin.y - self.origin.y,
                                   d.plate.size.width, d.plate.size.height);
+        BOOL focused = self.window.firstResponder == self && self.keyboardIndex == i;
         if (d.avatar) {
-            if (d.focus) {
+            if (focused) {
                 CGContextSetStrokeColorWithColor(cg, NSColor.keyboardFocusIndicatorColor.CGColor);
                 CGContextSetLineWidth(cg, 2.0);
                 CGContextStrokeEllipseInRect(cg, CGRectInset(plate, -2, -2));
@@ -376,7 +452,7 @@ static void fillPill(CGContextRef cg, CGRect rect, CGFloat radius, NSColor *colo
             [self drawAvatar:d in:plate context:cg unit:unit];
             continue;
         }
-        BOOL hot = i == self.hovered || d.focus;
+        BOOL hot = i == self.hovered || focused;
         if (d.lit || hot) {
             const uint8_t *fill = d.lit ? st.selected_fill : st.hover_fill;
             if (st.vibrant) {
@@ -389,6 +465,14 @@ static void fillPill(CGContextRef cg, CGRect rect, CGFloat radius, NSColor *colo
                 fillPill(cg, CGRectOffset(plate, 0, -1), kRadius, rcol(d.lit ? st.selected_edge : st.hover_edge));
                 fillPill(cg, plate, kRadius, rcol(fill));
             }
+        }
+        if (focused) {
+            CGPathRef outline = CGPathCreateWithRoundedRect(CGRectInset(plate, -2, -2), kRadius + 2, kRadius + 2, NULL);
+            CGContextSetStrokeColorWithColor(cg, NSColor.keyboardFocusIndicatorColor.CGColor);
+            CGContextSetLineWidth(cg, 2);
+            CGContextAddPath(cg, outline);
+            CGContextStrokePath(cg);
+            CGPathRelease(outline);
         }
         CGFloat side = (i == self.pressed && i == self.hovered) ? kIcon * kPressed : kIcon;
         CGRect icon = CGRectMake(CGRectGetMidX(plate) - side / 2, CGRectGetMidY(plate) - side / 2, side, side);
@@ -430,6 +514,7 @@ static FSRailView *railFor(NSView *host, BOOL create, __unused FSRailEvent notif
     if (view || !create) return view;
     view = [[FSRailView alloc] initWithFrame:NSZeroRect];
     view.hovered = view.pressed = -1;
+    view.clipsToBounds = YES;
     view.scale = 1;
     view.backing = 1;
     view.masks = [NSMutableDictionary new];
@@ -470,7 +555,6 @@ bool fs_rail(void *hostView, const FSRailFrame *f, FSRailEvent notify) {
             FSRailData *d = [FSRailData new];
             d.rid = it->id;
             d.lit = it->lit;
-            d.focus = it->focus;
             d.hasBadge = it->has_badge;
             d.plate = CGRectMake(it->plate[0], it->plate[1], it->plate[2], it->plate[3]);
             d.badge = CGRectMake(it->badge[0], it->badge[1], it->badge[2], it->badge[3]);
@@ -496,6 +580,9 @@ bool fs_rail(void *hostView, const FSRailFrame *f, FSRailEvent notify) {
             [items addObject:d];
         }
         view.items = items;
+        view.keyboardIndex = MIN(view.keyboardIndex, (NSInteger)items.count - 1);
+        [view scrollToOffset:NSMinY(view.bounds)];
+        if (view.window.firstResponder == view) [view reveal:view.keyboardIndex];
         view.buttons = nil;
         view.signature = f->signature;
         [view removeAllToolTips];

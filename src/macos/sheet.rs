@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn the_egui_dialog_stays_without_a_window_to_host_the_sheet() {
+    fn the_pending_dialog_stays_without_a_window_to_host_the_sheet() {
         assert!(!live());
     }
 }

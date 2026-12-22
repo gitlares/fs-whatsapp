@@ -54,6 +54,8 @@ typedef struct {
     // kind: 0 chat row, 1 divider, 2 link row, 3 heading, 4 new-call contact. glyph and button: 0 none, else
     // the icon's index plus one.
     uint8_t kind, extra, glyph, button;
+    FSStr account_picture, account_name;
+    uint8_t account_fill[4];
 } FSRow;
 
 enum {
@@ -74,7 +76,7 @@ typedef struct {
 
 typedef struct {
     double x, y, w, h, ppp;
-    // Laid out and kept current, but not shown, while egui draws the list.
+    // Keep the current rows while a modal covers the list.
     uint8_t hidden;
     uint8_t focus;
     uint8_t set_offset;
@@ -89,6 +91,8 @@ typedef struct {
     // Users, user, timer, volume-x, pin: SVG sources, drawn tinted.
     FSStr icons[FSIconCount];
     FSStr label;
+    // One-based indices preserve short section heights outside the rendered window.
+    size_t headings[3];
 } FSListFrame;
 
 typedef struct {
@@ -100,7 +104,7 @@ typedef struct {
 } FSListState;
 
 // kind: 1 open, 2 context menu (a, b: pointer), 3 step (a: rows), 4 home, 5 end,
-// 6 page (a: -1 or 1), 7 enter, 8 text, 9 tab, 10 backtab, 11 focus gained,
+// 6 page (a: -1 or 1), 7 enter, 8 text, 11 focus gained,
 // 12 focus lost, 13 the rows shown left the loaded ones (a: first, b: count),
 // 14 escape, 15 trailing button (video on contacts), 16 contact voice call.
 typedef void (*FSListEvent)(int kind, const uint8_t *text, size_t len, double a, double b);

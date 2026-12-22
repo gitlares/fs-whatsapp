@@ -35,14 +35,13 @@ fn the_bundle_carries_the_agent_that_starts_in_the_tray() {
 }
 
 #[test]
-fn the_bundle_requires_apple_silicon_and_metal() {
-    // The Intel OpenGL switching flag applied to dual-GPU Macs. FS Whats
-    // now rejects non-arm64 executables and renders exclusively on Metal.
+fn the_bundle_requires_apple_silicon_and_uses_the_appkit_window() {
     assert!(packaging("bundle.sh").contains(r#"[[ "$(lipo -archs "$binary")" == arm64 ]]"#));
-    assert!(
-        include_str!("../src/main.rs")
-            .contains("setup.instance_descriptor.backends = wgpu::Backends::METAL;")
-    );
+    assert!(include_str!("../src/main.rs").contains("fs_run_window("));
+    let host = include_str!("../swift/Application.swift");
+    assert!(host.contains("@_cdecl(\"fs_run_window\")"));
+    assert!(host.contains("NSApp.run()"));
+    assert!(packaging("bundle.sh").contains("InterVariable.ttf"));
 }
 
 #[test]

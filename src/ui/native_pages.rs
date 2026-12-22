@@ -62,37 +62,22 @@ pub(super) struct Page {
 }
 
 impl Page {
-    /// Submit an empty frame, hidden, on the first pass to create
-    /// the table. The host retains it for a fallback until AppKit is ready.
-    pub fn present(&mut self, app: &App, rect: [f32; 4], focus: bool) -> bool {
-        let live = native::ready();
-        let total = self.rows.len();
+    pub fn present(&mut self, app: &App, rect: [f32; 4], focus: bool) {
         native::submit(native::Frame {
             rect,
-            hidden: !live,
+            hidden: false,
             focus,
             offset: None,
-            rows: if live {
-                std::mem::take(&mut self.rows)
-            } else {
-                Vec::new()
-            },
+            total: self.rows.len(),
+            rows: std::mem::take(&mut self.rows),
             start: 0,
-            total: if live { total } else { 0 },
-            selected: if live {
-                std::mem::take(&mut self.selected)
-            } else {
-                String::new()
-            },
+            selected: std::mem::take(&mut self.selected),
             style: super::chats::native_style(&app.palette),
             icons: icons(),
             label: std::mem::take(&mut self.label),
             page: self.kind,
+            headings: [0; 3],
         });
-        if live {
-            native::mark_native();
-        }
-        live
     }
 }
 
