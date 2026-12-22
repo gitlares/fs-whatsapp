@@ -1,0 +1,174 @@
+use super::{Value, json};
+pub const CAPS: &[&str] = &[
+    "discover",
+    "contacts.read",
+    "read",
+    "search",
+    "monitor",
+    "attachments",
+    "transcribe",
+    "notes.read",
+    "notes.write",
+    "labels.read",
+    "labels.write",
+    "draft",
+];
+
+struct Tool(&'static str, &'static str, &'static str, &'static str);
+const TOOLS: &[Tool] = &[
+    Tool("list_accounts", "", "List available account handles.", ""),
+    Tool(
+        "list_chats",
+        "discover",
+        "List eligible chats, newest first.",
+        "account ?offset ?limit",
+    ),
+    Tool(
+        "get_unread",
+        "discover",
+        "Unread chats without sending receipts.",
+        "account ?offset ?limit",
+    ),
+    Tool(
+        "get_chat_info",
+        "discover",
+        "Get chat metadata and permitted contact fields.",
+        "account chat",
+    ),
+    Tool(
+        "list_contacts",
+        "contacts.read",
+        "Read authorized direct contacts and available phone numbers.",
+        "account ?offset ?limit",
+    ),
+    Tool(
+        "read_messages",
+        "read",
+        "Latest messages, newest first. Optional before is an exclusive Unix timestamp.",
+        "account chat ?before ?limit",
+    ),
+    Tool(
+        "search_messages",
+        "search",
+        "Search the local archive across eligible chats or one chat. Optional before is exclusive Unix seconds.",
+        "account ?chat query ?before ?limit",
+    ),
+    Tool(
+        "get_priorities",
+        "read",
+        "Rank pending chats by mentions, unanswered requests and deadlines with evidence.",
+        "account ?limit",
+    ),
+    Tool(
+        "wait_for_messages",
+        "monitor",
+        "Wait up to 25 seconds for new inbound events. Pass the returned cursor on the next call.",
+        "account ?cursor",
+    ),
+    Tool(
+        "get_attachment",
+        "attachments",
+        "Read an already downloaded file up to 2 MiB as base64 using a recent message handle.",
+        "account chat message",
+    ),
+    Tool(
+        "transcribe_audio",
+        "transcribe",
+        "Transcribe downloaded audio locally using the configured Whisper model.",
+        "account chat message",
+    ),
+    Tool(
+        "search_notes",
+        "notes.read",
+        "Search saved notes in an eligible chat.",
+        "account chat ?query ?offset ?limit",
+    ),
+    Tool(
+        "create_note",
+        "notes.write",
+        "Save a private note about a recent message.",
+        "account chat message text request_id",
+    ),
+    Tool(
+        "list_labels",
+        "labels.read",
+        "List labels for the account and optional chat assignment.",
+        "account ?chat",
+    ),
+    Tool(
+        "assign_label",
+        "labels.write",
+        "Set or clear a local label on this chat.",
+        "account chat label assigned request_id",
+    ),
+    Tool(
+        "propose_reply",
+        "draft",
+        "Queue a text for explicit owner review. Cannot send or approve.",
+        "account chat text request_id",
+    ),
+    Tool(
+        "get_proposal_status",
+        "draft",
+        "Look up your request by request_id.",
+        "account chat request_id",
+    ),
+];
+pub fn cap(name: &str) -> Option<&'static str> {
+    TOOLS.iter().find(|t| t.0 == name).map(|t| t.1)
+}
+fn schema(field: &str) -> Value {
+    match field {
+        "assigned" => json!({"type":"boolean"}),
+        "limit" => json!({"type":"integer","minimum":1,"maximum":50}),
+        "offset" => json!({"type":"integer","minimum":0,"maximum":1000000}),
+        "before" => json!({"type":"integer","minimum":1,"maximum":4102444800i64}),
+        _ => {
+            json!({"type":"string","minLength":1,"maxLength":match field{"text"=>4000,"query"=>200,_=>100}})
+        }
+    }
+}
+pub fn catalog() -> Vec<Value> {
+    TOOLS.iter().map(|Tool(name,_,desc,fields)|{
+        let mut props=json!({});
+        let mut required=vec![];
+        for f in fields.split_whitespace(){
+            if !f.starts_with('?'){required.push(f)}
+            let key=f.trim_start_matches('?');
+            props[key]=schema(key);
+        }
+        json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
+    }).collect()
+}
+pub fn valid(name: &str, args: &Value) -> bool {
+    let Some(fields) = TOOLS.iter().find(|t| t.0 == name).map(|t| t.3) else {
+        return false;
+    };
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    fields
+        .split_whitespace()
+        .filter(|f| !f.starts_with('?'))
+        .all(|f| obj.contains_key(f))
+        && obj.iter().all(|(k, v)| {
+            if !fields
+                .split_whitespace()
+                .any(|f| f.trim_start_matches('?') == k)
+            {
+                return false;
+            }
+            let s = schema(k);
+            match s["type"].as_str() {
+                Some("boolean") => v.is_boolean(),
+                Some("integer") => v.as_u64().is_some_and(|n| {
+                    n >= s["minimum"].as_u64().unwrap() && n <= s["maximum"].as_u64().unwrap()
+                }),
+                _ => v.as_str().is_some_and(|v| {
+                    !v.trim().is_empty()
+                        && !v.contains('\0')
+                        && v.chars().count() <= s["maxLength"].as_u64().unwrap() as usize
+                }),
+            }
+        })
+}

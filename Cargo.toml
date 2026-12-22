@@ -21,6 +21,12 @@ name = "fs-whats"
 path = "src/main.rs"
 
 [dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+base64 = "0.23"
+keyring-core = "1"
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 fs-whats-core = { path = "core" }
 bytemuck.workspace = true
 anyhow.workspace = true

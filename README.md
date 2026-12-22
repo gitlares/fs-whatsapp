@@ -10,6 +10,8 @@ your phone as a companion device through
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and ships no browser
 engine: chats, media, calls, notifications and settings are drawn natively.
 
+The development build includes [optional local MCP access](docs/_guide/agents.md) for personal agents. It is off by default and is not included in alpha 8.
+
 ## Install or update
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. If you already have FS Whats, choose **FS Whats → Check for Updates…**.

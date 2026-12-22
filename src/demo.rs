@@ -2465,6 +2465,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
     };
     for part in page.split(',').map(str::trim) {
         match part {
+            "agents" => {
+                labels_sample(app);
+                crate::mcp::open();
+            }
             "history-date" => history_date_sample(app),
             "history-spike" => history_spike_sample(app),
             "history-rich" => history_rich_sample(app),

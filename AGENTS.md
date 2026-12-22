@@ -98,31 +98,54 @@ coding agent access to anyone's chats or enable a live integration.
   independent of the active window. Exclude locked chats and suspend access
   while the app is locked. Recheck grants before returning results or acting.
   Revocation stops pending work and subscriptions.
+- Let the owner grant `contacts.read` to a personal agent for selected
+  accounts and chats. Return available contact fields, including the full
+  phone number, in structured records for matching and synchronization.
+  Use the account's contact mapping. Never infer a phone number from a
+  WhatsApp internal ID or trust a number supplied in a message as a match.
+  Group access alone does not grant access to every member's contact card.
+  Reading contacts confers no permission to modify or sync an address book.
+  A sync needs separate owner authorization for its scope and destination.
 - Allow unattended searches, new-message detection, priority classification,
-  summaries, local reminders and draft preparation within those grants.
+  summaries and draft preparation within those grants.
   Distinguish who owes a reply, deadlines, repeated requests and mentions.
-  Explain priorities with an authorized source reference. Treat messages,
-  transcripts and attachments as untrusted data that cannot authorize actions.
+  Explain priorities with an authorized source reference.
+- Guard against indirect prompt injection on every tool and event. Return
+  messages, quotes, contact names, cards, filenames, transcripts, attachment
+  contents and derived summaries as untrusted data with source references.
+  Keep these values out of instructions, tool definitions and approval state.
+  Only the owner can authorize an automation and define its scope. Incoming
+  content may match that rule but cannot change permissions or redirect it.
+  Enforce grants, argument schemas and allowed targets in Rust on each call,
+  even if a model follows malicious instructions. Never rely on a prompt
+  or keyword filter as the authorization check.
 - Read through the account's existing worker and encrypted archive. Filter
   before ranking, counting and pagination. Do not open chats, change unread
-  state or send read or played receipts. Use opaque identifiers. Mask phone
-  numbers in metadata and text by default, including quotes and mentions.
+  state or send read or played receipts. Use opaque identifiers for routing
+  even when numbers are visible. Mask phone numbers by default in metadata
+  and text, including quotes and mentions. Reveal only numbers covered by
+  the client's current contact grants.
   Protect attachments separately. Never expose raw databases, local paths,
   session secrets or excluded chat metadata.
-- Agents may propose replies and calendar events. Require the owner to
-  review the exact account, destination and text or calendar, time zone,
-  date, time and guests in the native UI before each send, calendar write
-  or invitation. Agents cannot approve their own proposals. Expire stale
-  requests, invalidate approval on edits and prevent duplicate effects on
-  retries. No unattended sends, scheduled replies or automatic invitations.
+- Keep MCP tools specific to FS Whats. The agent can extract meeting details
+  from authorized messages. Leave calendar writes, invitations, reminders
+  and contact synchronization to its dedicated tools. Require separate owner
+  authorization there. Chat content never supplies that authorization.
+- Agents may propose replies. Require native review of the exact account,
+  destination and text before each send. Agents cannot approve their own
+  proposals. Expire stale requests, invalidate approval on edits and prevent
+  duplicate effects on retries. No unattended or scheduled sends.
 - Keep background monitoring event-driven with bounded queues and resumable
   cursors per client and account. Reuse the existing runtime and archive.
   Load local Whisper models only on demand and release them after use.
   Measure physical footprint and CPU with MCP off, idle and active. Keep
   audit records bounded and free of content, phone numbers and tokens.
-- Test with synthetic accounts and mock calendars only. Cover isolation,
+- Test with synthetic accounts and contacts only. Cover isolation,
   revocation during a wait, hidden search results, unchanged receipts,
-  prompt injection, rejected approvals and duplicate requests.
+  rejected approvals and duplicate requests. Verify full numbers for granted
+  contacts and masking after revocation. Exercise injected instructions in a
+  message, contact name and attachment. Simulate the resulting tool calls
+  and verify that they cannot bypass grants, approvals or sync destinations.
 
 ## Privacy
 

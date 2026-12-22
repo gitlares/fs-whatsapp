@@ -20,12 +20,10 @@ Product boundaries and upstream responsibilities:
   A capability it does not support is fixed upstream first, not reimplemented
   here.
 - FS Whats will not embed a browser engine, add telemetry, or introduce a
-  FS Whats-operated service. Features that send message content to a third
-  party are out of scope.
-- FS Whats will never automate WhatsApp: no bots, MCP server, or API,
-  command-line or scripting interface that reads or sends messages, and no
-  scheduled, bulk or automatic replies. WhatsApp's terms forbid automated
-  use and it bans accounts for it.
+  FS Whats-operated service.
+- The local MCP server is optional. Follow the [agent access rules](AGENTS.md#mcp-and-personal-automations)
+  for grants, remote model disclosure, locking and owner review. Keep
+  unrestricted scripting, bulk exports and unattended sends out of scope.
 
 The guide's [current limitations](https://github.com/gitlares/fs-whatsapp/what-is-fs-whats/#what-it-does-not-do-yet)
 describe what is implemented today, not permanent exclusions. Missing features,

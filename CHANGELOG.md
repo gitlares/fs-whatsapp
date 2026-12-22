@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## Unreleased
+
+- Connect personal agents through the optional [local MCP server](docs/_guide/agents.md). Choose accounts, chats and permissions in the Mac app. Revoke clients individually.
+- Search messages, follow incoming activity, review priorities, consult authorized contact details and work with local notes and labels. Downloaded attachments and local voice transcription have separate permissions.
+- Review the exact destination and proposed text in FS Whats before sending each reply. The server starts disabled.
+
 ## [0.1.0-alpha.8](packaging/release-notes/v0.1.0-alpha.8.md) · Sparkle build 8
 
 ### Native macOS interface

@@ -2209,6 +2209,36 @@ impl Archive {
         rows.collect()
     }
 
+    /// An agent never searches excluded conversations. Join the exact snapshot
+    /// of approved IDs before sorting and limiting, without loading thumbnails.
+    pub(crate) fn agent_messages(
+        &self,
+        chats: &[String],
+        needle: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let sql=format!("SELECT {BARE_COLUMNS} FROM messages
+           WHERE chat IN (SELECT c.id FROM chats c JOIN json_each(?1) granted ON granted.value=c.id WHERE c.locked=0)
+           AND timestamp < ?2 AND json_valid(content)
+           AND json_extract(content, '$.kind') != 'disappearing_timer'
+           AND (?3 IS NULL OR {SEARCHED_TEXT} LIKE ?3 ESCAPE '\\')
+           ORDER BY timestamp DESC, COALESCE(history_order,9223372036854775807) DESC,rowid DESC LIMIT ?4");
+        let mut statement = self.connection.prepare_cached(&sql)?;
+        let ids = serde_json::to_string(chats).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        statement
+            .query_map(
+                params![
+                    ids,
+                    before.unwrap_or(i64::MAX),
+                    search_pattern(needle),
+                    limit.min(50) as i64
+                ],
+                searched_message,
+            )?
+            .collect()
+    }
+
     /// The rows the info panel files as media, documents and links: this
     /// chat's pictures and videos, its documents, and its text messages that
     /// hold a web link, each kind newest first and cut at `limit`.

@@ -1,5 +1,6 @@
 //! Account state, protocol and media processing independent of the window system.
 pub mod a11y;
+pub mod agent;
 pub mod animation;
 pub mod archive;
 pub mod audio;

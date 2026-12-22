@@ -739,6 +739,7 @@ pub struct App {
     /// Unread count on the taskbar icon, where the desktop reads it. `None`
     /// for demo and test runs, which must not touch the real taskbar.
     badge: Option<crate::notify::Badge>,
+    agents: std::cell::RefCell<crate::mcp::State>,
     /// The app lock: whether the window shows only the lock screen, the
     /// inactivity count, and the Settings password form.
     pub app_lock: crate::app_lock::AppLock,
@@ -1266,6 +1267,7 @@ impl App {
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
         let tray_lockable = settings.app_lock_hash.is_some();
         let mut app = Self {
+            agents: Default::default(),
             dirs,
             settings,
             locale,
@@ -4142,6 +4144,9 @@ impl App {
                 message,
                 notify,
             } => {
+                if !message.from_me && !self.app_lock.is_locked() {
+                    self.agents.borrow_mut().incoming(self.account(), &chat);
+                }
                 // A message ends its sender's typing state. WhatsApp stops the
                 // indicator when one is sent, but that pause can be lost, and
                 // the dots would otherwise stay up until `TYPING_TIMEOUT`. A
@@ -10973,6 +10978,7 @@ impl App {
         self.tick_audio(host);
         self.tick_video(host);
         self.apply_actions(host);
+        self.agents.borrow_mut().tick(self);
         self.sync_chat_export_permission();
         // Only speculative history reads pause. Incoming events, manual
         // requests and the response to an in-flight page still run.

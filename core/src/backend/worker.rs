@@ -8438,6 +8438,11 @@ impl Worker {
                     }
                 }
             }
+            Command::Agent(job) => {
+                if let Some(chat) = job.run(&self.archive, self.privacy_ready) {
+                    self.emit_chat(&chat);
+                }
+            }
             Command::Notes { chat, request, op } => {
                 let result = if self.privacy_ready {
                     self.archive.notes(&chat, op).ok()

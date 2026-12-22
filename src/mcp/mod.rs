@@ -1,0 +1,578 @@
+//! Local, optional MCP endpoint. Only the main thread resolves grants and
+//! account identity. Network tasks never receive a WhatsApp backend handle.
+mod access;
+mod http;
+mod native;
+#[cfg(test)]
+mod tests;
+mod tools;
+pub(crate) use native::open;
+mod media;
+
+use crate::{
+    account::Account,
+    app::App,
+    backend::Command,
+    model::{Chat, ChatKind},
+};
+use access::{Client, Settings, describe, mask, random};
+use fs_whats_core::agent::{Job, Output, Query};
+use http::Call;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+const DENIED: &str = "Unavailable or not authorized";
+const PORT: u16 = 47821;
+type ResultValue = Result<Value, &'static str>;
+
+#[derive(Default)]
+pub(crate) struct State {
+    settings: Settings,
+    loaded: bool,
+    server: Option<http::Server>,
+    pending: Vec<Pending>,
+    streams: HashMap<(String, String), Stream>,
+    handles: VecDeque<(String, String)>,
+    proposals: VecDeque<Proposal>,
+
+    failed: bool,
+    save_failed: Arc<AtomicBool>,
+    panel: bool,
+    ui_key: String,
+    #[cfg(any(test, feature = "demo"))]
+    demo_runtime: Option<tokio::runtime::Runtime>,
+    #[cfg(any(test, feature = "demo"))]
+    demo_db: HashMap<String, crate::archive::Archive>,
+}
+#[derive(Default)]
+struct Stream {
+    revision: u64,
+    events: VecDeque<(String, String)>,
+}
+struct Proposal {
+    id: String,
+    client: String,
+    account: String,
+    chat: String,
+    tool: String,
+    args: Value,
+    request: String,
+    status: &'static str,
+    deadline: Instant,
+}
+struct Pending {
+    call: Call,
+    deadline: Instant,
+    waiting_on: Option<u64>,
+    current: Option<(String, mpsc::Receiver<Option<Output>>)>,
+    file: Option<mpsc::Receiver<ResultValue>>,
+    checked: Vec<String>,
+    cancelled: Arc<AtomicBool>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+impl Pending {
+    fn new(call: Call) -> Self {
+        Self {
+            call,
+            deadline: Instant::now() + Duration::from_secs(25),
+            waiting_on: None,
+            current: None,
+            file: None,
+            checked: vec![],
+            cancelled: Arc::default(),
+        }
+    }
+    fn finish(&mut self, result: ResultValue) {
+        let tx = std::mem::replace(&mut self.call.answer, tokio::sync::oneshot::channel().0);
+        let _ = tx.send(result);
+    }
+}
+fn field<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+fn client<'a>(settings: &'a Settings, id: &str) -> Option<&'a Client> {
+    settings
+        .clients
+        .iter()
+        .find(|c| c.id == id && !c.secret.is_empty())
+}
+fn account<'a>(app: &'a App, cl: &Client, id: &str) -> Option<&'a Account> {
+    app.accounts
+        .iter()
+        .find(|a| cl.account(a).as_deref() == Some(id))
+}
+fn target<'a>(
+    a: &'a Account,
+    cl: &Client,
+    acct: &str,
+    handle: &str,
+    cap: &str,
+) -> Option<&'a Chat> {
+    if !cl.allows(acct, handle, cap) {
+        return None;
+    }
+    a.chats
+        .iter()
+        .find(|c| !c.locked && cl.chat(acct, c) == handle)
+}
+fn count(v: &Value) -> usize {
+    v["limit"].as_u64().unwrap_or(20) as usize
+}
+fn offset(v: &Value) -> usize {
+    v["offset"].as_u64().unwrap_or_default() as usize
+}
+impl State {
+    fn remember(
+        settings: &mut Settings,
+        app: &App,
+        failed: &Arc<AtomicBool>,
+        key: String,
+    ) -> Result<(), &'static str> {
+        if settings.seen.contains(&key) {
+            return Err("Already handled");
+        }
+        settings.seen.push_back(key);
+        if settings.seen.len() > 512 {
+            settings.seen.pop_front();
+        }
+        Self::save_settings(settings, app, failed).map_err(|_| DENIED)
+    }
+    pub fn incoming(&mut self, a: &Account, chat: &str) {
+        if self.server.is_none() {
+            return;
+        }
+        let Some(c) = a.chats.iter().find(|c| c.id == chat && !c.locked) else {
+            return;
+        };
+        for cl in &self.settings.clients {
+            let Some(acct) = cl.account(a) else { continue };
+            if !cl.eligible(&acct, c, "monitor") {
+                continue;
+            }
+            let handle = cl.chat(&acct, c);
+            let s = self.streams.entry((cl.id.clone(), acct)).or_default();
+            if s.events.len() == 128 {
+                s.events.pop_front();
+            }
+            s.revision = s.revision.wrapping_add(1);
+            s.events.push_back((random(), handle));
+        }
+    }
+    fn reset(&mut self) {
+        self.server = None;
+        self.pending.clear();
+        self.streams.clear();
+        self.handles.clear();
+        self.proposals.clear();
+    }
+    pub fn tick(&mut self, app: &App) {
+        let locked = app.app_lock.is_locked();
+        self.controls(app, locked);
+        if locked {
+            return;
+        }
+        if self.server.is_none() {
+            return;
+        }
+        let mut changes = false;
+        for p in &mut self.proposals {
+            if p.status == "pending"
+                && (Instant::now() >= p.deadline || !p.valid(&self.settings, app))
+            {
+                p.status = "expired";
+                p.args = Value::Null;
+                changes = true;
+            }
+        }
+        let mut tasks = std::mem::take(&mut self.pending);
+        if let Some(s) = self.server.as_mut() {
+            while tasks.len() < 24 {
+                let Ok(call) = s.rx.try_recv() else { break };
+                tasks.push(Pending::new(call));
+            }
+        }
+        let old = self.proposals.back().map(|p| p.id.clone());
+        for mut p in tasks {
+            if p.call.answer.is_closed() {
+                continue;
+            }
+            // Painting, scrolling and typing do not wake a monitoring query.
+            // Recheck grants when a new event arrives or the wait ends.
+            if let Some(revision) = p.waiting_on
+                && Instant::now() < p.deadline
+                && self
+                    .streams
+                    .get(&(
+                        p.call.client.clone(),
+                        field(&p.call.args, "account").to_owned(),
+                    ))
+                    .is_some_and(|s| s.revision == revision)
+            {
+                self.pending.push(p);
+                continue;
+            }
+            match self.process(app, &mut p) {
+                Ok(None) => self.pending.push(p),
+                Ok(Some(v)) => p.finish(Ok(v)),
+                Err(err) => p.finish(Err(err)),
+            }
+        }
+        if (changes && self.panel)
+            || self
+                .proposals
+                .back()
+                .is_some_and(|p| old.as_ref() != Some(&p.id) && p.status == "pending")
+        {
+            self.present(app, None, "");
+        }
+    }
+
+    fn process(&mut self, app: &App, p: &mut Pending) -> Result<Option<Value>, &'static str> {
+        let call = &p.call;
+        let cl = client(&self.settings, &call.client).ok_or(DENIED)?;
+        let tool = call.tool.as_str();
+        let cap = tools::cap(tool).ok_or(DENIED)?;
+        let args = &call.args;
+        if tool == "list_accounts" {
+            let rows:Vec<_>=app.accounts.iter().filter_map(|a|{
+                let id=cl.account(a)?;
+                let grants:Vec<_>=cl.scopes.iter().filter(|g|g.account==id).map(|g|&g.caps).collect();
+                (!grants.is_empty() && a.chats.iter().any(|c|cl.eligible(&id,c,""))).then(||json!({"account":id,"name":a.me_name.as_deref().map(mask),"grants":grants}))
+            }).collect();
+            return Ok(Some(json!(rows)));
+        }
+        let acct = field(args, "account");
+        let a = account(app, cl, acct).ok_or(DENIED)?;
+        let ch = field(args, "chat");
+        let limit = count(args);
+        let selected = if ch.is_empty() {
+            None
+        } else {
+            Some(target(a, cl, acct, ch, cap).ok_or(DENIED)?)
+        };
+        if selected.is_none() && !a.chats.iter().any(|c| cl.eligible(acct, c, cap)) {
+            return Err(DENIED);
+        }
+        if !p.checked.is_empty()
+            && !p
+                .checked
+                .iter()
+                .all(|id| target(a, cl, acct, id, cap).is_some())
+        {
+            return Err(DENIED);
+        }
+        let result = match tool {
+            "get_chat_info" => describe(selected.ok_or(DENIED)?, a, cl, acct),
+            "list_chats" | "get_unread" | "list_contacts" | "get_priorities" => {
+                let mut rows: Vec<_> = a
+                    .chats
+                    .iter()
+                    .filter(|c| {
+                        cl.eligible(acct, c, cap)
+                            && match tool {
+                                "get_unread" => c.looks_unread(),
+                                "list_contacts" => c.kind == ChatKind::Direct,
+                                "get_priorities" => c.last.as_ref().is_some_and(|m| !m.from_me),
+                                _ => true,
+                            }
+                    })
+                    .collect();
+                rows.sort_by_cached_key(|c| {
+                    std::cmp::Reverse((
+                        if tool == "get_priorities" {
+                            priority(c).len()
+                        } else {
+                            0
+                        },
+                        c.last_activity,
+                    ))
+                });
+                let result: Vec<_> = rows
+                    .into_iter()
+                    .skip(offset(args))
+                    .take(limit)
+                    .map(|c| {
+                        let mut row = describe(c, a, cl, acct);
+                        if tool == "get_priorities" {
+                            row["signals"] = json!(priority(c));
+                            row["last_inbound"] = json!(c.last.as_ref().map(|m| mask(&m.summary)));
+                            row["at"] = json!(c.last_activity);
+                        }
+                        row
+                    })
+                    .collect();
+                json!(result)
+            }
+            "list_labels" => {
+                let assigned = selected
+                    .map(|c| {
+                        #[cfg(any(test, feature = "demo"))]
+                        if let Some(db) = self.demo_db.get(a.id.as_str()) {
+                            return db.chat_labels(&c.id).map_err(|_| DENIED);
+                        }
+                        Ok::<_, &'static str>(c.labels.clone())
+                    })
+                    .transpose()?;
+                json!(a.labels.iter().map(|l|json!({"label":cl.handle(&["label",acct,&l.id]),"name":mask(&l.name),"assigned":assigned.as_ref().map(|ids|ids.contains(&l.id))})).collect::<Vec<_>>())
+            }
+            "wait_for_messages" => {
+                let s = self
+                    .streams
+                    .entry((cl.id.clone(), acct.to_owned()))
+                    .or_default();
+                let cursor = field(args, "cursor");
+                let index = s.events.iter().position(|(key, _)| key == cursor);
+                let lost = !cursor.is_empty() && index.is_none();
+                let events: Vec<_> = s
+                    .events
+                    .iter()
+                    .skip(index.map_or(0, |i| i + 1))
+                    .filter(|(_, id)| target(a, cl, acct, id, cap).is_some())
+                    .take(50)
+                    .map(|(key, id)| json!({"chat":id,"cursor":key}))
+                    .collect();
+                if events.is_empty() && !lost && Instant::now() < p.deadline {
+                    p.waiting_on = Some(s.revision);
+                    app.process_waker()
+                        .wake_after(p.deadline.saturating_duration_since(Instant::now()));
+                    return Ok(None);
+                }
+                json!({"cursor":events.last().map_or(cursor,|v|field(v,"cursor")),"events":events,"gap":lost})
+            }
+            "get_proposal_status" | "propose_reply" => {
+                let c = selected.ok_or(DENIED)?;
+                let request = cl.handle(&["request", acct, ch, field(args, "request_id")]);
+                if let Some(old) = self.proposals.iter().find(|p| p.request == request) {
+                    if tool == "propose_reply" && old.status == "pending" && old.args != *args {
+                        return Err("Changed text requires a new request_id");
+                    }
+                    return Ok(Some(json!({"status":old.status,"proposal":old.id})));
+                }
+                if tool == "get_proposal_status"
+                    || self
+                        .proposals
+                        .iter()
+                        .filter(|p| p.status == "pending")
+                        .count()
+                        >= 16
+                {
+                    return Err(DENIED);
+                }
+                if !c.can_send() {
+                    return Err(DENIED);
+                }
+                let id = random();
+                let p = Proposal {
+                    id: id.clone(),
+                    client: cl.id.clone(),
+                    account: acct.into(),
+                    chat: ch.into(),
+                    tool: tool.into(),
+                    args: args.clone(),
+                    request: request.clone(),
+                    status: "pending",
+                    deadline: Instant::now() + Duration::from_secs(600),
+                };
+                if self.proposals.len() >= 128
+                    && let Some(i) = self.proposals.iter().position(|p| p.status != "pending")
+                {
+                    self.proposals.remove(i);
+                }
+                Self::remember(&mut self.settings, app, &self.save_failed, request)?;
+                app.process_waker().wake_after(Duration::from_secs(600));
+                self.proposals.push_back(p);
+                json!({"proposal":id,"status":self.proposals.back().map(|p|p.status)})
+            }
+            _ => {
+                if selected.is_none() && tool != "search_messages" {
+                    return Err(DENIED);
+                }
+                if let Some(ref rx) = p.file {
+                    return match rx.try_recv() {
+                        Ok(v) => v.map(Some),
+                        Err(mpsc::TryRecvError::Empty) => Ok(None),
+                        _ => Err(DENIED),
+                    };
+                }
+                if let Some((_, rx)) = &p.current {
+                    let data = match rx.try_recv() {
+                        Ok(Some(out)) => out,
+                        Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                        _ => return Err(DENIED),
+                    };
+                    return match data {
+                        Output::Messages(rows) => {
+                            let mut results = Vec::with_capacity(rows.len());
+                            for row in rows {
+                                let source = a
+                                    .chats
+                                    .iter()
+                                    .find(|c| c.id == row.chat && cl.eligible(acct, c, cap))
+                                    .ok_or(DENIED)?;
+                                let id = cl.chat(acct, source);
+                                let msg = cl.handle(&["message", acct, &id, &row.id]);
+                                self.handles.push_back((msg.clone(), row.id));
+                                if self.handles.len() > 2048 {
+                                    self.handles.pop_front();
+                                }
+                                results.push(json!({
+                                    "chat": id, "message": msg, "sent": row.time,
+                                    "sender": cl.handle(&["sender", acct, &id, &row.sender]),
+                                    "sender_name": row.sender_name.as_deref().map(mask),
+                                    "from_me": row.own, "text": mask(&row.text),
+                                    "attachment": row.attachment, "audio": row.audio
+                                }));
+                            }
+                            Ok(Some(Value::Array(results)))
+                        }
+                        Output::Notes(notes) => {
+                            let rows = notes.iter().take(limit).map(|n|json!({
+                                "text":mask(&n.text),"snapshot":mask(&n.snapshot),"sent":n.sent
+                            })).collect();
+                            Ok(Some(Value::Array(rows)))
+                        }
+                        Output::Saved => Ok(Some(json!({"saved":true}))),
+                        Output::File(path, audio) => {
+                            let transcribe = tool == "transcribe_audio";
+                            if transcribe && !audio {
+                                return Err(DENIED);
+                            }
+                            p.file = Some(media::start(
+                                path,
+                                a.dirs.media_cache_dir(),
+                                transcribe,
+                                self.settings.model.clone(),
+                                p.cancelled.clone(),
+                                app.process_waker(),
+                            )?);
+                            p.current = None;
+                            Ok(None)
+                        }
+                    };
+                }
+                let chats = if let Some(c) = selected {
+                    vec![c.id.clone()]
+                } else {
+                    a.chats
+                        .iter()
+                        .filter(|c| cl.eligible(acct, c, cap))
+                        .map(|c| c.id.clone())
+                        .collect()
+                };
+                let chat = chats.first().ok_or(DENIED)?.clone();
+                let c = a
+                    .chats
+                    .iter()
+                    .find(|c| c.id == chat && cl.eligible(acct, c, cap))
+                    .ok_or(DENIED)?;
+                let handle = cl.chat(acct, c);
+                let message = || {
+                    self.handles
+                        .iter()
+                        .rev()
+                        .find(|(key, id)| {
+                            key == field(args, "message")
+                                && *key == cl.handle(&["message", acct, ch, id])
+                        })
+                        .map(|(_, id)| id.clone())
+                        .ok_or(DENIED)
+                };
+                let q = field(args, "query").to_string();
+                let query = match tool {
+                    "read_messages" | "search_messages" => Query::Messages {
+                        chats,
+                        needle: q,
+                        before: args["before"].as_i64(),
+                        limit,
+                    },
+                    "search_notes" => Query::Notes(q, offset(args)),
+                    "create_note" | "assign_label" => {
+                        let op = if tool == "create_note" {
+                            Query::Save(message()?, field(args, "text").to_owned())
+                        } else {
+                            let label = a
+                                .labels
+                                .iter()
+                                .find(|l| cl.handle(&["label", acct, &l.id]) == args["label"])
+                                .ok_or(DENIED)?;
+                            Query::Label(label.id.clone(), args["assigned"] == true)
+                        };
+                        let req = cl.handle(&["request", acct, ch, field(args, "request_id")]);
+                        Self::remember(&mut self.settings, app, &self.save_failed, req)?;
+                        op
+                    }
+                    "get_attachment" | "transcribe_audio" => Query::Media(message()?),
+                    _ => return Err(DENIED),
+                };
+                let (answer, rx) = mpsc::sync_channel(1);
+                let job = Box::new(Job {
+                    chat,
+                    query,
+                    answer,
+                    cancelled: p.cancelled.clone(),
+                    wake: app.process_waker(),
+                });
+                p.checked.push(handle.clone());
+                p.current = Some((handle, rx));
+                #[cfg(any(test, feature = "demo"))]
+                if a.backend.is_offline() {
+                    self.demo_job(a, *job)?;
+                    return Ok(None);
+                }
+                a.backend.send(Command::Agent(job));
+                return Ok(None);
+            }
+        };
+        Ok(Some(result))
+    }
+}
+
+fn priority(c: &Chat) -> Vec<&'static str> {
+    let mut reasons = vec!["last_inbound"];
+    if c.unread_mention.is_some() {
+        reasons.push("mentioned")
+    }
+    if c.unread > 1 {
+        reasons.push("multiple_unread")
+    }
+    if let Some(last) = &c.last {
+        let t = last.full.to_lowercase();
+        if [
+            "te recuerdo",
+            "sigo esperando",
+            "otra vez",
+            "following up",
+            "reminder",
+            "still waiting",
+        ]
+        .iter()
+        .any(|phrase| t.contains(phrase))
+        {
+            reasons.push("possible_follow_up")
+        }
+        if t.contains('?') {
+            reasons.push("question")
+        }
+        if [
+            "hoy", "mañana", "vence", "urgente", "today", "tomorrow", "deadline", "urgent",
+        ]
+        .iter()
+        .any(|w| t.contains(w))
+        {
+            reasons.push("possible_deadline")
+        }
+    }
+    reasons
+}

@@ -166,6 +166,7 @@ pub struct SendTurn {
 
 #[derive(Debug)]
 pub enum Command {
+    Agent(Box<crate::agent::Job>),
     Notes {
         chat: ChatId,
         request: u64,
@@ -1956,6 +1957,7 @@ impl Waker {
 
 /// UI handle to the backend runtime.
 pub struct Backend {
+    runtime: Option<tokio::runtime::Handle>,
     startup: Option<tokio::sync::oneshot::Sender<()>>,
     commands: mpsc::UnboundedSender<Command>,
     events: std::sync::mpsc::Receiver<Event>,
@@ -1970,6 +1972,10 @@ pub struct Backend {
 }
 
 impl Backend {
+    pub fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime.clone()
+    }
+
     /// `locale` is the interface's language from the first moment: the worker
     /// opens the archive and links before it reads its first command, and it
     /// may have to say why that failed.
@@ -1982,6 +1988,7 @@ impl Backend {
             .enable_all()
             .build()
             .expect("unable to start the async runtime");
+        let handle = runtime.handle().clone();
         let worker_commands = command_tx.clone();
         let (startup, started) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
@@ -1998,6 +2005,7 @@ impl Backend {
             .expect("unable to start the backend thread");
 
         Self {
+            runtime: Some(handle),
             startup: Some(startup),
             commands: command_tx,
             events: event_rx,
@@ -2018,6 +2026,7 @@ impl Backend {
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         (
             Self {
+                runtime: None,
                 startup: None,
                 commands: command_tx,
                 events: event_rx,

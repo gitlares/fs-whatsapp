@@ -204,6 +204,15 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
             gettext(locale, "Settings…").as_ref(),
             Some("Super+Comma"),
         ),
+        &item(
+            "agents",
+            if matches!(locale, crate::i18n::Locale::Spanish) {
+                "Agentes y MCP…"
+            } else {
+                "Agents & MCP…"
+            },
+            None,
+        ),
         &Native::separator(),
         &Native::services(None),
         &Native::separator(),
@@ -439,6 +448,13 @@ pub fn drain(hidden: bool) -> Vec<Action> {
     let events = std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|p| p.into_inner()));
     let mut actions = Vec::new();
     for id in events {
+        if id == "agents" {
+            if hidden {
+                actions.push(Action::ShowWindow);
+            }
+            crate::mcp::open();
+            continue;
+        }
         if let Some(action) = action(&id) {
             if hidden
                 && matches!(

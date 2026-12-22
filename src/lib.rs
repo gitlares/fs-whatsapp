@@ -31,6 +31,7 @@ pub use fs_whats_core::i18n;
 pub mod image_preview;
 pub use fs_whats_core::lottie;
 pub mod macos;
+mod mcp;
 pub mod swift_bridge;
 // UniFFI wants its scaffolding at the crate root.
 uniffi::setup_scaffolding!();
