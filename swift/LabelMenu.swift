@@ -22,7 +22,7 @@ private func makeMenu(title: String = "") -> NSMenu {
     return menu
 }
 
-private func labelDot(_ rgba: UInt32) -> NSImage {
+private func setLabelDot(_ rgba: UInt32, on item: NSMenuItem) {
     let color = ink(rgba)
     let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
         let circle = NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2))
@@ -34,7 +34,13 @@ private func labelDot(_ rgba: UInt32) -> NSImage {
         return true
     }
     image.isTemplate = false
-    return image
+    item.image = image
+    // The colour identifies the label even when AppKit hides decorative icons.
+    #if compiler(>=6.4)
+    if #available(macOS 27, *) {
+        item.preferredImageVisibility = .visible
+    }
+    #endif
 }
 
 final class SwiftLabelMenu: LabelMenuHost, Sendable {
@@ -45,7 +51,7 @@ final class SwiftLabelMenu: LabelMenuHost, Sendable {
             let menu = makeMenu()
             for label in items {
                 let item = target.makeItem(label.name, selection: LabelMenuChoice.toggle(label: label.id))
-                item.image = labelDot(label.rgba)
+                setLabelDot(label.rgba, on: item)
                 item.state = label.worn ? .on : .off
                 menu.addItem(item)
             }
@@ -97,7 +103,7 @@ final class SwiftChatMenu: ChatMenuHost, Sendable {
                 item.isEnabled = row.enabled
                 item.state = row.checked ? .on : .off
                 if let rgba = row.rgba {
-                    item.image = labelDot(rgba)
+                    setLabelDot(rgba, on: item)
                 } else if !row.symbol.isEmpty {
                     item.image = NSImage(systemSymbolName: row.symbol, accessibilityDescription: nil)
                 }
