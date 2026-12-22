@@ -10,7 +10,7 @@ The server starts disabled. To rehearse, use the offline demo with
 `--demo --demo-page agents`. It uses a temporary port, synthetic chats,
 in-memory grants and simulated sends.
 
-### Alpha 11
+### Alpha 12
 
 1. In **Agents & MCP**, enable the server and select **Copiar URL**.
 2. Add the URL to a local Streamable HTTP client with OAuth dynamic registration,
@@ -28,8 +28,7 @@ in-memory grants and simulated sends.
 4. Check whether your client forwards messages to a remote model. Only allow
    remote processing if you consent. FS Whats cannot control data already shared.
 5. Click **Conectar** within five minutes and before the client times out. The client receives its own credential. Try `list_accounts`
-   followed by `get_unread`. To get alerts, the client must keep running and call
-   `wait_for_messages` repeatedly, then `read_messages` on authorized chats.
+   followed by `get_unread`. For ongoing alerts, follow [Monitor incoming messages](#monitor-incoming-messages).
 
 For clients without OAuth, choose **Conexión manual**. In **alpha 9** use
 **Añadir agente**, give the client a name and choose the current chats explicitly.
@@ -66,15 +65,14 @@ another conversation in the app has no effect on the agent's target.
 | Contacts | `list_contacts` | Return direct contacts with known phone numbers and saved names. Also enrich authorized chat details. |
 | Reading | `read_messages`, `get_priorities` | Read recent messages and explain possible unanswered requests using local signals. |
 | Search | `search_messages` | Search the local archive across authorized chats, optionally within one chat. |
-| Monitoring | `wait_for_messages` | Receive new inbound chat references without opening the conversation. |
+| Monitoring | `get_monitor_status`, `wait_for_messages` | Check the listener and receive inbound chat references without opening a conversation. |
 | Files | `get_attachment` | Read a downloaded file from the account's cache, up to 2 MiB, as base64. |
 | Transcription | `transcribe_audio` | Transcribe a downloaded Ogg Opus voice note up to three minutes and 2 MiB locally. |
 | Notes | `search_notes`, `create_note` | Separate permissions to find private notes and save a snapshot of a message. |
 | Labels | `list_labels`, `create_label`, `assign_label` | Read, create and assign local labels separately. Supply a chat when creating to also assign in one transaction. |
 | Preview | `preview_message` | Show account, destination and draft in the agent conversation without writing anything. Requires drafting or direct sending. |
 | Direct send | `send_message` | Send one explicitly requested message to a writable contact or group with `messages.send`. |
-| Native review | `propose_reply`, `get_proposal_status` | Ask the owner to confirm a send in FS Whats and check its status. |
-| Blocking | `propose_block_contact`, `propose_unblock_contact` | Request a WhatsApp block or unblock for an eligible direct chat. Confirm in FS Whats. MCP exclusions are independent. |
+| Blocking | `propose_block_contact`, `propose_unblock_contact`, `get_proposal_status` | Request a WhatsApp block or unblock for an eligible direct chat. Confirm in FS Whats. MCP exclusions are independent. |
 
 Reading and searching do not open chats or send read or played receipts.
 Grant discovery for chat selection and reading or search for message handles.
@@ -88,9 +86,32 @@ Only the most recent 2048 message references are retained. Fetch a message again
 if its handle has expired. Phone-like strings in free text are masked on a
 best-effort basis. Attachments may contain personal information.
 
-Monitoring waits up to 25 seconds. Repeat with the returned cursor. The queue
-retains 128 events per client and account while running. If `gap` is true,
-refresh the authorized conversations. Priority signals are hints for the agent,
+## Monitor incoming messages
+
+A connected client must run a listener and handle alerts in the background.
+In **Clientes**, click **Actualizar** to see how many monitored accounts have
+a subscribed stream or how recently the client polled. This shows activity
+on the Mac. Only the client can confirm it notified you.
+
+1. Call `resources/list` and select the `fswhats://inbox/<account>` resource
+   for each authorized account. Keep one authenticated GET to `/mcp` open
+   with `Accept: text/event-stream`. Call `resources/subscribe` with its URI.
+   A `notifications/resources/updated` event contains only that URI.
+2. Call `resources/read` after subscribing, on updates and after reconnecting.
+   The JSON contains up to 128 authorized chat references and opaque cursors.
+   Deduplicate by cursor per account. Read the messages only with a separate
+   read grant. Use `resources/unsubscribe` when you stop watching.
+3. For clients that only support tools, loop over `wait_for_messages` in a
+   background task. It waits up to 25 seconds. Continue after empty results.
+   Pass the last nonempty cursor, omitting it if absent. On a gap, refresh with
+   `get_unread` if granted. Reconnect and resubscribe after app lock, restart
+   or permission changes. Events are kept in memory only.
+4. Check `get_monitor_status` for each account. A push listener needs
+   `push_active: true`. A recent poll only proves that the client called
+   the tool recently. If your client stops working when the conversation
+   ends, it cannot provide continuous alerts.
+
+Priority signals are hints for the agent,
 including mentions, questions and possible deadlines. The agent can summarize
 the results, extract a date and ask the owner to confirm a meeting in a separate
 calendar tool. FS Whats has no calendar access.
@@ -111,16 +132,21 @@ Use a unique `request_id` for each write and reuse it only for a retry.
 The last 512 request fingerprints are retained. For direct sending, ask
 the agent to show the draft in the current conversation if you want to
 review it. The agent should call `preview_message` and wait for your
-confirmation. For an explicit send, `send_message` hands the text to
-WhatsApp without a second confirmation in FS Whats. Existing grants do
+confirmation. For an explicit send or reply, the agent should announce
+the destination and exact text in your conversation and call `send_message`
+once. FS Whats queues it without opening a message approval window.
+The agent client controls what appears in that conversation and may
+have its own tool policies. Existing grants do
 not gain this permission. Only enable it for a trusted client. FS Whats
 authenticates the client and checks the destination and grants, but cannot
 verify the origin of a conversational instruction inside the client.
 
-For the native review path, **Confirmaciones** shows
-the exact account, chat and text. Reject the draft or approve a single send.
-Drafts expire after ten minutes and are discarded on lock or shutdown.
-A queued reply has been handed to the account worker. Delivery is separate.
+Only contact blocking and unblocking use **Confirmaciones**. Approval
+requests expire after ten minutes, on lock or at shutdown. An old client
+that still lists `propose_reply` needs to reload its tool catalog. That
+retired operation cannot send a message. Choose **Enviar mensajes
+directamente** for a trusted client that needs to send. A queued message
+has reached the account worker. Delivery is separate.
 
 The server runs inside FS Whats. It listens on IPv4 loopback only. The app stores
 the credential secret in the macOS Keychain. The private `agents.json` beside

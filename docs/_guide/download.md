@@ -17,12 +17,12 @@ Unzip the download and drag **FS Whats** to Applications. This unofficial alpha 
 
 Already installed? Choose **FS Whats → Check for Updates…** to update through Sparkle.
 
-## Updating from alpha 10
+## Updating from alpha 11
 
 Use the existing app’s **Check for Updates…** command. Sparkle replaces the application bundle. Keep the account data and Keychain entries in place. After the restart, check **About FS Whats** for the new version.
 
-Alpha 11 lets you [edit an agent’s permissions](/agents/) without replacing its credential. Existing clients keep their original permissions. Direct sending requires a new grant. In the default list, check a chat to **exclude** it. Locked chats stay private.
+Refresh the [agent’s tool list](/agents/) after the restart. The old reply approval tool has been removed. Existing permissions are preserved. For direct sending, grant **Enviar mensajes directamente** only to a trusted client. For alerts, check **Clientes → Actualizar** while your agent is running.
 
 When background mode is enabled, open FS Whats from its menu bar icon. The menu also lets you change startup at login and check for updates.
 
-[Release notes and known limitations](https://github.com/gitlares/fs-whatsapp/releases/tag/fs-whats-v0.1.0-alpha.11)
+[Release notes and known limitations](https://github.com/gitlares/fs-whatsapp/releases/tag/fs-whats-v0.1.0-alpha.12)

@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 11 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.11/FS-Whats-0.1.0-alpha.11-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 12 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.12/FS-Whats-0.1.0-alpha.12-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -16,14 +16,13 @@ Connect a personal agent using [local MCP access](docs/_guide/agents.md). The se
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 11](packaging/release-notes/v0.1.0-alpha.11.md)
+## [Alpha 12](packaging/release-notes/v0.1.0-alpha.12.md)
 
-- **Connect and edit access.** In **Agents & MCP**, copy the local URL and authorize your client through OAuth. Double-click an existing client to edit its saved permissions. Authorize each account separately.
-- **Keep a conversation private.** Newly authorized accounts include eligible current and future chats by default. Check a chat to exclude it or enter a phone number before the first direct message.
-- **Choose when to preview.** Ask your agent to show a draft in your conversation. A client granted direct sending can send texts to authorized contacts and groups without another prompt. Selecting all permissions includes direct sending. Existing grants stay unchanged.
-- **Organize conversations.** Create and assign a local label in one operation. Review requests to block or unblock a WhatsApp contact in FS Whats.
+- **Send from the conversation.** A trusted agent with direct sending permission can send a message to an authorized chat without opening a confirmation window in FS Whats. Ask for a preview to review the recipient and text in the agent conversation first. Existing permissions stay unchanged.
+- **Check incoming alerts.** In **Agents & MCP → Clientes**, click **Actualizar** to see active inbox subscriptions or the most recent poll. Your client must stay active in the background and notify you. It can subscribe to inbox updates or repeat `wait_for_messages`.
+- **After updating**, refresh the agent’s tool list. Only requests to block or unblock a contact still use the native review panel.
 
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.10.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.11.md)
 
 ## Chats, notes and media
 

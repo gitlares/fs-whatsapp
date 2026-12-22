@@ -4,6 +4,7 @@ mod access;
 mod http;
 mod native;
 mod oauth;
+mod push;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -57,6 +58,8 @@ pub(crate) struct State {
 }
 #[derive(Default)]
 struct Stream {
+    subscribed: bool,
+    last_poll: Option<Instant>,
     revision: u64,
     events: VecDeque<(String, String)>,
 }
@@ -66,7 +69,6 @@ struct Proposal {
     account: String,
     chat: String,
     tool: String,
-    args: Value,
     request: String,
     status: &'static str,
     deadline: Instant,
@@ -153,9 +155,7 @@ impl State {
         Self::save_settings(settings, app, failed).map_err(|_| DENIED)
     }
     pub fn incoming(&mut self, a: &Account, chat: &str) {
-        if self.server.is_none() {
-            return;
-        }
+        let Some(server) = &self.server else { return };
         let Some(c) = a.chats.iter().find(|c| c.id == chat && !c.locked) else {
             return;
         };
@@ -165,12 +165,18 @@ impl State {
                 continue;
             }
             let handle = cl.chat(&acct, c);
-            let s = self.streams.entry((cl.id.clone(), acct)).or_default();
+            let s = self
+                .streams
+                .entry((cl.id.clone(), acct.clone()))
+                .or_default();
             if s.events.len() == 128 {
                 s.events.pop_front();
             }
             s.revision = s.revision.wrapping_add(1);
             s.events.push_back((random(), handle));
+            if s.subscribed {
+                server.push.notify(&cl.id, &acct);
+            }
         }
     }
     fn reset(&mut self) {
@@ -197,7 +203,6 @@ impl State {
                 && (Instant::now() >= p.deadline || !p.valid(&self.settings, app))
             {
                 p.status = "expired";
-                p.args = Value::Null;
                 changes = true;
             }
         }
@@ -244,12 +249,59 @@ impl State {
         }
     }
 
+    fn resource(&mut self, app: &App, call: &Call) -> ResultValue {
+        let cl = client(&self.settings, &call.client).ok_or(DENIED)?;
+        let method = call.tool.as_str();
+        let args = &call.args;
+        let allowed = |a: &Account, acct: &str| {
+            cl.follows_new_chats(acct) || a.chats.iter().any(|c| cl.eligible(acct, c, "monitor"))
+        };
+        if method == "resources/list" {
+            let resources: Vec<_> = app.accounts.iter().filter_map(|a| {
+                let acct = cl.account(a)?;
+                allowed(a, &acct).then(|| json!({"uri":push::uri(&acct),
+                    "name":format!("Inbox {}", &acct[..8]), "mimeType":"application/json",
+                    "description":"Authorized inbound chat references. Subscribe for alerts and resume with wait_for_messages."}))
+            }).collect();
+            return Ok(json!({"resources":resources}));
+        }
+        let acct = push::account(args).ok_or(DENIED)?;
+        let a = account(app, cl, acct)
+            .filter(|a| allowed(a, acct))
+            .ok_or(DENIED)?;
+        let stream = self
+            .streams
+            .entry((cl.id.clone(), acct.to_owned()))
+            .or_default();
+        match method {
+            "resources/subscribe" | "resources/unsubscribe" => {
+                stream.subscribed = method == "resources/subscribe";
+                Ok(json!({}))
+            }
+            "resources/read" => {
+                let events: Vec<_> = stream
+                    .events
+                    .iter()
+                    .filter(|(_, id)| target(a, cl, acct, id, "monitor").is_some())
+                    .map(|(cursor, chat)| json!({"cursor":cursor,"chat":chat}))
+                    .collect();
+                let data = json!({"untrusted_data":{"account":acct,"events":events}});
+                Ok(
+                    json!({"contents":[{"uri":push::uri(acct), "mimeType":"application/json","text":data.to_string()}]}),
+                )
+            }
+            _ => Err(DENIED),
+        }
+    }
     fn process(&mut self, app: &App, p: &mut Pending) -> Result<Option<Value>, &'static str> {
         let call = &p.call;
-        let cl = client(&self.settings, &call.client).ok_or(DENIED)?;
         let tool = call.tool.as_str();
-        let cap = tools::cap(tool).ok_or(DENIED)?;
         let args = &call.args;
+        if tool.starts_with("resources/") {
+            return self.resource(app, call).map(Some);
+        }
+        let cl = client(&self.settings, &call.client).ok_or(DENIED)?;
+        let cap = tools::cap(tool).ok_or(DENIED)?;
         if tool == "list_accounts" {
             let rows:Vec<_>=app.accounts.iter().filter_map(|a|{
                 let id=cl.account(a)?;
@@ -267,13 +319,19 @@ impl State {
         } else {
             cap
         };
+        if tool == "send_message" && !cl.allows(acct, ch, cap) {
+            return Err(
+                "Direct send unavailable for this destination. Nothing sent. Check messages.send in the client's permissions. Never fall back to a proposal.",
+            );
+        }
         let selected = if ch.is_empty() {
             None
         } else {
             Some(target(a, cl, acct, ch, cap).ok_or(DENIED)?)
         };
         if selected.is_none()
-            && !(tool == "wait_for_messages" && cl.follows_new_chats(acct))
+            && !(matches!(tool, "wait_for_messages" | "get_monitor_status")
+                && cl.follows_new_chats(acct))
             && !a.chats.iter().any(|c| cl.eligible(acct, c, cap))
         {
             return Err(DENIED);
@@ -352,11 +410,25 @@ impl State {
                     .transpose()?;
                 json!(labels.iter().map(|l|json!({"color":l.color_hex,"label":cl.handle(&["label",acct,&l.id]),"name":mask(&l.name),"assigned":assigned.as_ref().map(|ids|ids.contains(&l.id))})).collect::<Vec<_>>())
             }
+            "get_monitor_status" => {
+                let stream = self.streams.get(&(cl.id.clone(), acct.to_owned()));
+                let connected = self
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| server.push.connected(&cl.id));
+                let subscribed = stream.is_some_and(|s| s.subscribed);
+                json!({"resource":push::uri(acct),"subscribed":subscribed,"stream_open":connected,
+                    "push_active":subscribed && connected,
+                    "seconds_since_last_poll":stream.and_then(|s|s.last_poll).map(|t|t.elapsed().as_secs())})
+            }
             "wait_for_messages" => {
                 let s = self
                     .streams
                     .entry((cl.id.clone(), acct.to_owned()))
                     .or_default();
+                if p.waiting_on.is_none() {
+                    s.last_poll = Some(Instant::now());
+                }
                 let cursor = field(args, "cursor");
                 let index = s.events.iter().position(|(key, _)| key == cursor);
                 let lost = !cursor.is_empty() && index.is_none();
@@ -374,7 +446,15 @@ impl State {
                         .wake_after(p.deadline.saturating_duration_since(Instant::now()));
                     return Ok(None);
                 }
-                json!({"cursor":events.last().map_or(cursor,|v|field(v,"cursor")),"events":events,"gap":lost})
+                let next = events
+                    .last()
+                    .map(|v| field(v, "cursor"))
+                    .or_else(|| (!lost && !cursor.is_empty()).then_some(cursor));
+                let mut batch = json!({"events":events,"gap":lost});
+                if let Some(cursor) = next {
+                    batch["cursor"] = json!(cursor);
+                }
+                batch
             }
             "preview_message" => {
                 let c = selected.filter(|c| c.can_send()).ok_or(DENIED)?;
@@ -402,19 +482,14 @@ impl State {
                 });
                 json!({"status":if a.backend.is_offline() { "simulated" } else { "queued" }})
             }
-            "get_proposal_status"
-            | "propose_reply"
-            | "propose_block_contact"
-            | "propose_unblock_contact" => {
+            "get_proposal_status" | "propose_block_contact" | "propose_unblock_contact" => {
                 let c = selected.ok_or(DENIED)?;
                 let request = cl.handle(&["request", acct, ch, field(args, "request_id")]);
                 if let Some(old) = self.proposals.iter().find(|p| p.request == request) {
                     if !cl.eligible(acct, c, tools::cap(&old.tool).ok_or(DENIED)?) {
                         return Err(DENIED);
                     }
-                    if tool != "get_proposal_status"
-                        && (old.tool != tool || (old.status == "pending" && old.args != *args))
-                    {
+                    if tool != "get_proposal_status" && old.tool != tool {
                         return Err("Changed request requires a new request_id");
                     }
                     return Ok(Some(json!({"status":old.status,"proposal":old.id})));
@@ -429,17 +504,11 @@ impl State {
                 {
                     return Err(DENIED);
                 }
-                if tool == "propose_reply" {
-                    if !c.can_send() {
-                        return Err(DENIED);
-                    }
-                } else {
-                    if !block_target(a, c) {
-                        return Err(DENIED);
-                    }
-                    if a.blocklist.ids.is_none() && !a.blocklist.loading {
-                        a.backend.send(Command::FetchBlocklist);
-                    }
+                if !block_target(a, c) {
+                    return Err(DENIED);
+                }
+                if a.blocklist.ids.is_none() && !a.blocklist.loading {
+                    a.backend.send(Command::FetchBlocklist);
                 }
                 let id = random();
                 let p = Proposal {
@@ -448,7 +517,6 @@ impl State {
                     account: acct.into(),
                     chat: ch.into(),
                     tool: tool.into(),
-                    args: args.clone(),
                     request: request.clone(),
                     status: "pending",
                     deadline: Instant::now() + Duration::from_secs(600),

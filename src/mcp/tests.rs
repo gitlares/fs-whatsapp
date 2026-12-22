@@ -217,36 +217,43 @@ fn write_is_scoped_and_note_retries_are_idempotent() {
     );
 }
 #[test]
-fn review_bound_to_exact_request_and_expires() {
+fn old_proposal_tool_never_sends_or_opens_a_review() {
+    assert!(tools::cap("propose_reply").is_none());
+    assert!(
+        tools::catalog()
+            .iter()
+            .all(|t| t["name"] != "propose_reply")
+    );
+    let (_dir, app, mut s, id, ch) = fixture();
+    let (mut p, _rx) = pending(
+        "send_message",
+        json!({"account":id,"chat":ch,"text":"hello","request_id":"stale"}),
+    );
+    p.call.tool = "propose_reply".into();
+    assert!(s.process(&app, &mut p).is_err());
+    assert!(s.proposals.is_empty());
+    assert!(app.backend.take_demo_commands().is_empty());
+}
+#[test]
+fn expired_or_locked_contact_requests_never_apply() {
     let (_dir, mut app, mut s, id, ch) = fixture();
-    for (n, approved) in [false, true, true, true].into_iter().enumerate() {
-        let args = json!({"account":id,"chat":ch,"text":"hello","request_id":n.to_string()});
-        let a = call(&mut s, &app, "propose_reply", args.clone()).unwrap();
-        let b = call(&mut s, &app, "propose_reply", args).unwrap();
-        assert_eq!(a, b);
-        assert!(
-            call(
-                &mut s,
-                &app,
-                "propose_reply",
-                json!({"account":id,"chat":ch,"text":"changed","request_id":n.to_string()})
-            )
-            .is_err()
+    app.account_mut().blocklist.ids = Some(Default::default());
+    for n in 0..2 {
+        let args = json!({"account":id,"chat":ch,"request_id":n.to_string()});
+        let a = call(&mut s, &app, "propose_block_contact", args.clone()).unwrap();
+        assert_eq!(
+            a,
+            call(&mut s, &app, "propose_block_contact", args).unwrap()
         );
-        if n == 2 {
+        if n == 0 {
             s.proposals.back_mut().unwrap().deadline = Instant::now()
-        }
-        if n == 3 {
+        } else {
             app.account_mut().chats[0].locked = true
         }
-        s.resolve(&app, field(&a, "proposal"), approved);
         s.resolve(&app, field(&a, "proposal"), true);
+        assert_eq!(s.proposals.back().unwrap().status, "expired");
     }
-    let sent = app.backend.take_demo_commands();
-    assert!(
-        matches!(sent.as_slice(),[Command::SendText{chat,text,..}] if *chat==app.chats[0].id && text=="hello")
-    );
-    assert!(app.accounts[1].backend.take_demo_commands().is_empty());
+    assert!(app.backend.take_demo_commands().is_empty());
 }
 #[test]
 fn revocation_aborts_wait_and_lock_cancels_pending() {
@@ -299,7 +306,11 @@ fn authenticated_http_handshake() {
         resp
     };
     let origin = format!("http://{host}");
-    assert!(request(&host, "/mcp", &origin, &token, "initialize").contains("protocolVersion"));
+    let initialized = request(&host, "/mcp", &origin, &token, "initialize");
+    assert!(initialized.contains("protocolVersion"));
+    assert!(initialized.contains("\"subscribe\":true"));
+    assert!(initialized.contains("send_message"));
+    assert!(!request(&host, "/mcp", &origin, &token, "tools/list").contains("propose_reply"));
     assert!(request(&host, "/mcp", &origin, &token, "tools/list").contains("wait_for_messages"));
     assert!(request(&host, "/mcp", &origin, "invalid", "tools/list").contains("401 Unauthorized"));
     assert!(request("bad", "/mcp", &origin, &token, "ping").contains("403 Forbidden"));
@@ -349,7 +360,7 @@ fn external_actions_cannot_be_called_or_smuggled_into_a_reply() {
         assert!(tools::cap(tool).is_none());
     }
     assert!(!tools::valid(
-        "propose_reply",
+        "send_message",
         &json!({"account":"a","chat":"b","text":"test","request_id":"id","guests":["someone"]})
     ));
 }
@@ -403,7 +414,7 @@ fn same_chat_id_in_two_authorized_accounts_does_not_cross_workers() {
         excluded: None,
         phone_hints: HashMap::new(),
         chats: [target.clone()].into(),
-        caps: ["draft".to_owned(), "read".to_owned()].into(),
+        caps: ["messages.send".to_owned(), "read".to_owned()].into(),
     });
     let chat_id = other.chats[0].id.clone();
     other.conversations.get_mut(&chat_id).unwrap().messages[0].content = Content::text("Secondary");
@@ -433,14 +444,14 @@ fn same_chat_id_in_two_authorized_accounts_does_not_cross_workers() {
     )
     .unwrap();
     assert_eq!(rows[0]["text"], "Secondary");
-    let draft = call(
+    call(
         &mut state,
         &app,
-        "propose_reply",
+        "send_message",
         json!({"account":second,"chat":target,"text":"OK","request_id":"sample"}),
     )
     .unwrap();
-    state.resolve(&app, field(&draft, "proposal"), true);
+    assert!(state.proposals.is_empty());
     assert!(app.account().backend.take_demo_commands().is_empty());
     assert!(
         matches!(app.accounts[1].backend.take_demo_commands().as_slice(),[Command::SendText{text,..}] if text=="OK")
@@ -842,4 +853,129 @@ fn oauth_browser_approval_pkce_and_list_accounts_without_manual_token() {
     assert_eq!(prompts, 2);
     assert_eq!(s.settings.clients.len(), 2);
     assert!(app.backend.take_demo_commands().is_empty());
+}
+
+#[test]
+fn inbox_subscription_pushes_only_an_account_hint_and_stops_on_revocation() {
+    use std::io::{BufRead, BufReader};
+    let (_dir, mut app, mut s, id, ch) = fixture();
+    s.configure(&app).unwrap();
+    let port = s.server.as_ref().unwrap().port;
+    let token = s.settings.clients[0].token();
+    let host = format!("127.0.0.1:{port}");
+    let connect = |method: &str, body: &str, bearer: &str| {
+        let mut socket = std::net::TcpStream::connect(&host).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let packet = format!(
+            "{method} /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(packet.as_bytes()).unwrap();
+        BufReader::new(socket)
+    };
+    let mut denied = String::new();
+    connect("GET", "", "bad").read_line(&mut denied).unwrap();
+    assert!(denied.contains("401"));
+    let mut events = connect("GET", "", &token);
+    let mut line = String::new();
+    events.read_line(&mut line).unwrap();
+    assert!(line.contains("200 OK"));
+    let rpc = |state: &mut State, app: &App, method: &str, params: Value| {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let mut socket = connect("POST", &body, &token);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let server = state.server.as_mut().unwrap();
+            if !server.rx.is_empty() {
+                state.tick(app);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut raw = String::new();
+        socket.read_to_string(&mut raw).unwrap();
+        serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let resources = rpc(&mut s, &app, "resources/list", json!({}));
+    let rows = resources["result"]["resources"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let uri = &rows[0]["uri"];
+    assert_eq!(uri, &push::uri(&id));
+    let args = json!({"uri":uri});
+    let other = s.settings.clients[0].account(&app.accounts[1]).unwrap();
+    assert!(
+        rpc(
+            &mut s,
+            &app,
+            "resources/subscribe",
+            json!({"uri":push::uri(&other)})
+        )["error"]
+            .is_object()
+    );
+    assert_eq!(
+        rpc(&mut s, &app, "resources/subscribe", args.clone())["result"],
+        json!({})
+    );
+    let status = |s: &mut State, app: &App| {
+        call(s, app, "get_monitor_status", json!({"account":id})).unwrap()
+    };
+    assert_eq!(status(&mut s, &app)["push_active"], true);
+    for chat in &app.chats[1..] {
+        s.incoming(app.account(), &chat.id)
+    }
+    assert!(s.streams.values().all(|stream| stream.events.is_empty()));
+    s.incoming(app.account(), &app.chats[0].id);
+    loop {
+        line.clear();
+        assert!(events.read_line(&mut line).unwrap() > 0);
+        if let Some(payload) = line.strip_prefix("data: ") {
+            assert_eq!(
+                serde_json::from_str::<Value>(payload).unwrap(),
+                json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}})
+            );
+            break;
+        }
+    }
+    let snapshot = rpc(&mut s, &app, "resources/read", args.clone());
+    let data: Value =
+        serde_json::from_str(field(&snapshot["result"]["contents"][0], "text")).unwrap();
+    assert_eq!(data["untrusted_data"]["events"][0]["chat"], ch);
+    assert_eq!(app.chats[0].unread, 3);
+    assert!(app.backend.take_demo_commands().is_empty());
+    app.account_mut().chats[0].locked = true;
+    assert!(rpc(&mut s, &app, "resources/read", args.clone())["error"].is_object());
+    app.account_mut().chats[0].locked = false;
+    assert_eq!(
+        rpc(&mut s, &app, "resources/unsubscribe", args.clone())["result"],
+        json!({})
+    );
+    assert_eq!(status(&mut s, &app)["push_active"], false);
+    s.incoming(app.account(), &app.chats[0].id);
+    s.revoke(&app, "a").unwrap();
+    let mut rest = String::new();
+    events.read_to_string(&mut rest).unwrap();
+    assert!(!rest.contains("data: "));
+    assert!(!s.server.as_ref().unwrap().push.connected("a"));
+}
+
+#[test]
+fn idle_poll_never_returns_an_invalid_empty_cursor_or_repeats_a_gap() {
+    let (_dir, app, mut s, id, _) = fixture();
+    for cursor in [None, Some("expired")] {
+        let mut args = json!({"account":id});
+        if let Some(c) = cursor {
+            args["cursor"] = json!(c)
+        }
+        let (mut p, _rx) = pending("wait_for_messages", args);
+        p.deadline = Instant::now();
+        let batch = s.process(&app, &mut p).unwrap().unwrap();
+        assert!(batch["cursor"].is_null());
+        assert_eq!(batch["gap"], cursor.is_some());
+    }
+    let status = call(&mut s, &app, "get_monitor_status", json!({"account":id})).unwrap();
+    assert!(status["seconds_since_last_poll"].is_number());
+    assert_eq!(status["push_active"], false);
 }

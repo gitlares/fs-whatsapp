@@ -1,5 +1,10 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.12](packaging/release-notes/v0.1.0-alpha.12.md) · Sparkle build 12
+
+- Direct message requests use `send_message`. Preview drafts inside the agent conversation on request. Only block and unblock requests still open an approval in FS Whats. Existing grants remain unchanged.
+- Subscribe to authorized inbox updates over MCP. Check listening activity in **Clientes** or with `get_monitor_status`. Clients without subscriptions can keep polling after an idle timeout.
+
 ## [0.1.0-alpha.11](packaging/release-notes/v0.1.0-alpha.11.md) · Sparkle build 11
 
 - Connect a local MCP client with clearer OAuth approval and cancellation feedback. Edit saved permissions in place, select all permissions per account and exclude direct chats by phone number before the first message.

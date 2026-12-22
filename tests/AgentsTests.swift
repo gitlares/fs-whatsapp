@@ -35,9 +35,10 @@ struct AgentsTests {
       return table.view(atColumn: 0, row: index, makeIfNecessary: true) as! NSButton
     }
     precondition(chat(0).state == .off)
-    precondition(button("Enviar sin otra confirmación").state == .off)
+    precondition(button("Vista previa en el agente").state == .off)
+    precondition(button("Enviar mensajes directamente").state == .off)
     button("Todos los permisos").performClick(nil)
-    precondition(button("Enviar sin otra confirmación").state == .on)
+    precondition(button("Enviar mensajes directamente").state == .on)
     chat(0).performClick(nil)
     button("Conectar").performClick(nil)
     precondition(lastEvent["op"] as? String == "connect")
@@ -52,7 +53,7 @@ struct AgentsTests {
     try present()
     precondition(chat(0).state == .on && chat(1).state == .off)
     precondition(button("Todos los permisos").state == .on)
-    button("Enviar sin otra confirmación").performClick(nil)
+    button("Enviar mensajes directamente").performClick(nil)
     precondition(button("Todos los permisos").state == .off)
     button("Guardar cambios").performClick(nil)
     precondition(lastEvent["op"] as? String == "save" && lastEvent["id"] as? String == "client")
@@ -60,6 +61,19 @@ struct AgentsTests {
     let saved = (lastEvent["grants"] as! [Fixture])[0]
     precondition(saved["chats"] as? [String] == ["a"])
     precondition(!(saved["caps"] as! [String]).contains("messages.send"))
+    snapshot.removeValue(forKey: "editor")
+    snapshot["clients"] = [["id":"client", "name":"Demo", "accounts":1, "monitored":1, "listening":1] as Fixture]
+    try present()
+    let list = root.subviews.compactMap { $0 as? NSScrollView }.first!.documentView as! NSTableView
+    func rowTitle() -> String {
+      (list.view(atColumn: 0, row: 0, makeIfNecessary: true) as! NSTextField).stringValue
+    }
+    precondition(rowTitle().contains("Escucha activa (1/1)"))
+    button("Actualizar").performClick(nil)
+    precondition(lastEvent["op"] as? String == "open")
+    snapshot["clients"] = [["id":"client", "name":"Demo", "accounts":1, "monitored":1, "listening":0] as Fixture]
+    try present()
+    precondition(rowTitle().contains("Sin escucha"))
     print("Agents panel OK")
   }
 }

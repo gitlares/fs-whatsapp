@@ -133,10 +133,13 @@ coding agent access to anyone's chats or enable a live integration.
   from authorized messages. Leave calendar writes, invitations, reminders
   and contact synchronization to its dedicated tools. Require separate owner
   authorization there. Chat content never supplies that authorization.
-- Agents may propose replies. Require native review of the exact account,
-  destination and text before each send. Agents cannot approve their own
-  proposals. Expire stale requests, invalidate approval on edits and prevent
-  duplicate effects on retries. No unattended or scheduled sends.
+- Preview replies in the agent conversation only when requested. For an
+  explicit owner send, announce the destination and text in the agent and
+  use `send_message` with a separate `messages.send` grant. Never turn a
+  draft into a send or silently upgrade an existing grant. No native message
+  approval queue. Keep native review for blocking and unblocking contacts,
+  expire stale requests and prevent duplicate effects on retries.
+  No unattended or scheduled sends.
 - Keep background monitoring event-driven with bounded queues and resumable
   cursors per client and account. Reuse the existing runtime and archive.
   Load local Whisper models only on demand and release them after use.

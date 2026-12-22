@@ -57,7 +57,6 @@ impl Proposal {
             tools::cap(&self.tool).unwrap_or("invalid"),
         )
         .is_some_and(|c| match self.tool.as_str() {
-            "propose_reply" => c.can_send(),
             "propose_block_contact" | "propose_unblock_contact" => block_target(a, c),
             _ => false,
         })
@@ -367,6 +366,9 @@ impl State {
         self.editing = None;
         self.pending.retain(|p| p.call.client != id);
         self.streams.retain(|(key, _), _| key != id);
+        if let Some(s) = &self.server {
+            s.push.close(id);
+        }
         self.proposals.retain(|p| p.client != id);
         Ok(())
     }
@@ -377,6 +379,9 @@ impl State {
         let old = self.settings.clients.remove(i);
         self.pending.retain(|p| p.call.client != id);
         self.streams.retain(|(key, _), _| key != id);
+        if let Some(s) = &self.server {
+            s.push.close(id);
+        }
         self.proposals.retain(|p| p.client != id);
         self.handles.clear();
         if let Some(s) = &self.server {
@@ -597,18 +602,6 @@ impl State {
             p.status = "expired";
         } else if !approved {
             p.status = "rejected";
-        } else if p.tool == "propose_reply" {
-            let cl = client(&self.settings, &p.client).unwrap();
-            let a = account(app, cl, &p.account).unwrap();
-            let c = target(a, cl, &p.account, &p.chat, "draft").unwrap();
-            p.status = "queued";
-            a.backend.send(Command::SendText {
-                chat: c.id.clone(),
-                text: field(&p.args, "text").into(),
-                quoting: None,
-                mentions: vec![],
-                preview: None,
-            });
         } else {
             let cl = client(&self.settings, &p.client).unwrap();
             let a = account(app, cl, &p.account).unwrap();
@@ -635,7 +628,6 @@ impl State {
                 });
             }
         }
-        p.args = Value::Null;
     }
     pub(super) fn present(&mut self, app: &App, token: Option<String>, status: &str) {
         if self.ui_key.is_empty() {
@@ -652,13 +644,35 @@ impl State {
             .settings
             .clients
             .iter()
-            .map(|c| json!({"id":c.id,"name":c.name,"remote":c.remote,"accounts":c.scopes.len()}))
+            .map(|c| {
+                let push = self
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.push.connected(&c.id));
+                let mut listening = 0;
+                let mut last_poll = None;
+                let mut monitored = 0;
+                for grant in c.scopes.iter().filter(|g| g.caps.contains("monitor")) {
+                    monitored += 1;
+                    let Some(stream) = self.streams.get(&(c.id.clone(), grant.account.clone()))
+                    else {
+                        continue;
+                    };
+                    if push && stream.subscribed {
+                        listening += 1;
+                    }
+                    last_poll = last_poll.max(stream.last_poll);
+                }
+                json!({"id":c.id,"name":c.name,"remote":c.remote,"accounts":c.scopes.len(),
+                    "listening":listening,"monitored":monitored,
+                    "lastPoll":last_poll.map(|t|t.elapsed().as_secs())})
+            })
             .collect();
         let pending:Vec<_>=self.proposals.iter().filter(|p|p.status=="pending").filter_map(|p|{
             let cl=client(&self.settings,&p.client)?;
             let a=account(app,cl,&p.account)?;
             let c=target(a,cl,&p.account,&p.chat,tools::cap(&p.tool)?)?;
-            Some(json!({"id":p.id,"agent":cl.name,"account":a.me_name,"number":a.me.as_deref().and_then(crate::model::phone_of),"target":c.name,"phone":c.phone(),"args":p.args,"tool":p.tool}))
+            Some(json!({"id":p.id,"agent":cl.name,"account":a.me_name,"number":a.me.as_deref().and_then(crate::model::phone_of),"target":c.name,"phone":c.phone(),"tool":p.tool}))
         }).collect();
         send(
             json!({"editor":self.editing.as_deref().and_then(|id|self.editor(app,id)),"clients":clients,"accounts":accounts,"capabilities":tools::CAPS,
