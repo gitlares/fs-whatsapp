@@ -243,15 +243,7 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
             gettext(locale, "Settings…").as_ref(),
             Some("Super+Comma"),
         ),
-        &item(
-            "agents",
-            if matches!(locale, crate::i18n::Locale::Spanish) {
-                "Agentes y MCP…"
-            } else {
-                "Agents & MCP…"
-            },
-            None,
-        ),
+        &item("agents", "Agents & MCP…", None),
         &Native::separator(),
         &Native::services(None),
         &Native::separator(),

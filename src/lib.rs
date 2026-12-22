@@ -44,6 +44,7 @@ pub mod nav;
 pub use fs_whats_core::new_group;
 pub mod notify;
 pub use fs_whats_core::opener;
+pub use fs_whats_core::outgoing;
 pub use fs_whats_core::paths;
 pub use fs_whats_core::privacy;
 pub use fs_whats_core::proxy;

@@ -1,5 +1,12 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.15](packaging/release-notes/v0.1.0-alpha.15.md) · Sparkle build 15
+
+- Send photos, videos, GIFs and files from ChatGPT with `send_media`, under the new **Send photos, videos and files** permission. Existing clients do not gain it.
+- Agents with the new profile photo permission can see the picture of an authorized contact or group with `get_profile_photo`. Pictures from `get_attachment` also arrive as images.
+- The Agents & MCP window is in English, groups permissions by task, hides the setup once it is done and stays above the chats window.
+- **Paste** in the message field's right-click menu now works with copied pictures and files.
+
 ## [0.1.0-alpha.14](packaging/release-notes/v0.1.0-alpha.14.md) · Sparkle build 14
 
 - Photos, albums, carousels, videos, files and stickers always open from their message and return to it, whether opened by click, menu, key or after a download.

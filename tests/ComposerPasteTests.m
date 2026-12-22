@@ -44,7 +44,18 @@ int main(void) {
         copy(nil, nil, YES);
         [text paste:nil];
         expect(pictures == 2 && [text.string isEqualToString:@"celda\ndos"], "a picture alone is a picture");
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@""];
+        expect([text validateMenuItem:item], "the menu offers to paste a picture");
+        [board clearContents];
+        [board writeObjects:@[[NSURL fileURLWithPath:@"/bin/ls"]]];
+        expect([text validateMenuItem:item], "the menu offers to paste a file");
+        [text paste:nil];
+        expect(pictures == 3 && [text.string isEqualToString:@"celda\ndos"], "a file is attached");
+        [board clearContents];
+        expect(![text validateMenuItem:item], "an empty clipboard offers nothing");
         text.editable = NO;
+        copy(nil, nil, YES);
+        expect(![text validateMenuItem:item], "a read-only field offers nothing");
         copy(@"no", nil, NO);
         [text paste:nil];
         expect([text.string isEqualToString:@"celda\ndos"], "a read-only field stays as it is");

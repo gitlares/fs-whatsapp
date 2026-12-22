@@ -27,6 +27,8 @@ struct Receiver {
     status: Arc<AtomicU16>,
     echo: Arc<AtomicBool>,
     delay: Arc<std::sync::atomic::AtomicU64>,
+    /// What a file link on this receiver serves.
+    file: Arc<Mutex<Vec<u8>>>,
 }
 impl Receiver {
     fn start(runtime: &tokio::runtime::Runtime) -> Self {
@@ -39,17 +41,27 @@ impl Receiver {
             status: Arc::new(200.into()),
             echo: Arc::new(true.into()),
             delay: Arc::default(),
+            file: Arc::default(),
         };
         let (seen, status) = (receiver.seen.clone(), receiver.status.clone());
         let (echo, delay) = (receiver.echo.clone(), receiver.delay.clone());
+        let file = receiver.file.clone();
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (seen, status) = (seen.clone(), status.clone());
                 let (echo, delay) = (echo.clone(), delay.clone());
+                let file = file.clone();
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                     let (seen, status) = (seen.clone(), status.clone());
                     let (echo, delay) = (echo.clone(), delay.clone());
+                    let file = file.clone();
                     async move {
+                        if request.method() == "GET" {
+                            return Response::builder()
+                                .status(status.load(Ordering::Relaxed))
+                                .header("location", "https://receiver.example.com/")
+                                .body(Full::new(Bytes::from(file.lock().unwrap().clone())));
+                        }
                         let headers = request
                             .headers()
                             .iter()
@@ -449,6 +461,122 @@ fn the_tunnel_announces_events_and_other_clients_keep_what_they_had() {
     let request = b.request(json!({}));
     assert_eq!(b.rpc("events/subscribe", request)["error"]["code"], -32012);
     assert_eq!(b.receiver.challenges(), 0);
+}
+
+#[test]
+fn chatgpt_sends_a_file_once_with_its_own_grant() {
+    let mut b = Bench::new();
+    let listed = b.rpc("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|t| t["name"] == "send_media").unwrap();
+    assert_eq!(tool["_meta"]["openai/fileParams"], json!(["file"]));
+    assert!(
+        tools::catalog(false)
+            .iter()
+            .all(|t| t["name"] != "send_media")
+    );
+
+    let picture = image::RgbImage::new(4, 4);
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    *b.receiver.file.lock().unwrap() = png.into_inner();
+    let link = format!("https://lab.test:{}/file", b.receiver.port);
+    let ask = |b: &Bench, link: &str, request: &str| {
+        json!({"name":"send_media","arguments":{"account":b.account,"chat":b.chat,"caption":"Hola",
+            "file":{"download_url":link,"file_id":"file_1","file_name":"cat.png"},"request_id":request}})
+    };
+    let data = |answer: &Value| answer["result"]["structuredContent"]["untrusted_data"].clone();
+    // Sending text does not include sending files.
+    b.grant().caps.remove(tools::FILES);
+    b.grant().caps.insert("messages.send".into());
+    let request = ask(&b, &link, "1");
+    assert_eq!(
+        b.rpc("tools/call", request.clone())["result"]["isError"],
+        true
+    );
+    b.grant().caps.insert(tools::FILES.into());
+    // Links elsewhere, redirects and errors send nothing and can be retried.
+    for (url, status, reason) in [
+        ("https://example.com/cat.png", 200, "example.com"),
+        ("http://files.oaiusercontent.com/cat.png", 200, "valid"),
+        (link.as_str(), 302, "302"),
+        (link.as_str(), 403, "403"),
+    ] {
+        b.receiver.status.store(status, Ordering::Relaxed);
+        let request = ask(&b, url, "1");
+        let answer = data(&b.rpc("tools/call", request));
+        assert_eq!(answer["status"], "not_sent", "{url}");
+        assert!(
+            answer["reason"].as_str().unwrap().contains(reason),
+            "{answer}"
+        );
+    }
+    assert!(b.app.backend.take_demo_commands().is_empty());
+    b.receiver.status.store(200, Ordering::Relaxed);
+    let answer = data(&b.rpc("tools/call", request.clone()));
+    assert_eq!(answer["type"], "image/png");
+    let sent = b.app.backend.take_demo_commands();
+    assert!(
+        matches!(sent.as_slice(), [Command::SendAttachment { chat, file, caption: Some(caption) }]
+            if *chat == b.app.chats[0].id && file.name == "cat.png" && caption == "Hola"),
+    );
+    // ChatGPT may deliver the same request twice.
+    assert_eq!(b.rpc("tools/call", request)["result"]["isError"], true);
+    assert!(b.app.backend.take_demo_commands().is_empty());
+}
+
+#[test]
+fn a_grant_withdrawn_during_a_download_sends_nothing() {
+    let mut b = Bench::new();
+    b.grant().caps.insert(tools::FILES.into());
+    *b.receiver.file.lock().unwrap() = b"%PDF-1.7".to_vec();
+    let link = format!("https://lab.test:{}/file", b.receiver.port);
+    let (answer, _rx) = tokio::sync::oneshot::channel();
+    let mut p = Pending::new(Call {
+        answer,
+        client: b.s.settings.clients[0].id.clone(),
+        tool: "send_media".into(),
+        args: json!({"account":b.account,"chat":b.chat,"request_id":"1",
+            "file":{"download_url":link,"file_id":"file_1"}}),
+    });
+    assert!(matches!(b.s.process(&b.app, &mut p), Ok(None)));
+    b.grant().caps.remove(tools::FILES);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(b.s.process(&b.app, &mut p).is_err());
+    assert!(b.app.backend.take_demo_commands().is_empty());
+}
+
+#[test]
+fn a_profile_photo_arrives_as_a_picture() {
+    let mut b = Bench::new();
+    b.grant().caps.insert(tools::PHOTOS.into());
+    let account = b.app.account_mut();
+    let folder = account.dirs.avatar_cache_dir();
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("one.png");
+    image::RgbImage::new(2, 2).save(&file).unwrap();
+    let id = account.chats[0].id.clone();
+    account.avatars_full.insert(id, Some(file.clone()));
+    let cl = &b.s.settings.clients[0];
+    let account = cl.account(b.app.account()).unwrap();
+    let chat = cl.chat(&account, &b.app.chats[0]);
+    let answer = b.rpc(
+        "tools/call",
+        json!({"name":"get_profile_photo","arguments":{"account":account,"chat":chat}}),
+    );
+    let content = &answer["result"]["content"];
+    let encoded = STANDARD.encode(std::fs::read(file).unwrap());
+    assert_eq!(
+        content[1],
+        json!({"type":"image","mimeType":"image/png","data":encoded})
+    );
+    // The bytes are not repeated where a model would read them as text.
+    assert!(!content[0].to_string().contains(&encoded));
+    assert!(
+        !answer["result"]["structuredContent"]
+            .to_string()
+            .contains(&encoded)
+    );
 }
 
 #[test]

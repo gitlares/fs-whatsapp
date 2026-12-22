@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+pub(super) const BUSY_NOW: &str = "Media busy";
 static BUSY: AtomicBool = AtomicBool::new(false);
 struct Slot;
 impl Drop for Slot {
@@ -22,7 +23,7 @@ pub(super) fn start(
     wake: crate::backend::Waker,
 ) -> Result<mpsc::Receiver<ResultValue>, &'static str> {
     if BUSY.swap(true, Ordering::AcqRel) {
-        return Err("Media busy");
+        return Err(BUSY_NOW);
     }
     let slot = Slot;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -36,6 +37,45 @@ pub(super) fn start(
         })
         .map_err(|_| DENIED)?;
     Ok(rx)
+}
+/// The kind of picture a model can be shown, by content and never by name.
+fn picture(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => Some("image/png"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+/// Brings one file at a time, so that several never pile up in memory.
+pub(super) async fn fetch(
+    http: &reqwest::Client,
+    file: &Value,
+    gif: bool,
+) -> Result<crate::outgoing::Attachment, String> {
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _turn = ONE.acquire().await.map_err(|_| DENIED)?;
+    let bytes = webhook::download(http, field(file, "download_url")).await?;
+    let hint = |key: &str| field(file, key).to_owned();
+    let (name, mime) = (hint("file_name"), hint("mime_type"));
+    tokio::task::spawn_blocking(move || crate::outgoing::prepare(bytes, &name, &mime, gif))
+        .await
+        .map_err(|_| DENIED)?
+        .map_err(str::to_owned)
 }
 fn read(
     path: &Path,
@@ -62,7 +102,11 @@ fn read(
         return Err("File exceeds 2 MiB");
     }
     if !transcribe {
-        return Ok(json!({"base64":base64::engine::general_purpose::STANDARD.encode(bytes)}));
+        let mut file = json!({"base64":base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        if let Some(kind) = picture(&bytes) {
+            file["mime_type"] = json!(kind);
+        }
+        return Ok(file);
     }
     let model = model
         .filter(|m| m.is_file())

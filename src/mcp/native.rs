@@ -339,7 +339,7 @@ impl State {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                if tools::CAPS.contains(&cap) && (cap != tools::EVENTS || cl.tunnel()) {
+                if tools::CAPS.contains(&cap) && (!tools::REMOTE.contains(&cap) || cl.tunnel()) {
                     grant.caps.insert(cap.to_owned());
                 }
             }
@@ -511,7 +511,7 @@ impl State {
         {
             self.connection = None;
             if self.panel {
-                self.present(app, "La solicitud de conexión caducó.");
+                self.present(app, "The connection request expired.");
             }
         }
         while let Some(request) = self
@@ -555,16 +555,16 @@ impl State {
                     let status = match result {
                         Ok(id) => {
                             if tx.send(id).is_ok() {
-                                "Agente conectado."
+                                "Agent connected."
                             } else {
                                 if let Some(id) = self.settings.clients.last().map(|c| c.id.clone())
                                 {
                                     let _ = self.revoke(app, &id);
                                 }
-                                "La conexión caducó."
+                                "The connection request expired."
                             }
                         }
-                        Err(_) => "No se pudo conectar. Revisa la cuenta y los permisos.",
+                        Err(_) => "Could not connect. Check the account and permissions.",
                     };
                     if self.panel {
                         self.present(app, status);
@@ -594,7 +594,8 @@ impl State {
                     self.panel = false;
                     continue;
                 }
-                "open" => {}
+                "open" => self.front = true,
+                "refresh" => {}
                 "enable" => {
                     self.settings.enabled = v["value"] == true;
                     self.failed = (if self.settings.enabled {
@@ -621,29 +622,27 @@ impl State {
                         if v["op"] == "connect" && p.launcher == tunnel::LAUNCHER {
                             if self.register(app, &v, p.launcher.clone()).is_err() {
                                 self.connection = Some(p);
-                                status = "Revisa los permisos y acepta el modelo remoto antes de conectar.";
+                                status =
+                                    "Check the permissions and accept that OpenAI processes them.";
                             } else {
                                 self.tunnel_request = None;
                                 self.settings.tunnel.person = None;
-                                status = "ChatGPT autorizado.";
+                                status = "ChatGPT can now use the chats you chose.";
                             }
                         } else if v["op"] == "connect" {
                             if self.parse_grants(app, &self.owner(), &v).is_err() {
                                 self.connection = Some(p);
-                                self.present(
-                                    app,
-                                    "Revisa los permisos y las cuentas antes de conectar.",
-                                );
+                                self.present(app, "Check the permissions and accounts first.");
                                 continue;
                             }
                             status = if p.approval.send(Ok(v)).is_ok() {
-                                "Autorizado. Esperando a que el agente complete la conexión…"
+                                "Approved. Waiting for the agent…"
                             } else {
-                                "El agente dejó de esperar. Vuelve a iniciar la conexión desde el agente."
+                                "The agent stopped waiting. Start it again."
                             };
                         } else {
                             let _ = p.approval.send(Err("Declined in FS Whats."));
-                            status = "Conexión denegada.";
+                            status = "Not connected.";
                         }
                     }
                 }
@@ -651,14 +650,14 @@ impl State {
                     if self.unlock_clients(app).is_ok() && self.editor(app, id).is_some() {
                         self.editing = Some(id.to_owned());
                     } else {
-                        status = "No se pudieron cargar los permisos. Comprueba el Llavero y las cuentas vinculadas.";
+                        status = "Could not load the permissions. Check Keychain Access and the linked accounts.";
                     }
                 }
                 "cancel_edit" if self.editing.as_deref() == Some(id) => self.editing = None,
                 "save" if self.connection.is_none() => {
                     status = match self.update_grants(app, id, &v) {
-                        Ok(()) => "Permisos guardados. La conexión sigue activa.",
-                        Err(_) => "No se guardaron los cambios. Revisa las cuentas y los permisos.",
+                        Ok(()) => "Permissions saved.",
+                        Err(_) => "Not saved. Check the accounts and permissions.",
                     };
                 }
                 "revoke" => {
@@ -696,7 +695,7 @@ impl State {
                         if self.unlock_clients(app).is_ok() && self.editor(app, &id).is_some() {
                             self.editing = Some(id);
                         } else {
-                            status = "No se pudieron cargar los permisos. Comprueba el Llavero y las cuentas vinculadas.";
+                            status = "Could not load the permissions. Check Keychain Access and the linked accounts.";
                         }
                     } else {
                         let (approval, kept) = tokio::sync::oneshot::channel();
@@ -712,9 +711,9 @@ impl State {
                 }
                 "tunnel_ping" if events::TESTING => {
                     status = if self.ping(app) == 0 {
-                        "Nadie escucha test.ping. Pide primero a ChatGPT que se suscriba."
+                        "Nothing listens to test.ping. Ask ChatGPT to subscribe first."
                     } else {
-                        "Prueba enviada. Pulsa Actualizar para ver el resultado."
+                        "Test sent."
                     };
                     self.pump(app);
                 }
@@ -789,12 +788,12 @@ impl State {
         let mut config = self.settings.tunnel.clone();
         config.id = field(v, "tunnel").trim().to_owned();
         if !tunnel::valid_id(&config.id) {
-            return "El ID del túnel no es válido. Cópialo completo desde Platform.";
+            return "That tunnel ID is not valid. Copy all of it from OpenAI Platform.";
         }
         let key = field(v, "key").trim();
         if !key.is_empty() {
             if key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-                return "La clave API no es válida.";
+                return "That API key is not valid.";
             }
             if demo(app) && !live_demo() {
                 self.demo_key = Some(key.to_owned());
@@ -802,7 +801,7 @@ impl State {
                 .and_then(|e| e.set_secret(key.as_bytes()))
                 .is_err()
             {
-                return "No se pudo guardar la clave en el Llavero.";
+                return "Could not save the key in your Keychain.";
             }
             config.keyed = true;
         }
@@ -813,7 +812,7 @@ impl State {
         if self.save(app).is_err() {
             return "Could not save settings";
         }
-        "Configuración del túnel guardada."
+        "Saved."
     }
     /// Disconnects ChatGPT and leaves nothing of the connection on this Mac.
     pub(super) fn forget_tunnel(&mut self, app: &App) -> &'static str {
@@ -823,7 +822,7 @@ impl State {
         let ours = self.settings.clients.iter().filter(|c| c.tunnel());
         for id in ours.map(|c| c.id.clone()).collect::<Vec<_>>() {
             if self.revoke(app, &id).is_err() {
-                return "No se pudieron retirar los permisos de ChatGPT.";
+                return "Could not remove ChatGPT's permissions.";
             }
         }
         let mut gone = true;
@@ -841,9 +840,9 @@ impl State {
             return "Could not save settings";
         }
         if gone {
-            "ChatGPT desconectado. Se borraron la clave y las suscripciones."
+            "ChatGPT disconnected. The key and alerts were deleted."
         } else {
-            "ChatGPT desconectado, pero el Llavero no dejó borrar la clave. Bórrala desde Acceso a Llaveros."
+            "ChatGPT disconnected, but the key could not be deleted. Delete it in Keychain Access."
         }
     }
     pub(super) fn resolve(&mut self, app: &App, id: &str, approved: bool) {
@@ -866,10 +865,7 @@ impl State {
             if !a.blocklist.editable() || a.blocklist.failed {
                 a.backend.send(Command::FetchBlocklist);
                 if self.panel {
-                    self.present(
-                        app,
-                        "Actualizando los contactos bloqueados. Vuelve a revisar la solicitud.",
-                    );
+                    self.present(app, "Updating blocked contacts. Review the request again.");
                 }
                 return;
             }
@@ -932,9 +928,9 @@ impl State {
         send(
             json!({"tunnel":self.tunnel_summary(app),"editor":self.editing.as_deref().and_then(|id|self.editor(app,id)),"clients":clients,"accounts":accounts,"capabilities":tools::CAPS,
             "running":self.server.is_some(),"model":self.settings.model.as_ref().and_then(|m|m.file_name()?.to_str()),
-            "error":if self.failed{"No se pudo abrir el Llavero o iniciar el acceso MCP."}else{status},
+            "error":if self.failed{"Could not open the Keychain or start agent access."}else{status},
             "connection":self.connection.as_ref().map(|p|json!({"id":p.id,"name":p.name,"launcher":p.launcher,"tunnel":p.launcher==tunnel::LAUNCHER})),
-            "pending":pending,"demo":demo(app)}),
+            "front":std::mem::take(&mut self.front),"pending":pending,"demo":demo(app)}),
         );
     }
     fn tunnel_summary(&self, app: &App) -> Value {

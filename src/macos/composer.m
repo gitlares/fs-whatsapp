@@ -224,12 +224,26 @@ bool fs_clipboard_is_text(void) { return FSBoardIsText(NSPasteboard.generalPaste
 - (NSArray<NSPasteboardType> *)acceptableDragTypes { return @[NSPasteboardTypeString]; }
 - (NSArray<NSPasteboardType> *)readablePasteboardTypes { return @[NSPasteboardTypeString]; }
 
-- (void)paste:(id)sender {
-    NSPasteboard *board = self.board ?: NSPasteboard.generalPasteboard;
+// Whether the clipboard goes to the attachments and not into the text.
+static BOOL FSBoardAttaches(NSPasteboard *board) {
     BOOL files = [board canReadObjectForClasses:@[NSURL.class]
                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     BOOL image = [board availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF, @"public.jpeg"]] != nil;
-    if (files || (image && !FSBoardIsText(board))) {
+    return files || (image && !FSBoardIsText(board));
+}
+
+// AppKit only offers Paste for the types the text itself reads.
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+    SEL action = item.action;
+    if ((action == @selector(paste:) || action == @selector(pasteAsPlainText:) || action == @selector(pasteAsRichText:)) &&
+        self.isEditable && FSBoardAttaches(self.board ?: NSPasteboard.generalPasteboard))
+        return YES;
+    return [super validateUserInterfaceItem:item];
+}
+
+- (void)paste:(id)sender {
+    NSPasteboard *board = self.board ?: NSPasteboard.generalPasteboard;
+    if (FSBoardAttaches(board)) {
         self.pastes++;
         if (self.notifyRust) self.notifyRust(FSCPaste, NULL, 0, 0, 0);
         // A copied file or picture only carries its name as text: that stays out.
@@ -355,6 +369,9 @@ bool fs_clipboard_is_text(void) { return FSBoardIsText(NSPasteboard.generalPaste
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(formatSelection:)) return self.selectedRange.length > 0;
+    if (item.action == @selector(paste:) || item.action == @selector(pasteAsPlainText:) ||
+        item.action == @selector(pasteAsRichText:))
+        return [self validateUserInterfaceItem:item];
     return [super validateMenuItem:item];
 }
 

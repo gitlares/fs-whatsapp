@@ -13,6 +13,8 @@ use std::{
 pub(super) const BODY_LIMIT: usize = 256 * 1024;
 const ANSWER_LIMIT: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter than the time a caller waits for its answer.
+const DOWNLOAD: Duration = Duration::from_secs(40);
 const PRIVATE: &str = "address_not_public";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,9 +72,9 @@ fn lab(_: &reqwest::Url) -> Option<reqwest::Url> {
 /// A callback that may be contacted, going by its text. Addresses behind the
 /// name are checked by `Public` on each connection.
 pub(super) fn allowed(text: &str) -> Option<reqwest::Url> {
-    if text.len() > 2048 {
-        return None;
-    }
+    (text.len() <= 2048).then(|| secure(text)).flatten()
+}
+fn secure(text: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(text).ok()?;
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     if url.scheme() != "https"
@@ -243,6 +245,62 @@ pub(super) async fn post(
     Ok(answer)
 }
 
+/// Where ChatGPT keeps the files it hands to a tool. Other names under the same
+/// domain serve pages made by third parties.
+fn stored(host: &str) -> bool {
+    let Some(name) = host.strip_suffix(".oaiusercontent.com") else {
+        return false;
+    };
+    name == "files"
+        || name.strip_prefix("sdmntpr").is_some_and(|region| {
+            !region.is_empty() && region.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// Downloads a file ChatGPT handed over, under the same rules as a callback:
+/// public HTTPS, no redirects, no proxies and nothing logged.
+pub(super) async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let limit = crate::outgoing::LIMIT;
+    let url = secure(url).ok_or("ChatGPT gave no valid download link for the file")?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let local = lab(&url);
+    if local.is_none() && !stored(&host) {
+        return Err(format!(
+            "Files from {host} are not accepted, only from ChatGPT"
+        ));
+    }
+    let failed = |error: reqwest::Error| {
+        format!(
+            "The file could not be downloaded: {}",
+            unreachable(&error).reason
+        )
+    };
+    let mut response = client
+        .get(local.unwrap_or(url))
+        .timeout(DOWNLOAD)
+        .send()
+        .await
+        .map_err(failed)?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        return Err(format!(
+            "The file's link answered {status}. It may have expired"
+        ));
+    }
+    let large = || "The file exceeds 64 MiB".to_owned();
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(large());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// Confirms that the callback expects these deliveries.
 pub(super) async fn verify(
     client: &reqwest::Client,
@@ -319,6 +377,23 @@ mod tests {
             "",
         ] {
             assert!(allowed(url).is_none(), "{url}");
+        }
+    }
+    #[test]
+    fn files_come_only_from_chatgpt_storage() {
+        for host in ["files", "sdmntprwestus", "sdmntpreastus2"] {
+            assert!(stored(&format!("{host}.oaiusercontent.com")), "{host}");
+        }
+        for host in [
+            "oaiusercontent.com",
+            "sdmntpr.oaiusercontent.com",
+            "app.web-sandbox.oaiusercontent.com",
+            "a.sdmntprwestus.oaiusercontent.com",
+            "files.oaiusercontent.com.example.com",
+            "filesoaiusercontent.com",
+            "example.com",
+        ] {
+            assert!(!stored(host), "{host}");
         }
     }
     #[test]

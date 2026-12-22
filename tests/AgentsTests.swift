@@ -14,7 +14,7 @@ struct AgentsTests {
     defer { closeAgents() }
     let caps = ["discover", "contacts.read", "read", "search", "monitor", "attachments",
                 "transcribe", "notes.read", "notes.write", "labels.read", "labels.write",
-                "draft", "labels.create", "contacts.block", "messages.send", "groups.create", "events.remote"]
+                "draft", "labels.create", "contacts.block", "messages.send", "groups.create", "photos.read", "media.send", "events.remote"]
     let account: Fixture = ["id": "one", "name": "Demo", "chats": [
       ["id": "a", "name": "First", "phone": "15550101001"], ["id": "b", "name": "Second"]]]
     var snapshot: Fixture = [
@@ -25,7 +25,7 @@ struct AgentsTests {
       presentAgents(String(decoding: data, as: UTF8.self), receive)
     }
     try present()
-    let panel = app.windows.first { $0.title == "Agentes y MCP" }!
+    let panel = app.windows.first { $0.title == "Agents & MCP" }!
     let root = panel.contentView!.subviews.first!
     func button(_ title: String) -> NSButton {
       root.subviews.compactMap { $0 as? NSButton }.first { $0.title == title }!
@@ -35,28 +35,37 @@ struct AgentsTests {
       return table.view(atColumn: 0, row: index, makeIfNecessary: true) as! NSButton
     }
     precondition(chat(0).state == .off)
-    precondition(button("Vista previa en el agente").state == .off)
-    precondition(button("Enviar mensajes directamente").state == .off)
-    button("Todos los permisos").performClick(nil)
-    precondition(button("Enviar mensajes directamente").state == .on)
+    precondition(button("Read and search messages").state == .on)
+    precondition(button("Send messages").state == .off)
+    // Files and alerts go through ChatGPT's own connection.
+    precondition(!root.subviews.contains { ["Send photos, videos and files", "Alert ChatGPT to new messages"].contains(($0 as? NSButton)?.title ?? "") })
+    // Each permission stays separate and a partial choice shows as such.
+    button("Show Every Permission").performClick(nil)
+    button("See labels").performClick(nil)
+    button("Show Fewer").performClick(nil)
+    precondition(button("Use labels and notes").state == .mixed)
+    button("Use labels and notes").performClick(nil)
+    precondition(button("Use labels and notes").state == .on)
+    button("Everything").performClick(nil)
+    precondition(button("Send messages").state == .on)
     chat(0).performClick(nil)
-    button("Conectar").performClick(nil)
+    button("Connect").performClick(nil)
     precondition(lastEvent["op"] as? String == "connect")
     precondition(lastEvent["remote"] as? Bool == false)
     let grants = lastEvent["grants"] as! [Fixture]
     precondition(grants.count == 1 && grants[0]["account"] as? String == "one")
     precondition(grants[0]["future"] as? Bool == true)
     precondition(grants[0]["chats"] as? [String] == ["a"])
-    // Remote alerts are the tunnel's own right, never part of "all" elsewhere.
-    precondition(Set(grants[0]["caps"] as! [String]) == Set(caps).subtracting(["events.remote"]))
+    // The tunnel's own rights are never part of "everything" elsewhere.
+    precondition(Set(grants[0]["caps"] as! [String]) == Set(caps).subtracting(["events.remote", "media.send"]))
     snapshot.removeValue(forKey: "connection")
     snapshot["editor"] = ["id": "client", "name": "Demo", "remote": true, "grants": grants] as Fixture
     try present()
     precondition(chat(0).state == .on && chat(1).state == .off)
-    precondition(button("Todos los permisos").state == .on)
-    button("Enviar mensajes directamente").performClick(nil)
-    precondition(button("Todos los permisos").state == .off)
-    button("Guardar cambios").performClick(nil)
+    precondition(button("Everything").state == .on)
+    button("Send messages").performClick(nil)
+    precondition(button("Everything").state == .off)
+    button("Save").performClick(nil)
     precondition(lastEvent["op"] as? String == "save" && lastEvent["id"] as? String == "client")
     precondition(lastEvent["remote"] as? Bool == true)
     let saved = (lastEvent["grants"] as! [Fixture])[0]
@@ -69,53 +78,74 @@ struct AgentsTests {
     func rowTitle() -> String {
       (list.view(atColumn: 0, row: 0, makeIfNecessary: true) as! NSTextField).stringValue
     }
-    precondition(rowTitle().contains("Escucha activa (1/1)"))
-    button("Actualizar").performClick(nil)
-    precondition(lastEvent["op"] as? String == "open")
+    precondition(rowTitle().contains("Listening for messages"))
+    button("Refresh").performClick(nil)
+    precondition(lastEvent["op"] as? String == "refresh")
     snapshot["clients"] = [["id":"client", "name":"Demo", "accounts":1, "monitored":1, "listening":0] as Fixture]
     try present()
-    precondition(rowTitle().contains("Sin escucha"))
+    precondition(rowTitle().contains("Not listening"))
     snapshot["clients"] = [["id":"client", "name":"Demo", "accounts":1, "monitored":1, "listening":0, "retired":true] as Fixture]
     try present()
-    precondition(rowTitle().contains("Conexión por URL retirada"))
-    precondition(!root.subviews.contains { ($0 as? NSButton)?.title == "Conexión manual" })
+    precondition(rowTitle().contains("Old connection"))
+    _ = button("Copy Setup")
     let tabs = root.subviews.compactMap { $0 as? NSSegmentedControl }.first!
-    tabs.selectedSegment = 1
+    tabs.selectedSegment = 0
     tabs.sendAction(tabs.action, to: tabs.target)
     func text() -> String {
       root.subviews.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: " ")
     }
-    precondition(text().contains("Desactivado"))
+    precondition(tabs.segmentCount == 2 && text().contains("three steps"))
     let key = root.subviews.compactMap { $0 as? NSSecureTextField }.first!
     let identifier = root.subviews.compactMap { $0 as? NSTextField }.first { $0.placeholderString == "tunnel_…" }!
     identifier.stringValue = "tunnel_demo"
     key.stringValue = "secret"
-    button("Guardar").performClick(nil)
+    button("Save").performClick(nil)
     precondition(lastEvent["op"] as? String == "tunnel_save" && lastEvent["key"] as? String == "secret")
     precondition(lastEvent["tunnel"] as? String == "tunnel_demo" && key.stringValue.isEmpty)
-    button("Autorizar chats…").performClick(nil)
+    button("Choose Chats…").performClick(nil)
     precondition(lastEvent["op"] as? String == "tunnel_access")
     snapshot["connection"] = ["id": "tunnel", "name": "ChatGPT", "launcher": "openai:tunnel", "tunnel": true] as Fixture
     try present()
-    precondition(button("Avisar a ChatGPT de mensajes nuevos").state == .off)
-    precondition(root.subviews.compactMap { $0 as? NSButton }.first { $0.title.hasPrefix("Autorizo") }!.state == .off)
+    precondition(button("Alert ChatGPT to new messages").state == .off)
+    precondition(button("Send photos, videos and files").state == .off)
+    // Nothing connects before the owner accepts where the messages go.
+    let consent = root.subviews.compactMap { $0 as? NSButton }.first { $0.title.hasPrefix("I understand") }!
+    precondition(consent.state == .off)
+    button("Connect").performClick(nil)
+    precondition(lastEvent["op"] as? String == "tunnel_access")
+    consent.performClick(nil)
+    button("Connect").performClick(nil)
+    precondition(lastEvent["op"] as? String == "tunnel" && lastEvent["value"] as? Bool == true)
     snapshot.removeValue(forKey: "connection")
     snapshot["tunnel"] = ["enabled": true, "authorized": true, "announces": true, "keyed": true, "phase": "ready",
       "id": "tunnel_demo", "testing": true, "pending": 2, "last": 1_797_973_000, "error": "timeout", "dropped": 1,
       "subscriptions": [["id": "sub_1", "chat": "Demo", "expires": 1_798_000_000, "pending": 2] as Fixture]] as Fixture
     try present()
-    precondition(text().contains("Conectado con OpenAI") && text().contains("En cola: 2"))
-    precondition(text().contains("no respondió a tiempo") && rowTitle().contains("Mensajes de Demo"))
+    precondition(text().contains("Connected") && text().contains("2 waiting"))
+    precondition(text().contains("did not answer in time") && rowTitle().contains("New messages from Demo"))
+    // The key only comes back on request.
+    precondition(identifier.superview == nil)
+    button("Change Key…").performClick(nil)
+    precondition(identifier.superview != nil)
+    button("Cancel").performClick(nil)
     list.selectRowIndexes([0], byExtendingSelection: false)
-    button("Cancelar suscripción").performClick(nil)
+    button("Stop Alert").performClick(nil)
     precondition(lastEvent["op"] as? String == "unsubscribe" && lastEvent["id"] as? String == "sub_1")
-    button("Enviar prueba").performClick(nil)
+    button("Send Test").performClick(nil)
     precondition(lastEvent["op"] as? String == "tunnel_ping")
-    tabs.selectedSegment = 3
-    tabs.sendAction(tabs.action, to: tabs.target)
-    let guide = root.subviews.compactMap { ($0 as? NSTextField)?.stringValue }.joined(separator: " ")
-    precondition(guide.contains("stdio") && !guide.contains("OAuth") && !guide.contains("token"))
-    _ = button("Copiar configuración")
+    // Another window of the app never ends up over the panel.
+    let chats = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+    chats.isReleasedWhenClosed = false
+    chats.orderFront(nil)
+    NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: chats)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    let order = NSWindow.windowNumbers(options: [])!.map(\.intValue)
+    precondition(order.firstIndex(of: panel.windowNumber)! < order.firstIndex(of: chats.windowNumber)!)
+    chats.close()
+    // Requests take a tab only while there are any.
+    snapshot["pending"] = [["id": "ask", "agent": "Demo", "target": "First", "tool": "other"] as Fixture]
+    try present()
+    precondition(tabs.segmentCount == 3 && tabs.label(forSegment: 2) == "Requests (1)")
     print("Agents panel OK")
   }
 }

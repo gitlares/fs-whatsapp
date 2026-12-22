@@ -143,6 +143,7 @@ impl Worker {
                     longitude,
                 },
             ),
+            Command::SendAttachment { chat, .. } => (chat, None, Unsent::Gif),
             Command::SendFiles {
                 chat,
                 paths,

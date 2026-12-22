@@ -63,6 +63,8 @@ pub(crate) struct State {
     failed: bool,
     save_failed: Arc<AtomicBool>,
     panel: bool,
+    /// The owner asked for the panel, so it comes to the front.
+    front: bool,
     editing: Option<String>,
     ui_key: String,
     #[cfg(any(test, feature = "demo"))]
@@ -93,6 +95,11 @@ struct Pending {
     waiting_on: Option<u64>,
     current: Option<(String, mpsc::Receiver<Option<Output>>)>,
     file: Option<mpsc::Receiver<ResultValue>>,
+    /// A file on its way from ChatGPT, and the task that brings it.
+    upload: Option<mpsc::Receiver<Result<crate::outgoing::Attachment, String>>>,
+    task: Option<tokio::task::AbortHandle>,
+    /// Whether WhatsApp was asked for a picture.
+    asked: bool,
     checked: Vec<String>,
     /// A group WhatsApp is creating, by its request number.
     group: Option<u64>,
@@ -103,6 +110,9 @@ struct Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 impl Pending {
@@ -112,6 +122,9 @@ impl Pending {
             deadline: Instant::now() + Duration::from_secs(25),
             waiting_on: None,
             current: None,
+            upload: None,
+            task: None,
+            asked: false,
             file: None,
             checked: vec![],
             group: None,
@@ -370,6 +383,11 @@ impl State {
         } else {
             cap
         };
+        if tool == "send_media" && !cl.allows(acct, ch, cap) {
+            return Err(
+                "Sending files is not allowed for this destination. Nothing sent. The owner can turn on Send photos, videos and files in FS Whats.",
+            );
+        }
         if tool == "send_message" && !cl.allows(acct, ch, cap) {
             return Err(
                 "Direct send unavailable for this destination. Nothing sent. Check messages.send in the client's permissions. Never fall back to a proposal.",
@@ -461,6 +479,54 @@ impl State {
                     .transpose()?;
                 json!(labels.iter().map(|l|json!({"color":l.color_hex,"label":cl.handle(&["label",acct,&l.id]),"name":mask(&l.name),"assigned":assigned.as_ref().map(|ids|ids.contains(&l.id))})).collect::<Vec<_>>())
             }
+            "get_profile_photo" => {
+                if let Some(rx) = &p.file {
+                    return match rx.try_recv() {
+                        Ok(v) => v.map(Some),
+                        Err(mpsc::TryRecvError::Empty) => Ok(None),
+                        _ => Err(DENIED),
+                    };
+                }
+                let id = &selected.ok_or(DENIED)?.id;
+                let small = || a.avatars.get(id).cloned().flatten();
+                let path = match a.avatars_full.get(id) {
+                    Some(full) => full.clone().or_else(small),
+                    None if a.backend.is_offline() => small(),
+                    None => {
+                        if !std::mem::replace(&mut p.asked, true) {
+                            a.backend.send(Command::FetchAvatar {
+                                id: id.clone(),
+                                full: true,
+                                force: false,
+                            });
+                            app.process_waker()
+                                .wake_after(p.deadline.saturating_duration_since(Instant::now()));
+                        }
+                        // The one in the chat list will do when WhatsApp is slow.
+                        if Instant::now() < p.deadline {
+                            return Ok(None);
+                        }
+                        small()
+                    }
+                };
+                let path = path.ok_or("No profile photo available, or it is private")?;
+                match media::start(
+                    path,
+                    a.dirs.avatar_cache_dir(),
+                    false,
+                    None,
+                    p.cancelled.clone(),
+                    app.process_waker(),
+                ) {
+                    Ok(rx) => p.file = Some(rx),
+                    // Several photos asked for at once take turns.
+                    Err(media::BUSY_NOW) if Instant::now() < p.deadline => {
+                        app.process_waker().wake_after(Duration::from_millis(100));
+                    }
+                    Err(error) => return Err(error),
+                }
+                return Ok(None);
+            }
             "get_monitor_status" => {
                 let stream = self.streams.get(&(cl.id.clone(), acct.to_owned()));
                 let connected = self
@@ -533,6 +599,59 @@ impl State {
                     preview: None,
                 });
                 json!({"status":if a.backend.is_offline() { "simulated" } else { "queued" }})
+            }
+            "send_media" => {
+                let c = selected.ok_or(DENIED)?;
+                if !self.settings.enabled
+                    || app.app_lock.is_locked()
+                    || !a.link.is_connected()
+                    || !c.can_send()
+                    || a.blocklist.contains(&c.id)
+                {
+                    return Err(DENIED);
+                }
+                let request = cl.handle(&["send", acct, field(args, "request_id")]);
+                let Some(rx) = &p.upload else {
+                    if self.settings.seen.contains(&request) {
+                        return Err("Already handled");
+                    }
+                    if self.events.http.is_none() {
+                        self.events.http = webhook::client();
+                    }
+                    let http = self.events.http.clone().ok_or(DENIED)?;
+                    let server = self.server.as_ref().ok_or(DENIED)?;
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    let wake = app.process_waker();
+                    let (file, gif) = (args["file"].clone(), args["gif"] == true);
+                    p.task = Some(
+                        server
+                            .runtime
+                            .spawn(async move {
+                                let _ = tx.send(media::fetch(&http, &file, gif).await);
+                                wake.wake();
+                            })
+                            .abort_handle(),
+                    );
+                    p.upload = Some(rx);
+                    return Ok(None);
+                };
+                let file = match rx.try_recv() {
+                    Ok(Ok(file)) => file,
+                    Ok(Err(reason)) => {
+                        return Ok(Some(json!({"status":"not_sent","reason":reason})));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                    Err(mpsc::TryRecvError::Disconnected) => return Err(DENIED),
+                };
+                // Counted only now, so that a failed download can be retried.
+                Self::remember(&mut self.settings, app, &self.save_failed, request)?;
+                let kind = file.mime.clone();
+                a.backend.send(Command::SendAttachment {
+                    chat: c.id.clone(),
+                    file,
+                    caption: args["caption"].as_str().map(str::to_owned),
+                });
+                json!({"status":if a.backend.is_offline() { "simulated" } else { "queued" },"type":kind})
             }
             "create_group" => {
                 if let Some(number) = p.group {

@@ -82,7 +82,7 @@ pub(super) struct Events {
     loaded: bool,
     dirty: bool,
     key: Option<[u8; 32]>,
-    http: Option<reqwest::Client>,
+    pub(super) http: Option<reqwest::Client>,
     flying: HashMap<String, AbortHandle>,
     results: Option<(mpsc::Sender<Outcome>, mpsc::Receiver<Outcome>)>,
     /// Callbacks that answered a challenge, by client and address.

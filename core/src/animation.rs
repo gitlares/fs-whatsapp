@@ -68,7 +68,7 @@ pub fn decode(path: &Path, limit: usize) -> Option<Decoded> {
 }
 
 /// Strict source dimensions plus a decoder allocation allowance, applied before decoding.
-fn image_limits() -> image::Limits {
+pub(crate) fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_IMAGE_SIDE);

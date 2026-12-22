@@ -242,7 +242,7 @@ fn write_is_scoped_and_note_retries_are_idempotent() {
 #[test]
 fn every_tool_says_whether_it_only_reads() {
     let named = |hint: &str, value: bool| {
-        tools::catalog()
+        tools::catalog(true)
             .iter()
             .filter(|tool| tool["annotations"][hint] == value)
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
@@ -250,6 +250,7 @@ fn every_tool_says_whether_it_only_reads() {
     };
     let outward = [
         "send_message",
+        "send_media",
         "create_group",
         "propose_block_contact",
         "propose_unblock_contact",
@@ -276,7 +277,7 @@ fn every_tool_says_whether_it_only_reads() {
 fn old_proposal_tool_never_sends_or_opens_a_review() {
     assert!(tools::cap("propose_reply").is_none());
     assert!(
-        tools::catalog()
+        tools::catalog(true)
             .iter()
             .all(|t| t["name"] != "propose_reply")
     );
@@ -1040,6 +1041,50 @@ fn only_clients_with_a_verified_launcher_are_served() {
     s.configure(&app).unwrap();
     assert!(!s.server.as_ref().unwrap().endpoint.active("a"));
     assert_eq!(s.settings.clients.len(), 1);
+}
+
+#[test]
+fn profile_photos_need_their_own_grant_and_come_from_the_cache() {
+    let (_dir, mut app, mut s, id, ch) = fixture();
+    let ask = json!({"account":id,"chat":ch});
+    s.settings.clients[0].scopes[0].caps.remove(tools::PHOTOS);
+    assert!(call(&mut s, &app, "get_profile_photo", ask.clone()).is_err());
+    s.settings.clients[0].scopes[0]
+        .caps
+        .insert(tools::PHOTOS.into());
+    // Nobody there, or hidden from us.
+    let photo = |s: &mut State, app: &App| -> ResultValue {
+        let (mut p, _rx) = pending("get_profile_photo", ask.clone());
+        for _ in 0..200 {
+            if let Some(value) = s.process(app, &mut p)? {
+                return Ok(value);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("photo did not finish")
+    };
+    assert!(photo(&mut s, &app).is_err());
+    let chat = app.chats[0].id.clone();
+    let folder = app.account().dirs.avatar_cache_dir();
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("one.png");
+    image::RgbImage::new(2, 2).save(&file).unwrap();
+    app.account_mut()
+        .avatars_full
+        .insert(chat.clone(), Some(file));
+    let found = photo(&mut s, &app).unwrap();
+    assert_eq!(found["mime_type"], "image/png");
+    assert!(!field(&found, "base64").is_empty());
+    // A path outside this account's pictures is never read.
+    let outside = app.account().dirs.state.join("other.png");
+    std::fs::create_dir_all(&app.account().dirs.state).unwrap();
+    image::RgbImage::new(2, 2).save(&outside).unwrap();
+    app.account_mut()
+        .avatars_full
+        .insert(chat.clone(), Some(outside));
+    assert!(photo(&mut s, &app).is_err());
+    app.account_mut().chats[0].locked = true;
+    assert!(photo(&mut s, &app).is_err());
 }
 
 #[test]

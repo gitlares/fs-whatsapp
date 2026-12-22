@@ -21,6 +21,7 @@ pub mod mentions;
 pub mod model;
 pub mod new_group;
 pub mod opener;
+pub mod outgoing;
 pub mod paths;
 pub mod privacy;
 pub mod proxy;

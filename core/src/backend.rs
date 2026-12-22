@@ -1016,6 +1016,12 @@ pub enum Command {
         /// when the number is not on WhatsApp.
         registered: Result<Option<String>, String>,
     },
+    /// Sends a file held in memory, already prepared by `outgoing`.
+    SendAttachment {
+        chat: ChatId,
+        file: crate::outgoing::Attachment,
+        caption: Option<String>,
+    },
     /// Downloads and sends a GIF as a short looping video.
     SendGif {
         chat: ChatId,

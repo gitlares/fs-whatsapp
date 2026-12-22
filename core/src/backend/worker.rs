@@ -8101,6 +8101,7 @@ impl Worker {
             | Command::SendImage { chat, .. }
             | Command::SendSticker { chat, .. }
             | Command::SendGif { chat, .. }
+            | Command::SendAttachment { chat, .. }
             | Command::SendLocation { chat, .. }
             | Command::CreatePoll { chat, .. } => Some(chat),
             // A batch goes to every recipient or to none of them.
@@ -9374,6 +9375,11 @@ impl Worker {
                     self.mark_played(chat, message, sender);
                 }
             }
+            Command::SendAttachment {
+                chat,
+                file,
+                caption,
+            } => self.send_attachment(chat, file, caption),
             Command::SendGif { chat, gif, quoting } => self.send_gif(chat, gif, quoting),
             Command::SearchGifs {
                 query,
@@ -13308,6 +13314,86 @@ impl Worker {
     }
 
     /// Dispatches a selected GIF with its explicit quote and returns both on refusal.
+    /// Sends a file an agent handed over. Its bytes are never written outside
+    /// the media cache, where every sent file is kept.
+    fn send_attachment(
+        &mut self,
+        chat: ChatId,
+        file: crate::outgoing::Attachment,
+        caption: Option<String>,
+    ) {
+        let Some(client) = self.connected_client() else {
+            // Nothing in the composer to put back.
+            self.refuse(chat, None, Unsent::Gif, Refusal::Offline);
+            return;
+        };
+        let commands = self.commands.clone();
+        let dir = self.dirs.media_cache_dir();
+        let me = self.me();
+        let locale = self.locale;
+        let (previous, turn) = self.send_turn(&chat);
+        let uploading = Uploading::new(
+            self.events.clone(),
+            self.waker.clone(),
+            turn.gate.clone(),
+            chat.clone(),
+            file.name.clone(),
+        );
+        tokio::spawn(async move {
+            let outcome = async {
+                let prepared = prepare_media(
+                    &client,
+                    file.bytes,
+                    &file.mime,
+                    Some(&file.name),
+                    file.gif,
+                    Some(&uploading),
+                )
+                .await?;
+                if uploading.cancelled() {
+                    return Err(UPLOAD_CANCELLED.to_owned());
+                }
+                quoted_outbound(
+                    &client,
+                    &chat,
+                    &me,
+                    &dir,
+                    prepared,
+                    caption,
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            .await;
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            match outcome {
+                Ok((mut row, raw)) => {
+                    row.timestamp = crate::util::now();
+                    let _ = commands.send(Command::Outbound {
+                        chat,
+                        row: Box::new(row),
+                        raw,
+                        turn: Some(turn),
+                    });
+                }
+                Err(_) if uploading.cancelled() => {}
+                Err(error) => {
+                    let _ = commands.send(Command::Sent {
+                        chat,
+                        id: String::new(),
+                        error: Some(
+                            crate::i18n::gettext(locale, "Could not send the file: {error}")
+                                .replace("{error}", &failure_text(locale, &error)),
+                        ),
+                    });
+                }
+            }
+        });
+    }
+
     fn send_gif(&mut self, chat: ChatId, gif: Gif, quoting: Option<crate::model::ReplyTarget>) {
         let quote = match self.quote_target(&chat, quoting.as_ref()) {
             Ok(quote) => quote,

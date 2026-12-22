@@ -1082,15 +1082,7 @@ fn tray_extras(locale: crate::i18n::Locale, login: Option<bool>) -> [(&'static s
     let es = locale == Locale::Spanish;
     let check = if login == Some(true) { "✓ " } else { "" };
     [
-        (
-            TRAY_AGENTS,
-            if es {
-                "Agentes y MCP…"
-            } else {
-                "Agents & MCP…"
-            }
-            .into(),
-        ),
+        (TRAY_AGENTS, "Agents & MCP…".into()),
         (TRAY_SETTINGS, gettext(locale, "Settings…").into_owned()),
         (
             TRAY_LOGIN,
@@ -12333,9 +12325,15 @@ impl App {
             }
             clipboard_image()
         };
-        if !cfg!(test)
-            && let Ok(contents) = clipboard_contents(clipboard_files, image)
-        {
+        let contents = if cfg!(test) {
+            Err("not read in tests".to_owned())
+        } else {
+            clipboard_contents(clipboard_files, image)
+        };
+        if let Err(why) = &contents {
+            log::info!("nothing to attach from the clipboard: {why}");
+        }
+        if let Ok(contents) = contents {
             self.stage_clipboard(contents);
         } else if let Some(text) = host.clipboard() {
             self.insert_in_composer(host, &text);

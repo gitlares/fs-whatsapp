@@ -159,6 +159,14 @@ coding agent access to anyone's chats or enable a live integration.
   approval queue. Keep native review for blocking and unblocking contacts,
   expire stale requests and prevent duplicate effects on retries.
   No unattended or scheduled sends.
+- Sending a file follows the same rule under its own `media.send` grant, held
+  only by the tunnel client. `src/mcp/webhook.rs` downloads the file ChatGPT
+  names, over HTTPS from OpenAI's file hosts only, without redirects or proxies,
+  one at a time and up to 64 MiB in memory. Remember the `request_id` only once
+  the file is here, and check the grant again before sending. Never read a local
+  path a client names. `core/src/outgoing.rs` decides the type from the bytes and
+  turns a GIF into the silent MP4 WhatsApp loops.
+- Profile photos have their own `photos.read` grant, for authorized chats only.
 - Creating a group follows the same rule under its own `groups.create` grant:
   an explicit owner request, authorized direct contacts only, at most 32, and
   one effect per `request_id`. It never widens a fixed selection of chats.

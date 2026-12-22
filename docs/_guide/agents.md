@@ -11,8 +11,8 @@ Agents on this Mac connect over stdio. ChatGPT connects through
 with synthetic chats, use the offline demo with `--demo --demo-page agents`.
 The demo does not accept connections.
 
-1. Open and unlock FS Whats and turn on **Acceso local** in **Agentes y MCP**.
-2. Click **Copiar configuración** and add it to your agent's MCP servers. It
+1. Open and unlock FS Whats and turn on **Agent access** in **Agents & MCP**.
+2. In **Agents on This Mac**, click **Copy Setup** and add it to your agent's MCP servers. It
    looks like this:
 
    ```json
@@ -29,16 +29,17 @@ The demo does not accept connections.
 3. Start the agent. FS Whats shows the signature of the app asking for access.
    Approve only a request you started. A single linked account is selected
    automatically. With several, authorize each one separately.
-   Discovery, reading, search and monitoring start checked. **Todos los permisos**
-   includes direct sending. Check **Excluir chats** to keep a conversation
-   private, or use **Excluir número** with the international prefix, even
+   Only **Read and search messages** starts checked. **Everything**
+   includes direct sending. **Show Every Permission** lists them one by one.
+   With **All chats, except the checked ones**, check a conversation to keep it
+   private, or use **Exclude a Number…** with the country code, even
    before the first direct message. This applies to phone-addressed direct
-   chats, not to posts in shared groups or unresolved privacy IDs. **Ver
-   exclusiones** shows exceptions. Disable **Incluir chats nuevos** to choose
+   chats, not to posts in shared groups or unresolved privacy IDs. **Show
+   Excluded** lists the exceptions. Choose **Only the checked chats** for
    a fixed list instead. Locked chats stay private.
 4. Check whether your agent forwards messages to a remote model. Only allow
    remote processing if you consent. FS Whats cannot control data already shared.
-5. Click **Conectar** within five minutes and before the agent times out. Try
+5. Click **Connect** within five minutes and before the agent times out. Try
    `list_accounts` followed by `get_unread`. For ongoing alerts, follow
    [Monitor incoming messages](#monitor-incoming-messages).
 
@@ -58,13 +59,13 @@ If the agent does not connect:
   conversations are unlocked.
 
 Alpha 13 and earlier also accepted connections by URL, with OAuth or a token.
-Those no longer work. They stay in **Clientes** as **Conexión por URL retirada**
-until you revoke them. Connect the agent again over stdio.
+Those no longer work. They stay in **Agents on This Mac** as **Old connection**
+until you remove them. Connect the agent again over stdio.
 
 Run `tools/list` after initialization. The catalog describes the interface.
 Each call is independently authorized. Locking FS Whats suspends access.
-In **Clientes**, double-click a client or choose **Editar permisos** to
-load its saved accounts, permissions and exceptions. **Guardar cambios**
+In **Agents on This Mac**, double-click an agent or choose **Permissions…** to
+load its saved accounts, permissions and exceptions. **Save**
 cancels outstanding work for that client. Closing the approval window cancels
 a request. Finish any other open approval before starting a new one.
 
@@ -81,12 +82,14 @@ another conversation in the app has no effect on the agent's target.
 | Reading | `read_messages`, `get_message`, `get_priorities` | Read recent messages or one exact message, and explain possible unanswered requests using local signals. |
 | Search | `search_messages` | Search the local archive across authorized chats, optionally within one chat. |
 | Monitoring | `get_monitor_status`, `wait_for_messages` | Check the listener and receive inbound chat references without opening a conversation. |
-| Files | `get_attachment` | Read a downloaded file from the account's cache, up to 2 MiB, as base64. |
+| Files | `get_attachment` | Read a downloaded file from the account's cache, up to 2 MiB. Pictures come as an image, other files as base64. |
+| Profile photos | `get_profile_photo` | See the profile picture of an authorized person or group. Off for existing clients. |
 | Transcription | `transcribe_audio` | Transcribe a downloaded Ogg Opus voice note up to three minutes and 2 MiB locally. |
 | Notes | `search_notes`, `create_note` | Separate permissions to find private notes and save a snapshot of a message. |
 | Labels | `list_labels`, `create_label`, `assign_label` | Read, create and assign local labels separately. Supply a chat when creating to also assign in one transaction. |
 | Preview | `preview_message` | Show account, destination and draft in the agent conversation without writing anything. Requires drafting or direct sending. |
 | Direct send | `send_message` | Send one explicitly requested message to a writable contact or group with `messages.send`. |
+| Send files | `send_media` | Send one picture, video, GIF or other file, with an optional caption. ChatGPT only, with `media.send`. |
 | Groups | `create_group` | Create a group with up to 32 authorized direct contacts. Returns the new chat and who WhatsApp did not add. |
 | Blocking | `propose_block_contact`, `propose_unblock_contact`, `get_proposal_status` | Request a WhatsApp block or unblock for an eligible direct chat. Confirm in FS Whats. MCP exclusions are independent. |
 
@@ -112,8 +115,8 @@ Sending, creating groups and block requests are marked as reaching other people.
 ## Monitor incoming messages
 
 A connected client must run a listener and handle alerts in the background.
-In **Clientes**, click **Actualizar** to see how many monitored accounts have
-a subscribed stream or how recently the client polled. This shows activity
+In **Agents on This Mac**, click **Refresh** to see whether each agent is
+listening or how recently it checked. This shows activity
 on the Mac. Only the client can confirm it notified you.
 
 1. Call `resources/list` and select the `fswhats://inbox/<account>` resource
@@ -141,7 +144,7 @@ calendar tool. FS Whats has no calendar access.
 
 For optional transcription, install whisper.cpp locally at
 `/opt/homebrew/bin/whisper-cli` and choose a compatible local model file
-with **Elegir modelo**. One transcription runs at a time. The helper exits
+with **Choose Model…**. One transcription runs at a time. The helper exits
 after each request. The app never downloads a model.
 
 ## Connect ChatGPT and dot
@@ -158,13 +161,13 @@ and permissions with that in mind.
 1. In [OpenAI Platform](https://platform.openai.com/settings/organization/tunnels),
    create a tunnel and associate it with your ChatGPT workspace. Create an API
    key with **Restricted** permissions, only **Tunnels: Read and Use**.
-2. In **Agentes y MCP**, turn on **Acceso local**. In **ChatGPT**, enter the tunnel
-   ID and the key, then click **Guardar**. The key goes to the macOS Keychain.
-3. Click **Autorizar chats…**. Choose accounts, chats and permissions, and accept
-   the remote model. For alerts, also check **Avisar a ChatGPT de mensajes
-   nuevos**. It is off until you check it.
-4. Turn on **Conexión con ChatGPT** and wait for **Conectado con OpenAI**.
-5. In ChatGPT, open **Plugins**, add a custom MCP server, choose **Tunnel** and
+2. In **Agents & MCP**, open **ChatGPT**, enter the tunnel
+   ID and the key, then click **Save**. The key goes to the macOS Keychain.
+3. Click **Choose Chats…**. Choose accounts, chats and permissions, and accept
+   that OpenAI processes them. For alerts, also check **Alert ChatGPT to new
+   messages**. It is off until you check it. **Connect** also turns on
+   **Agent access** and the connection. Wait for **Connected**.
+4. In ChatGPT, open **Plugins**, add a custom MCP server, choose **Tunnel** and
    select yours. Create it while FS Whats is connected, so that ChatGPT can read
    its tools and events.
 
@@ -174,6 +177,21 @@ the window keeps it running. It reconnects after sleep or a network change.
 The tunnel serves the first person who uses it after your approval. Anyone else
 ChatGPT identifies in the same workspace is refused. Authorize again to change
 that person.
+
+### Send photos, videos and files
+
+Check **Send photos, videos and files**, off by default, and add the file to your
+conversation with ChatGPT. Ask it to send the file to a contact or group. It calls
+`send_media` once and FS Whats downloads the file from OpenAI's file storage.
+
+- Up to 64 MiB, one file at a time. Links to any other site are refused.
+- A GIF is converted on your Mac to the silent looping video WhatsApp uses.
+- If the download fails, nothing is sent and ChatGPT tells you why.
+- Some ChatGPT apps may not pass files to a plugin. If so, try ChatGPT on the web.
+- After updating FS Whats, refresh the plugin's tools in ChatGPT.
+
+FS Whats does not ask again before sending. Set ChatGPT to ask you before it
+uses tools that write.
 
 ### Alerts for new messages
 
@@ -195,18 +213,18 @@ when someone writes to you. You do not need to have ChatGPT open.
 - To avoid reminders about what you already handled, ask dot to check the message
   again first.
 
-The **ChatGPT** tab shows the connection, subscriptions, last delivery, waiting
-alerts and last error. **Cancelar suscripción** stops one. ChatGPT cannot renew it
-until it would have expired. **Probar conexión** reconnects at once.
+The **ChatGPT** tab shows the connection, active alerts, last delivery, waiting
+alerts and last problem. **Stop Alert** stops one. ChatGPT cannot renew it
+until it would have expired. **Try Again** reconnects at once.
 
 | Status | What to do |
 | --- | --- |
-| Sin conexión | Check the network. It retries by itself. |
-| OpenAI no acepta la clave API | Create a new key and save it. |
-| A la clave le falta el permiso Tunnels Use | Edit the key's permissions, then **Probar conexión**. |
-| No disponible con un proxy configurado | The tunnel does not go around a proxy you set. Remove it to use ChatGPT. |
+| No internet | Check the network. It retries by itself. |
+| OpenAI does not accept the API key | Create a new key and save it with **Change Key…**. |
+| The API key needs the Tunnels Use permission | Edit the key's permissions, then **Try Again**. |
+| Not available with a proxy | The tunnel does not go around a proxy you set. Remove it to use ChatGPT. |
 
-**Desconectar…** deletes the key, ChatGPT's permissions and its subscriptions from
+**Disconnect…** deletes the key, ChatGPT's permissions and its subscriptions from
 this Mac. Then delete the plugin in ChatGPT and the key and tunnel in Platform.
 
 ## Review and safety
@@ -229,16 +247,15 @@ not gain this permission. Only enable it for a trusted client. FS Whats
 authenticates the client and checks the destination and grants, but cannot
 verify the origin of a conversational instruction inside the client.
 
-Creating a group needs its own **Crear grupos** permission, off for existing
+Creating a group needs its own **Create groups** permission, off for existing
 clients. The agent should announce the name and members and call `create_group`
 once. WhatsApp notifies the members. If you authorized a fixed list of chats,
 add the new group to it before the agent can write there.
 
-Only contact blocking and unblocking use **Confirmaciones**. Approval
+Only contact blocking and unblocking use **Requests**. Approval
 requests expire after ten minutes, on lock or at shutdown. An old client
 that still lists `propose_reply` needs to reload its tool catalog. That
-retired operation cannot send a message. Choose **Enviar mensajes
-directamente** for a trusted client that needs to send. A queued message
+retired operation cannot send a message. Choose **Send messages** for a trusted client that needs to send. A queued message
 has reached the account worker. Delivery is separate.
 
 The server runs inside FS Whats. It opens no network port: the local command reaches it
