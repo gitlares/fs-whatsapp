@@ -290,6 +290,7 @@ final class HistoryController: NSObject {
         let bottom = f.inset_bottom * scale
         text.notify = notify
         text.playback(f)
+        PreviewOrigin.history = text
         overlay.notify = notify
         let reopening = scroll.isHidden && f.hidden == 0
         scroll.isHidden = f.hidden != 0

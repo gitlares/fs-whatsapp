@@ -3,9 +3,9 @@ use crate::{
     model::{AccountId, Content, Message},
     paths::AppDirs,
 };
-use std::io::{Read, Write};
+use std::io::Write;
 
-fn fixture() -> (tempfile::TempDir, App, State, String, String) {
+pub(super) fn fixture() -> (tempfile::TempDir, App, State, String, String) {
     let temp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::under(temp.path());
     let (mut app, _) = App::headless(dirs.clone(), Default::default());
@@ -66,7 +66,7 @@ fn fixture() -> (tempfile::TempDir, App, State, String, String) {
     let mut cl = Client {
         name: "Test".into(),
         id: "a".into(),
-        launcher: None,
+        launcher: Some("TEAM/test".into()),
         remote: false,
         scopes: vec![],
         secret: random(),
@@ -86,6 +86,28 @@ fn fixture() -> (tempfile::TempDir, App, State, String, String) {
     state.settings.enabled = true;
     (temp, app, state, id, chat)
 }
+/// A message from someone else that just arrived in `chat`.
+pub(super) fn news(chat: &str) -> Message {
+    Message {
+        id: "first".into(),
+        chat: chat.into(),
+        sender: chat.into(),
+        sender_name: None,
+        from_me: false,
+        timestamp: crate::util::now(),
+        history_order: None,
+        content: Content::text("Example"),
+        status: Default::default(),
+        delivered_at: None,
+        read_at: None,
+        quoted: None,
+        reactions: vec![],
+        edited: false,
+        mentions: vec![],
+        forwarded: false,
+        thumbnail: None,
+    }
+}
 fn pending(tool: &str, args: Value) -> (Pending, tokio::sync::oneshot::Receiver<ResultValue>) {
     assert!(tools::valid(tool, &args), "{tool}");
     let (answer, rx) = tokio::sync::oneshot::channel();
@@ -99,7 +121,7 @@ fn pending(tool: &str, args: Value) -> (Pending, tokio::sync::oneshot::Receiver<
         rx,
     )
 }
-fn call(s: &mut State, app: &App, t: &str, args: Value) -> ResultValue {
+pub(super) fn call(s: &mut State, app: &App, t: &str, args: Value) -> ResultValue {
     let (mut p, _rx) = pending(t, args);
     for _ in 0..3 {
         if let Some(v) = s.process(app, &mut p)? {
@@ -218,6 +240,39 @@ fn write_is_scoped_and_note_retries_are_idempotent() {
     );
 }
 #[test]
+fn every_tool_says_whether_it_only_reads() {
+    let named = |hint: &str, value: bool| {
+        tools::catalog()
+            .iter()
+            .filter(|tool| tool["annotations"][hint] == value)
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let outward = [
+        "send_message",
+        "create_group",
+        "propose_block_contact",
+        "propose_unblock_contact",
+    ];
+    let mut writes = named("readOnlyHint", false);
+    let mut expected = [
+        &["create_note", "create_label", "assign_label"][..],
+        &outward,
+    ]
+    .concat();
+    writes.sort();
+    expected.sort_unstable();
+    assert_eq!(writes, expected);
+    for hint in ["destructiveHint", "openWorldHint"] {
+        let mut found = named(hint, true);
+        let mut outward = outward;
+        found.sort();
+        outward.sort_unstable();
+        assert_eq!(found, outward);
+    }
+}
+
+#[test]
 fn old_proposal_tool_never_sends_or_opens_a_review() {
     assert!(tools::cap("propose_reply").is_none());
     assert!(
@@ -262,9 +317,9 @@ fn revocation_aborts_wait_and_lock_cancels_pending() {
     s.configure(&app).unwrap();
     let (mut p, _rx) = pending("wait_for_messages", json!({"account":id}));
     assert!(s.process(&app, &mut p).unwrap().is_none());
-    s.incoming(app.account(), &app.chats[1].id);
+    s.incoming(app.account(), &news(&app.chats[1].id), true);
     assert!(s.process(&app, &mut p).unwrap().is_none());
-    s.incoming(app.account(), &app.chats[0].id);
+    s.incoming(app.account(), &news(&app.chats[0].id), true);
     let result = s.process(&app, &mut p).unwrap().unwrap();
     assert_eq!(result["events"][0]["chat"], ch);
     let (mut p, mut answer) = pending(
@@ -283,54 +338,11 @@ fn revocation_aborts_wait_and_lock_cancels_pending() {
     assert!(s.server.is_none());
 }
 #[test]
-fn authenticated_http_handshake() {
-    let (_dir, app, mut s, _, _) = fixture();
-    s.configure(&app).unwrap();
-    let port = s.server.as_ref().unwrap().port;
-    let token = s.settings.clients[0].token();
-    let host = format!("127.0.0.1:{port}");
-    let request = |authority: &str, path: &str, origin: &str, bearer: &str, method: &str| {
-        let body=json!({"jsonrpc":"2.0","method":method,"id":1,"params":{"protocolVersion":"2025-11-25"}}).to_string();
-        let mut socket = std::net::TcpStream::connect(&host).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        // Write the headers and body together. Rejected requests may be
-        // closed as soon as the server has inspected the headers.
-        let packet = format!(
-            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        socket.write_all(packet.as_bytes()).unwrap();
-        let mut resp = String::new();
-        socket.read_to_string(&mut resp).unwrap();
-        resp
-    };
-    let origin = format!("http://{host}");
-    let initialized = request(&host, "/mcp", &origin, &token, "initialize");
-    assert!(initialized.contains("protocolVersion"));
-    assert!(initialized.contains("\"subscribe\":true"));
-    assert!(initialized.contains("send_message"));
-    assert!(!request(&host, "/mcp", &origin, &token, "tools/list").contains("propose_reply"));
-    assert!(request(&host, "/mcp", &origin, &token, "tools/list").contains("wait_for_messages"));
-    assert!(request(&host, "/mcp", &origin, "invalid", "tools/list").contains("401 Unauthorized"));
-    assert!(request("bad", "/mcp", &origin, &token, "ping").contains("403 Forbidden"));
-    assert!(request(&host, "/mcp", "https://bad", &token, "ping").contains("403 Forbidden"));
-    assert!(request(&host, "/mcp?token=x", &origin, &token, "ping").contains("404 Not Found"));
-    s.revoke(&app, "a").unwrap();
-    assert!(request(&host, "/mcp", &origin, &token, "ping").contains("401 Unauthorized"));
-}
-
-#[test]
 fn no_cross_client_handles_or_secrets_in_config() {
     let (_dir, app, mut s, id, ch) = fixture();
     let raw = serde_json::to_string(&s.settings).unwrap();
     let secret = &s.settings.clients[0].secret;
-    assert!(
-        !raw.contains(secret)
-            && !raw.contains("1234567890")
-            && !raw.contains(&s.settings.clients[0].token())
-    );
+    assert!(!raw.contains(secret) && !raw.contains("1234567890"));
     let other = Client {
         id: "b".into(),
         name: "local".into(),
@@ -516,7 +528,7 @@ fn new_chats_follow_only_explicit_dynamic_grants_and_exceptions_stay_private() {
     let (mut wait, _rx) = pending("wait_for_messages", json!({"account":account}));
     assert!(state.process(&app, &mut wait).unwrap().is_none());
     for i in [1, 2] {
-        state.incoming(app.account(), &app.chats[i].id);
+        state.incoming(app.account(), &news(&app.chats[i].id), true);
         assert!(state.process(&app, &mut wait).unwrap().is_none());
     }
     assert!(
@@ -529,7 +541,7 @@ fn new_chats_follow_only_explicit_dynamic_grants_and_exceptions_stay_private() {
         .is_err()
     );
     app.account_mut().chats.push(fresh);
-    state.incoming(app.account(), "future@lid");
+    state.incoming(app.account(), &news("future@lid"), true);
     let batch = state.process(&app, &mut wait).unwrap().unwrap();
     assert_eq!(batch["events"][0]["chat"], key);
     assert_eq!(batch["events"].as_array().unwrap().len(), 1);
@@ -570,7 +582,7 @@ fn registration_without_a_name_keeps_exclusions_and_account_boundaries() {
     let account = owner.account(a).unwrap();
     let hidden = owner.chat(&account, &a.chats[1]);
     let v = json!({"grants":[{"account":account,"future":true,"chats":[hidden],"caps":["discover","read","monitor"]}]});
-    s.register(&app, &v).unwrap();
+    s.register(&app, &v, "TEAM/new".into()).unwrap();
     let client = s.settings.clients.last().unwrap();
     assert_eq!(client.name, "Agente");
     let id = client.account(a).unwrap();
@@ -704,7 +716,7 @@ fn blocking_needs_approval_for_the_exact_contact_and_action() {
 fn edit_preserves_identity_filters_and_future_phone_exclusions() {
     let (_dir, mut app, mut s, acct, _) = fixture();
     s.ui_key = random();
-    let old = s.settings.clients[0].token();
+    let old = s.settings.clients[0].secret.clone();
     let mut v = s.editor(&app, "a").unwrap();
     assert_eq!(v["grants"][0]["future"], false);
     assert_eq!(v["grants"][0]["chats"].as_array().unwrap().len(), 1);
@@ -725,7 +737,7 @@ fn edit_preserves_identity_filters_and_future_phone_exclusions() {
     s.editing = Some("a".into());
     s.update_grants(&app, "a", &restored).unwrap();
     let cl = &s.settings.clients[0];
-    assert_eq!(cl.token(), old);
+    assert_eq!(cl.secret, old);
     assert!(!cl.eligible(&acct, &app.chats[0], "read"));
     assert!(cl.eligible(&acct, &app.chats[1], "read"));
     assert!(!cl.eligible(&acct, &app.chats[1], "messages.send"));
@@ -747,161 +759,28 @@ fn edit_preserves_identity_filters_and_future_phone_exclusions() {
 }
 
 #[test]
-fn oauth_browser_approval_pkce_and_list_accounts_without_manual_token() {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    let (_dir, app, mut s, _, _) = fixture();
-    s.configure(&app).unwrap();
-    let port = s.server.as_ref().unwrap().port;
-    let fake_callback = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let uri = format!("http://{}/callback", fake_callback.local_addr().unwrap());
-    let worker = std::thread::spawn(move || {
-        let request = |path: &str, body: &str, auth: &str| {
-            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(6)))
-                .unwrap();
-            let method = if body.is_empty() { "GET" } else { "POST" };
-            let kind = if path == "/token" {
-                "application/x-www-form-urlencoded"
-            } else {
-                "application/json"
-            };
-            let headers = if auth.is_empty() {
-                String::new()
-            } else {
-                format!("Authorization: Bearer {auth}\r\n")
-            };
-            let packet = format!(
-                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Content-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(packet.as_bytes()).unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            response
-        };
-        let decode = |raw: String| -> Value {
-            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
-        };
-        let reg=decode(request("/register",&json!({"redirect_uris":[uri],"client_name":"Demo","token_endpoint_auth_method":"none"}).to_string(),""));
-        let cid = field(&reg, "client_id");
-        assert!(!cid.is_empty());
-        let verifier = random();
-        let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(
-            &ring::digest::SHA256,
-            verifier.as_bytes(),
-        ));
-        let path = format!(
-            "/authorize?client_id={cid}&response_type=code&state=check&redirect_uri={uri}&code_challenge_method=S256&code_challenge={challenge}"
-        );
-        let redirect = |raw: String| {
-            let loc = raw
-                .lines()
-                .find_map(|line| line.strip_prefix("location: "))
-                .unwrap();
-            url::Url::parse(loc)
-                .unwrap()
-                .query_pairs()
-                .into_owned()
-                .collect::<HashMap<_, _>>()
-        };
-        let denied = redirect(request(&path, "", ""));
-        assert_eq!(denied["error"], "access_denied");
-        assert!(denied["error_description"].contains("Declined"));
-        let approved = redirect(request(&path, "", ""));
-        assert_eq!(approved["state"], "check");
-        let body = format!(
-            "client_id={cid}&grant_type=authorization_code&code_verifier={verifier}&redirect_uri={uri}&code={}",
-            approved["code"]
-        );
-        let response = decode(request("/token", &body, ""));
-        let bearer = field(&response, "access_token");
-        assert!(!bearer.is_empty());
-        assert_eq!(
-            decode(request("/token", &body, ""))["error"],
-            "invalid_grant"
-        );
-        let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_accounts","arguments":{}}});
-        let result = decode(request("/mcp", &rpc.to_string(), bearer));
-        assert_eq!(
-            result["result"]["structuredContent"]["untrusted_data"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-    });
-    let mut prompts = 0;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !worker.is_finished() && Instant::now() < deadline {
-        s.tick(&app);
-        if let Some(p) = s.connection.as_ref() {
-            prompts += 1;
-            let owner = Client {
-                id: String::new(),
-                name: String::new(),
-                launcher: None,
-                remote: false,
-                secret: s.ui_key.clone(),
-                scopes: vec![],
-            };
-            let account = owner.account(app.account()).unwrap();
-            native::owner_event(
-                json!({"op":if prompts==1{"deny"}else{"connect"},"id":p.id,"grants":[{"future":true,"account":account,"caps":["discover"],"chats":[]}]}),
-            );
-            s.tick(&app);
-        }
-        std::thread::sleep(Duration::from_millis(3));
-    }
-    worker.join().unwrap();
-    assert_eq!(prompts, 2);
-    assert_eq!(s.settings.clients.len(), 2);
-    assert!(app.backend.take_demo_commands().is_empty());
-}
-
-#[test]
 fn inbox_subscription_pushes_only_an_account_hint_and_stops_on_revocation() {
-    use std::io::{BufRead, BufReader};
     let (_dir, mut app, mut s, id, ch) = fixture();
     s.configure(&app).unwrap();
-    let port = s.server.as_ref().unwrap().port;
-    let token = s.settings.clients[0].token();
-    let host = format!("127.0.0.1:{port}");
-    let connect = |method: &str, body: &str, bearer: &str| {
-        let mut socket = std::net::TcpStream::connect(&host).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let packet = format!(
-            "{method} /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        socket.write_all(packet.as_bytes()).unwrap();
-        BufReader::new(socket)
-    };
-    let mut denied = String::new();
-    connect("GET", "", "bad").read_line(&mut denied).unwrap();
-    assert!(denied.contains("401"));
-    let mut events = connect("GET", "", &token);
-    let mut line = String::new();
-    events.read_line(&mut line).unwrap();
-    assert!(line.contains("200 OK"));
+    let push = s.server.as_ref().unwrap().push.clone();
+    let mut events = push.open("a".into()).unwrap();
+    assert!(push.open("a".into()).is_none());
     let rpc = |state: &mut State, app: &App, method: &str, params: Value| {
-        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-        let mut socket = connect("POST", &body, &token);
+        let endpoint = state.server.as_ref().unwrap().endpoint.clone();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let task = state
+            .demo_runtime
+            .as_ref()
+            .unwrap()
+            .spawn(async move { endpoint.dispatch("a".into(), request, false).await });
         let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let server = state.server.as_mut().unwrap();
-            if !server.rx.is_empty() {
-                state.tick(app);
-                break;
-            }
-            assert!(Instant::now() < deadline);
+        while !task.is_finished() && Instant::now() < deadline {
+            state.tick(app);
             std::thread::sleep(Duration::from_millis(2));
         }
-        let mut raw = String::new();
-        socket.read_to_string(&mut raw).unwrap();
-        serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+        assert!(task.is_finished());
+        let runtime = state.demo_runtime.as_ref().unwrap();
+        runtime.block_on(task).unwrap().unwrap()
     };
     let resources = rpc(&mut s, &app, "resources/list", json!({}));
     let rows = resources["result"]["resources"].as_array().unwrap();
@@ -928,21 +807,21 @@ fn inbox_subscription_pushes_only_an_account_hint_and_stops_on_revocation() {
     };
     assert_eq!(status(&mut s, &app)["push_active"], true);
     for chat in &app.chats[1..] {
-        s.incoming(app.account(), &chat.id)
+        s.incoming(app.account(), &news(&chat.id), true)
     }
     assert!(s.streams.values().all(|stream| stream.events.is_empty()));
-    s.incoming(app.account(), &app.chats[0].id);
-    loop {
-        line.clear();
-        assert!(events.read_line(&mut line).unwrap() > 0);
-        if let Some(payload) = line.strip_prefix("data: ") {
-            assert_eq!(
-                serde_json::from_str::<Value>(payload).unwrap(),
-                json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}})
-            );
-            break;
-        }
-    }
+    s.incoming(app.account(), &news(&app.chats[0].id), true);
+    let next = |s: &State, events: &mut push::Events| {
+        s.demo_runtime.as_ref().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), events.next_notification())
+                .await
+                .unwrap()
+        })
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&next(&s, &mut events).unwrap()).unwrap(),
+        json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}})
+    );
     let snapshot = rpc(&mut s, &app, "resources/read", args.clone());
     let data: Value =
         serde_json::from_str(field(&snapshot["result"]["contents"][0], "text")).unwrap();
@@ -957,11 +836,9 @@ fn inbox_subscription_pushes_only_an_account_hint_and_stops_on_revocation() {
         json!({})
     );
     assert_eq!(status(&mut s, &app)["push_active"], false);
-    s.incoming(app.account(), &app.chats[0].id);
+    s.incoming(app.account(), &news(&app.chats[0].id), true);
     s.revoke(&app, "a").unwrap();
-    let mut rest = String::new();
-    events.read_to_string(&mut rest).unwrap();
-    assert!(!rest.contains("data: "));
+    assert!(next(&s, &mut events).is_none());
     assert!(!s.server.as_ref().unwrap().push.connected("a"));
 }
 
@@ -1006,6 +883,17 @@ fn stdio_pairs_once_isolates_launchers_and_closes_on_revocation() {
         let mut input = BufReader::new(peer);
         let worker = std::thread::spawn(move || {
             let mut line = String::new();
+            // A probe before initialize is answered without data or approval.
+            for method in ["server/discover", "tools/list"] {
+                let probe = json!({"jsonrpc":"2.0","id":"probe","method":method});
+                writeln!(input.get_mut(), "{probe}").unwrap();
+                line.clear();
+                input.read_line(&mut line).unwrap();
+                let reply = serde_json::from_str::<Value>(&line).unwrap();
+                assert_eq!(reply["error"]["code"], -32601);
+                assert!(reply.get("result").is_none());
+            }
+            line.clear();
             writeln!(input.get_mut(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"forged"}}})).unwrap();
             let n = input.read_line(&mut line).unwrap();
             if launcher == "TEAM/two" {
@@ -1041,7 +929,7 @@ fn stdio_pairs_once_isolates_launchers_and_closes_on_revocation() {
             state.tick(&app);
             if let Some(p) = state.connection.as_ref() {
                 prompts += 1;
-                assert_eq!(p.redirect, launcher);
+                assert_eq!(p.launcher, launcher);
                 assert!(!p.name.contains("forged"));
                 let owner = Client {
                     id: String::new(),
@@ -1126,4 +1014,128 @@ fn stdio_disconnect_cancels_unanswered_prompt() {
     state.tick(&app);
     assert!(state.connection.is_none());
     assert_eq!(state.settings.clients.len(), 1);
+}
+
+#[test]
+fn only_clients_with_a_verified_launcher_are_served() {
+    let (_dir, app, mut s, _, _) = fixture();
+    s.configure(&app).unwrap();
+    let ask = |s: &State, method: &str| {
+        let endpoint = s.server.as_ref().unwrap().endpoint.clone();
+        let runtime = s.demo_runtime.as_ref().unwrap();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":{}});
+        runtime
+            .block_on(endpoint.dispatch("a".into(), request, false))
+            .unwrap()
+            .to_string()
+    };
+    let hello = ask(&s, "initialize");
+    assert!(hello.contains("protocolVersion") && hello.contains("\"subscribe\":true"));
+    assert!(hello.contains("send_message"));
+    let tools = ask(&s, "tools/list");
+    assert!(tools.contains("wait_for_messages") && !tools.contains("propose_reply"));
+    assert!(s.server.as_ref().unwrap().endpoint.active("a"));
+    // A grant from the retired HTTP access stays listed until revoked, unused.
+    s.settings.clients[0].launcher = None;
+    s.configure(&app).unwrap();
+    assert!(!s.server.as_ref().unwrap().endpoint.active("a"));
+    assert_eq!(s.settings.clients.len(), 1);
+}
+
+#[test]
+fn groups_need_their_own_grant_authorized_contacts_and_one_request() {
+    let (_dir, mut app, mut s, id, ch) = fixture();
+    let ask = |members: Vec<&str>, request: &str| json!({"account":id,"subject":" Viaje ","members":members,"request_id":request});
+    let sent = |app: &App| app.backend.take_demo_commands();
+    let cl = &mut s.settings.clients[0];
+    let outside = cl.chat(&id, &app.chats[1]);
+    let group = Chat::new("777@g.us".into(), "Equipo".into());
+    let group_key = cl.chat(&id, &group);
+    cl.scopes[0].chats.insert(group_key.clone());
+    app.account_mut().chats.push(group);
+    // Sending does not include creating groups.
+    s.settings.clients[0].scopes[0].caps.remove("groups.create");
+    assert!(call(&mut s, &app, "create_group", ask(vec![&ch], "1")).is_err());
+    s.settings.clients[0].scopes[0]
+        .caps
+        .insert("groups.create".into());
+    for member in [outside.as_str(), group_key.as_str(), "invented"] {
+        assert!(call(&mut s, &app, "create_group", ask(vec![&ch, member], "1")).is_err());
+    }
+    assert!(sent(&app).is_empty());
+    assert!(call(&mut s, &app, "create_group", ask(vec![&ch], "1")).is_ok());
+    assert!(
+        matches!(sent(&app).as_slice(),[Command::CreateGroup { request,subject,members,picture:None }]
+            if *request & crate::app::AGENT_GROUPS != 0 && subject=="Viaje" && *members==[app.chats[0].id.clone()])
+    );
+    assert!(call(&mut s, &app, "create_group", ask(vec![&ch], "1")).is_err());
+    app.account_mut().chats[0].locked = true;
+    assert!(call(&mut s, &app, "create_group", ask(vec![&ch], "2")).is_err());
+    assert!(sent(&app).is_empty());
+    for bad in [
+        json!([]),
+        json!("one"),
+        json!([1]),
+        json!(["a", "a"]),
+        json!(vec!["x"; 33]),
+    ] {
+        let args = json!({"account":"a","subject":"b","members":bad,"request_id":"1"});
+        assert!(!tools::valid("create_group", &args));
+    }
+}
+
+#[test]
+fn a_created_group_goes_back_to_its_agent_without_widening_the_grant() {
+    use crate::new_group::{CreateFailure, Created};
+    let (_dir, mut app, mut s, id, ch) = fixture();
+    let (mut p, _rx) = pending(
+        "create_group",
+        json!({"account":id,"subject":"Viaje","members":[ch],"request_id":"1"}),
+    );
+    let number = crate::app::AGENT_GROUPS | 1;
+    p.group = Some(number);
+    p.checked = vec![ch.clone()];
+    assert!(s.process(&app, &mut p).unwrap().is_none());
+    let member = app.chats[0].id.clone();
+    let before = app.actions.len();
+    app.apply_backend_event(
+        crate::backend::Event::GroupCreated {
+            request: number,
+            result: Ok(Created {
+                chat: "888@g.us".into(),
+                unadded: vec![member],
+            }),
+        },
+        true,
+    );
+    assert_eq!(app.actions.len(), before, "the window stays where it was");
+    let result = s.process(&app, &mut p).unwrap().unwrap();
+    assert_eq!(result["status"], "created");
+    assert_eq!(result["not_added"], json!([ch]));
+    assert_eq!(result["can_send"], false);
+    let grant = &mut s.settings.clients[0].scopes[0];
+    grant.chats.clear();
+    grant.excluded = Some(Default::default());
+    let result = s.process(&app, &mut p).unwrap().unwrap();
+    assert_eq!(result["can_send"], true);
+    s.settings.clients[0].scopes[0].caps.remove("groups.create");
+    assert!(s.process(&app, &mut p).is_err());
+    s.settings.clients[0].scopes[0]
+        .caps
+        .insert("groups.create".into());
+    app.apply_backend_event(
+        crate::backend::Event::GroupCreated {
+            request: number + 1,
+            result: Err(CreateFailure::RateLimited),
+        },
+        true,
+    );
+    p.group = Some(number + 1);
+    assert!(s.process(&app, &mut p).is_err());
+    p.group = Some(number + 2);
+    p.deadline = Instant::now();
+    assert_eq!(
+        s.process(&app, &mut p).unwrap().unwrap()["status"],
+        "pending"
+    );
 }

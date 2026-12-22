@@ -14,7 +14,7 @@ pub fn random() -> String {
         .expect("system randomness");
     hex(&buf)
 }
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -25,6 +25,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Settings {
+    #[serde(default)]
+    pub tunnel: super::tunnel::Config,
     pub enabled: bool,
     #[serde(default)]
     pub seen: VecDeque<String>,
@@ -55,19 +57,21 @@ pub struct Grant {
     pub caps: HashSet<String>,
 }
 
+pub(super) fn keychain(name: &str) -> keyring_core::Result<keyring_core::Entry> {
+    apple_native_keyring_store::keychain::Store::new()?.build(
+        "com.gitlares.fswhats.mcp",
+        name,
+        None,
+    )
+}
+
 impl Client {
     pub fn entry(&self) -> keyring_core::Result<keyring_core::Entry> {
-        apple_native_keyring_store::keychain::Store::new()?.build(
-            "com.gitlares.fswhats.mcp",
-            &self.id,
-            None,
-        )
+        keychain(&self.id)
     }
-    pub fn key(&self) -> hmac::Key {
-        hmac::Key::new(hmac::HMAC_SHA256, self.token().as_bytes())
-    }
-    pub fn token(&self) -> String {
-        self.handle(&["bearer"])
+    /// The client that arrives through the owner's tunnel.
+    pub fn tunnel(&self) -> bool {
+        self.launcher.as_deref() == Some(super::tunnel::LAUNCHER)
     }
     pub fn handle(&self, parts: &[&str]) -> String {
         let mut h =

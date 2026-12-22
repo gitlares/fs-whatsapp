@@ -14,7 +14,7 @@ public func mediaReview(_ raw: UnsafeMutableRawPointer, _ frame: UnsafePointer<F
            focus === current || focus.isDescendant(of: current) {
             host.window?.makeFirstResponder(host)
         }
-        current.removeFromSuperview()
+        current.leave()
         objc_setAssociatedObject(host, &reviewAssociation, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         old = nil
     }
@@ -23,10 +23,12 @@ public func mediaReview(_ raw: UnsafeMutableRawPointer, _ frame: UnsafePointer<F
     if old == nil {
         objc_setAssociatedObject(host, &reviewAssociation, panel, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         host.addSubview(panel, positioned: .above, relativeTo: nil)
+        if f.mode == 2 { host.addSubview(panel.veil, positioned: .below, relativeTo: panel) }
     }
     if panel.frame != host.bounds { panel.frame = host.bounds }
     panel.apply(f)
     if old == nil && f.mode != 0 { window.makeFirstResponder(panel) }
+    if old == nil && f.mode == 2 { panel.enter(from: PreviewOrigin.take(in: window)) }
 }
 
 private final class ReviewButton: NSButton {
@@ -73,13 +75,20 @@ private final class ReviewSurface: NSView {
     private var tileReady: Set<UInt64> = []
     private var stickerLines: [String] = []
     private var card = NSRect.zero
-    private var backdropColor = NSColor.clear
+    // The sticker's card moves over a dimmed window that stays put.
+    let veil = NSView()
+    private var clicked: PreviewOrigin.Place?
+    private var leaving = false
 
     init(_ token: UInt64, _ mode: UInt8, _ emit: @escaping FSReviewEvent) {
         self.token = token
         self.mode = mode
         self.emit = emit
         super.init(frame: .zero)
+        if mode == 2 {
+            wantsLayer = true
+            veil.wantsLayer = true
+        }
         if mode == 0 {
             scroll.drawsBackground = false
             scroll.hasHorizontalScroller = true
@@ -90,7 +99,41 @@ private final class ReviewSurface: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    fileprivate func enter(from place: PreviewOrigin.Place?) {
+        clicked = place
+        PreviewMotion.fade(veil.layer, from: 0, to: 1)
+        PreviewMotion.grow(layer, frame, from: spot)
+    }
+
+    /// The whole surface scales with its card, so aim the card at the sticker.
+    private var spot: NSRect? {
+        guard let host = superview, picture.width > 0, let place = clicked?.current else { return nil }
+        let to = host.convert(place, from: nil), from = convert(picture, to: host)
+        let scale = max(0.08, min(1, to.width/from.width))
+        return NSRect(x: to.midX-(from.midX-frame.minX)*scale, y: to.midY-(from.midY-frame.minY)*scale,
+                      width: frame.width*scale, height: frame.height*scale)
+    }
+
+    fileprivate func leave() {
+        guard mode == 2, window?.isVisible == true else {
+            veil.removeFromSuperview()
+            removeFromSuperview()
+            return
+        }
+        leaving = true
+        setAccessibilityHidden(true)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock {
+            self.veil.removeFromSuperview()
+            self.removeFromSuperview()
+        }
+        PreviewMotion.fade(veil.layer, from: veil.layer?.presentation()?.opacity ?? 1, to: 0, 0.2)
+        PreviewMotion.shrink(layer, frame, to: spot)
+        CATransaction.commit()
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
+        if leaving { return nil }
         let p = convert(point, from: superview)
         if mode == 0 && !stage.contains(p) && !strip.contains(p) { return nil }
         return super.hitTest(point)
@@ -181,7 +224,8 @@ private final class ReviewSurface: NSView {
         ink = historyColor(f.ink)
         dim = historyColor(f.dim)
         background = historyColor(f.background)
-        backdropColor = historyColor(f.shadow)
+        veil.frame = frame
+        veil.layer?.backgroundColor = historyColor(f.shadow).cgColor
         selected = item.id
         if changed || !loaded {
             if changed {
@@ -331,8 +375,6 @@ private final class ReviewSurface: NSView {
     }
     override func draw(_ dirtyRect:NSRect) {
         if mode == 2 {
-            backdropColor.setFill()
-            bounds.fill()
             background.setFill()
             NSBezierPath(roundedRect:card,xRadius:16,yRadius:16).fill()
             for (i,line) in stickerLines.enumerated() {

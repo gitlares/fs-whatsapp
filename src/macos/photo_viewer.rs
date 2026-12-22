@@ -51,6 +51,10 @@ struct Frame {
     motion: u8,
     downloading: u8,
     unreadable: u8,
+    /// The message in the transcript and its card, so the picture can leave
+    /// from its bubble and go back to it. Zero is no message.
+    row: u64,
+    card: i32,
 }
 
 unsafe extern "C" {
@@ -539,6 +543,8 @@ pub fn sync(app: &App, host: WindowHost<'_>) {
         motion: motion_state,
         downloading: u8::from(p.path().is_none() && downloading(app, p)),
         unreadable: u8::from(p.path().is_some_and(|path| path.to_str().is_none())),
+        row: super::row_of(p.message()),
+        card: super::card_of(p.card()),
     };
     // SAFETY: the live window and all inputs outlive this synchronous call.
     // AppKit copies the strings and visible thumbnail data before returning.

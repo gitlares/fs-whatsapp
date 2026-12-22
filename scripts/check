@@ -22,6 +22,12 @@ HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/agents-
 swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
     swift/Workspace.swift swift/Communities.swift swift/WindowChrome.swift swift/ChatSidebar.swift swift/PlaybackControls.swift swift/SecureCard.swift tests/WorkspaceTests.swift -o "$FS_WHATS_WORK/workspace-tests"
 HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/workspace-tests"
+# Viewers leave from the attachment and return to where it is.
+swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
+    -import-objc-header swift/HistoryABI.h swift/Workspace.swift swift/History.swift swift/HistoryChoices.swift swift/HistorySharedCard.swift \
+    swift/HistoryCarousel.swift swift/HistoryText.swift swift/HistoryOverlay.swift swift/HistoryFrost.swift swift/HistoryMedia.swift \
+    swift/HistoryPanel.swift swift/HistoryAlbum.swift swift/HistoryMotion.swift swift/PhotoViewer.swift tests/PreviewTests.swift -o "$FS_WHATS_WORK/preview-tests"
+HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/preview-tests"
 # So do clicks inside the emoji grid's table.
 clang -fobjc-arc -target arm64-apple-macos14.0 tests/EmojiPanelTests.m \
     -framework AppKit -framework CoreText -framework QuartzCore -o "$FS_WHATS_WORK/emoji-tests"

@@ -24,16 +24,21 @@ final class FilePreview: NSPanel {
     private let done = NSButton()
     private let open = NSButton()
     private var quickLook: QLPreviewView?
-    private var origin: NSRect?
+    private let row: UInt64
+    private let source: Int
+    private let clicked: PreviewOrigin.Place?
     private var observer: NSObjectProtocol?
     private var leaving = false
     override var canBecomeKey: Bool { true }
 
-    init?(_ url: URL, over owner: NSWindow, openTitle: String, closeTitle: String) {
+    init?(_ url: URL, over owner: NSWindow, openTitle: String, closeTitle: String, row: UInt64, card source: Int) {
         guard let content = owner.contentView,
               let preview = QLPreviewView(frame: .zero, style: .normal) else { return nil }
         self.url = url
         self.owner = owner
+        self.row = row
+        self.source = source
+        clicked = PreviewOrigin.take(in: owner)
         super.init(contentRect: owner.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         isOpaque = false
@@ -43,7 +48,6 @@ final class FilePreview: NSPanel {
         collectionBehavior = [.fullScreenAuxiliary]
         title = url.lastPathComponent
         appearance = owner.effectiveAppearance
-        origin = PreviewOrigin.take(in: owner)?.rect
 
         dim.frame = content.bounds
         dim.autoresizingMask = [.width, .height]
@@ -96,8 +100,6 @@ final class FilePreview: NSPanel {
         preview.previewItem = url as NSURL
         observer = NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification,
             object: owner, queue: .main) { [weak self] _ in
-            // The attachment moved with the layout. Leave by fading.
-            self?.origin = nil
             self?.arrange()
         }
     }
@@ -118,16 +120,10 @@ final class FilePreview: NSPanel {
         quickLook?.frame = NSRect(x: 0, y: 0, width: size.width, height: top)
     }
 
-    /// The card at the size and place of the clicked attachment.
-    private var folded: CATransform3D {
-        let from = card.frame
-        let anchor = card.layer?.anchorPoint ?? .zero
-        let to = origin ?? from
-        let scale = origin == nil ? 0.94 : min(0.9, max(0.12, to.width/max(1, from.width)))
-        // NSView layers normally turn about their corner, not their middle.
-        let dx = to.midX-from.midX + (0.5-anchor.x)*from.width*(1-scale)
-        let dy = to.midY-from.midY + (0.5-anchor.y)*from.height*(1-scale)
-        return CATransform3DConcat(CATransform3DMakeScale(scale, scale, 1), CATransform3DMakeTranslation(dx, dy, 0))
+    /// The attachment, wherever the chat has it now.
+    private var origin: NSRect? {
+        guard let owner else { return nil }
+        return PreviewOrigin.locate(row, source, in: owner) ?? clicked?.current
     }
 
     func present() {
@@ -136,26 +132,8 @@ final class FilePreview: NSPanel {
         makeKeyAndOrderFront(nil)
         makeFirstResponder(quickLook)
         Self.active = self
-        fade(dim.layer, from: 0, to: 1, 0.2)
-        fade(card.layer, from: 0, to: 1, 0.14)
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let grow = CASpringAnimation(perceptualDuration: 0.34, bounce: 0.08)
-            grow.keyPath = "transform"
-            grow.fromValue = folded
-            grow.toValue = CATransform3DIdentity
-            grow.duration = grow.settlingDuration
-            card.layer?.add(grow, forKey: "preview")
-        }
-    }
-
-    private func fade(_ layer: CALayer?, from: Float, to: Float, _ duration: Double) {
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = from
-        fade.toValue = to
-        fade.duration = duration
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer?.opacity = to
-        layer?.add(fade, forKey: "fade")
+        PreviewMotion.fade(dim.layer, from: 0, to: 1, 0.2)
+        PreviewMotion.grow(card.layer, card.frame, from: origin)
     }
 
     /// `now` skips the animation: the app lock must not leave a file on screen.
@@ -168,19 +146,8 @@ final class FilePreview: NSPanel {
         owner?.makeKey()
         CATransaction.begin()
         CATransaction.setCompletionBlock { self.finish() }
-        // Start from what is on screen, so closing mid-way does not jump.
-        let shown = card.layer?.presentation()
-        fade(dim.layer, from: dim.layer?.presentation()?.opacity ?? 1, to: 0, 0.2)
-        fade(card.layer, from: shown?.opacity ?? 1, to: 0, 0.2)
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let shrink = CABasicAnimation(keyPath: "transform")
-            shrink.fromValue = shown?.transform ?? CATransform3DIdentity
-            shrink.toValue = folded
-            shrink.duration = 0.2
-            shrink.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0, 0.2, 1)
-            card.layer?.transform = folded
-            card.layer?.add(shrink, forKey: "preview")
-        }
+        PreviewMotion.fade(dim.layer, from: dim.layer?.presentation()?.opacity ?? 1, to: 0, 0.2)
+        PreviewMotion.shrink(card.layer, card.frame, to: origin)
         CATransaction.commit()
     }
 
@@ -226,7 +193,7 @@ public func filePreviewActive(_ dismiss: Bool) -> Bool {
 
 @_cdecl("fs_whats_preview")
 public func showFilePreview(_ path: UnsafePointer<CChar>, _ open: UnsafePointer<CChar>,
-                            _ close: UnsafePointer<CChar>) -> Bool {
+                            _ close: UnsafePointer<CChar>, _ row: UInt64, _ card: Int32) -> Bool {
     guard Thread.isMainThread else { return false }
     FilePreview.active?.dismiss(now: true)
     // A click that activates the app can precede the key-window notification.
@@ -234,7 +201,8 @@ public func showFilePreview(_ path: UnsafePointer<CChar>, _ open: UnsafePointer<
             ?? NSApp?.windows.first(where: { $0.isVisible && $0.canBecomeMain }),
           owner.attachedSheet == nil, owner.sheetParent == nil, !(owner is FilePreview),
           let panel = FilePreview(URL(fileURLWithFileSystemRepresentation: path, isDirectory: false, relativeTo: nil),
-                                  over: owner, openTitle: String(cString: open), closeTitle: String(cString: close))
+                                  over: owner, openTitle: String(cString: open), closeTitle: String(cString: close),
+                                  row: row, card: Int(card))
     else { return false }
     panel.present()
     return true

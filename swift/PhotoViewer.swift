@@ -5,20 +5,119 @@ import ImageIO
 
 private var viewerAssociation: UInt8 = 0
 
-/// The attachment just clicked, in its window's coordinates. Only the viewer
-/// that click opens may use it, so it is good for a moment and once.
+/// Where a viewer comes from and goes back to: the message's attachment in the
+/// chat, looked up when it is needed, or else the control that was clicked.
 enum PreviewOrigin {
-    private static weak var window: NSWindow?
-    private static var place = (rect: NSRect.zero, image: CGImage?.none, time: 0.0)
+    struct Place {
+        fileprivate weak var window: NSWindow?
+        fileprivate weak var view: NSView?
+        fileprivate let local, rect: NSRect
+        fileprivate let size: NSSize
+        fileprivate let time: Double
+        let image: CGImage?
+
+        /// In window coordinates. A control that is gone still has its place
+        /// until the window changes size.
+        var current: NSRect? {
+            guard let window else { return nil }
+            if let view, view.window === window { return view.convert(local, to: nil) }
+            return size == window.frame.size ? rect : nil
+        }
+    }
+    static weak var history: HistoryText? { didSet { watch() } }
+    private static var clicked: Place?
+    private static var monitor: Any?
 
     static func mark(_ view: NSView, _ rect: NSRect, _ image: CGImage?) {
-        window = view.window
-        place = (view.convert(rect, to: nil), image, CACurrentMediaTime())
+        guard let window = view.window else { return }
+        clicked = Place(window: window, view: view, local: rect, rect: view.convert(rect, to: nil),
+                        size: window.frame.size, time: CACurrentMediaTime(), image: image)
     }
-    static func take(in window: NSWindow) -> (rect: NSRect, image: CGImage?)? {
-        defer { self.window = nil; place.image = nil }
-        guard self.window === window, CACurrentMediaTime()-place.time < 1, !place.rect.isEmpty else { return nil }
-        return (place.rect, place.image)
+
+    /// The last click, for the viewer it opens and only once.
+    static func take(in window: NSWindow) -> Place? {
+        defer { clicked = nil }
+        guard let place = clicked, place.window === window, CACurrentMediaTime()-place.time < 1,
+              !place.rect.isEmpty else { return nil }
+        return place
+    }
+
+    static func locate(_ row: UInt64, _ card: Int, in window: NSWindow) -> NSRect? {
+        guard let history, history.window === window, let rect = history.mediaFrame(row, card: card) else { return nil }
+        return history.convert(rect, to: nil)
+    }
+
+    // The info panel, staged files and stickers open viewers too. A control
+    // gives its own frame, anything larger the point under the pointer.
+    private static func watch() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { event in
+            clicked = nil
+            if event.type == .leftMouseDown, let root = event.window?.contentView {
+                let view = root.hitTest(root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow)
+                if let view, view.bounds.width <= 400, view.bounds.height <= 400 {
+                    mark(view, view.bounds, nil)
+                } else {
+                    let point = root.convert(event.locationInWindow, from: nil)
+                    mark(root, NSRect(x: point.x-20, y: point.y-20, width: 40, height: 40), nil)
+                }
+            }
+            return event
+        }
+    }
+}
+
+/// The motion every viewer shares. Each one starts from what is on screen, so
+/// closing while it still opens never jumps.
+enum PreviewMotion {
+    static var still: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    /// `frame` at the size and place of `target`, or a step back without one.
+    static func folded(_ layer: CALayer, _ frame: NSRect, _ target: NSRect?) -> CATransform3D {
+        let to = target ?? frame
+        let scale = target == nil ? 0.88 : min(1, max(0.08, to.width/max(1, frame.width)))
+        // NSView layers normally turn about their corner, not their middle.
+        let dx = to.midX-frame.midX + (0.5-layer.anchorPoint.x)*frame.width*(1-scale)
+        let dy = to.midY-frame.midY + (0.5-layer.anchorPoint.y)*frame.height*(1-scale)
+        return CATransform3DConcat(CATransform3DMakeScale(scale, scale, 1), CATransform3DMakeTranslation(dx, dy, 0))
+    }
+
+    static func fade(_ layer: CALayer?, from: Float, to: Float, _ seconds: Double = 0.18) {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = to
+        fade.duration = seconds
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer?.opacity = to
+        layer?.add(fade, forKey: "fade")
+    }
+
+    static func grow(_ layer: CALayer?, _ frame: NSRect, from target: NSRect?) {
+        guard let layer else { return }
+        fade(layer, from: 0, to: 1, 0.14)
+        guard !still else { return }
+        spring(layer, folded(layer, frame, target), CATransform3DIdentity, 0.34)
+    }
+
+    static func shrink(_ layer: CALayer?, _ frame: NSRect, to target: NSRect?) {
+        guard let layer else { return }
+        let shown = layer.presentation()
+        fade(layer, from: shown?.opacity ?? layer.opacity, to: 0, 0.2)
+        guard !still else { return }
+        spring(layer, shown?.transform ?? CATransform3DIdentity, folded(layer, frame, target), 0.24)
+    }
+
+    private static func spring(_ layer: CALayer, _ from: CATransform3D, _ to: CATransform3D, _ seconds: Double) {
+        let spring = CASpringAnimation(perceptualDuration: seconds, bounce: 0)
+        spring.keyPath = "transform"
+        spring.fromValue = from
+        spring.toValue = to
+        spring.duration = min(spring.settlingDuration, seconds*2)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = to
+        CATransaction.commit()
+        layer.add(spring, forKey: "preview")
     }
 }
 
@@ -44,7 +143,7 @@ public func showNativePhoto(_ raw: UnsafeMutableRawPointer, _ frame: UnsafePoint
     }
     if viewer.frame != host.bounds { viewer.frame = host.bounds }
     viewer.apply(frame.pointee, notify)
-    if previous == nil { viewer.enter(from: PreviewOrigin.take(in: window)) }
+    if previous == nil { viewer.enter(from: PreviewOrigin.take(in: window), in: window) }
 }
 
 // One job per visible picture. Cancellation also suppresses delivery after a
@@ -396,6 +495,13 @@ private final class ViewerPlayer: PhotoPlane {
         CATransaction.commit()
     }
 
+    /// The chat's thumbnail stands in until the poster or a frame arrives.
+    func setStill(_ image: CGImage) {
+        guard serial == 0, poster == nil else { return }
+        aspect = CGFloat(image.width) / CGFloat(max(1, image.height))
+        paint(image)
+    }
+
     private func setPoster(_ image: CGImage?) {
         poster = image
         if serial == 0 { paint(image) }
@@ -564,8 +670,13 @@ final class PhotoViewer: NSView {
     private var lastWidth: CGFloat = 0
     // The picture on its way from the chat or back to it.
     private var flight: CALayer?
-    private var landing: NSRect?
-    private var origin: (rect: NSRect, size: NSSize, token: UInt64)?
+    private(set) var landing: NSRect?
+    private var leg = 0
+    var flying: Bool { flight != nil }
+    private var message: UInt64 = 0
+    private var card = -1
+    private var clicked: PreviewOrigin.Place?
+    private var arriving = false
     private var leaving = false
 
     override var isFlipped: Bool { true }
@@ -614,6 +725,7 @@ final class PhotoViewer: NSView {
         addSubview(notice)
         placeholder.imageScaling = .scaleProportionallyUpOrDown
         placeholder.isHidden = true
+        placeholder.wantsLayer = true
         addSubview(placeholder)
         let names = ["xmark", "arrow.up.right.square", "square.on.square", "plus", "", "minus", "pencil",
                      "arrowshape.turn.up.left", "face.smiling", "arrowshape.turn.up.right", "arrow.down.to.line",
@@ -676,33 +788,49 @@ final class PhotoViewer: NSView {
             self.updateScale()
             self.positionPicture()
             self.fly(cg)
+            self.arrive()
         }
     }
 
     private var chrome: [NSView] { subviews.filter { $0 !== player } }
 
-    private func fade(_ layer: CALayer?, from: Float, to: Float) {
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = from
-        fade.toValue = to
-        fade.duration = 0.18
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer?.opacity = to
-        layer?.add(fade, forKey: "fade")
+    /// What moves when no picture can fly: the clip, the empty state or the photo.
+    private var subject: (layer: CALayer?, frame: NSRect) {
+        if let player { return (player.layer, player.frame) }
+        if !placeholder.isHidden { return (placeholder.layer, placeholder.frame) }
+        return (viewport, viewport.frame)
+    }
+
+    private func shade(from: CGColor?, to: CGColor) {
+        let shade = CABasicAnimation(keyPath: "backgroundColor")
+        shade.fromValue = from
+        shade.toValue = to
+        shade.duration = 0.18
+        layer?.backgroundColor = to
+        layer?.add(shade, forKey: "shade")
+    }
+
+    /// The attachment on screen now, in this view, whichever one it is.
+    private func home() -> NSRect? {
+        guard let window else { return nil }
+        return (PreviewOrigin.locate(message, card, in: window) ?? clicked?.current).map { convert($0, from: nil) }
     }
 
     /// Hold the clicked picture where it was until the file is decoded.
-    fileprivate func enter(from place: (rect: NSRect, image: CGImage?)?) {
-        let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard !still, let place, let image = place.image, player == nil, !path.isEmpty, !unreadable else {
-            fade(layer, from: 0, to: 1)
+    fileprivate func enter(from place: PreviewOrigin.Place?, in window: NSWindow) {
+        clicked = place
+        if let image = place?.image { player?.setStill(image) }
+        shade(from: background.withAlphaComponent(0).cgColor, to: background.cgColor)
+        chrome.forEach { PreviewMotion.fade($0.layer, from: 0, to: 1) }
+        let rect = home()
+        guard !PreviewMotion.still, let rect, player == nil, !path.isEmpty, !unreadable else {
+            // An undecoded photo has nothing to show yet.
+            arriving = player == nil && !path.isEmpty && !unreadable && picture.contents == nil
+            if !arriving { PreviewMotion.grow(subject.layer, subject.frame, from: rect) }
             return
         }
-        chrome.forEach { fade($0.layer, from: 0, to: 1) }
-        let rect = convert(place.rect, from: nil)
-        origin = (rect, bounds.size, token)
         let moving = CALayer()
-        moving.contents = image
+        moving.contents = place?.image
         moving.contentsGravity = .resizeAspectFill
         moving.masksToBounds = true
         moving.cornerRadius = 7
@@ -716,13 +844,29 @@ final class PhotoViewer: NSView {
         if let contents = picture.contents { fly(contents as! CGImage) }
     }
 
+    private func arrive() {
+        guard arriving, !leaving else { return }
+        arriving = false
+        PreviewMotion.grow(viewport, viewport.frame, from: nil)
+    }
+
     private func fly(_ image: CGImage) {
         guard let flight, landing == nil, !leaving else { return }
-        landing = imageRect
-        flight.contents = image
         CATransaction.begin()
-        CATransaction.setCompletionBlock { [weak self, weak flight] in
-            if let flight, self?.flight === flight, self?.leaving == false { self?.land() }
+        CATransaction.setDisableActions(true)
+        flight.contents = image
+        CATransaction.commit()
+        steer()
+    }
+
+    private func steer() {
+        guard let flight, !leaving else { return }
+        landing = imageRect
+        leg += 1
+        CATransaction.begin()
+        // Changing course finishes the previous leg, not the flight.
+        CATransaction.setCompletionBlock { [weak self, leg] in
+            if let self, self.leg == leg, !self.leaving { self.land() }
         }
         move(flight, to: imageRect, radius: 0, seconds: 0.34)
         CATransaction.commit()
@@ -757,17 +901,20 @@ final class PhotoViewer: NSView {
     }
 
     /// The chat is already back underneath. Return the picture to its bubble,
-    /// or fade when another one is on screen or the window changed.
+    /// wherever it is now, or step back when it is out of view.
     fileprivate func leave() {
         send = nil
         leaving = true
         request = nil
         setAccessibilityHidden(true)
         guard window?.isVisible == true else { removeFromSuperview(); return }
+        let rect = home()
         CATransaction.begin()
         CATransaction.setCompletionBlock { self.removeFromSuperview() }
-        if let origin, origin.token == token, origin.size == bounds.size, player == nil,
-           let contents = picture.contents, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        chrome.forEach { PreviewMotion.fade($0.layer, from: $0.layer?.presentation()?.opacity ?? 1, to: 0) }
+        shade(from: layer?.presentation()?.backgroundColor ?? background.cgColor,
+              to: background.withAlphaComponent(0).cgColor)
+        if let rect, player == nil, !PreviewMotion.still, let contents = flight?.contents ?? picture.contents {
             let moving = flight ?? CALayer()
             if flight == nil {
                 moving.contents = contents
@@ -777,17 +924,11 @@ final class PhotoViewer: NSView {
                 layer?.insertSublayer(moving, above: viewport)
                 flight = moving
             }
-            chrome.forEach { fade($0.layer, from: $0.layer?.presentation()?.opacity ?? 1, to: 0) }
-            let clear = CABasicAnimation(keyPath: "backgroundColor")
-            clear.fromValue = background.cgColor
-            clear.toValue = background.withAlphaComponent(0).cgColor
-            clear.duration = 0.18
-            move(moving, to: origin.rect, radius: 7, seconds: 0.24)
+            move(moving, to: rect, radius: 7, seconds: 0.24)
             picture.opacity = 0
-            layer?.backgroundColor = background.withAlphaComponent(0).cgColor
-            layer?.add(clear, forKey: "clear")
         } else {
-            fade(layer, from: layer?.presentation()?.opacity ?? 1, to: 0)
+            flight?.removeFromSuperlayer()
+            PreviewMotion.shrink(subject.layer, subject.frame, to: rect)
         }
         CATransaction.commit()
     }
@@ -862,8 +1003,11 @@ final class PhotoViewer: NSView {
     // Let Core Animation composite the decoded CGImage directly. Avoid
     // another full-window bitmap, including while panning and zooming.
     private func positionPicture() {
-        // Zooming, resizing or another photo ends the flight where it belongs.
-        if let landing, landing != imageRect { land() }
+        // The thumbnails can take their place while the photo is still flying:
+        // steer it to the new spot. Zooming ends the flight where it belongs.
+        if let landing, landing != imageRect {
+            if fit { steer() } else { land() }
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer?.backgroundColor = background.cgColor
@@ -879,7 +1023,11 @@ final class PhotoViewer: NSView {
         let changed = token != f.token
         if changed {
             if flight != nil { land() }
+            // The control that was clicked showed the first picture only.
+            if token != 0, message != f.row || card != Int(f.card) { clicked = nil }
             token = f.token
+            message = f.row
+            card = Int(f.card)
             unreadable = f.unreadable != 0
             placeholder.image = nil
             anchor = nil

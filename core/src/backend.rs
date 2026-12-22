@@ -1975,6 +1975,12 @@ pub struct Backend {
 }
 
 impl Backend {
+    /// Where the offline demo puts what a worker would report.
+    #[cfg(any(test, feature = "demo"))]
+    pub fn demo_sender(&self) -> Option<std::sync::mpsc::Sender<Event>> {
+        self.demo_events.clone()
+    }
+
     pub fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
     }

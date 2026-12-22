@@ -764,6 +764,32 @@ final class HistoryText: NSTextView {
         return result
     }
 
+    /// Where a message shows its attachment, or one of its carousel's cards.
+    /// Nil once it is scrolled out of view. The layout answers even while a
+    /// viewer covers the chat and its thumbnails are gone.
+    func mediaFrame(_ key: UInt64, card: Int) -> NSRect? {
+        guard key != 0, let start = start(of: key), let clip = enclosingScrollView?.contentView else { return nil }
+        let row = document.mutableString.paragraphRange(for: NSRange(location: start, length: 0))
+        var found: NSRect?
+        document.enumerateAttribute(.attachment, in: row) { value, part, stop in
+            guard let cell = (value as? NSTextAttachment)?.attachmentCell else { return }
+            if card < 0, let media = cell as? HistoryMedia, media.key == key {
+                found = self.attachmentFrame(media, at: part.location)
+            } else if card < 0, let album = cell as? HistoryAlbum,
+                      let tile = album.tiles.firstIndex(where: { $0.key == key }) {
+                found = album.tile(tile, in: self.attachmentFrame(album, at: part.location))
+            } else if card >= 0, let strip = cell as? HistoryCarousel {
+                found = strip.picture(card, in: self.attachmentFrame(strip, at: part.location))
+            }
+            if found != nil { stop.pointee = true }
+        }
+        let insets = clip.contentInsets
+        var shown = clip.bounds
+        shown.origin.y += insets.top
+        shown.size.height -= insets.top + insets.bottom
+        return found.flatMap { $0.intersects(shown) ? $0 : nil }
+    }
+
     func row(at point: NSPoint) -> NSRange? {
         guard document.length > 0, layout.numberOfGlyphs > 0 else { return nil }
         let local = NSPoint(x: point.x - textContainerOrigin.x, y: max(0, point.y - textContainerOrigin.y))
@@ -989,7 +1015,7 @@ final class HistoryText: NSTextView {
         if let (key, _, _) = hit(point), let cell = visibleCards.first(where: { $0.key == key }),
            let action = cell.action(at: point) {
             if event.clickCount == 1 {
-                if action == 17 { cell.markOrigin(in: self) }
+                if action == 17 || action == 24 { cell.markOrigin(in: self) }
                 notify?(action, Int64(bitPattern: key))
             }
             return

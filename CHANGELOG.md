@@ -1,5 +1,13 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.14](packaging/release-notes/v0.1.0-alpha.14.md) · Sparkle build 14
+
+- Photos, albums, carousels, videos, files and stickers always open from their message and return to it, whether opened by click, menu, key or after a download.
+- Connect ChatGPT through OpenAI's Secure MCP Tunnel, built into FS Whats, and let it react to new messages with MCP Events. Off by default, with its own permission.
+- Agents can tell whether you already read a message or wrote in its chat since. Each tool declares whether it only reads.
+- An agent with the new **Crear grupos** permission can create a group with `create_group`. Existing clients do not gain it.
+- Agents on this Mac connect over stdio only. Connections by URL, OAuth and tokens stop working and must be replaced. FS Whats opens no network port for them.
+
 ## [0.1.0-alpha.13](packaging/release-notes/v0.1.0-alpha.13.md) · Sparkle build 13
 
 - Read PDFs and other documents inside FS Whats, copy photos from the viewer, return to the newest message with one button and reply privately to a group message. Chats glide to their new place in the list.

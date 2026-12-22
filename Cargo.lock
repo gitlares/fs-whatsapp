@@ -1905,8 +1905,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-mcp-tunnel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "rand 0.10.3",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "fs-whats"
-version = "0.1.0-alpha.13"
+version = "0.1.0-alpha.14"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -1928,6 +1940,7 @@ dependencies = [
  "fastframe-notifications",
  "fastframe-power",
  "fastframe-tray",
+ "fs-mcp-tunnel",
  "fs-whats-core",
  "http-body-util",
  "hyper",
@@ -1964,14 +1977,13 @@ dependencies = [
  "unicode-bidi",
  "unicode-segmentation",
  "uniffi",
- "url",
  "webp-animation",
  "whatsapp-rust",
 ]
 
 [[package]]
 name = "fs-whats-core"
-version = "0.1.0-alpha.13"
+version = "0.1.0-alpha.14"
 dependencies = [
  "aes 0.9.3",
  "anyhow",

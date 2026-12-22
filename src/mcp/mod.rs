@@ -1,14 +1,18 @@
 //! Local, optional MCP endpoint. Only the main thread resolves grants and
 //! account identity. Network tasks never receive a WhatsApp backend handle.
 mod access;
-mod http;
+mod events;
+#[cfg(test)]
+mod events_tests;
 mod native;
-mod oauth;
 mod push;
+mod server;
 pub(crate) mod stdio;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod tunnel;
+mod webhook;
 pub(crate) use native::open;
 mod media;
 
@@ -16,12 +20,12 @@ use crate::{
     account::Account,
     app::App,
     backend::Command,
-    model::{Chat, ChatKind},
+    model::{Chat, ChatKind, Message},
 };
 use access::{Client, Settings, describe, mask, random};
 use fs_whats_core::agent::{Job, Output, Query};
-use http::Call;
 use serde_json::{Value, json};
+use server::Call;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -33,19 +37,28 @@ use std::{
 };
 
 const DENIED: &str = "Unavailable or not authorized";
-const PORT: u16 = 47821;
 type ResultValue = Result<Value, &'static str>;
 
 #[derive(Default)]
 pub(crate) struct State {
     settings: Settings,
     loaded: bool,
-    server: Option<http::Server>,
-    connection: Option<oauth::Prompt>,
+    server: Option<server::Server>,
+    connection: Option<stdio::Prompt>,
     pending: Vec<Pending>,
     streams: HashMap<(String, String), Stream>,
     handles: VecDeque<(String, String)>,
     proposals: VecDeque<Proposal>,
+    groups: u64,
+    events: events::Events,
+    tunnel: Option<tunnel::Tunnel>,
+    /// Kept from the owner's tunnel approval so that it stays open.
+    tunnel_request: Option<tokio::sync::oneshot::Receiver<Result<Value, &'static str>>>,
+    tunnel_failed: bool,
+    /// The demo has no Keychain. Its key is typed for one run.
+    demo_key: Option<String>,
+    #[cfg(feature = "demo")]
+    demo_pings: Arc<std::sync::atomic::AtomicU32>,
 
     failed: bool,
     save_failed: Arc<AtomicBool>,
@@ -81,6 +94,10 @@ struct Pending {
     current: Option<(String, mpsc::Receiver<Option<Output>>)>,
     file: Option<mpsc::Receiver<ResultValue>>,
     checked: Vec<String>,
+    /// A group WhatsApp is creating, by its request number.
+    group: Option<u64>,
+    /// The challenge sent to a callback before a subscription starts.
+    verify: Option<mpsc::Receiver<Result<(), webhook::Failure>>>,
     cancelled: Arc<AtomicBool>,
 }
 impl Drop for Pending {
@@ -97,6 +114,8 @@ impl Pending {
             current: None,
             file: None,
             checked: vec![],
+            group: None,
+            verify: None,
             cancelled: Arc::default(),
         }
     }
@@ -133,6 +152,22 @@ fn target<'a>(
         .iter()
         .find(|c| !c.locked && cl.chat(acct, c) == handle)
 }
+fn group_error(failure: crate::new_group::CreateFailure) -> &'static str {
+    use crate::new_group::CreateFailure::*;
+    match failure {
+        Timeout => {
+            "WhatsApp did not answer in time and may still create it. Check list_chats before trying again."
+        }
+        RateLimited => {
+            "Too many groups were created recently. Try again later. Nothing was created."
+        }
+        Refused => {
+            "WhatsApp does not allow this account to create groups now. Nothing was created."
+        }
+        Offline => "FS Whats is not connected to WhatsApp. Nothing was created.",
+        _ => "WhatsApp did not create the group. Check the name and the members.",
+    }
+}
 fn count(v: &Value) -> usize {
     v["limit"].as_u64().unwrap_or(20) as usize
 }
@@ -155,9 +190,11 @@ impl State {
         }
         Self::save_settings(settings, app, failed).map_err(|_| DENIED)
     }
-    pub fn incoming(&mut self, a: &Account, chat: &str) {
+    /// `new` is what would notify: unread and not replayed by a sync.
+    pub fn incoming(&mut self, a: &Account, message: &Message, new: bool) {
+        let chat = &message.chat;
         let Some(server) = &self.server else { return };
-        let Some(c) = a.chats.iter().find(|c| c.id == chat && !c.locked) else {
+        let Some(c) = a.chats.iter().find(|c| c.id == *chat && !c.locked) else {
             return;
         };
         for cl in &self.settings.clients {
@@ -179,8 +216,14 @@ impl State {
                 server.push.notify(&cl.id, &acct);
             }
         }
+        if new {
+            self.announce(a, c, message);
+        }
     }
     fn reset(&mut self) {
+        self.tunnel = None;
+        self.tunnel_request = None;
+        self.events.suspend();
         self.server = None;
         self.connection = None;
         self.editing = None;
@@ -240,13 +283,14 @@ impl State {
                 Err(err) => p.finish(Err(err)),
             }
         }
+        self.pump(app);
         if (changes && self.panel)
             || self
                 .proposals
                 .back()
                 .is_some_and(|p| old.as_ref() != Some(&p.id) && p.status == "pending")
         {
-            self.present(app, None, "");
+            self.present(app, "");
         }
     }
 
@@ -300,6 +344,12 @@ impl State {
         let args = &call.args;
         if tool.starts_with("resources/") {
             return self.resource(app, call).map(Some);
+        }
+        if tool.starts_with("events/") {
+            client(&self.settings, &call.client)
+                .filter(|cl| cl.tunnel())
+                .ok_or(DENIED)?;
+            return Ok(self.event_call(app, p));
         }
         let cl = client(&self.settings, &call.client).ok_or(DENIED)?;
         let cap = tools::cap(tool).ok_or(DENIED)?;
@@ -420,6 +470,7 @@ impl State {
                 let subscribed = stream.is_some_and(|s| s.subscribed);
                 json!({"resource":push::uri(acct),"subscribed":subscribed,"stream_open":connected,
                     "push_active":subscribed && connected,
+                    "event_subscriptions":self.events.count(&cl.id),
                     "seconds_since_last_poll":stream.and_then(|s|s.last_poll).map(|t|t.elapsed().as_secs())})
             }
             "wait_for_messages" => {
@@ -482,6 +533,61 @@ impl State {
                     preview: None,
                 });
                 json!({"status":if a.backend.is_offline() { "simulated" } else { "queued" }})
+            }
+            "create_group" => {
+                if let Some(number) = p.group {
+                    let Some(result) = app.agent_group(number) else {
+                        if Instant::now() < p.deadline {
+                            return Ok(None);
+                        }
+                        return Ok(Some(json!({"status":"pending"})));
+                    };
+                    let created = result.as_ref().map_err(|failure| group_error(*failure))?;
+                    let handle = cl.handle(&["chat", acct, &created.chat]);
+                    let missing: Vec<_> = a
+                        .chats
+                        .iter()
+                        .filter(|c| created.unadded.contains(&c.id) && cl.eligible(acct, c, cap))
+                        .map(|c| cl.chat(acct, c))
+                        .collect();
+                    // A fixed list of chats does not grow with the new group.
+                    return Ok(Some(json!({"status":"created","chat":handle,
+                        "can_send":cl.allows(acct, &handle, "messages.send"),"not_added":missing})));
+                }
+                if !self.settings.enabled || app.app_lock.is_locked() || !a.link.is_connected() {
+                    return Err(DENIED);
+                }
+                let handles: Vec<_> = args["members"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let mut members = Vec::with_capacity(handles.len());
+                for handle in &handles {
+                    let c = target(a, cl, acct, handle, cap)
+                        .filter(|c| c.kind == ChatKind::Direct && !a.blocklist.contains(&c.id))
+                        .ok_or("Every member must be an authorized direct contact that is not blocked. Nothing was created.")?;
+                    members.push(c.id.clone());
+                }
+                let request = cl.handle(&["group", acct, field(args, "request_id")]);
+                Self::remember(&mut self.settings, app, &self.save_failed, request)?;
+                p.checked = handles.into_iter().map(str::to_owned).collect();
+                self.groups += 1;
+                let number = crate::app::AGENT_GROUPS | self.groups;
+                p.group = Some(number);
+                a.backend.send(Command::CreateGroup {
+                    request: number,
+                    subject: field(args, "subject").trim().to_owned(),
+                    members,
+                    picture: None,
+                });
+                if a.backend.is_offline() {
+                    return Ok(Some(json!({"status":"simulated"})));
+                }
+                app.process_waker()
+                    .wake_after(p.deadline.saturating_duration_since(Instant::now()));
+                return Ok(None);
             }
             "get_proposal_status" | "propose_block_contact" | "propose_unblock_contact" => {
                 let c = selected.ok_or(DENIED)?;
@@ -564,13 +670,21 @@ impl State {
                                 if self.handles.len() > 2048 {
                                     self.handles.pop_front();
                                 }
-                                results.push(json!({
+                                let mut entry = json!({
                                     "chat": id, "message": msg, "sent": row.time,
                                     "sender": cl.handle(&["sender", acct, &id, &row.sender]),
                                     "sender_name": row.sender_name.as_deref().map(mask),
                                     "from_me": row.own, "text": mask(&row.text),
                                     "attachment": row.attachment, "audio": row.audio
-                                }));
+                                });
+                                if let Some(since) = row.since.filter(|_| !row.own) {
+                                    entry["owner_wrote_after"] = json!(since.wrote);
+                                    // Unread counts belong to discovery.
+                                    if cl.eligible(acct, source, "discover") {
+                                        entry["read"] = json!(since.incoming >= source.unread);
+                                    }
+                                }
+                                results.push(entry);
                             }
                             Ok(Some(Value::Array(results)))
                         }
@@ -619,13 +733,13 @@ impl State {
                     .ok_or(DENIED)?;
                 let handle = cl.chat(acct, c);
                 let message = || {
+                    let wanted = field(args, "message");
                     self.handles
                         .iter()
                         .rev()
-                        .find(|(key, id)| {
-                            key == field(args, "message")
-                                && *key == cl.handle(&["message", acct, ch, id])
-                        })
+                        .find(|(key, _)| key == wanted)
+                        .or_else(|| self.events.message(wanted))
+                        .filter(|(key, id)| *key == cl.handle(&["message", acct, ch, id]))
                         .map(|(_, id)| id.clone())
                         .ok_or(DENIED)
                 };
@@ -637,6 +751,7 @@ impl State {
                         before: args["before"].as_i64(),
                         limit,
                     },
+                    "get_message" => Query::Message(message()?),
                     "search_notes" => Query::Notes(q, offset(args)),
                     "create_note" | "assign_label" | "create_label" => {
                         let op = if tool == "create_label" {

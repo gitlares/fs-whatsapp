@@ -2457,6 +2457,33 @@ fn starred_sample(app: &mut App, menu: Option<&str>) {
     app.open_list_menu = menu.map(|id| (chat, id.to_owned()));
 }
 
+/// A synthetic message that has just come in.
+#[cfg(feature = "demo")]
+pub(crate) fn arriving(chat: &str, text: &str) -> Message {
+    let now = crate::util::now();
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("arrived-{now}-{n}");
+    message(chat, &id, false, now, Content::text(text))
+}
+/// What a worker reports for it.
+#[cfg(feature = "demo")]
+pub(crate) fn arrival(message: Message) -> [crate::backend::Event; 2] {
+    [
+        crate::backend::Event::Messages {
+            chat: message.chat.clone(),
+            messages: vec![message.clone()],
+            older: false,
+            complete: false,
+        },
+        crate::backend::Event::Incoming {
+            chat: message.chat.clone(),
+            message: Box::new(message),
+            notify: true,
+        },
+    ]
+}
+
 /// Configures synthetic offline demo states and appearance for tests and screenshots.
 /// Audio fixtures vary voice-note and forwarding metadata independently without playback.
 pub fn apply_flags(app: &mut App, page: Option<&str>) {

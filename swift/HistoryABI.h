@@ -128,6 +128,8 @@ typedef struct {
     FSHMovie movie;
     FSHStr time, error, motion_hint;
     uint8_t clip, motion, downloading, unreadable;
+    uint64_t row; // the transcript's message, zero without one
+    int32_t card; // its carousel card, or -1
 } FSPhotoFrame;
 typedef void (*FSPhotoNotify)(uint64_t token, int32_t kind, uint64_t value, double factor);
 

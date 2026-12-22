@@ -1,8 +1,7 @@
 //! A stdio subprocess only moves bytes. The running app owns authentication,
 //! grants, subscriptions and the shared JSON-RPC dispatcher.
-use super::{Value, http::Endpoint, oauth, random};
+use super::{Value, json, random, server::Endpoint};
 use anyhow::{Context, ensure};
-use http_body_util::BodyExt;
 use std::{
     io,
     os::{
@@ -26,6 +25,21 @@ use tokio::{
 
 const SOCKET: &str = "mcp.sock";
 const LIMIT: u64 = 32768;
+pub(super) const APPROVAL_SECONDS: u64 = 300;
+
+pub(super) struct Prompt {
+    pub id: String,
+    pub name: String,
+    pub launcher: String,
+    pub approval: oneshot::Sender<Result<Value, &'static str>>,
+}
+pub(super) enum Event {
+    /// Asks whether this launcher already has a grant.
+    Known(String, oneshot::Sender<Option<String>>),
+    Request(Prompt),
+    /// Files the approved grant for the launcher and answers with its client id.
+    Register(Value, oneshot::Sender<String>, String),
+}
 unsafe extern "C" {
     fn fs_mcp_peer(fd: i32, out: *mut std::ffi::c_char, capacity: usize) -> bool;
 }
@@ -62,6 +76,9 @@ impl Drop for Listener {
     }
 }
 impl Listener {
+    pub fn alive(&self) -> bool {
+        !self.task.is_finished()
+    }
     pub fn start(dir: &Path, endpoint: Arc<Endpoint>) -> io::Result<Self> {
         let path = dir.join(SOCKET);
         // Only the instance holding the application lock starts this listener.
@@ -130,7 +147,7 @@ async fn read_frame(
 async fn pair(ep: &Endpoint, launcher: String) -> anyhow::Result<String> {
     let (tx, rx) = oneshot::channel();
     ep.events
-        .try_send(oauth::Event::Local(launcher.clone(), tx))
+        .try_send(Event::Known(launcher.clone(), tx))
         .map_err(|_| anyhow::anyhow!("Busy"))?;
     ep.wake.wake();
     if let Some(id) = rx.await? {
@@ -147,10 +164,10 @@ async fn pair(ep: &Endpoint, launcher: String) -> anyhow::Result<String> {
     );
     let (approval, rx) = oneshot::channel();
     ep.events
-        .try_send(oauth::Event::Request(oauth::Prompt {
+        .try_send(Event::Request(Prompt {
             id: random(),
             name: name.clone(),
-            redirect: launcher.clone(),
+            launcher: launcher.clone(),
             approval,
         }))
         .map_err(|_| anyhow::anyhow!("Busy"))?;
@@ -159,7 +176,7 @@ async fn pair(ep: &Endpoint, launcher: String) -> anyhow::Result<String> {
     grants["name"] = Value::String(name);
     let (tx, rx) = oneshot::channel();
     ep.events
-        .try_send(oauth::Event::Exchange(grants, tx, Some(launcher)))
+        .try_send(Event::Register(grants, tx, launcher))
         .map_err(|_| anyhow::anyhow!("Busy"))?;
     ep.wake.wake();
     Ok(rx.await?)
@@ -186,10 +203,19 @@ pub(super) async fn session(
                     continue;
                 };
                 if link.is_none(){
+                    // Newer clients probe with other methods first. They learn nothing
+                    // here, and only initialize asks the owner.
+                    if req["method"].is_string() && req["method"]!="initialize"{
+                        if !req["id"].is_null(){
+                            let reply=json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32601,"message":"Initialize first"}});
+                            write.write_all(format!("{reply}\n").as_bytes()).await?;
+                        }
+                        continue;
+                    }
                     ensure!(req["method"]=="initialize" && req["jsonrpc"]=="2.0" && (req["id"].is_string()||req["id"].is_i64()),"Expected initialize");
                     // A client may time out before the owner responds. Drop the approval
                     // on EOF instead of keeping a stale request open for five minutes.
-                    let approval=timeout(Duration::from_secs(oauth::APPROVAL_SECONDS),pair(&ep,launcher.clone()));
+                    let approval=timeout(Duration::from_secs(APPROVAL_SECONDS),pair(&ep,launcher.clone()));
                     tokio::pin!(approval);
                     let id=tokio::select!{
                         result=&mut approval=>result??,
@@ -205,16 +231,12 @@ pub(super) async fn session(
                 let client=link.as_ref().unwrap().0.clone();
                 ensure!(ep.active(&client),"Revoked");
                 let ep=ep.clone();
-                calls.spawn(async move{ep.dispatch(client,req).await});
+                calls.spawn(async move{ep.dispatch(client,req,false).await});
             }
             Some(reply)=calls.join_next(),if !calls.is_empty()=>{
                 ensure!(ep.active(&link.as_ref().unwrap().0),"Revoked");
-                let reply=reply?;
-                ensure!(reply.status().is_success(),"Unavailable");
-                let body=reply.into_body().collect().await.unwrap().to_bytes();
-                if !body.is_empty(){
-                    write.write_all(&body).await?;
-                    write.write_all(b"\n").await?;
+                if let Some(reply)=reply?{
+                    write.write_all(format!("{reply}\n").as_bytes()).await?;
                 }
             }
             message=async{link.as_mut().unwrap().1.next_notification().await},if link.is_some()=>{

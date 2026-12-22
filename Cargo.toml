@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.1.0-alpha.13"
+version = "0.1.0-alpha.14"
 
 [package]
 name = "fs-whats"
@@ -21,10 +21,7 @@ name = "fs-whats"
 path = "src/main.rs"
 
 [dependencies]
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
-url = "2.5"
+fs-mcp-tunnel = { path = "tunnel" }
 base64 = "0.23"
 keyring-core = "1"
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
@@ -128,6 +125,10 @@ objc2-foundation.workspace = true
 uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
 
 [dev-dependencies]
+# Local stand-ins for the tunnel service and a webhook receiver.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 whatsapp-rust.workspace = true
 fs-whats-core = { path = "core", features = ["test-support"] }
 # Checks the default log filter the way fastframe-log's logger reads it.
@@ -173,8 +174,8 @@ opt-level = 2
 cc = "1"
 
 [workspace]
-members = ["core"]
-default-members = [".", "core"]
+members = ["core", "tunnel"]
+default-members = [".", "core", "tunnel"]
 exclude = ["tools/uniffi-bindgen"]
 resolver = "3"
 

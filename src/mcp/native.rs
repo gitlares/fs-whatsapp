@@ -35,8 +35,53 @@ fn send(v: Value) {
     // SAFETY: only called on the main thread. Swift copies the JSON immediately.
     unsafe { fs_agents_panel(data.as_ptr(), event) }
 }
-fn demo(app: &App) -> bool {
+pub(super) fn demo(app: &App) -> bool {
     app.accounts.iter().all(|a| a.backend.runtime().is_none())
+}
+/// Webhooks and the tunnel connect directly. An owner who set a proxy expects
+/// nothing to go around it, so both stay off.
+fn proxied() -> bool {
+    crate::proxy::for_whatsapp().is_some()
+}
+/// The offline demo with synthetic chats, joined to a real tunnel to try it.
+fn live_demo() -> bool {
+    cfg!(feature = "demo") && std::env::var_os("FS_WHATS_DEMO_TUNNEL").is_some()
+}
+fn control_plane() -> String {
+    #[cfg(feature = "demo")]
+    if let Ok(base) = std::env::var("FS_WHATS_DEMO_CONTROL_PLANE") {
+        return base;
+    }
+    tunnel::OPENAI.to_owned()
+}
+/// Whether anything outlives this run. Of the demos, only the live one does.
+pub(super) fn keeps(app: &App) -> bool {
+    !demo(app) || live_demo()
+}
+/// The live demo has its own secrets and never touches the owner's.
+pub(super) fn key_name(app: &App, name: &'static str) -> &'static str {
+    match name {
+        _ if !demo(app) => name,
+        "tunnel" => "tunnel-demo",
+        "events" => "events-demo",
+        _ => "client-demo",
+    }
+}
+/// The tunnel reconnects when the Mac wakes up or changes network.
+fn watch(on: bool) {
+    thread_local! {static WATCHING:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+    unsafe extern "C" {
+        fn fs_reconnect_watch(changed: Option<extern "C" fn()>);
+    }
+    extern "C" fn changed() {
+        EVENTS.with_borrow_mut(|q| q.push(json!({"op":"reconnect"})));
+        crate::macos::wake_process();
+    }
+    if cfg!(test) || WATCHING.replace(on) == on {
+        return;
+    }
+    // SAFETY: only called on the main thread, where Swift also calls back.
+    unsafe { fs_reconnect_watch(on.then_some(changed)) }
 }
 impl Proposal {
     pub(super) fn valid(&self, s: &Settings, app: &App) -> bool {
@@ -89,11 +134,10 @@ impl State {
             }
             handle = self.demo_runtime.as_ref().map(|r| r.handle().clone());
         }
-        self.server = Some(http::Server::start(
+        self.server = Some(server::Server::start(
             &handle.ok_or_else(|| anyhow::anyhow!("offline"))?,
             &self.settings.clients,
             app.process_waker(),
-            if demo(app) { 0 } else { PORT },
             (!demo(app)).then_some(app.dirs.runtime.as_path()),
         )?);
         Ok(())
@@ -142,14 +186,11 @@ impl State {
             scopes: vec![],
         }
     }
-    pub(super) fn register(&mut self, app: &App, v: &Value) -> anyhow::Result<String> {
-        self.register_client(app, v, None)
-    }
-    fn register_client(
+    pub(super) fn register(
         &mut self,
         app: &App,
         v: &Value,
-        launcher: Option<String>,
+        launcher: String,
     ) -> anyhow::Result<String> {
         let base = field(v, "name").trim();
         let base = if base.is_empty() { "Agente" } else { base };
@@ -175,19 +216,17 @@ impl State {
             id: random(),
             secret: random(),
             name: name.into(),
-            launcher,
+            launcher: Some(launcher),
             remote: v["remote"] == true,
             scopes: vec![],
         };
+        // What the tunnel reads goes to a remote model by definition.
+        anyhow::ensure!(cl.remote || !cl.tunnel(), "remote use not accepted");
         cl.scopes = self.parse_grants(app, &cl, v)?;
         if !demo(app) {
             cl.entry()?.set_secret(cl.secret.as_bytes())?;
         }
-        let token = if cl.launcher.is_some() {
-            cl.id.clone()
-        } else {
-            cl.token()
-        };
+        let id = cl.id.clone();
         self.settings.clients.push(cl);
         if let Err(e) = self.save(app) {
             if let Some(cl) = self.settings.clients.pop()
@@ -200,7 +239,7 @@ impl State {
         if let Some(s) = &self.server {
             s.update(&self.settings.clients)
         }
-        Ok(token)
+        Ok(id)
     }
     fn parse_grants(&self, app: &App, cl: &Client, v: &Value) -> anyhow::Result<Vec<Grant>> {
         let owner = self.owner();
@@ -300,7 +339,7 @@ impl State {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                if tools::CAPS.contains(&cap) {
+                if tools::CAPS.contains(&cap) && (cap != tools::EVENTS || cl.tunnel()) {
                     grant.caps.insert(cap.to_owned());
                 }
             }
@@ -344,7 +383,9 @@ impl State {
                 .collect();
             grants.push(json!({"account":acct,"future":grant.excluded.is_some(),"caps":grant.caps,"chats":chats,"numbers":numbers}));
         }
-        Some(json!({"id":id, "name":cl.name,"remote":cl.remote,"grants":grants}))
+        Some(
+            json!({"id":id, "name":cl.name,"remote":cl.remote,"tunnel":cl.tunnel(),"grants":grants}),
+        )
     }
     pub(super) fn update_grants(&mut self, app: &App, id: &str, v: &Value) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -357,6 +398,10 @@ impl State {
                 .iter()
                 .all(|g| account(app, cl, &g.account).is_some()),
             "account offline"
+        );
+        anyhow::ensure!(
+            v["remote"] == true || !cl.tunnel(),
+            "remote use not accepted"
         );
         let scopes = self.parse_grants(app, cl, v)?;
         let cl = self
@@ -385,6 +430,7 @@ impl State {
             s.push.close(id);
         }
         self.proposals.retain(|p| p.client != id);
+        self.prune_events(app);
         Ok(())
     }
     pub(super) fn revoke(&mut self, app: &App, id: &str) -> anyhow::Result<()> {
@@ -399,6 +445,11 @@ impl State {
         }
         self.proposals.retain(|p| p.client != id);
         self.handles.clear();
+        self.events.revoke(id);
+        if self.tunnel.as_ref().is_some_and(|t| t.client == id) {
+            self.tunnel = None;
+            self.events.suspend();
+        }
         if let Some(s) = &self.server {
             s.update(&self.settings.clients);
         }
@@ -415,6 +466,10 @@ impl State {
                 && let Ok(data) = std::fs::read(app.dirs.config.join("agents.json"))
             {
                 self.settings = serde_json::from_slice(&data).unwrap_or_default();
+            }
+            #[cfg(feature = "demo")]
+            if live_demo() {
+                self.demo_tunnel(app);
             }
         }
         let events = EVENTS.with_borrow_mut(std::mem::take);
@@ -440,12 +495,12 @@ impl State {
                 .and_then(|_| self.configure(app))
                 .is_err();
         }
+        self.sync_tunnel(app);
         if self.save_failed.swap(false, Ordering::AcqRel) {
             self.reset();
             self.settings.enabled = false;
             self.present(
                 app,
-                None,
                 "Could not save permissions. Check disk space before restarting.",
             );
         }
@@ -456,7 +511,7 @@ impl State {
         {
             self.connection = None;
             if self.panel {
-                self.present(app, None, "La solicitud de conexión caducó.");
+                self.present(app, "La solicitud de conexión caducó.");
             }
         }
         while let Some(request) = self
@@ -465,21 +520,21 @@ impl State {
             .and_then(|s| s.connections.try_recv().ok())
         {
             match request {
-                oauth::Event::Request(p)
+                stdio::Event::Request(p)
                     if self.connection.is_none() && !p.approval.is_closed() =>
                 {
                     self.editing = None;
                     self.connection = Some(p);
-                    self.present(app, None, "");
+                    self.present(app, "");
                     app.process_waker()
-                        .wake_after(Duration::from_secs(oauth::APPROVAL_SECONDS + 1));
+                        .wake_after(Duration::from_secs(stdio::APPROVAL_SECONDS + 1));
                 }
-                oauth::Event::Request(p) => {
+                stdio::Event::Request(p) => {
                     let _ = p.approval.send(Err(
                         "Another approval is open in FS Whats. Finish it first and retry.",
                     ));
                 }
-                oauth::Event::Local(launcher, tx) if !tx.is_closed() => {
+                stdio::Event::Known(launcher, tx) if !tx.is_closed() => {
                     let existing = self
                         .settings
                         .clients
@@ -487,20 +542,19 @@ impl State {
                         .find(|cl| cl.launcher.as_ref() == Some(&launcher));
                     let _ = tx.send(existing.map(|cl| cl.id.clone()));
                 }
-                oauth::Event::Exchange(v, tx, launcher) if !tx.is_closed() => {
-                    if launcher.is_some()
-                        && self
-                            .settings
-                            .clients
-                            .iter()
-                            .any(|cl| cl.launcher == launcher)
+                stdio::Event::Register(v, tx, launcher) if !tx.is_closed() => {
+                    if self
+                        .settings
+                        .clients
+                        .iter()
+                        .any(|cl| cl.launcher.as_ref() == Some(&launcher))
                     {
                         continue;
                     }
-                    let result = self.register_client(app, &v, launcher);
+                    let result = self.register(app, &v, launcher);
                     let status = match result {
-                        Ok(token) => {
-                            if tx.send(token).is_ok() {
+                        Ok(id) => {
+                            if tx.send(id).is_ok() {
                                 "Agente conectado."
                             } else {
                                 if let Some(id) = self.settings.clients.last().map(|c| c.id.clone())
@@ -513,15 +567,18 @@ impl State {
                         Err(_) => "No se pudo conectar. Revisa la cuenta y los permisos.",
                     };
                     if self.panel {
-                        self.present(app, None, status);
+                        self.present(app, status);
                     }
                 }
                 _ => {}
             }
         }
+        #[cfg(feature = "demo")]
+        if self.demo_pings.swap(0, Ordering::AcqRel) > 0 {
+            self.ping(app);
+        }
         for v in events {
             let id = field(&v, "id");
-            let mut token = None;
             let mut status = "";
             match field(&v, "op") {
                 "close" => {
@@ -561,12 +618,20 @@ impl State {
                         continue;
                     }
                     if let Some(p) = self.connection.take() {
-                        if v["op"] == "connect" {
+                        if v["op"] == "connect" && p.launcher == tunnel::LAUNCHER {
+                            if self.register(app, &v, p.launcher.clone()).is_err() {
+                                self.connection = Some(p);
+                                status = "Revisa los permisos y acepta el modelo remoto antes de conectar.";
+                            } else {
+                                self.tunnel_request = None;
+                                self.settings.tunnel.person = None;
+                                status = "ChatGPT autorizado.";
+                            }
+                        } else if v["op"] == "connect" {
                             if self.parse_grants(app, &self.owner(), &v).is_err() {
                                 self.connection = Some(p);
                                 self.present(
                                     app,
-                                    None,
                                     "Revisa los permisos y las cuentas antes de conectar.",
                                 );
                                 continue;
@@ -596,15 +661,6 @@ impl State {
                         Err(_) => "No se guardaron los cambios. Revisa las cuentas y los permisos.",
                     };
                 }
-                "add" if self.connection.is_none() && self.editing.is_none() => {
-                    match self.register(app, &v) {
-                        Ok(t) => token = Some(t),
-                        Err(_) => {
-                            status =
-                                "Revisa la selección de chats, los permisos y el acceso al Llavero."
-                        }
-                    }
-                }
                 "revoke" => {
                     if self.revoke(app, id).is_err() {
                         status = "Check Keychain and disk permissions."
@@ -616,10 +672,178 @@ impl State {
                         status = "Could not save model path."
                     }
                 }
+                "tunnel_save" => status = self.save_tunnel(app, &v),
+                "tunnel" => {
+                    self.settings.tunnel.enabled = v["value"] == true;
+                    self.tunnel_failed = false;
+                    if self.save(app).is_err() {
+                        self.settings.tunnel.enabled = false;
+                        status = "Could not save settings";
+                    }
+                    self.sync_tunnel(app);
+                }
+                "tunnel_forget" => status = self.forget_tunnel(app),
+                // The panel asks for the first two. The system reports the last.
+                "tunnel_check" | "reconnect" => {
+                    self.tunnel_failed = false;
+                    if let Some(t) = &self.tunnel {
+                        t.retry();
+                    }
+                }
+                "tunnel_access" if self.connection.is_none() => {
+                    let existing = self.settings.clients.iter().find(|c| c.tunnel());
+                    if let Some(id) = existing.map(|c| c.id.clone()) {
+                        if self.unlock_clients(app).is_ok() && self.editor(app, &id).is_some() {
+                            self.editing = Some(id);
+                        } else {
+                            status = "No se pudieron cargar los permisos. Comprueba el Llavero y las cuentas vinculadas.";
+                        }
+                    } else {
+                        let (approval, kept) = tokio::sync::oneshot::channel();
+                        self.tunnel_request = Some(kept);
+                        self.editing = None;
+                        self.connection = Some(stdio::Prompt {
+                            id: random(),
+                            name: "ChatGPT".into(),
+                            launcher: tunnel::LAUNCHER.into(),
+                            approval,
+                        });
+                    }
+                }
+                "tunnel_ping" if events::TESTING => {
+                    status = if self.ping(app) == 0 {
+                        "Nadie escucha test.ping. Pide primero a ChatGPT que se suscriba."
+                    } else {
+                        "Prueba enviada. Pulsa Actualizar para ver el resultado."
+                    };
+                    self.pump(app);
+                }
+                "unsubscribe" => self.events.stop(id),
                 "approve" | "reject" => self.resolve(app, id, v["op"] == "approve"),
                 _ => continue,
             }
-            self.present(app, token, status)
+            self.present(app, status)
+        }
+    }
+    /// Runs the tunnel exactly while the owner has it on, configured and
+    /// authorized, and MCP itself is available.
+    fn sync_tunnel(&mut self, app: &App) {
+        if self.tunnel.as_ref().is_some_and(|t| !t.alive()) {
+            self.tunnel = None;
+            self.events.suspend();
+        }
+        let config = &self.settings.tunnel;
+        let owner = self.settings.clients.iter().find(|c| c.tunnel());
+        let wanted = config.enabled
+            && config.keyed
+            && !proxied()
+            && !self.tunnel_failed
+            && self.server.is_some();
+        let Some(id) = owner.filter(|_| wanted).map(|c| c.id.clone()) else {
+            if self.tunnel.take().is_some() {
+                self.events.suspend();
+            }
+            watch(false);
+            return;
+        };
+        watch(true);
+        if self.tunnel.is_none() {
+            match self.start_tunnel(app, id) {
+                Ok(tunnel) => self.tunnel = Some(tunnel),
+                Err(_) => self.tunnel_failed = true,
+            }
+        }
+        let changed = std::mem::take(&mut self.events.changed);
+        let Some(t) = &mut self.tunnel else { return };
+        let person = t.person();
+        let state = (t.phase().0, t.used().0 > 0);
+        let news = t.shown.replace(state) != Some(state) || changed;
+        if person != self.settings.tunnel.person {
+            // Whoever comes first after the approval keeps the tunnel.
+            self.settings.tunnel.person = person;
+            let _ = self.save(app);
+        }
+        if news && self.panel && self.connection.is_none() && self.editing.is_none() {
+            self.present(app, "");
+        }
+    }
+    fn start_tunnel(&mut self, app: &App, client: String) -> anyhow::Result<tunnel::Tunnel> {
+        self.unlock_clients(app)?;
+        self.events.load(app)?;
+        let key = match &self.demo_key {
+            Some(key) => key.clone(),
+            None => String::from_utf8(access::keychain(key_name(app, "tunnel"))?.get_secret()?)?,
+        };
+        let server = self.server.as_ref().ok_or_else(|| anyhow::anyhow!("off"))?;
+        tunnel::Tunnel::start(
+            &server.runtime,
+            server.endpoint.clone(),
+            self::client(&self.settings, &client).ok_or_else(|| anyhow::anyhow!("revoked"))?,
+            &self.settings.tunnel,
+            key.trim(),
+            &control_plane(),
+            app.process_waker(),
+        )
+    }
+    fn save_tunnel(&mut self, app: &App, v: &Value) -> &'static str {
+        let mut config = self.settings.tunnel.clone();
+        config.id = field(v, "tunnel").trim().to_owned();
+        if !tunnel::valid_id(&config.id) {
+            return "El ID del túnel no es válido. Cópialo completo desde Platform.";
+        }
+        let key = field(v, "key").trim();
+        if !key.is_empty() {
+            if key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return "La clave API no es válida.";
+            }
+            if demo(app) && !live_demo() {
+                self.demo_key = Some(key.to_owned());
+            } else if access::keychain(key_name(app, "tunnel"))
+                .and_then(|e| e.set_secret(key.as_bytes()))
+                .is_err()
+            {
+                return "No se pudo guardar la clave en el Llavero.";
+            }
+            config.keyed = true;
+        }
+        self.settings.tunnel = config;
+        self.tunnel = None;
+        self.tunnel_failed = false;
+        self.events.suspend();
+        if self.save(app).is_err() {
+            return "Could not save settings";
+        }
+        "Configuración del túnel guardada."
+    }
+    /// Disconnects ChatGPT and leaves nothing of the connection on this Mac.
+    pub(super) fn forget_tunnel(&mut self, app: &App) -> &'static str {
+        self.tunnel = None;
+        self.tunnel_failed = false;
+        self.demo_key = None;
+        let ours = self.settings.clients.iter().filter(|c| c.tunnel());
+        for id in ours.map(|c| c.id.clone()).collect::<Vec<_>>() {
+            if self.revoke(app, &id).is_err() {
+                return "No se pudieron retirar los permisos de ChatGPT.";
+            }
+        }
+        let mut gone = true;
+        if keeps(app) {
+            for name in ["tunnel", "events"] {
+                let deleted =
+                    access::keychain(key_name(app, name)).and_then(|e| e.delete_credential());
+                gone &= matches!(deleted, Ok(()) | Err(keyring_core::Error::NoEntry));
+            }
+            events::Events::erase(app);
+        }
+        self.events = events::Events::default();
+        self.settings.tunnel = tunnel::Config::default();
+        if self.save(app).is_err() {
+            return "Could not save settings";
+        }
+        if gone {
+            "ChatGPT desconectado. Se borraron la clave y las suscripciones."
+        } else {
+            "ChatGPT desconectado, pero el Llavero no dejó borrar la clave. Bórrala desde Acceso a Llaveros."
         }
     }
     pub(super) fn resolve(&mut self, app: &App, id: &str, approved: bool) {
@@ -644,7 +868,6 @@ impl State {
                 if self.panel {
                     self.present(
                         app,
-                        None,
                         "Actualizando los contactos bloqueados. Vuelve a revisar la solicitud.",
                     );
                 }
@@ -661,7 +884,7 @@ impl State {
             }
         }
     }
-    pub(super) fn present(&mut self, app: &App, token: Option<String>, status: &str) {
+    pub(super) fn present(&mut self, app: &App, status: &str) {
         if self.ui_key.is_empty() {
             self.ui_key = random()
         }
@@ -695,7 +918,7 @@ impl State {
                     }
                     last_poll = last_poll.max(stream.last_poll);
                 }
-                json!({"id":c.id,"name":c.name,"remote":c.remote,"accounts":c.scopes.len(),
+                json!({"id":c.id,"name":c.name,"retired":c.launcher.is_none(),"tunnel":c.tunnel(),"events":self.events.count(&c.id),"remote":c.remote,"accounts":c.scopes.len(),
                     "listening":listening,"monitored":monitored,
                     "lastPoll":last_poll.map(|t|t.elapsed().as_secs())})
             })
@@ -707,12 +930,121 @@ impl State {
             Some(json!({"id":p.id,"agent":cl.name,"account":a.me_name,"number":a.me.as_deref().and_then(crate::model::phone_of),"target":c.name,"phone":c.phone(),"tool":p.tool}))
         }).collect();
         send(
-            json!({"editor":self.editing.as_deref().and_then(|id|self.editor(app,id)),"clients":clients,"accounts":accounts,"capabilities":tools::CAPS,
-            "port":self.server.as_ref().map(|s|s.port),"token":token,"model":self.settings.model.as_ref().and_then(|m|m.file_name()?.to_str()),
-            "error":if self.failed{"Could not open Keychain or bind the MCP port."}else{status},
-            "connection":self.connection.as_ref().map(|p|json!({"id":p.id,"name":p.name,"redirect":p.redirect})),
+            json!({"tunnel":self.tunnel_summary(app),"editor":self.editing.as_deref().and_then(|id|self.editor(app,id)),"clients":clients,"accounts":accounts,"capabilities":tools::CAPS,
+            "running":self.server.is_some(),"model":self.settings.model.as_ref().and_then(|m|m.file_name()?.to_str()),
+            "error":if self.failed{"No se pudo abrir el Llavero o iniciar el acceso MCP."}else{status},
+            "connection":self.connection.as_ref().map(|p|json!({"id":p.id,"name":p.name,"launcher":p.launcher,"tunnel":p.launcher==tunnel::LAUNCHER})),
             "pending":pending,"demo":demo(app)}),
         );
+    }
+    fn tunnel_summary(&self, app: &App) -> Value {
+        let config = &self.settings.tunnel;
+        let owner = self.settings.clients.iter().find(|c| c.tunnel());
+        let (phase, detail) = match &self.tunnel {
+            Some(t) => {
+                let (phase, detail) = t.phase();
+                (phase.name(), detail)
+            }
+            None if self.tunnel_failed => ("failed", None),
+            None if config.enabled && proxied() => ("proxy", None),
+            None => ("off", None),
+        };
+        let mut summary = self.events.summary(&self.settings, app);
+        summary["enabled"] = json!(config.enabled);
+        summary["id"] = json!(config.id);
+        summary["keyed"] = json!(config.keyed);
+        summary["testing"] = json!(events::TESTING);
+        let used = self.tunnel.as_ref().map(tunnel::Tunnel::used);
+        summary["used"] = json!(used.map(|u| u.0).filter(|at| *at > 0));
+        summary["stranger"] = json!(used.is_some_and(|u| u.1 > 0));
+        summary["authorized"] = json!(owner.is_some());
+        summary["announces"] =
+            json!(owner.is_some_and(|c| c.scopes.iter().any(|g| g.caps.contains(tools::EVENTS))));
+        summary["phase"] = json!(phase);
+        summary["detail"] = json!(detail);
+        summary
+    }
+    /// Grants the sample chats to the tunnel and watches a folder for orders:
+    /// a file named `ping`, or `message-<n>` holding the text that arrives in
+    /// sample chat n.
+    #[cfg(feature = "demo")]
+    fn demo_tunnel(&mut self, app: &App) {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let keyed = access::keychain(key_name(app, "tunnel")).is_ok_and(|e| e.get_secret().is_ok());
+        // The same between runs, so that references and subscriptions survive.
+        let secret = access::keychain(key_name(app, "client"))
+            .ok()
+            .and_then(|entry| {
+                let kept = entry
+                    .get_secret()
+                    .ok()
+                    .and_then(|s| String::from_utf8(s).ok());
+                kept.or_else(|| {
+                    let new = random();
+                    entry.set_secret(new.as_bytes()).ok().map(|()| new)
+                })
+            });
+        self.settings.enabled = true;
+        self.settings.tunnel = tunnel::Config {
+            enabled: true,
+            id: var("FS_WHATS_DEMO_TUNNEL"),
+            keyed,
+            person: None,
+        };
+        let mut cl = Client {
+            id: "demo-tunnel".into(),
+            name: "ChatGPT".into(),
+            remote: true,
+            launcher: Some(tunnel::LAUNCHER.into()),
+            scopes: vec![],
+            secret: secret.unwrap_or_else(random),
+        };
+        for a in &app.accounts {
+            let Some(account) = cl.account(a) else {
+                continue;
+            };
+            cl.scopes.push(Grant {
+                account,
+                chats: Default::default(),
+                excluded: Some(Default::default()),
+                phone_hints: HashMap::new(),
+                caps: ["discover", "read", "search", "monitor", tools::EVENTS]
+                    .map(str::to_owned)
+                    .into(),
+            });
+        }
+        self.settings.clients.push(cl);
+        let folder = std::path::PathBuf::from(var("FS_WHATS_DEMO_ORDERS"));
+        if folder.as_os_str().is_empty() {
+            return;
+        }
+        let (pings, wake) = (self.demo_pings.clone(), app.process_waker());
+        let events = app.backend.demo_sender();
+        let chats: Vec<_> = app.chats.iter().map(|c| c.id.clone()).collect();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+                for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                    if name.starts_with('.') || std::fs::remove_file(entry.path()).is_err() {
+                        continue;
+                    }
+                    let chat = name
+                        .strip_prefix("message-")
+                        .and_then(|n| chats.get(n.split('-').next()?.parse::<usize>().ok()?));
+                    if name == "ping" {
+                        pings.fetch_add(1, Ordering::AcqRel);
+                    } else if let (Some(chat), Some(events)) = (chat, &events) {
+                        let message = crate::demo::arriving(chat, &text);
+                        for event in crate::demo::arrival(message) {
+                            let _ = events.send(event);
+                        }
+                    }
+                    wake.wake();
+                }
+            }
+        });
     }
     #[cfg(any(test, feature = "demo"))]
     pub(super) fn demo_job(&mut self, a: &Account, job: Job) -> Result<(), &'static str> {
@@ -730,7 +1062,14 @@ impl State {
             }
             self.demo_db.insert(key.clone(), db);
         }
-        job.run(&self.demo_db[&key], true);
+        // A message that arrived since is read like any other.
+        let db = &self.demo_db[&key];
+        for m in a.conversations.values().flat_map(|c| &c.messages) {
+            if db.message(&m.chat, &m.id).ok().flatten().is_none() {
+                db.insert_message(m, None).map_err(|_| DENIED)?;
+            }
+        }
+        job.run(db, true);
         Ok(())
     }
 }

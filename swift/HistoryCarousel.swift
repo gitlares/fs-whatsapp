@@ -44,6 +44,14 @@ final class HistoryCarousel: NSTextAttachmentCell {
     override func cellSize() -> NSSize { extent }
     override func draw(withFrame frame: NSRect, in controlView: NSView?) {}
 
+    /// A card's picture while it is scrolled into the strip.
+    func picture(_ index: Int, in frame: NSRect) -> NSRect? {
+        guard slides.indices.contains(index), slides[index].photo != nil else { return nil }
+        let image = slides[index].imageFrame
+        let rect = image.offsetBy(dx: frame.minX + CGFloat(index)*step - offset, dy: frame.minY + 6)
+        return rect.midX > frame.minX && rect.midX < frame.maxX ? rect : nil
+    }
+
     func fit(_ available: CGFloat) {
         let viewport = max(1, min(650, available - 62, CGFloat(slides.count) * 308 - 8))
         let width = max(1, min(280, viewport - (slides.count > 1 ? 36 : 20)))
@@ -284,6 +292,7 @@ private final class SlideView: NSView {
 
     @objc private func activate(_ sender: NSButton) {
         guard let history, !history.blocked, !history.selecting, sender.isEnabled, window != nil else { return }
+        if sender.tag == Int(slide.picture) { slide.photo?.markOrigin(in: self) }
         history.notify?(Int32(sender.tag), Int64(bitPattern: parent.key))
     }
 

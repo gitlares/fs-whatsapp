@@ -1,0 +1,16 @@
+[package]
+name = "fs-mcp-tunnel"
+description = "OpenAI's Secure MCP Tunnel client protocol for a server inside this process"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

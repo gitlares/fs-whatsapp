@@ -25,14 +25,21 @@ pub(crate) mod sparkle;
 pub mod split;
 
 /// Shows a single local file over the window (`swift/FilePreview.swift`).
-/// AppKit owns the URL after this call.
-pub(crate) fn preview(path: &std::path::Path, locale: crate::i18n::Locale) -> bool {
+/// AppKit owns the URL after this call. `source` is the message holding the
+/// file, and its carousel card, which the file grows from and returns to.
+pub(crate) fn preview(
+    path: &std::path::Path,
+    locale: crate::i18n::Locale,
+    source: Option<(&str, Option<usize>)>,
+) -> bool {
     use std::os::unix::ffi::OsStrExt;
     unsafe extern "C" {
         fn fs_whats_preview(
             path: *const std::ffi::c_char,
             open: *const std::ffi::c_char,
             close: *const std::ffi::c_char,
+            row: u64,
+            card: i32,
         ) -> bool;
     }
     let label = |text| {
@@ -42,8 +49,31 @@ pub(crate) fn preview(path: &std::path::Path, locale: crate::i18n::Locale) -> bo
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
+    let (message, card) = source.unwrap_or_default();
     // SAFETY: The NUL-terminated strings live through the synchronous call.
-    unsafe { fs_whats_preview(path.as_ptr(), open.as_ptr(), close.as_ptr()) }
+    unsafe {
+        fs_whats_preview(
+            path.as_ptr(),
+            open.as_ptr(),
+            close.as_ptr(),
+            row_of(message),
+            card_of(card),
+        )
+    }
+}
+
+/// A message's row in the transcript, zero when a viewer has no message.
+fn row_of(message: &str) -> u64 {
+    if message.is_empty() {
+        0
+    } else {
+        history_rows::key_of(message)
+    }
+}
+
+/// A carousel card for AppKit, minus one for the message's own attachment.
+fn card_of(card: Option<usize>) -> i32 {
+    card.and_then(|card| i32::try_from(card).ok()).unwrap_or(-1)
 }
 
 pub(crate) fn preview_active(dismiss: bool) -> bool {

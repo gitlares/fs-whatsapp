@@ -20,6 +20,8 @@ pub enum Query {
         before: Option<i64>,
         limit: usize,
     },
+    /// One message by its id.
+    Message(String),
     Notes(String, usize),
     Save(String, String),
     Label(String, bool),
@@ -41,6 +43,17 @@ pub struct Row {
     pub text: String,
     pub attachment: bool,
     pub audio: bool,
+    /// Only for a message asked for by id.
+    pub since: Option<Since>,
+}
+/// What the chat has seen after a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Since {
+    /// Messages from others. With the unread count it tells whether this one
+    /// was read.
+    pub incoming: u32,
+    /// Whether the owner wrote, from any device.
+    pub wrote: bool,
 }
 impl From<Message> for Row {
     fn from(m: Message) -> Self {
@@ -54,6 +67,7 @@ impl From<Message> for Row {
             text: m.content.full_summary().chars().take(4096).collect(),
             attachment: m.content.media().is_some(),
             audio: matches!(m.content, Content::Audio { .. }),
+            since: None,
         }
     }
 }
@@ -107,6 +121,11 @@ impl Job {
                     .map(Row::from)
                     .collect(),
             ),
+            Query::Message(id) => {
+                let mut row = Row::from(db.message(chat, id).ok()??);
+                row.since = Some(db.since(chat, row.time).ok()?);
+                Output::Messages(vec![row])
+            }
             Query::Notes(q, off) => {
                 Output::Notes(db.notes(chat, NoteOp::List(q.clone(), *off)).ok()?)
             }

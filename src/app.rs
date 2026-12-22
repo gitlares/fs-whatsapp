@@ -249,6 +249,9 @@ pub struct UnreadRow {
     pub open: bool,
 }
 
+/// Marks a group request as an agent's, apart from the New chat dialog's.
+pub(crate) const AGENT_GROUPS: u64 = 1 << 63;
+
 pub struct App {
     pub dirs: AppDirs,
     pub settings: Settings,
@@ -520,6 +523,11 @@ pub struct App {
     pub picture_edit: Option<crate::model::PictureEdit>,
     markup: Option<Box<crate::macos::markup::Session>>,
     quick_look: Option<QuickLook>,
+    /// Answers to groups agents asked for, newest last and bounded.
+    agent_groups: std::collections::VecDeque<(
+        u64,
+        Result<crate::new_group::Created, crate::new_group::CreateFailure>,
+    )>,
     /// The staged picture whose size was asked for, and whose cropper that
     /// answer may still open. A size that arrives for anything else has been
     /// overtaken by a cancellation or by another picture, and opening the
@@ -1473,6 +1481,7 @@ impl App {
             picture_edit: None,
             markup: None,
             quick_look: None,
+            agent_groups: Default::default(),
             picture_inspecting: None,
             picture_edit_followed: None,
             picture_applying: Default::default(),
@@ -2028,6 +2037,11 @@ impl App {
 
     /// Whether closing the window keeps FS Whats running, hidden.
     pub fn keeps_running_on_close(&self) -> bool {
+        // The demo joined to a real tunnel stays reachable like the app does.
+        #[cfg(feature = "demo")]
+        if std::env::var_os("FS_WHATS_DEMO_TUNNEL").is_some() {
+            return true;
+        }
         closing_keeps_running(
             self.dock.is_some(),
             self.tray_shown(),
@@ -3748,7 +3762,7 @@ impl App {
         }
     }
 
-    fn apply_backend_event(&mut self, event: Event, live: bool) {
+    pub(crate) fn apply_backend_event(&mut self, event: Event, live: bool) {
         match event {
             Event::StorageStats {
                 stats,
@@ -4255,7 +4269,9 @@ impl App {
                 notify,
             } => {
                 if !message.from_me && !self.app_lock.is_locked() {
-                    self.agents.borrow_mut().incoming(self.account(), &chat);
+                    self.agents
+                        .borrow_mut()
+                        .incoming(self.account(), &message, notify);
                 }
                 // A message ends its sender's typing state. WhatsApp stops the
                 // indicator when one is sent, but that pause can be lost, and
@@ -8537,9 +8553,11 @@ impl App {
             Action::PreviewFile { chat, path } => {
                 self.file_wanted = None;
                 let locale = self.locale;
+                let source = self.message_of_file(&chat, &path);
                 let mut shown = false;
                 self.open_in_another_app(path, |path| {
-                    shown = crate::macos::preview(path, locale);
+                    let source = source.as_ref().map(|(id, card)| (id.as_str(), *card));
+                    shown = crate::macos::preview(path, locale, source);
                     shown.then_some(()).ok_or_else(|| "Quick Look".to_owned())
                 });
                 if shown {
@@ -9096,7 +9114,7 @@ impl App {
                 if let Some(at) = self.staged_at(target)
                     && let Pending::File(path) | Pending::Document(path) = &self.pending[at].item
                 {
-                    if crate::macos::preview(path, self.locale) {
+                    if crate::macos::preview(path, self.locale, None) {
                         self.quick_look = Some(QuickLook::Staged(target));
                     } else {
                         self.toast(
@@ -10781,6 +10799,16 @@ impl App {
         });
     }
 
+    /// The answer to a group an agent asked for, once WhatsApp gives it.
+    pub(crate) fn agent_group(
+        &self,
+        request: u64,
+    ) -> Option<&Result<crate::new_group::Created, crate::new_group::CreateFailure>> {
+        self.agent_groups
+            .iter()
+            .find_map(|(id, result)| (*id == request).then_some(result))
+    }
+
     /// WhatsApp answered `CreateGroup`: the new group opens, or the dialog
     /// says why not and stays for another try. An answer the window no
     /// longer waits for opens nothing; its group is filed all the same.
@@ -10790,6 +10818,14 @@ impl App {
         result: Result<crate::new_group::Created, crate::new_group::CreateFailure>,
         live: bool,
     ) {
+        // An agent asked for this one: it goes back there, not on screen.
+        if request & AGENT_GROUPS != 0 {
+            if self.agent_groups.len() >= 16 {
+                self.agent_groups.pop_front();
+            }
+            self.agent_groups.push_back((request, result));
+            return;
+        }
         if self.new_group_request != Some(request) {
             return;
         }
@@ -11622,6 +11658,20 @@ impl App {
         self.dialog = None;
         self.picker = None;
         host.prepare_overlay();
+    }
+
+    /// The newest loaded message holding a file, and its carousel card.
+    fn message_of_file(
+        &self,
+        chat: &str,
+        path: &std::path::Path,
+    ) -> Option<(String, Option<usize>)> {
+        self.conversations
+            .get(chat)?
+            .messages
+            .iter()
+            .rev()
+            .find_map(|row| Some((row.id.clone(), row.content.place_of_file(path)?)))
     }
 
     /// Plays a video, or a motion photo's clip, across the window: in the

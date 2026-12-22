@@ -85,12 +85,31 @@ files behind except explicitly requested deliverables.
 These are requirements for new work. Development permission does not grant a
 coding agent access to anyone's chats or enable a live integration.
 
-- Default to off. Support multiple MCP clients through authenticated
-  Streamable HTTP on loopback only. Validate Host and Origin. Give each
-  client its own revocable credential stored in Keychain. Never accept
-  credentials in URLs. Explain that even a local client may forward data
+- Default to off. Support multiple MCP clients over stdio only, through a
+  private Unix socket in the runtime directory. No network port, OAuth or
+  bearer tokens. Verify that both ends run the same build and that a
+  developer-signed app launched the command. Give each launcher its own
+  revocable grant, with its key in Keychain. Never trust the name a client
+  gives itself. Explain that even a local client may forward data
   to a remote model. Require explicit consent for that disclosure before
   sharing content with such a client.
+- One exception reaches beyond this Mac, off by default: OpenAI's Secure MCP
+  Tunnel (`fs-mcp-tunnel` in `tunnel/`, adapted by `src/mcp/tunnel.rs`). It
+  only connects out, in this process, following the published wire protocol.
+  No local port and no helper program. Commands go through the same dispatcher
+  and grants as stdio, as one client whose launcher is `openai:tunnel`. Its
+  API key stays in Keychain and memory. It serves the first person who uses it
+  after the owner's approval and refuses anyone else ChatGPT identifies. Never
+  add a public listener, relay or hosted backend for this.
+- MCP Events exist only through that tunnel, under the separate
+  `events.remote` grant, which no other client can hold and no upgrade adds.
+  `message.created` carries opaque references and never text, names or phone
+  numbers. `State::incoming` is its only source: no second listener and no
+  polling. Check the grant before queueing and again before each delivery.
+  Webhooks go only to public HTTPS names, resolved and checked per connection,
+  without redirects or proxies. Keep the queue bounded, and callbacks and
+  signing secrets encrypted with a Keychain key. Never log them. `test.ping`
+  exists only in demo and test builds.
 - Deny by default. The owner grants access per client, account, conversation
   and capability. Separate discovery, reading, search, monitoring, attachments,
   transcription and drafting. On a new grant, offer all current and future
@@ -140,6 +159,9 @@ coding agent access to anyone's chats or enable a live integration.
   approval queue. Keep native review for blocking and unblocking contacts,
   expire stale requests and prevent duplicate effects on retries.
   No unattended or scheduled sends.
+- Creating a group follows the same rule under its own `groups.create` grant:
+  an explicit owner request, authorized direct contacts only, at most 32, and
+  one effect per `request_id`. It never widens a fixed selection of chats.
 - Keep background monitoring event-driven with bounded queues and resumable
   cursors per client and account. Reuse the existing runtime and archive.
   Load local Whisper models only on demand and release them after use.
@@ -194,6 +216,9 @@ coding agent access to anyone's chats or enable a live integration.
 
 ## Architecture
 
+- `fs-mcp-tunnel` in `tunnel/` knows only OpenAI's tunnel protocol. Keep
+  FS Whats types, grants and storage out of it. `src/mcp/events_tests.rs` holds
+  a stand-in for the service, and every event test goes through it.
 - The workspace separates `fs-whats-core` in `core/` from the macOS host in
   `src/`. Keep UI toolkits, native window handles, textures and file dialogs
   out of the core. Use `backend::Waker` for repaint requests and
@@ -426,6 +451,11 @@ coding agent access to anyone's chats or enable a live integration.
   through `macos/movie.rs`. Bind actions to the original preview in
   `macos/photo_viewer.rs`. Compare `preview`, `video-expanded` and
   `motion-viewer` in the offline demo.
+  Every viewer opens from and returns to `PreviewOrigin`: Rust names the
+  message (`row`, `card`) and Swift finds its attachment when needed, so a
+  menu, a key or a finished download animates like a click. `PreviewMotion`
+  holds the shared springs and honours Reduce Motion. Covered by
+  `tests/PreviewTests.swift`.
   Use `FS_WHATS_NATIVE_HISTORY_TEST=viewer-motion` to pause the clip
   after the first few frames. The reference renderer builds only for
   demos, tests and configurations without Swift.

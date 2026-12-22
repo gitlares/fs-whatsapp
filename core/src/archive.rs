@@ -2209,6 +2209,24 @@ impl Archive {
         rows.collect()
     }
 
+    /// What came after a moment in a chat. A call placed or a timer changed
+    /// here is not something the owner wrote.
+    pub(crate) fn since(&self, chat: &str, time: i64) -> Result<crate::agent::Since> {
+        let incoming = self
+            .connection
+            .prepare_cached(UNREAD_NEWER_THAN)?
+            .query_row(params![chat, time], |row| row.get(0))?;
+        let wrote = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM messages INDEXED BY messages_incoming
+                 WHERE chat = ?1 AND from_me = 1 AND timestamp > ?2 AND json_valid(content)
+                   AND json_extract(content, '$.kind') NOT IN ('call', 'disappearing_timer'))",
+            )?
+            .query_row(params![chat, time], |row| row.get(0))?;
+        Ok(crate::agent::Since { incoming, wrote })
+    }
+
     /// An agent never searches excluded conversations. Join the exact snapshot
     /// of approved IDs before sorting and limiting, without loading thumbnails.
     pub(crate) fn agent_messages(
@@ -3808,6 +3826,35 @@ pub(crate) mod tests {
             rows.extend(table_rows);
         }
         rows
+    }
+
+    #[test]
+    fn a_message_knows_whether_the_owner_wrote_after_it() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        let add = |id: &str, time, mine| {
+            archive
+                .insert_message(&message(chat, id, time, mine), None)
+                .unwrap();
+        };
+        add("before", 100, true);
+        add("asked", 200, false);
+        let since = |time| archive.since(chat, time).unwrap();
+        assert_eq!((since(200).incoming, since(200).wrote), (0, false));
+        let mut call = message(chat, "called", 250, true);
+        call.content = Content::Call {
+            video: false,
+            status: crate::model::CallStatus::Answered,
+            duration: 0,
+            group: false,
+            participants: None,
+        };
+        archive.insert_message(&call, None).unwrap();
+        assert!(!since(200).wrote, "a call is not something written");
+        add("more", 300, false);
+        add("reply", 400, true);
+        assert_eq!((since(200).incoming, since(200).wrote), (1, true));
+        assert_eq!((since(400).incoming, since(400).wrote), (0, false));
     }
 
     #[test]
