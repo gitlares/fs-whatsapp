@@ -307,6 +307,7 @@ final class HistoryText: NSTextView {
         for id in stale { checks.removeValue(forKey: id)?.removeFromSuperview() }
     }
 
+    var autoDownload = false
     var visibleCards = Set<HistoryMedia>()
     let movie = HistoryMovie()
     private var albumParents = [UInt64: UInt64]()
@@ -465,7 +466,7 @@ final class HistoryText: NSTextView {
     }
 
     func rewrap() {
-        discardCards(all: true)
+        // Layout reuses the attachment cells. Cull after the scroll anchor is restored.
         document.enumerateAttribute(.attachment, in: all) { value, _, _ in
             let cell = (value as? NSTextAttachment)?.attachmentCell
             (cell as? HistoryMedia)?.fit(self.bounds.width)
@@ -515,6 +516,18 @@ final class HistoryText: NSTextView {
         accent = historyColor(f.mention)
         fills = [historyColor(f.bubble_in), historyColor(f.bubble_out), historyColor(f.pill)]
         let chunk = NSMutableAttributedString()
+        var previous: [UInt64: HistoryMedia] = [:]
+        var adopted = Set<HistoryMedia>()
+        if f.mode == 1 && f.same_chat != 0 {
+            for cell in visibleCards { previous[cell.key] = cell }
+        }
+        func mediaCell(_ record: FSHMedia, key: UInt64) -> HistoryMedia {
+            let cell = HistoryMedia(record, key: key, ink: ink, dim: dim, accent: accent, fonts: fonts)
+            if let old = previous.removeValue(forKey: key), cell.adoptPreview(from: old) {
+                adopted.insert(cell)
+            }
+            return cell
+        }
         if f.mode == 1 {
             albumParents.removeAll(keepingCapacity: true)
             hasChoices = false
@@ -591,7 +604,7 @@ final class HistoryText: NSTextView {
                     let tiles = items[index..<end].compactMap { row -> HistoryMedia? in
                         guard let m = row.media else { return nil }
                         if row.key != item.key { albumParents[row.key] = item.key }
-                        return HistoryMedia(m.pointee, key: row.key, ink: ink, dim: dim, accent: accent, fonts: fonts)
+                        return mediaCell(m.pointee, key: row.key)
                     }
                     let album = HistoryAlbum(tiles, frame: f, fonts: fonts)
                     album.fit(bounds.width)
@@ -599,7 +612,7 @@ final class HistoryText: NSTextView {
                     if album.hasActions { controls = HistoryAlbumControls(album) }
                     next = end
                 } else {
-                    let cell = HistoryMedia(card.pointee, key: item.key, ink: ink, dim: dim, accent: accent, fonts: fonts)
+                    let cell = mediaCell(card.pointee, key: item.key)
                     cell.fit(bounds.width)
                     attachment.attachmentCell = cell
                 }
@@ -696,7 +709,10 @@ final class HistoryText: NSTextView {
                              .copyHeader: item.header.string], range: NSRange(location: 0, length: p.length))
             chunk.append(p)
         }
-        if f.mode != 2 { discardCards(all: true) }
+        if f.mode == 1 {
+            discardCards(all: true)
+            visibleCards = adopted
+        }
         switch f.mode {
         case 2:
             document.append(chunk)

@@ -75,6 +75,7 @@ fn fixture() -> (tempfile::TempDir, App, State, String, String) {
     let chat = cl.chat(&id, &a.chats[0]);
     cl.scopes.push(access::Grant {
         account: id.clone(),
+        excluded: None,
         chats: [chat.clone(), cl.chat(&id, &a.chats[2])].into(),
         caps: tools::CAPS.iter().map(|s| s.to_string()).collect(),
     });
@@ -285,7 +286,13 @@ fn authenticated_http_handshake() {
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        write!(socket,"POST {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        // Write the headers and body together. Rejected requests may be
+        // closed as soon as the server has inspected the headers.
+        let packet = format!(
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(packet.as_bytes()).unwrap();
         let mut resp = String::new();
         socket.read_to_string(&mut resp).unwrap();
         resp
@@ -392,6 +399,7 @@ fn same_chat_id_in_two_authorized_accounts_does_not_cross_workers() {
     let target = cl.chat(&second, &other.chats[0]);
     cl.scopes.push(access::Grant {
         account: second.clone(),
+        excluded: None,
         chats: [target.clone()].into(),
         caps: ["draft".to_owned(), "read".to_owned()].into(),
     });
@@ -463,4 +471,100 @@ fn view_once_never_provides_attachment_bytes() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn new_chats_follow_only_explicit_dynamic_grants_and_exceptions_stay_private() {
+    let (_dir, mut app, mut state, account, _) = fixture();
+    let mut fresh = app.chats[0].clone();
+    fresh.id = "future@lid".to_owned();
+    let key = state.settings.clients[0].chat(&account, &fresh);
+    let excluded = state.settings.clients[0].chat(&account, &app.chats[1]);
+    let legacy: access::Grant =
+        serde_json::from_value(json!({"account":account,"chats":[],"caps":["read"]})).unwrap();
+    assert!(legacy.excluded.is_none());
+    assert!(!state.settings.clients[0].eligible(&account, &fresh, "read"));
+    let grant = &mut state.settings.clients[0].scopes[0];
+    grant.chats.clear();
+    grant.excluded = Some([excluded.clone()].into());
+    // Even if there are no eligible rows yet, the agent can wait for the first.
+    app.account_mut().chats[0].locked = true;
+    state.configure(&app).unwrap();
+    assert_eq!(
+        call(&mut state, &app, "list_accounts", json!({}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (mut wait, _rx) = pending("wait_for_messages", json!({"account":account}));
+    assert!(state.process(&app, &mut wait).unwrap().is_none());
+    for i in [1, 2] {
+        state.incoming(app.account(), &app.chats[i].id);
+        assert!(state.process(&app, &mut wait).unwrap().is_none());
+    }
+    assert!(
+        call(
+            &mut state,
+            &app,
+            "get_chat_info",
+            json!({"account":account,"chat":excluded})
+        )
+        .is_err()
+    );
+    app.account_mut().chats.push(fresh);
+    state.incoming(app.account(), "future@lid");
+    let batch = state.process(&app, &mut wait).unwrap().unwrap();
+    assert_eq!(batch["events"][0]["chat"], key);
+    assert_eq!(batch["events"].as_array().unwrap().len(), 1);
+    assert!(
+        call(
+            &mut state,
+            &app,
+            "get_chat_info",
+            json!({"account":account,"chat":key})
+        )
+        .is_ok()
+    );
+    app.account_mut().chats.last_mut().unwrap().locked = true;
+    assert!(
+        call(
+            &mut state,
+            &app,
+            "get_chat_info",
+            json!({"account":account,"chat":key})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn registration_without_a_name_keeps_exclusions_and_account_boundaries() {
+    let (_dir, app, mut s, _, _) = fixture();
+    s.ui_key = random();
+    let owner = Client {
+        id: String::new(),
+        name: String::new(),
+        remote: false,
+        scopes: vec![],
+        secret: s.ui_key.clone(),
+    };
+    let a = app.account();
+    let account = owner.account(a).unwrap();
+    let hidden = owner.chat(&account, &a.chats[1]);
+    let v = json!({"grants":[{"account":account,"future":true,"chats":[hidden],"caps":["discover","read","monitor"]}]});
+    s.register(&app, &v).unwrap();
+    let client = s.settings.clients.last().unwrap();
+    assert_eq!(client.name, "Agente");
+    let id = client.account(a).unwrap();
+    assert!(client.eligible(&id, &a.chats[0], "read"));
+    assert!(!client.eligible(&id, &a.chats[1], "read"));
+    assert!(!client.eligible(&id, &a.chats[2], "read"));
+    assert!(!client.eligible(&id, &a.chats[0], "draft"));
+    assert!(!client.eligible(
+        &client.account(&app.accounts[1]).unwrap(),
+        &a.chats[0],
+        "read"
+    ));
 }

@@ -107,6 +107,9 @@ final class HistoryController: NSObject {
         scroll.contentView.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.hasVerticalScroller = true
+        scroll.verticalScrollElasticity = .allowed
+        scroll.horizontalScrollElasticity = .none
+        scroll.usesPredominantAxisScrolling = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
@@ -248,6 +251,7 @@ final class HistoryController: NSObject {
         applying = true
         defer { applying = false }
         var f = frame
+        text.autoDownload = f.auto_download != 0
         let scale = f.ppp / backing
         // The composer can grow independently while editing a multiline draft.
         let eventHost = (host as? WorkspaceCanvas)?.eventHost ?? host
@@ -328,7 +332,15 @@ final class HistoryController: NSObject {
             jump(text.lineY(start) - top - 8)
         } else if f.page != 0 {
             let step = scroll.contentView.bounds.height * 0.9 * CGFloat(f.page)
-            jump(f.page == -2 ? minimum : f.page == 2 ? maximum : offset + step)
+            let target = f.page == -2 ? minimum : f.page == 2 ? maximum : offset + step
+            if abs(f.page) == 1 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.17
+                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    scroll.contentView.animator().setBoundsOrigin(
+                        NSPoint(x: 0, y: min(max(target, minimum), maximum)))
+                }
+            } else { jump(target) }
         }
         if scroll.isHidden {
             text.discardCards(all: true)

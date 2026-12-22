@@ -717,6 +717,8 @@ pub struct App {
     /// Whether the tray menu offers "Lock FS Whats": whether an app lock
     /// password was set when it last changed.
     tray_lockable: bool,
+    tray_login: Option<bool>,
+    tray_accessory: bool,
     /// The language the tray menu was last said in. When the interface's
     /// language moves away from it, `App::sync_tray` says the menu again.
     tray_locale: crate::i18n::Locale,
@@ -1027,6 +1029,11 @@ const SETTINGS_SAVE_DELAY: Duration = Duration::from_secs(2);
 const QUIT_WAIT: Duration = Duration::from_secs(10);
 
 const TRAY_SHOW: &str = "show";
+const TRAY_ABOUT: &str = "app-about";
+const TRAY_SETTINGS: &str = "app-settings";
+const TRAY_AGENTS: &str = "app-agents";
+const TRAY_UPDATES: &str = "app-updates";
+const TRAY_LOGIN: &str = "app-login";
 const TRAY_LOCK: &str = "lock";
 const TRAY_QUIT: &str = "quit";
 
@@ -1037,11 +1044,45 @@ fn tray_action(event: fastframe_tray::Event, window_hidden: bool) -> Option<Acti
         Event::Show => Action::ShowWindow,
         Event::Toggle | Event::Menu(TRAY_SHOW) if window_hidden => Action::ShowWindow,
         Event::Toggle | Event::Menu(TRAY_SHOW) => Action::HideWindow,
+        Event::Menu(TRAY_ABOUT) => Action::ShowDialog(Dialog::About),
+        Event::Menu(TRAY_SETTINGS) => Action::Open(Page::Settings),
         Event::Menu(TRAY_LOCK) => Action::LockApp,
         Event::Menu(TRAY_QUIT) => Action::Quit,
         Event::Menu(_) => return None,
         _ => return None,
     })
+}
+
+fn tray_extras(locale: crate::i18n::Locale, login: Option<bool>) -> [(&'static str, String); 5] {
+    use crate::i18n::{Locale, gettext};
+    let es = locale == Locale::Spanish;
+    let check = if login == Some(true) { "✓ " } else { "" };
+    [
+        (
+            TRAY_AGENTS,
+            if es {
+                "Agentes y MCP…"
+            } else {
+                "Agents & MCP…"
+            }
+            .into(),
+        ),
+        (TRAY_SETTINGS, gettext(locale, "Settings…").into_owned()),
+        (
+            TRAY_LOGIN,
+            format!("{check}{}", gettext(locale, "Start at login")),
+        ),
+        (TRAY_ABOUT, gettext(locale, "About FS Whats").into_owned()),
+        (
+            TRAY_UPDATES,
+            if es {
+                "Buscar actualizaciones…"
+            } else {
+                "Check for Updates…"
+            }
+            .into(),
+        ),
+    ]
 }
 
 /// The tray item: FS Whats's icon, and a menu to show or hide the window,
@@ -1054,6 +1095,18 @@ fn tray_action(event: fastframe_tray::Event, window_hidden: bool) -> Option<Acti
 fn tray_config(lockable: bool, locale: crate::i18n::Locale) -> fastframe_tray::Config {
     use crate::i18n::gettext;
     use fastframe_tray::MenuItem;
+    let mut menu = vec![
+        MenuItem::action(TRAY_SHOW, gettext(locale, "Show or hide FS Whats")),
+        MenuItem::action(TRAY_LOCK, gettext(locale, "Lock FS Whats")).visible(lockable),
+        MenuItem::Separator,
+    ];
+    for (id, label) in tray_extras(locale, None) {
+        menu.push(MenuItem::action(id, label).enabled(id != TRAY_LOGIN));
+    }
+    menu.extend([
+        MenuItem::Separator,
+        MenuItem::action(TRAY_QUIT, gettext(locale, "Quit")),
+    ]);
     fastframe_tray::Config {
         id: "fs-whats",
         title: "FS Whats".into(),
@@ -1062,12 +1115,7 @@ fn tray_config(lockable: bool, locale: crate::i18n::Locale) -> fastframe_tray::C
         // The icon changes with the unread count, which a host that has the
         // installed icon's name would draw instead.
         themed_icon: false,
-        menu: vec![
-            MenuItem::action(TRAY_SHOW, gettext(locale, "Show or hide FS Whats")),
-            MenuItem::action(TRAY_LOCK, gettext(locale, "Lock FS Whats")).visible(lockable),
-            MenuItem::Separator,
-            MenuItem::action(TRAY_QUIT, gettext(locale, "Quit")),
-        ],
+        menu,
     }
 }
 
@@ -1494,6 +1542,8 @@ impl App {
             #[cfg(test)]
             test_tray_shown: None,
             tray_lockable,
+            tray_login: None,
+            tray_accessory: false,
             tray_locale: locale,
             window_hidden: false,
             history_trim_due: None,
@@ -1999,11 +2049,36 @@ impl App {
         let Some(events) = self.tray.as_ref().map(fastframe_tray::Tray::events) else {
             return;
         };
-        self.actions.extend(
-            events
-                .into_iter()
-                .filter_map(|event| tray_action(event, hidden)),
-        );
+        for event in events {
+            use fastframe_tray::Event::Menu;
+            match event {
+                Menu(TRAY_LOGIN) => {
+                    if let Some(on) = self.start_with_system
+                        && !self.login_item.busy()
+                    {
+                        self.actions.push(Action::SetStartWithSystem(!on));
+                    }
+                }
+                Menu(TRAY_AGENTS) => {
+                    self.actions.push(Action::ShowWindow);
+                    if !self.app_lock.is_locked() {
+                        crate::mcp::open();
+                    }
+                }
+                Menu(TRAY_UPDATES) => {
+                    if !self.backend.is_offline() {
+                        crate::macos::sparkle::configure(&self.settings);
+                        crate::macos::sparkle::check();
+                    }
+                }
+                _ => {
+                    if matches!(event, Menu(TRAY_ABOUT | TRAY_SETTINGS)) {
+                        self.actions.push(Action::ShowWindow);
+                    }
+                    self.actions.extend(tray_action(event, hidden));
+                }
+            }
+        }
     }
 
     /// Makes the tray item once "Keep running when the window closes" asks
@@ -2065,6 +2140,23 @@ impl App {
             );
             tray.set_label(TRAY_LOCK, crate::i18n::gettext(locale, "Lock FS Whats"));
             tray.set_label(TRAY_QUIT, crate::i18n::gettext(locale, "Quit"));
+        }
+        let login = self
+            .start_with_system
+            .filter(|_| !self.login_item.busy() && !self.app_lock.is_locked());
+        if (self.tray_locale != locale || self.tray_login != login)
+            && let Some(tray) = &mut self.tray
+        {
+            for (id, label) in tray_extras(locale, login) {
+                tray.set_label(id, label);
+            }
+            tray.set_enabled(TRAY_LOGIN, login.is_some());
+            self.tray_login = login;
+        }
+        let accessory = self.tray_shown() && self.settings.keep_running_in_background;
+        if self.tray_accessory != accessory {
+            self.tray_accessory = accessory;
+            crate::macos::menu_bar_only(accessory);
         }
         self.tray_locale = locale;
         self.sync_tray_colour(Instant::now());
@@ -11981,8 +12073,14 @@ impl App {
             crate::ui::show(self, ctx, area);
             self.report_memory(ctx);
         }
-        self.apply_actions(ctx);
+        // Inspect the dismissal while it is still queued. Applying it first
+        // loses both the transition and the final full-width layout pass.
         crate::ui::inspector::finish(self);
+        let inspector = (self.chat_search_visible(), self.info_visible());
+        self.apply_actions(ctx);
+        if inspector != (self.chat_search_visible(), self.info_visible()) {
+            ctx.wake_after(Duration::ZERO);
+        }
         if !locked && let Some(wait) = self.watch_link_preview(ctx.now) {
             ctx.wake_after(wait);
         }
@@ -18654,6 +18752,13 @@ mod tests {
                     fastframe_tray::MenuItem::action(super::TRAY_LOCK, "Lock FS Whats")
                         .visible(lockable),
                     fastframe_tray::MenuItem::Separator,
+                    fastframe_tray::MenuItem::action(super::TRAY_AGENTS, "Agents & MCP…"),
+                    fastframe_tray::MenuItem::action(super::TRAY_SETTINGS, "Settings…"),
+                    fastframe_tray::MenuItem::action(super::TRAY_LOGIN, "Start at login")
+                        .enabled(false),
+                    fastframe_tray::MenuItem::action(super::TRAY_ABOUT, "About FS Whats"),
+                    fastframe_tray::MenuItem::action(super::TRAY_UPDATES, "Check for Updates…"),
+                    fastframe_tray::MenuItem::Separator,
                     fastframe_tray::MenuItem::action(super::TRAY_QUIT, "Quit"),
                 ]
             );
@@ -18678,6 +18783,22 @@ mod tests {
                     crate::i18n::gettext(Locale::Dutch, "Lock FS Whats")
                 )
                 .visible(false),
+                fastframe_tray::MenuItem::Separator,
+                fastframe_tray::MenuItem::action(super::TRAY_AGENTS, "Agents & MCP…"),
+                fastframe_tray::MenuItem::action(
+                    super::TRAY_SETTINGS,
+                    crate::i18n::gettext(Locale::Dutch, "Settings…")
+                ),
+                fastframe_tray::MenuItem::action(
+                    super::TRAY_LOGIN,
+                    crate::i18n::gettext(Locale::Dutch, "Start at login")
+                )
+                .enabled(false),
+                fastframe_tray::MenuItem::action(
+                    super::TRAY_ABOUT,
+                    crate::i18n::gettext(Locale::Dutch, "About FS Whats")
+                ),
+                fastframe_tray::MenuItem::action(super::TRAY_UPDATES, "Check for Updates…"),
                 fastframe_tray::MenuItem::Separator,
                 fastframe_tray::MenuItem::action(
                     super::TRAY_QUIT,
@@ -27235,6 +27356,18 @@ mod app_lock_tests {
         assert_eq!(app.open_chat, None, "not while locked");
         try_password(&mut app, &ctx, PASSWORD);
         assert_eq!(app.open_chat.as_deref(), Some(CHAT), "opened once unlocked");
+    }
+
+    #[test]
+    fn hidden_window_requests_one_native_receive_sound() {
+        let mut app = unlocked_app();
+        let message = incoming(&mut app);
+        app.open_chat = Some(CHAT.into());
+        app.window_gone();
+        app.maybe_notify(CHAT, &message);
+        assert_eq!(app.notifications.shown.len(), 1);
+        assert_eq!(app.notifications.shown[0].sound, NotificationSound::Receive);
+        assert!(crate::notify::PLAYED.take().is_empty());
     }
 
     #[test]

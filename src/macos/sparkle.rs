@@ -62,7 +62,7 @@ pub(crate) fn configure(settings: &crate::settings::Settings) {
     });
 }
 
-pub(super) fn check() {
+pub(crate) fn check() {
     CONTROLLER.with(|slot| {
         if let Some(Some(controller)) = slot.get() {
             // SAFETY: menu actions run on the main thread with a live controller.

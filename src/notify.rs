@@ -518,19 +518,24 @@ fn deliver(
     failed: impl FnOnce(),
 ) {
     use fastframe_notifications::{App, Client, Event, Notification};
-    static CLIENT: std::sync::OnceLock<Result<Client, fastframe_notifications::Error>> =
-        std::sync::OnceLock::new();
+    static CLIENT: std::sync::Mutex<Option<Client>> = std::sync::Mutex::new(None);
     let Some(may_wait) = before_showing(&mut cancelled) else {
         return;
     };
-    let client =
-        match CLIENT.get_or_init(|| Client::new(App::new(notification_app_id(), "FS Whats"))) {
-            Ok(client) => client,
-            Err(_) => {
-                failed();
-                return;
-            }
-        };
+    // Cache a running worker only. A transient startup failure must not
+    // silence every subsequent notification until the app restarts.
+    let client = {
+        let mut slot = CLIENT.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(client) = slot.as_ref() {
+            client.clone()
+        } else if let Ok(client) = Client::new(App::new(notification_app_id(), "FS Whats")) {
+            slot.insert(client).clone()
+        } else {
+            drop(slot);
+            failed();
+            return;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

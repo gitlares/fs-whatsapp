@@ -78,9 +78,12 @@ struct HistoryTests {
 
     // Build a mixed transcript, then prepend and append around a live card.
     private static func media(_ text: HistoryText, _ board: NSPasteboard) {
-        func send(_ mode: UInt8, _ key: UInt64, _ kind: UInt8) {
+        func send(_ mode: UInt8, _ key: UInt64, _ kind: UInt8,
+                  thumbnail: UnsafeBufferPointer<UInt8>? = nil, sameChat: Bool = false) {
             var card = FSHMedia()
             card.kind = kind
+            card.data = thumbnail?.baseAddress
+            card.len = thumbnail?.count ?? 0
             card.width = 640
             card.height = 360
             withUnsafePointer(to: &card) { media in
@@ -92,6 +95,7 @@ struct HistoryTests {
                     withUnsafePointer(to: &row) { item in
                         var f = FSHFrame()
                         f.mode = mode
+                        f.same_chat = sameChat ? 1 : 0
                         f.item_count = 1
                         f.items = item
                         text.update(f)
@@ -128,6 +132,31 @@ struct HistoryTests {
             check(extra.action(at: NSPoint(x: rect.midX, y: rect.midY)) == 17)
             text.visibleCards.remove(extra)
         }
+        // A local thumbnail is independent of permission to fetch the original.
+        sample.kind = 1
+        sample.auxiliary = 0
+        sample.state = 1
+        let pending = HistoryMedia(sample, key: 82, ink: .black, dim: .gray, accent: .green)
+        let area = NSRect(x: 10, y: text.visibleRect.minY + 10, width: 130, height: 100)
+        let previewSurface = NSImage(size: text.bounds.size)
+        previewSurface.lockFocusFlipped(true)
+        text.notify = { HistoryTests.event = ($0, $1) }
+        event = nil
+        text.autoDownload = false
+        pending.paint(area, in: text)
+        text.rewrap()
+        check(text.visibleCards.contains(pending))
+        pending.paint(area, in: text)
+        check(event == nil)
+        text.autoDownload = true
+        pending.paint(area, in: text)
+        check(event?.0 == 18 && event?.1 == 82)
+        event = nil
+        pending.paint(area, in: text)
+        check(event == nil)
+        previewSurface.unlockFocus()
+        text.autoDownload = false
+        text.visibleCards.remove(pending)
         let photo = card(10)
         let audio = card(20)
         check(photo.kind == .photo && audio.kind == .audio && card(30).kind == .file)
@@ -150,6 +179,39 @@ struct HistoryTests {
         send(1, 40, 5)
         check(text.visibleCards.isEmpty && text.start(of: 20) == nil)
         check(card(40).kind == .link)
+
+        let tiny = NSImage(size: NSSize(width: 8, height: 8))
+        tiny.lockFocus()
+        NSColor.systemGreen.setFill()
+        NSRect(origin: .zero, size: tiny.size).fill()
+        tiny.unlockFocus()
+        var ready = false
+        let previous = text.previewReady
+        text.previewReady = { ready = true }
+        defer { text.previewReady = previous }
+        Array(tiny.tiffRepresentation!).withUnsafeBufferPointer { bytes in
+            send(1, 83, 1, thumbnail: bytes)
+            text.sizeToFit()
+            text.scrollToBeginningOfDocument(nil)
+            let first = card(83)
+            previewSurface.lockFocusFlipped(true)
+            first.paint(area, in: text)
+            previewSurface.unlockFocus()
+            let limit = Date().addingTimeInterval(2)
+            while !ready && Date() < limit {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            check(ready)
+            let displayed = first.rect
+            check(!displayed.isEmpty)
+            send(1, 83, 1, thumbnail: bytes, sameChat: true)
+            let rebuilt = card(83)
+            check(first !== rebuilt && text.visibleCards.contains(rebuilt))
+            check(rebuilt.rect == displayed)
+            // A matching row key in a different chat must start empty.
+            send(1, 83, 1, thumbnail: bytes)
+            check(text.visibleCards.isEmpty && card(83).rect == .zero)
+        }
     }
 
     // Exercise the actual TextKit positions after the borrowed Rust buffers expire.
@@ -811,8 +873,11 @@ struct HistoryTests {
         frame.page = 1
         let oldOffset = state.offset
         sync(0, 0..<0)
-        check(state.offset > oldOffset && state.at_bottom == 0)
         frame.page = 0
+        // Page Down animates unless Reduce Motion is active.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.30))
+        sync(0, 0..<0)
+        check(state.offset > oldOffset && state.at_bottom == 0)
         frame.scroll_bottom = 1
         sync(0, 0..<0)
         check(state.at_bottom == 1)

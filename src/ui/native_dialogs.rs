@@ -176,6 +176,8 @@ fn spec(app: &mut App) -> Option<Spec> {
             title: "FS Whats".into(),
             paragraphs: vec![
                 gettext(locale, "Version {version}").replace("{version}", env!("CARGO_PKG_VERSION")),
+                "FS Whats · Daniel Lares".into(),
+                "ZapFast · Carmine Paolino (MIT)".into(),
                 gettext(locale, "A native WhatsApp client built with Swift, AppKit, Rust and whatsapp-rust. Messages are end-to-end encrypted on this device.").into_owned(),
                 gettext(locale, "This is an unofficial client. Using it may be against WhatsApp's terms of service and could get an account suspended.").into_owned(),
             ],
@@ -184,7 +186,7 @@ fn spec(app: &mut App) -> Option<Spec> {
                 Button::new(gettext(locale, "Source code"), Role::Normal),
                 Button::new("fastframe", Role::Normal),
                 Button::new("whatsapp-rust", Role::Normal),
-                Button::new(gettext(locale, "Built with love by {name}").replace("{name}", "Carmine Paolino"), Role::Normal),
+                Button::new(gettext(locale, "Built with love by {name}").replace("{name}", "Daniel Lares"), Role::Normal),
             ],
             ..Spec::default()
         },

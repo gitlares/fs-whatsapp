@@ -322,6 +322,16 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
     Ok(menu)
 }
 
+pub(crate) fn menu_bar_only(enabled: bool) {
+    if objc2::MainThreadMarker::new().is_some() && !cfg!(test) {
+        unsafe extern "C" {
+            fn fs_menu_bar_only(enabled: bool);
+        }
+        // SAFETY: AppKit activation policy is changed on the main thread only.
+        unsafe { fs_menu_bar_only(enabled) }
+    }
+}
+
 pub(crate) fn install_events(waker: &crate::backend::Waker) {
     // Layout tests use headless contexts on test threads, without an NSApp.
     if objc2::MainThreadMarker::new().is_none() {

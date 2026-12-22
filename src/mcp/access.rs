@@ -44,6 +44,9 @@ pub struct Client {
 pub struct Grant {
     pub account: String,
     pub chats: HashSet<String>,
+    // None preserves the original fixed allowlist. Never reinterpret old grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<HashSet<String>>,
     pub caps: HashSet<String>,
 }
 
@@ -88,8 +91,20 @@ impl Client {
     pub fn allows(&self, account: &str, chat: &str, cap: &str) -> bool {
         self.scopes.iter().any(|g| {
             g.account == account
-                && g.chats.contains(chat)
+                && match &g.excluded {
+                    Some(excluded) => g.chats.is_empty() && !excluded.contains(chat),
+                    None => g.chats.contains(chat),
+                }
                 && (cap.is_empty() || g.caps.contains(cap))
+        })
+    }
+    // A subscription can start before the first eligible conversation exists.
+    pub fn follows_new_chats(&self, account: &str) -> bool {
+        self.scopes.iter().any(|g| {
+            g.account == account
+                && g.excluded.is_some()
+                && g.chats.is_empty()
+                && g.caps.contains("monitor")
         })
     }
     pub fn eligible(&self, account: &str, c: &Chat, cap: &str) -> bool {

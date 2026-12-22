@@ -2,7 +2,7 @@
 
 use crate::theme::Icon;
 
-pub const AUTHOR_URL: &str = "https://paolino.me";
+pub const AUTHOR_URL: &str = "https://github.com/gitlares";
 /// Height of the rail's count badge, without its ring.
 pub const ICON_BADGE_HEIGHT: f32 = 14.0;
 /// The ring around the rail's count badge, in the colour behind it.

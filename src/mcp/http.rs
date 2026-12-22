@@ -1,5 +1,5 @@
 //! Stateless Streamable HTTP. JSON responses, bounded concurrent requests, no SSE sessions.
-use super::{Client, Value, json, tools};
+use super::{Client, Value, json, oauth, tools};
 use crate::backend::Waker;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -26,12 +26,14 @@ type Auth = Arc<std::sync::RwLock<Vec<(String, ring::hmac::Key)>>>;
 struct Endpoint {
     auth: Auth,
     authority: String,
+    flow: oauth::Flow,
     tx: mpsc::Sender<Call>,
     wake: Waker,
 }
 
 pub struct Server {
     auth: Auth,
+    pub connections: mpsc::Receiver<oauth::Event>,
     pub rx: mpsc::Receiver<Call>,
     task: JoinHandle<()>,
     pub port: u16,
@@ -66,7 +68,9 @@ impl Server {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let (tx, rx) = mpsc::channel(24);
         let auth = Auth::default();
+        let (events, connections) = mpsc::channel(4);
         let endpoint = Arc::new(Endpoint {
+            flow: oauth::Flow::new(events),
             auth: auth.clone(),
             authority: address.to_string(),
             tx,
@@ -87,7 +91,7 @@ impl Server {
                             });
                             let mut builder=http1::Builder::new();
                             builder.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(5)).max_buf_size(16*1024).keep_alive(false);
-                            let _=timeout(Duration::from_secs(65),builder.serve_connection(TokioIo::new(stream),service)).await;
+                            let _=timeout(Duration::from_secs(130),builder.serve_connection(TokioIo::new(stream),service)).await;
                         });
                     }
                 }
@@ -96,6 +100,7 @@ impl Server {
         let s = Self {
             auth,
             rx,
+            connections,
             task,
             port: address.port(),
         };
@@ -103,8 +108,8 @@ impl Server {
         Ok(s)
     }
 }
-type Reply = Response<Full<Bytes>>;
-fn reply(code: u16, body: Value) -> Reply {
+pub(super) type Reply = Response<Full<Bytes>>;
+pub(super) fn reply(code: u16, body: Value) -> Reply {
     let bytes = if body.is_null() {
         Vec::new()
     } else {
@@ -125,10 +130,10 @@ fn error(id: Value, code: i32, message: &str) -> Reply {
 }
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 impl Endpoint {
-    fn authorize<B>(&self, req: &Request<B>) -> Result<String, u16> {
+    fn validate<B>(&self, req: &Request<B>) -> Result<(), u16> {
         let headers = req.headers();
-        if req.uri().path_and_query().map(|v| v.as_str()) != Some("/mcp")
-            || req.uri().authority().is_some()
+        if req.uri().authority().is_some()
+            || (req.uri().path() == "/mcp" && req.uri().query().is_some())
         {
             return Err(404);
         }
@@ -141,6 +146,10 @@ impl Endpoint {
         {
             return Err(403);
         }
+        Ok(())
+    }
+    fn authorize<B>(&self, req: &Request<B>) -> Result<String, u16> {
+        let headers = req.headers();
         if headers.get_all("authorization").iter().count() != 1 {
             return Err(401);
         }
@@ -161,9 +170,19 @@ impl Endpoint {
             .ok_or(401)
     }
     async fn respond(&self, req: Request<Incoming>) -> Reply {
+        if let Err(status) = self.validate(&req) {
+            return reply(status, Value::Null);
+        }
+        if req.uri().path() != "/mcp" {
+            return self.flow.respond(req, &self.authority, &self.wake).await;
+        }
         let client = match self.authorize(&req) {
             Ok(id) => id,
-            Err(code) => return reply(code, Value::Null),
+            Err(code) => {
+                let mut response = reply(code, Value::Null);
+                response.headers_mut().insert("www-authenticate", format!("Bearer resource_metadata=\"http://{}/.well-known/oauth-protected-resource/mcp\"", self.authority).parse().unwrap());
+                return response;
+            }
         };
         if req.method() != Method::POST {
             return reply(405, Value::Null);

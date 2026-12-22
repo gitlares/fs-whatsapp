@@ -222,6 +222,8 @@ mod native {
         cutout_count: usize,
         selecting: u8,
         blocked: u8,
+        same_chat: u8,
+        auto_download: u8,
         shade: [u8; 4],
         highlight: u64,
         cursor: u64,
@@ -664,6 +666,9 @@ mod native {
         let (up_key, down_key) = EDGES.replace((None, None));
         let (edge_up, edge_down) = (up_key.is_some(), down_key.is_some());
         let inter = super::uses_inter(app);
+        let same_chat = plan
+            .as_ref()
+            .is_some_and(|p| STATE.with_borrow(|state| p.matches(state)));
         let update = match &plan {
             Some(plan) => STATE.with_borrow_mut(|state| {
                 let new_chat = !plan.matches(state);
@@ -1122,6 +1127,8 @@ mod native {
             cutouts: cutouts.as_ptr().cast(),
             cutout_count: cutouts.len(),
             selecting: u8::from(selection.is_some()),
+            same_chat: u8::from(same_chat),
+            auto_download: u8::from(app.settings.auto_download),
             blocked: u8::from(blocked(app, viewport.popup) || modal),
             shade: if modal {
                 palette.shadow.to_srgba_unmultiplied()

@@ -89,7 +89,7 @@ typedef struct {
     size_t selected_count;
     const double *cutouts; // x, y, width, height in host points
     size_t cutout_count;
-    uint8_t selecting, blocked;
+    uint8_t selecting, blocked, same_chat, auto_download;
     uint8_t shade[4];
     uint64_t highlight, cursor;
     FSHStr status, drop_title, drop_chat, list_label;

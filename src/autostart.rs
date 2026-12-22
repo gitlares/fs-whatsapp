@@ -31,6 +31,10 @@ pub struct LoginItem {
 }
 
 impl LoginItem {
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Reads the login item, after moving an older macOS registration over.
     pub fn read(&mut self, wake: impl Fn() + Send + 'static) {
         self.spawn(

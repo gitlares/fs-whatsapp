@@ -94,6 +94,18 @@ final class HistoryMedia: NSTextAttachmentCell {
 
     override func cellSize() -> NSSize { extent }
 
+    // A row rebuild can change a receipt or a caption without changing
+    // the picture. Only reuse the same source in the same account and chat.
+    func adoptPreview(from old: HistoryMedia) -> Bool {
+        guard old.key == key, old.kind == kind, let image = old.previewImage,
+              bytes == old.bytes, !bytes.isEmpty || !path.isEmpty,
+              path == old.path || (old.path.isEmpty && !bytes.isEmpty) else { return false }
+        previewImage = image
+        attempted = path == old.path
+        rect = old.rect
+        return true
+    }
+
     func releasePreview() {
         motion = nil
         movie = nil
@@ -281,7 +293,7 @@ final class HistoryMedia: NSTextAttachmentCell {
         rect = frame
         if kind == .video || kind == .note { movie = view.movie }
         if slide == nil { view.visibleCards.insert(self) }
-        if downloadState == 1 && !requested {
+        if view.autoDownload && downloadState == 1 && !requested {
             requested = true
             view.notify?(download, Int64(bitPattern: key))
         }

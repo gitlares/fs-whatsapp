@@ -6,29 +6,31 @@ nav_order: 4
 
 ## Connect a client
 
-Alpha 9 includes an optional MCP server. It starts disabled.
-For a rehearsal use the offline demo with `--demo --demo-page agents`.
-The demo uses a temporary port, synthetic chats, in-memory grants and simulated sends.
+The server starts disabled. To rehearse, use the offline demo with
+`--demo --demo-page agents`. It uses a temporary port, synthetic chats,
+in-memory grants and simulated sends.
 
-1. Open **FS Whats → Agentes y MCP** (or **Agents & MCP**). Enable the local server.
-2. Choose **Añadir agente**, give the client a unique name and select a linked account.
-   Select individual chats or all current matches. Check the permissions needed
-   for those chats. Repeat for any other accounts before registering the client.
-   New chats remain private. Use a separate credential for each client.
-3. Check where the client processes its input. A local process can forward
-   messages to a hosted model. Only authorize remote processing if you consent.
-   The checkbox records your decision. FS Whats cannot inspect or control
-   what another process does with data once it has received it.
-4. Register the agent. Copy the token once into your client's secret store.
-   FS Whats clears the clipboard after one minute if it still has the same contents.
-5. In your client's MCP settings add a Streamable HTTP server. Choose
-   **Copiar URL** and paste the address into the client. Select Bearer
-   authentication and use the token saved in the previous step. If the
-   client accepts a header instead, set Authorization to Bearer followed
-   by a space and the token. Keep it out of URLs, project files and chats.
-6. Save and reconnect. Ask the agent to list permitted FS Whats accounts
-   using `list_accounts`. Open **Cómo conectar** for these steps in the app.
-   **Copiar instrucciones** copies connection details without the token.
+### Alpha 10
+
+1. In **Agents & MCP**, enable the server and select **Copiar URL**.
+2. Add the URL to a local Streamable HTTP client with OAuth dynamic registration,
+   PKCE and a loopback callback. The client opens a browser to complete the flow.
+3. Approve only a request you initiated. Select accounts in FS Whats and review
+   permissions. Discovery, reading, search and monitoring start checked. Each
+   account you grant includes current and future chats by default. Uncheck
+   individual chats to exclude them, or disable future chats to grant a fixed
+   list. Locked chats are unavailable. Previous grants keep their original limits.
+4. Check whether your client forwards messages to a remote model. Only allow
+   remote processing if you consent. FS Whats cannot control data already shared.
+5. Click **Conectar**. The client receives its own credential. Try `list_accounts`
+   followed by `get_unread`. To get alerts, the client must keep running and call
+   `wait_for_messages` repeatedly, then `read_messages` on authorized chats.
+
+For clients without OAuth, choose **Conexión manual**. In **alpha 9** use
+**Añadir agente**, give the client a name and choose the current chats explicitly.
+In either case, review permissions and copy the token once to the client's
+secret store for Bearer authentication. Keep it out of URLs, project files
+and chats. **Cómo conectar** in the app provides connection instructions.
 
 The client must be able to run its MCP connection on the same Mac as FS Whats.
 A cloud service connecting to its own loopback address cannot reach your Mac.

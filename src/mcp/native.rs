@@ -137,8 +137,20 @@ impl State {
             scopes: vec![],
         }
     }
-    fn register(&mut self, app: &App, v: &Value) -> anyhow::Result<String> {
-        let name = field(v, "name").trim();
+    pub(super) fn register(&mut self, app: &App, v: &Value) -> anyhow::Result<String> {
+        let base = field(v, "name").trim();
+        let base = if base.is_empty() { "Agente" } else { base };
+        let unique = (1..=33)
+            .map(|n| {
+                if n == 1 {
+                    base.to_owned()
+                } else {
+                    format!("{} ({n})", base.chars().take(58).collect::<String>())
+                }
+            })
+            .find(|name| !self.settings.clients.iter().any(|c| c.name == *name))
+            .ok_or_else(|| anyhow::anyhow!("too many clients"))?;
+        let name = unique.as_str();
         anyhow::ensure!(
             !name.is_empty()
                 && name.chars().count() <= 64
@@ -163,17 +175,27 @@ impl State {
             let acct = cl.account(a).unwrap();
             let mut grant = Grant {
                 account: acct.clone(),
+                excluded: (value["future"] == true).then(Default::default),
                 chats: Default::default(),
                 caps: Default::default(),
             };
-            let ids: std::collections::HashSet<_> = value["chats"]
+            let raw = value["chats"]
                 .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
+                .ok_or_else(|| anyhow::anyhow!("missing chats"))?;
+            let ids: std::collections::HashSet<_> = raw.iter().filter_map(Value::as_str).collect();
+            anyhow::ensure!(
+                ids.len() == raw.len() && !cl.scopes.iter().any(|g| g.account == acct),
+                "invalid scope"
+            );
+            let mut matched = 0;
             for c in &a.chats {
-                if !c.locked && ids.contains(owner.chat(field(value, "account"), c).as_str()) {
+                let listed = ids.contains(owner.chat(field(value, "account"), c).as_str());
+                matched += usize::from(listed);
+                if let Some(excluded) = &mut grant.excluded {
+                    if listed || c.locked {
+                        excluded.insert(cl.chat(&acct, c));
+                    }
+                } else if listed && !c.locked {
                     grant.chats.insert(cl.chat(&acct, c));
                 }
             }
@@ -188,7 +210,10 @@ impl State {
                 }
             }
             anyhow::ensure!(
-                !grant.caps.is_empty() && !grant.chats.is_empty() && grant.chats.len() == ids.len(),
+                !grant.caps.is_empty()
+                    && matched == ids.len()
+                    && (grant.excluded.is_some()
+                        || (!grant.chats.is_empty() && grant.chats.len() == ids.len())),
                 "changed scope"
             );
             cl.scopes.push(grant);
@@ -271,12 +296,59 @@ impl State {
                 "Could not save permissions. Check disk space before restarting.",
             );
         }
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|p| p.approval.is_closed())
+        {
+            self.connection = None;
+            if self.panel {
+                self.present(app, None, "La solicitud de conexión caducó.");
+            }
+        }
+        while let Some(request) = self
+            .server
+            .as_mut()
+            .and_then(|s| s.connections.try_recv().ok())
+        {
+            match request {
+                oauth::Event::Request(p)
+                    if self.connection.is_none() && !p.approval.is_closed() =>
+                {
+                    self.connection = Some(p);
+                    self.present(app, None, "");
+                    app.process_waker().wake_after(Duration::from_secs(121));
+                }
+                oauth::Event::Exchange(v, tx) if !tx.is_closed() => {
+                    let result = self.register(app, &v);
+                    let status = match result {
+                        Ok(token) => {
+                            if tx.send(token).is_ok() {
+                                "Agente conectado."
+                            } else {
+                                if let Some(id) = self.settings.clients.last().map(|c| c.id.clone())
+                                {
+                                    let _ = self.revoke(app, &id);
+                                }
+                                "La conexión caducó."
+                            }
+                        }
+                        Err(_) => "No se pudo conectar. Revisa la cuenta y los permisos.",
+                    };
+                    if self.panel {
+                        self.present(app, None, status);
+                    }
+                }
+                _ => {}
+            }
+        }
         for v in events {
             let id = field(&v, "id");
             let mut token = None;
             let mut status = "";
             match field(&v, "op") {
                 "close" => {
+                    self.connection = None;
                     self.panel = false;
                     continue;
                 }
@@ -299,11 +371,22 @@ impl State {
                         self.reset();
                     }
                 }
-                "add" => match self.register(app, &v) {
+                "connect" | "deny" => {
+                    if self.connection.as_ref().is_none_or(|p| p.id != id) {
+                        continue;
+                    }
+                    if let Some(p) = self.connection.take()
+                        && v["op"] == "connect"
+                    {
+                        let _ = p.approval.send(v);
+                        status = "Esperando al cliente…";
+                    }
+                }
+                "add" if self.connection.is_none() => match self.register(app, &v) {
                     Ok(t) => token = Some(t),
                     Err(_) => {
                         status =
-                            "Check client name, chat selection, permissions and Keychain access."
+                            "Revisa la selección de chats, los permisos y el acceso al Llavero."
                     }
                 },
                 "revoke" => {
@@ -377,6 +460,7 @@ impl State {
             json!({"clients":clients,"accounts":accounts,"capabilities":tools::CAPS,
             "port":self.server.as_ref().map(|s|s.port),"token":token,"model":self.settings.model.as_ref().and_then(|m|m.file_name()?.to_str()),
             "error":if self.failed{"Could not open Keychain or bind the MCP port."}else{status},
+            "connection":self.connection.as_ref().map(|p|json!({"id":p.id,"name":p.name,"redirect":p.redirect})),
             "pending":pending,"demo":demo(app)}),
         );
     }

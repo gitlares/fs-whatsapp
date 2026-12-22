@@ -790,13 +790,11 @@ fn sections(app: &mut App) -> Vec<Section> {
     }
 
     let mut system = Section::new(translated(locale, "System"));
-    // A closed Mac app stays in the Dock, which brings its window back, so
-    // on macOS the same setting decides only the menu-bar item.
     system.toggle(
         translated(locale, "Show in the menu bar"),
         keyed(translated(
             locale,
-            "Closing the window keeps FS Whats in the Dock. Quit with Ctrl+Q.",
+            "Keep FS Whats in the menu bar instead of the Dock, even with the window closed. Quit with Ctrl+Q.",
         )),
         |settings| &mut settings.keep_running_in_background,
     );
@@ -1266,7 +1264,7 @@ fn about_rows(locale: Locale, section: &mut Section) {
     };
     section.row(
         format!("FS Whats {}", env!("CARGO_PKG_VERSION")),
-        "WhatsApp · macOS · Rust · AppKit",
+        "Daniel Lares · macOS · Swift · AppKit · Rust",
         vec![logo],
     );
     section.row(
@@ -1286,8 +1284,7 @@ fn about_rows(locale: Locale, section: &mut Section) {
                         .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()))
                 }),
                 button_ctl(
-                    gettext(locale, "Built with love by {name}")
-                        .replace("{name}", "Carmine Paolino"),
+                    gettext(locale, "Built with love by {name}").replace("{name}", "Daniel Lares"),
                     |app| {
                         app.actions
                             .push(Action::OpenUrl(super::widgets::AUTHOR_URL.to_owned()))

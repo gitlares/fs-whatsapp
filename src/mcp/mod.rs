@@ -3,6 +3,7 @@
 mod access;
 mod http;
 mod native;
+mod oauth;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -38,6 +39,7 @@ pub(crate) struct State {
     settings: Settings,
     loaded: bool,
     server: Option<http::Server>,
+    connection: Option<oauth::Prompt>,
     pending: Vec<Pending>,
     streams: HashMap<(String, String), Stream>,
     handles: VecDeque<(String, String)>,
@@ -172,6 +174,7 @@ impl State {
     }
     fn reset(&mut self) {
         self.server = None;
+        self.connection = None;
         self.pending.clear();
         self.streams.clear();
         self.handles.clear();
@@ -249,7 +252,7 @@ impl State {
             let rows:Vec<_>=app.accounts.iter().filter_map(|a|{
                 let id=cl.account(a)?;
                 let grants:Vec<_>=cl.scopes.iter().filter(|g|g.account==id).map(|g|&g.caps).collect();
-                (!grants.is_empty() && a.chats.iter().any(|c|cl.eligible(&id,c,""))).then(||json!({"account":id,"name":a.me_name.as_deref().map(mask),"grants":grants}))
+                (!grants.is_empty() && (cl.follows_new_chats(&id) || a.chats.iter().any(|c|cl.eligible(&id,c,"")))).then(||json!({"account":id,"name":a.me_name.as_deref().map(mask),"grants":grants}))
             }).collect();
             return Ok(Some(json!(rows)));
         }
@@ -262,7 +265,10 @@ impl State {
         } else {
             Some(target(a, cl, acct, ch, cap).ok_or(DENIED)?)
         };
-        if selected.is_none() && !a.chats.iter().any(|c| cl.eligible(acct, c, cap)) {
+        if selected.is_none()
+            && !(tool == "wait_for_messages" && cl.follows_new_chats(acct))
+            && !a.chats.iter().any(|c| cl.eligible(acct, c, cap))
+        {
             return Err(DENIED);
         }
         if !p.checked.is_empty()

@@ -93,8 +93,10 @@ coding agent access to anyone's chats or enable a live integration.
   sharing content with such a client.
 - Deny by default. The owner grants access per client, account, conversation
   and capability. Separate discovery, reading, search, monitoring, attachments,
-  transcription and drafting. An owner can select all current eligible chats
-  explicitly. New chats stay private. Bind requests to an explicit account
+  transcription and drafting. On a new grant, offer all current and future
+  eligible chats in each authorized account, with individual exclusions.
+  Allow a fixed selection. Never broaden existing grants on upgrade.
+  Bind requests to an explicit account
   independent of the active window. Exclude locked chats and suspend access
   while the app is locked. Recheck grants before returning results or acting.
   Revocation stops pending work and subscriptions.

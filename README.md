@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 9 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.9/FS-Whats-0.1.0-alpha.9-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 10 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.10/FS-Whats-0.1.0-alpha.10-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -10,22 +10,21 @@ your phone as a companion device through
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and ships no browser
 engine: chats, media, calls, notifications and settings are drawn natively.
 
-Connect a personal agent using [local MCP access](docs/_guide/agents.md). It starts disabled and works with clients that support Streamable HTTP and Bearer authentication on this Mac.
+Connect a personal agent using [local MCP access](docs/_guide/agents.md). The server starts disabled.
 
 ## Install or update
 
-Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. If you already have FS Whats, choose **FS Whats → Check for Updates…**.
+Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 9](packaging/release-notes/v0.1.0-alpha.9.md)
+## [Alpha 10](packaging/release-notes/v0.1.0-alpha.10.md)
 
-Open **FS Whats → Agents & MCP → Cómo conectar** for the setup guide. Start with one chat and read-only access. The panel is in Spanish.
+- **Connect by URL.** In **Agents & MCP**, enable the local server and copy the URL. Clients on this Mac that support Streamable HTTP and OAuth with dynamic registration can request access directly. Approve the request in FS Whats. Manual Bearer setup remains available.
+- **Choose the scope.** New account grants include current and future eligible chats by default. Uncheck any exceptions or turn off future chats for a fixed list. Existing grants keep their scope. Locked conversations remain unavailable.
+- **Follow new messages.** A running agent can monitor incoming activity without marking messages as read. Phone numbers, files and local transcription require separate permissions. Check where a client processes your data. Review each proposed reply in FS Whats before sending.
+- **Work from the menu bar.** Open settings, change startup at login or check for updates. With background mode enabled, FS Whats stays in the menu bar when you close its window and leaves the Dock.
+- **Return to a chat after search.** The controls return to their correct positions. The transcript keeps visible previews during layout changes. Label menus show a color dot beside each name.
 
-- **Choose what each agent can see.** Select accounts, chats and permissions. New chats stay private. Access to phone numbers, files and local transcription requires separate grants.
-- **Find messages without opening chats.** Search, check for new activity and surface unanswered questions without marking chats as read. Agents can work with private notes and local labels.
-- **Review every reply.** Check the account, recipient and text in FS Whats. A proposed reply expires after ten minutes. Locking the app suspends access.
-- **Use the client you choose.** Copy the server URL and instructions separately from the token. A local client may still use a cloud model. Review its data handling before granting access.
-
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous native interface release](packaging/release-notes/v0.1.0-alpha.8.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.9.md)
 
 ## Chats, notes and media
 

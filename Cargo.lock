@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "fs-whats"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -1964,13 +1964,14 @@ dependencies = [
  "unicode-bidi",
  "unicode-segmentation",
  "uniffi",
+ "url",
  "webp-animation",
  "whatsapp-rust",
 ]
 
 [[package]]
 name = "fs-whats-core"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "aes 0.9.3",
  "anyhow",

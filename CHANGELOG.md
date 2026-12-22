@@ -1,5 +1,13 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.10](packaging/release-notes/v0.1.0-alpha.10.md) · Sparkle build 10
+
+- Connect a local MCP client by URL and approve its request in FS Whats. Keep manual Bearer setup for other clients. New grants default to eligible current and future chats with individual exclusions. Existing grants retain their scope.
+- Restore the chat controls as soon as search closes. Ease sidebar transitions and page scrolling, respecting Reduce Motion.
+- Keep visible photo previews during reflow and same-chat updates. Skip automatic download requests from the transcript when automatic downloads are off.
+- Run from the menu bar while background mode is active. Open settings, agents, About and updates or change login startup from its menu. Show the label color beside each menu choice.
+- Treat inactive and minimized windows as background for notifications and retry notification worker initialization after a temporary failure.
+
 ## [0.1.0-alpha.9](packaging/release-notes/v0.1.0-alpha.9.md) · Sparkle build 9
 
 - Open **Cómo conectar** in the native Agents & MCP panel for setup steps. Copy the URL or client-independent instructions without including a credential.

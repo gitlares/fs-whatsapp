@@ -24,11 +24,17 @@ private func makeMenu(title: String = "") -> NSMenu {
 
 private func labelDot(_ rgba: UInt32) -> NSImage {
     let color = ink(rgba)
-    return NSImage(size: NSSize(width: 10, height: 10), flipped: false) { rect in
+    let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+        let circle = NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2))
         color.setFill()
-        NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5)).fill()
+        circle.fill()
+        NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+        circle.lineWidth = 0.75
+        circle.stroke()
         return true
     }
+    image.isTemplate = false
+    return image
 }
 
 final class SwiftLabelMenu: LabelMenuHost, Sendable {

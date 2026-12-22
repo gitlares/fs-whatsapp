@@ -76,6 +76,8 @@ private final class ChatRoot: NSView {
     }
     func windowDidResize(_ n: Notification) { schedule() }
     func windowDidMove(_ n: Notification) { schedule(0.15) }
+    func applicationDidBecomeActive(_ notification: Notification) { schedule() }
+    func applicationDidResignActive(_ notification: Notification) { schedule() }
     func windowDidBecomeKey(_ n: Notification) { schedule() }
     func windowDidResignKey(_ n: Notification) { schedule() }
     func windowDidMiniaturize(_ n: Notification) { schedule() }
@@ -110,7 +112,7 @@ private final class ChatRoot: NSView {
         defer { updating = false }
         autoreleasepool {
             var flags = 0
-            if !window.isKeyWindow {flags |= 1}
+            if !NSApp.isActive || !window.isKeyWindow || window.isMiniaturized {flags |= 1}
             if window.isMiniaturized {flags |= 2}
             if window.styleMask.contains(.fullScreen) {flags |= 4}
             if NSApp.effectiveAppearance.bestMatch(from: [.aqua,.darkAqua]) == .darkAqua {flags |= 8}
@@ -165,6 +167,14 @@ private final class ChatRoot: NSView {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown,.rightMouseDown,.otherMouseDown,
             .keyDown,.scrollWheel,.leftMouseUp,.leftMouseDragged]) { [weak self] event in
             guard let self, event.window === self.window else {return event}
+            // The transcript's NSScrollView owns momentum and edge notifications.
+            // Don't rebuild a whole Rust frame on each trackpad sample.
+            if event.type == .scrollWheel,
+               let hit = self.root.hitTest(self.root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow),
+               hit.enclosingScrollView?.documentView is HistoryText {
+                if !self.changed { self.changed = true; self.schedule(0.25) }
+                return event
+            }
             self.changed = true
             if event.type == .leftMouseDown || event.type == .rightMouseDown {
                 self.point = self.root.convert(event.locationInWindow, from:nil)
@@ -180,13 +190,24 @@ private final class ChatRoot: NSView {
     }
 }
 
+@_cdecl("fs_menu_bar_only")
+@MainActor public func setMenuBarOnly(_ enabled: Bool) {
+    let app = NSApplication.shared
+    let policy: NSApplication.ActivationPolicy = enabled ? .accessory : .regular
+    guard app.activationPolicy() != policy else { return }
+    let key = app.keyWindow
+    if app.setActivationPolicy(policy), let key, key.isVisible {
+        app.activate(ignoringOtherApps: true)
+        key.makeKeyAndOrderFront(nil)
+    }
+}
+
 @_cdecl("fs_run_window")
 @MainActor public func runChatWindow(_ parameters: UnsafePointer<Double>,_ ctx: UnsafeMutableRawPointer,
                                       _ update: @escaping FSUpdate,
                                       _ finish: @convention(c) (UnsafeMutableRawPointer) -> Void) {
     autoreleasepool {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        _ = NSApplication.shared
         WindowSession(parameters,ctx,update).run(finish)
     }
 }

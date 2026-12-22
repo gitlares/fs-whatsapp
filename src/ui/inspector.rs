@@ -61,11 +61,7 @@ fn advance(value: f32, closing: bool, elapsed: Duration) -> (f32, f32) {
         value + delta
     }
     .clamp(0., 1.);
-    let eased = if t < 0.5 {
-        2. * t * t
-    } else {
-        1. - 2. * (1. - t) * (1. - t)
-    };
+    let eased = t * t * (3. - 2. * t);
     (t, eased)
 }
 
@@ -112,6 +108,8 @@ pub fn finish(app: &mut App) {
             Action::CloseChatSearch
         };
         if slide.closing {
+            // A second dismissal during the slide must not bypass the final frame.
+            app.actions.retain(|a| *a != close);
             if app.actions.iter().any(|a| {
                 matches!(
                     a,

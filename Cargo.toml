@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 
 [package]
 name = "fs-whats"
@@ -24,6 +24,7 @@ path = "src/main.rs"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+url = "2.5"
 base64 = "0.23"
 keyring-core = "1"
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
