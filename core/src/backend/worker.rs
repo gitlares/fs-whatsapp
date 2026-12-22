@@ -8439,7 +8439,11 @@ impl Worker {
                 }
             }
             Command::Agent(job) => {
+                let creating = matches!(job.query, crate::agent::Query::CreateLabel { .. });
                 if let Some(chat) = job.run(&self.archive, self.privacy_ready) {
+                    if creating {
+                        self.emit_labels();
+                    }
                     self.emit_chat(&chat);
                 }
             }

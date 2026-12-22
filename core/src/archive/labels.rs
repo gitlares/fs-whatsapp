@@ -99,6 +99,27 @@ impl Archive {
         Ok(Some(label))
     }
 
+    /// Create and optionally assign in one transaction without replacing other labels.
+    pub(crate) fn create_agent_label(
+        &self,
+        name: &str,
+        color: &str,
+        chat: Option<&str>,
+    ) -> Result<Option<Label>> {
+        let tx = super::Batch::begin(&self.connection)?;
+        let Some(label) = self.create_label(name, color, crate::util::now())? else {
+            return Ok(None);
+        };
+        if let Some(chat) = chat {
+            tx.execute(
+                "INSERT INTO local_chat_labels (chat, label) VALUES (?1, ?2)",
+                params![chat, label.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(label))
+    }
+
     /// Renames and recolours a label. Returns false when the name is taken.
     pub fn update_label(&self, id: &str, name: &str, color_hex: &str) -> Result<bool> {
         let name = clean_name(name);

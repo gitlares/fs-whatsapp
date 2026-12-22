@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 10 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.10/FS-Whats-0.1.0-alpha.10-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 11 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.11/FS-Whats-0.1.0-alpha.11-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -16,15 +16,14 @@ Connect a personal agent using [local MCP access](docs/_guide/agents.md). The se
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 10](packaging/release-notes/v0.1.0-alpha.10.md)
+## [Alpha 11](packaging/release-notes/v0.1.0-alpha.11.md)
 
-- **Connect by URL.** In **Agents & MCP**, enable the local server and copy the URL. Clients on this Mac that support Streamable HTTP and OAuth with dynamic registration can request access directly. Approve the request in FS Whats. Manual Bearer setup remains available.
-- **Choose the scope.** New account grants include current and future eligible chats by default. Uncheck any exceptions or turn off future chats for a fixed list. Existing grants keep their scope. Locked conversations remain unavailable.
-- **Follow new messages.** A running agent can monitor incoming activity without marking messages as read. Phone numbers, files and local transcription require separate permissions. Check where a client processes your data. Review each proposed reply in FS Whats before sending.
-- **Work from the menu bar.** Open settings, change startup at login or check for updates. With background mode enabled, FS Whats stays in the menu bar when you close its window and leaves the Dock.
-- **Return to a chat after search.** The controls return to their correct positions. The transcript keeps visible previews during layout changes. Label menus show a color dot beside each name.
+- **Connect and edit access.** In **Agents & MCP**, copy the local URL and authorize your client through OAuth. Double-click an existing client to edit its saved permissions. Authorize each account separately.
+- **Keep a conversation private.** Newly authorized accounts include eligible current and future chats by default. Check a chat to exclude it or enter a phone number before the first direct message.
+- **Choose when to preview.** Ask your agent to show a draft in your conversation. A client granted direct sending can send texts to authorized contacts and groups without another prompt. Selecting all permissions includes direct sending. Existing grants stay unchanged.
+- **Organize conversations.** Create and assign a local label in one operation. Review requests to block or unblock a WhatsApp contact in FS Whats.
 
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.9.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.10.md)
 
 ## Chats, notes and media
 

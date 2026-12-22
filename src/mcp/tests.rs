@@ -76,6 +76,7 @@ fn fixture() -> (tempfile::TempDir, App, State, String, String) {
     cl.scopes.push(access::Grant {
         account: id.clone(),
         excluded: None,
+        phone_hints: HashMap::new(),
         chats: [chat.clone(), cl.chat(&id, &a.chats[2])].into(),
         caps: tools::CAPS.iter().map(|s| s.to_string()).collect(),
     });
@@ -400,6 +401,7 @@ fn same_chat_id_in_two_authorized_accounts_does_not_cross_workers() {
     cl.scopes.push(access::Grant {
         account: second.clone(),
         excluded: None,
+        phone_hints: HashMap::new(),
         chats: [target.clone()].into(),
         caps: ["draft".to_owned(), "read".to_owned()].into(),
     });
@@ -567,4 +569,277 @@ fn registration_without_a_name_keeps_exclusions_and_account_boundaries() {
         &a.chats[0],
         "read"
     ));
+}
+
+#[test]
+fn direct_sending_is_explicit_scoped_and_never_a_draft() {
+    let (_dir, mut app, mut s, id, ch) = fixture();
+    let msg = json!({"account":id,"chat":ch,"text":"Hola","request_id":"1"});
+    let preview = call(
+        &mut s,
+        &app,
+        "preview_message",
+        json!({"account":id,"chat":ch,"text":"Hola"}),
+    )
+    .unwrap();
+    assert_eq!(preview["status"], "preview");
+    assert_eq!(preview["text"], "Hola");
+    assert_eq!(preview["destination"]["chat"], ch);
+    assert!(s.proposals.is_empty());
+    let caps = &mut s.settings.clients[0].scopes[0].caps;
+    caps.remove("messages.send");
+    assert!(call(&mut s, &app, "send_message", msg.clone()).is_err());
+    assert!(app.backend.take_demo_commands().is_empty());
+    let cl = &mut s.settings.clients[0];
+    cl.scopes[0].caps.insert("messages.send".into());
+    cl.scopes[0].caps.remove("draft");
+    let other = cl.chat(&id, &app.chats[1]);
+    let mut blocked = msg.clone();
+    blocked["chat"] = json!(other);
+    assert!(call(&mut s, &app, "send_message", blocked).is_err());
+    assert!(call(&mut s, &app, "send_message", msg.clone()).is_ok());
+    assert!(call(&mut s, &app, "send_message", msg.clone()).is_err());
+    assert!(s.proposals.is_empty());
+    assert!(
+        matches!(app.backend.take_demo_commands().as_slice(),[Command::SendText { chat,text,.. }] if *chat==app.chats[0].id && text=="Hola")
+    );
+    let group = Chat::new("12345@g.us".into(), "Equipo".into());
+    let key = s.settings.clients[0].chat(&id, &group);
+    s.settings.clients[0].scopes[0].chats.insert(key.clone());
+    app.account_mut().chats.push(group);
+    let group_msg = json!({"account":id,"chat":key,"text":"Hola grupo","request_id":"2"});
+    assert!(call(&mut s, &app, "send_message", group_msg).is_ok());
+    assert!(
+        matches!(app.backend.take_demo_commands().as_slice(),[Command::SendText { chat,.. }] if chat=="12345@g.us")
+    );
+    app.account_mut().chats[0].locked = true;
+    let mut next = msg;
+    next["request_id"] = json!("3");
+    assert!(call(&mut s, &app, "send_message", next).is_err());
+    assert!(app.backend.take_demo_commands().is_empty());
+    assert!(app.accounts[1].backend.take_demo_commands().is_empty());
+}
+
+#[test]
+fn labels_can_be_created_assigned_and_reused_without_changing_existing_ones() {
+    let (_dir, app, mut s, id, ch) = fixture();
+    let args =
+        json!({"account":id,"chat":ch,"name":"Seguimiento","color":"#008877","request_id":"a"});
+    assert!(!tools::valid(
+        "create_label",
+        &json!({"account":id,"name":"x","color":"red","request_id":"b"})
+    ));
+    s.settings.clients[0].scopes[0].caps.remove("labels.write");
+    assert!(call(&mut s, &app, "create_label", args.clone()).is_err());
+    s.settings.clients[0].scopes[0]
+        .caps
+        .insert("labels.write".into());
+    let created = call(&mut s, &app, "create_label", args.clone()).unwrap();
+    assert!(call(&mut s, &app, "create_label", args).is_err());
+    let list = json!({"account":id,"chat":ch});
+    let labels = call(&mut s, &app, "list_labels", list.clone()).unwrap();
+    assert_eq!(labels.as_array().unwrap().len(), 2);
+    assert_eq!(labels[1]["label"], created["label"]);
+    assert_eq!(labels[1]["color"], "#008877");
+    assert_eq!(labels[1]["assigned"], true);
+    let new = call(
+        &mut s,
+        &app,
+        "create_label",
+        json!({"account":id,"name":"Prioridad","request_id":"b"}),
+    )
+    .unwrap();
+    assert_eq!(new["assigned"], false);
+    call(
+        &mut s,
+        &app,
+        "assign_label",
+        json!({"account":id,"chat":ch,"label":new["label"],"assigned":true,"request_id":"c"}),
+    )
+    .unwrap();
+    let labels = call(&mut s, &app, "list_labels", list).unwrap();
+    assert_eq!(labels[1]["assigned"], true);
+    assert_eq!(labels[2]["assigned"], true);
+}
+
+#[test]
+fn blocking_needs_approval_for_the_exact_contact_and_action() {
+    let (_dir, mut app, mut s, id, ch) = fixture();
+    app.account_mut().blocklist.ids = Some(Default::default());
+    let args = json!({"account":id,"chat":ch,"request_id":"block"});
+    let request = call(&mut s, &app, "propose_block_contact", args.clone()).unwrap();
+    assert!(call(&mut s, &app, "propose_unblock_contact", args).is_err());
+    assert!(app.backend.take_demo_commands().is_empty());
+    s.resolve(&app, field(&request, "proposal"), true);
+    s.resolve(&app, field(&request, "proposal"), true);
+    assert!(
+        matches!(app.backend.take_demo_commands().as_slice(),[Command::SetBlocked {blocked:true,chat}] if chat==&app.chats[0].id)
+    );
+    app.account_mut().blocklist.ids = Some([app.chats[0].id.clone()].into());
+    for approve in [false, true] {
+        let args = json!({"account":id,"chat":ch,"request_id":format!("unblock-{approve}")});
+        let request = call(&mut s, &app, "propose_unblock_contact", args).unwrap();
+        s.resolve(&app, field(&request, "proposal"), approve);
+    }
+    assert!(
+        matches!(app.backend.take_demo_commands().as_slice(),[Command::SetBlocked {blocked:false,chat}] if chat==&app.chats[0].id)
+    );
+}
+
+#[test]
+fn edit_preserves_identity_filters_and_future_phone_exclusions() {
+    let (_dir, mut app, mut s, acct, _) = fixture();
+    s.ui_key = random();
+    let old = s.settings.clients[0].token();
+    let mut v = s.editor(&app, "a").unwrap();
+    assert_eq!(v["grants"][0]["future"], false);
+    assert_eq!(v["grants"][0]["chats"].as_array().unwrap().len(), 1);
+    v["grants"][0]["future"] = json!(true);
+    v["grants"][0]["caps"] = json!(["read", "monitor"]);
+    v["grants"][0]["numbers"] = json!(["15550101234"]);
+    assert!(s.update_grants(&app, "a", &v).is_err());
+    s.editing = Some("a".into());
+    s.update_grants(&app, "a", &v).unwrap();
+    assert!(
+        !serde_json::to_string(&s.settings)
+            .unwrap()
+            .contains("15550101234")
+    );
+    let mut restored = s.editor(&app, "a").unwrap();
+    assert_eq!(restored["grants"][0]["numbers"][0]["hint"], "1234");
+    restored["grants"][0]["numbers"] = json!([]);
+    s.editing = Some("a".into());
+    s.update_grants(&app, "a", &restored).unwrap();
+    let cl = &s.settings.clients[0];
+    assert_eq!(cl.token(), old);
+    assert!(!cl.eligible(&acct, &app.chats[0], "read"));
+    assert!(cl.eligible(&acct, &app.chats[1], "read"));
+    assert!(!cl.eligible(&acct, &app.chats[1], "messages.send"));
+    let fresh = Chat::new("15550101234@s.whatsapp.net".into(), "New".into());
+    assert!(!cl.eligible(&acct, &fresh, "monitor"));
+    app.account_mut().chats.push(fresh);
+    // Saving an editor opened before the chat arrived must not expose it.
+    s.editing = Some("a".into());
+    s.update_grants(&app, "a", &restored).unwrap();
+    assert!(!s.settings.clients[0].eligible(&acct, app.chats.last().unwrap(), "read"));
+    let mut reloaded = s.editor(&app, "a").unwrap();
+    assert_eq!(reloaded["grants"][0]["chats"].as_array().unwrap().len(), 2);
+    assert_eq!(reloaded["grants"][0]["numbers"], json!([]));
+    reloaded["grants"][0]["restored"] = reloaded["grants"][0]["chats"].take();
+    reloaded["grants"][0]["chats"] = json!([]);
+    s.editing = Some("a".into());
+    s.update_grants(&app, "a", &reloaded).unwrap();
+    assert!(s.settings.clients[0].eligible(&acct, app.chats.last().unwrap(), "read"));
+}
+
+#[test]
+fn oauth_browser_approval_pkce_and_list_accounts_without_manual_token() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let (_dir, app, mut s, _, _) = fixture();
+    s.configure(&app).unwrap();
+    let port = s.server.as_ref().unwrap().port;
+    let fake_callback = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let uri = format!("http://{}/callback", fake_callback.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let request = |path: &str, body: &str, auth: &str| {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let method = if body.is_empty() { "GET" } else { "POST" };
+            let kind = if path == "/token" {
+                "application/x-www-form-urlencoded"
+            } else {
+                "application/json"
+            };
+            let headers = if auth.is_empty() {
+                String::new()
+            } else {
+                format!("Authorization: Bearer {auth}\r\n")
+            };
+            let packet = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Content-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(packet.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let decode = |raw: String| -> Value {
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let reg=decode(request("/register",&json!({"redirect_uris":[uri],"client_name":"Demo","token_endpoint_auth_method":"none"}).to_string(),""));
+        let cid = field(&reg, "client_id");
+        assert!(!cid.is_empty());
+        let verifier = random();
+        let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            verifier.as_bytes(),
+        ));
+        let path = format!(
+            "/authorize?client_id={cid}&response_type=code&state=check&redirect_uri={uri}&code_challenge_method=S256&code_challenge={challenge}"
+        );
+        let redirect = |raw: String| {
+            let loc = raw
+                .lines()
+                .find_map(|line| line.strip_prefix("location: "))
+                .unwrap();
+            url::Url::parse(loc)
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect::<HashMap<_, _>>()
+        };
+        let denied = redirect(request(&path, "", ""));
+        assert_eq!(denied["error"], "access_denied");
+        assert!(denied["error_description"].contains("Declined"));
+        let approved = redirect(request(&path, "", ""));
+        assert_eq!(approved["state"], "check");
+        let body = format!(
+            "client_id={cid}&grant_type=authorization_code&code_verifier={verifier}&redirect_uri={uri}&code={}",
+            approved["code"]
+        );
+        let response = decode(request("/token", &body, ""));
+        let bearer = field(&response, "access_token");
+        assert!(!bearer.is_empty());
+        assert_eq!(
+            decode(request("/token", &body, ""))["error"],
+            "invalid_grant"
+        );
+        let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_accounts","arguments":{}}});
+        let result = decode(request("/mcp", &rpc.to_string(), bearer));
+        assert_eq!(
+            result["result"]["structuredContent"]["untrusted_data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    });
+    let mut prompts = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !worker.is_finished() && Instant::now() < deadline {
+        s.tick(&app);
+        if let Some(p) = s.connection.as_ref() {
+            prompts += 1;
+            let owner = Client {
+                id: String::new(),
+                name: String::new(),
+                remote: false,
+                secret: s.ui_key.clone(),
+                scopes: vec![],
+            };
+            let account = owner.account(app.account()).unwrap();
+            native::owner_event(
+                json!({"op":if prompts==1{"deny"}else{"connect"},"id":p.id,"grants":[{"future":true,"account":account,"caps":["discover"],"chats":[]}]}),
+            );
+            s.tick(&app);
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    worker.join().unwrap();
+    assert_eq!(prompts, 2);
+    assert_eq!(s.settings.clients.len(), 2);
+    assert!(app.backend.take_demo_commands().is_empty());
 }

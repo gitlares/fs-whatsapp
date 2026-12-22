@@ -47,6 +47,9 @@ pub struct Grant {
     // None preserves the original fixed allowlist. Never reinterpret old grants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded: Option<HashSet<String>>,
+    // Only the last digits are needed to identify a future exception in the owner UI.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub phone_hints: HashMap<String, String>,
     pub caps: HashSet<String>,
 }
 

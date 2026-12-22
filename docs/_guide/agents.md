@@ -10,19 +10,24 @@ The server starts disabled. To rehearse, use the offline demo with
 `--demo --demo-page agents`. It uses a temporary port, synthetic chats,
 in-memory grants and simulated sends.
 
-### Alpha 10
+### Alpha 11
 
 1. In **Agents & MCP**, enable the server and select **Copiar URL**.
 2. Add the URL to a local Streamable HTTP client with OAuth dynamic registration,
    PKCE and a loopback callback. The client opens a browser to complete the flow.
-3. Approve only a request you initiated. Select accounts in FS Whats and review
-   permissions. Discovery, reading, search and monitoring start checked. Each
-   account you grant includes current and future chats by default. Uncheck
-   individual chats to exclude them, or disable future chats to grant a fixed
-   list. Locked chats are unavailable. Previous grants keep their original limits.
+3. Approve only a request you initiated. FS Whats selects a single linked
+   account automatically. With multiple accounts, authorize each separately.
+   Discovery, reading, search and monitoring start checked. **Todos los permisos**
+   includes direct sending. Check **Excluir chats** to keep a conversation
+   private, or use **Excluir número** with the international prefix, even
+   before the first direct message. This applies to phone-addressed direct
+   chats, not to posts in shared groups or unresolved privacy IDs. **Ver
+   exclusiones** shows exceptions. Disable **Incluir chats nuevos** to choose
+   a fixed list instead. Locked chats stay private. In alpha 10 the list
+   instead shows included conversations, so uncheck a chat to exclude it.
 4. Check whether your client forwards messages to a remote model. Only allow
    remote processing if you consent. FS Whats cannot control data already shared.
-5. Click **Conectar**. The client receives its own credential. Try `list_accounts`
+5. Click **Conectar** within five minutes and before the client times out. The client receives its own credential. Try `list_accounts`
    followed by `get_unread`. To get alerts, the client must keep running and call
    `wait_for_messages` repeatedly, then `read_messages` on authorized chats.
 
@@ -39,7 +44,15 @@ account is linked and the granted conversations are unlocked.
 
 Run `tools/list` after initialization. The catalog describes the interface.
 Each call is independently authorized. Locking FS Whats suspends access.
-To change grants or replace a lost token, revoke the client and register it again.
+In **Clientes**, double-click a client or choose **Editar permisos** to
+load its saved accounts, permissions and exceptions. **Guardar cambios**
+keeps its credential and cancels outstanding work for that client. If a
+credential was lost or pasted into a conversation, revoke the client and
+reconnect. A permission change does not invalidate a leaked token.
+
+If authorization returns `access_denied`, check its description. Finish any
+other open approval, then start a new request in the client. Keep the browser
+open until it redirects. Closing the approval window cancels the request.
 
 ## Tasks and permissions
 
@@ -57,8 +70,11 @@ another conversation in the app has no effect on the agent's target.
 | Files | `get_attachment` | Read a downloaded file from the account's cache, up to 2 MiB, as base64. |
 | Transcription | `transcribe_audio` | Transcribe a downloaded Ogg Opus voice note up to three minutes and 2 MiB locally. |
 | Notes | `search_notes`, `create_note` | Separate permissions to find private notes and save a snapshot of a message. |
-| Labels | `list_labels`, `assign_label` | Separate permissions to see local labels and set or clear a chat assignment. |
-| Drafting | `propose_reply`, `get_proposal_status` | Ask for owner review of a reply and check its status. |
+| Labels | `list_labels`, `create_label`, `assign_label` | Read, create and assign local labels separately. Supply a chat when creating to also assign in one transaction. |
+| Preview | `preview_message` | Show account, destination and draft in the agent conversation without writing anything. Requires drafting or direct sending. |
+| Direct send | `send_message` | Send one explicitly requested message to a writable contact or group with `messages.send`. |
+| Native review | `propose_reply`, `get_proposal_status` | Ask the owner to confirm a send in FS Whats and check its status. |
+| Blocking | `propose_block_contact`, `propose_unblock_contact` | Request a WhatsApp block or unblock for an eligible direct chat. Confirm in FS Whats. MCP exclusions are independent. |
 
 Reading and searching do not open chats or send read or played receipts.
 Grant discovery for chat selection and reading or search for message handles.
@@ -92,7 +108,16 @@ permissions can be granted by messages. Configure other tools separately to
 require approval for sensitive actions, including sharing contacts externally.
 
 Use a unique `request_id` for each write and reuse it only for a retry.
-The last 512 request fingerprints are retained. In **Aprobaciones**, review
+The last 512 request fingerprints are retained. For direct sending, ask
+the agent to show the draft in the current conversation if you want to
+review it. The agent should call `preview_message` and wait for your
+confirmation. For an explicit send, `send_message` hands the text to
+WhatsApp without a second confirmation in FS Whats. Existing grants do
+not gain this permission. Only enable it for a trusted client. FS Whats
+authenticates the client and checks the destination and grants, but cannot
+verify the origin of a conversational instruction inside the client.
+
+For the native review path, **Confirmaciones** shows
 the exact account, chat and text. Reject the draft or approve a single send.
 Drafts expire after ten minutes and are discarded on lock or shutdown.
 A queued reply has been handed to the account worker. Delivery is separate.
@@ -100,5 +125,5 @@ A queued reply has been handed to the account worker. Delivery is separate.
 The server runs inside FS Whats. It listens on IPv4 loopback only. The app stores
 the credential secret in the macOS Keychain. The private `agents.json` beside
 settings records enablement, client names and access choices, opaque handles,
-request fingerprints and the selected model path. Message contents stay out
+request fingerprints, last four digits of future number exclusions and the selected model path. Message contents stay out
 of this file. Stop the server with the switch or quit FS Whats.

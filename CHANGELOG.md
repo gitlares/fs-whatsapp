@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.11](packaging/release-notes/v0.1.0-alpha.11.md) · Sparkle build 11
+
+- Connect a local MCP client with clearer OAuth approval and cancellation feedback. Edit saved permissions in place, select all permissions per account and exclude direct chats by phone number before the first message.
+- Preview a message in the agent conversation or grant a trusted client direct sending to writable contacts and groups. Existing clients do not gain direct sending on upgrade. Native reply review remains available.
+- Create a local label and optionally apply it to a chat in one operation. Request a WhatsApp block or unblock for a contact with native confirmation.
+
 ## [0.1.0-alpha.10](packaging/release-notes/v0.1.0-alpha.10.md) · Sparkle build 10
 
 - Connect a local MCP client by URL and approve its request in FS Whats. Keep manual Bearer setup for other clients. New grants default to eligible current and future chats with individual exclusions. Existing grants retain their scope.

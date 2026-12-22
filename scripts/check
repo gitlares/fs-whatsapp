@@ -15,6 +15,9 @@ for flags in "" "--all-features"; do
         exit 1
     fi
 done
+swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
+    swift/Agents.swift tests/AgentsTests.swift -o "$FS_WHATS_WORK/agents-tests"
+HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/agents-tests"
 # Divider gestures need real AppKit events.
 swiftc -target arm64-apple-macos14.0 -module-cache-path "$FS_WHATS_WORK/modules" \
     swift/Workspace.swift swift/Communities.swift swift/WindowChrome.swift swift/ChatSidebar.swift swift/PlaybackControls.swift swift/SecureCard.swift tests/WorkspaceTests.swift -o "$FS_WHATS_WORK/workspace-tests"

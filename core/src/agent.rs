@@ -23,6 +23,11 @@ pub enum Query {
     Notes(String, usize),
     Save(String, String),
     Label(String, bool),
+    CreateLabel {
+        name: String,
+        color: String,
+        assign: bool,
+    },
     Media(String),
 }
 
@@ -56,6 +61,7 @@ pub enum Output {
     Messages(Vec<Row>),
     Notes(Vec<Note>),
     Saved,
+    CreatedLabel(String),
     File(PathBuf, bool),
 }
 pub struct Job {
@@ -77,7 +83,8 @@ impl Job {
         } else {
             None
         };
-        let refresh = matches!(self.query, Query::Label(..)) && result.is_some();
+        let refresh =
+            matches!(self.query, Query::Label(..) | Query::CreateLabel { .. }) && result.is_some();
         let _ = self.answer.try_send(result);
         self.wake.wake();
         refresh.then_some(self.chat)
@@ -121,6 +128,25 @@ impl Job {
                 }
                 db.notes(chat, NoteOp::Save(note)).ok()?;
                 Output::Saved
+            }
+            Query::CreateLabel {
+                name,
+                color,
+                assign,
+            } => {
+                if self.cancelled.load(Ordering::Acquire)
+                    || db
+                        .labels()
+                        .ok()?
+                        .iter()
+                        .any(|l| l.name.to_lowercase() == name.to_lowercase())
+                {
+                    return None;
+                }
+                let label = db
+                    .create_agent_label(name, color, assign.then_some(chat.as_str()))
+                    .ok()??;
+                Output::CreatedLabel(label.id)
             }
             Query::Label(id, set) => {
                 let mut labels = db.chat_labels(chat).ok()?;

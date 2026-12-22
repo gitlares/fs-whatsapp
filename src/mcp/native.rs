@@ -56,7 +56,11 @@ impl Proposal {
             &self.chat,
             tools::cap(&self.tool).unwrap_or("invalid"),
         )
-        .is_some_and(|c| self.tool != "propose_reply" || c.can_send())
+        .is_some_and(|c| match self.tool.as_str() {
+            "propose_reply" => c.can_send(),
+            "propose_block_contact" | "propose_unblock_contact" => block_target(a, c),
+            _ => false,
+        })
     }
 }
 impl State {
@@ -165,7 +169,28 @@ impl State {
             remote: v["remote"] == true,
             scopes: vec![],
         };
+        cl.scopes = self.parse_grants(app, &cl, v)?;
+        if !demo(app) {
+            cl.entry()?.set_secret(cl.secret.as_bytes())?;
+        }
+        let token = cl.token();
+        self.settings.clients.push(cl);
+        if let Err(e) = self.save(app) {
+            if let Some(cl) = self.settings.clients.pop()
+                && !demo(app)
+            {
+                let _ = cl.entry()?.delete_credential();
+            }
+            return Err(e);
+        }
+        if let Some(s) = &self.server {
+            s.update(&self.settings.clients)
+        }
+        Ok(token)
+    }
+    fn parse_grants(&self, app: &App, cl: &Client, v: &Value) -> anyhow::Result<Vec<Grant>> {
         let owner = self.owner();
+        let mut scopes = Vec::<Grant>::new();
         let grants = v["grants"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("missing scope"))?;
@@ -178,13 +203,14 @@ impl State {
                 excluded: (value["future"] == true).then(Default::default),
                 chats: Default::default(),
                 caps: Default::default(),
+                phone_hints: HashMap::new(),
             };
             let raw = value["chats"]
                 .as_array()
                 .ok_or_else(|| anyhow::anyhow!("missing chats"))?;
             let ids: std::collections::HashSet<_> = raw.iter().filter_map(Value::as_str).collect();
             anyhow::ensure!(
-                ids.len() == raw.len() && !cl.scopes.iter().any(|g| g.account == acct),
+                ids.len() == raw.len() && !scopes.iter().any(|g| g.account == acct),
                 "invalid scope"
             );
             let mut matched = 0;
@@ -197,6 +223,61 @@ impl State {
                     }
                 } else if listed && !c.locked {
                     grant.chats.insert(cl.chat(&acct, c));
+                }
+            }
+            if let Some(excluded) = &mut grant.excluded {
+                // A chat may have disappeared since the previous edit. Preserve
+                // exclusions without a visible row unless explicitly removed.
+                if let Some(previous) = cl.scopes.iter().find(|g| g.account == acct)
+                    && let Some(old) = &previous.excluded
+                {
+                    // Only an exception the owner actually saw and removed can
+                    // become eligible. The first message may arrive mid-edit.
+                    let restored: std::collections::HashSet<_> = value["restored"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    let restored_keys: std::collections::HashSet<_> = a
+                        .chats
+                        .iter()
+                        .filter(|c| {
+                            !c.locked
+                                && restored
+                                    .contains(owner.chat(field(value, "account"), c).as_str())
+                        })
+                        .map(|c| cl.chat(&acct, c))
+                        .collect();
+                    for key in old.difference(&restored_keys) {
+                        if previous.phone_hints.contains_key(key)
+                            && value["removed"].as_array().is_some_and(|removed| {
+                                removed
+                                    .iter()
+                                    .any(|v| v == &owner.handle(&["exception", key]))
+                            })
+                        {
+                            continue;
+                        }
+                        excluded.insert(key.clone());
+                        if let Some(hint) = previous.phone_hints.get(key) {
+                            grant.phone_hints.insert(key.clone(), hint.clone());
+                        }
+                    }
+                }
+                for number in value["numbers"].as_array().into_iter().flatten() {
+                    let digits = number.as_str().unwrap_or_default();
+                    anyhow::ensure!(
+                        (7..=15).contains(&digits.len())
+                            && digits.bytes().all(|d| d.is_ascii_digit())
+                            && !digits.starts_with('0'),
+                        "invalid phone"
+                    );
+                    let key = cl.handle(&["chat", &acct, &format!("{digits}@s.whatsapp.net")]);
+                    excluded.insert(key.clone());
+                    grant
+                        .phone_hints
+                        .insert(key, digits[digits.len() - 4..].to_owned());
                 }
             }
             for cap in value["caps"]
@@ -216,26 +297,78 @@ impl State {
                         || (!grant.chats.is_empty() && grant.chats.len() == ids.len())),
                 "changed scope"
             );
-            cl.scopes.push(grant);
+            scopes.push(grant);
         }
-        anyhow::ensure!(!cl.scopes.is_empty(), "empty");
-        if !demo(app) {
-            cl.entry()?.set_secret(cl.secret.as_bytes())?;
-        }
-        let token = cl.token();
-        self.settings.clients.push(cl);
-        if let Err(e) = self.save(app) {
-            if let Some(cl) = self.settings.clients.pop()
-                && !demo(app)
-            {
-                let _ = cl.entry()?.delete_credential();
+        anyhow::ensure!(!scopes.is_empty(), "empty");
+        Ok(scopes)
+    }
+    pub(super) fn editor(&self, app: &App, id: &str) -> Option<Value> {
+        let cl = client(&self.settings, id)?;
+        let owner = self.owner();
+        let mut grants = vec![];
+        for grant in &cl.scopes {
+            let a = account(app, cl, &grant.account)?;
+            let acct = owner.account(a)?;
+            let mut chats = vec![];
+            let mut hints = grant.phone_hints.clone();
+            for chat in &a.chats {
+                let key = cl.chat(&grant.account, chat);
+                hints.remove(&key);
+                if !chat.locked
+                    && grant
+                        .excluded
+                        .as_ref()
+                        .unwrap_or(&grant.chats)
+                        .contains(&key)
+                {
+                    chats.push(owner.chat(&acct, chat));
+                }
             }
+            let numbers: Vec<_> = hints
+                .into_iter()
+                .map(|(key, hint)| json!({"id":owner.handle(&["exception",&key]), "hint":hint}))
+                .collect();
+            grants.push(json!({"account":acct,"future":grant.excluded.is_some(),"caps":grant.caps,"chats":chats,"numbers":numbers}));
+        }
+        Some(json!({"id":id, "name":cl.name,"remote":cl.remote,"grants":grants}))
+    }
+    pub(super) fn update_grants(&mut self, app: &App, id: &str, v: &Value) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.editing.as_deref() == Some(id) && self.connection.is_none(),
+            "stale editor"
+        );
+        let cl = client(&self.settings, id).ok_or_else(|| anyhow::anyhow!("missing client"))?;
+        anyhow::ensure!(
+            cl.scopes
+                .iter()
+                .all(|g| account(app, cl, &g.account).is_some()),
+            "account offline"
+        );
+        let scopes = self.parse_grants(app, cl, v)?;
+        let cl = self
+            .settings
+            .clients
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap();
+        let old_scopes = std::mem::replace(&mut cl.scopes, scopes);
+        let old_remote = std::mem::replace(&mut cl.remote, v["remote"] == true);
+        if let Err(e) = Self::save_settings(&self.settings, app, &self.save_failed) {
+            let cl = self
+                .settings
+                .clients
+                .iter_mut()
+                .find(|c| c.id == id)
+                .unwrap();
+            cl.scopes = old_scopes;
+            cl.remote = old_remote;
             return Err(e);
         }
-        if let Some(s) = &self.server {
-            s.update(&self.settings.clients)
-        }
-        Ok(token)
+        self.editing = None;
+        self.pending.retain(|p| p.call.client != id);
+        self.streams.retain(|(key, _), _| key != id);
+        self.proposals.retain(|p| p.client != id);
+        Ok(())
     }
     pub(super) fn revoke(&mut self, app: &App, id: &str) -> anyhow::Result<()> {
         let Some(i) = self.settings.clients.iter().position(|c| c.id == id) else {
@@ -315,9 +448,16 @@ impl State {
                 oauth::Event::Request(p)
                     if self.connection.is_none() && !p.approval.is_closed() =>
                 {
+                    self.editing = None;
                     self.connection = Some(p);
                     self.present(app, None, "");
-                    app.process_waker().wake_after(Duration::from_secs(121));
+                    app.process_waker()
+                        .wake_after(Duration::from_secs(oauth::APPROVAL_SECONDS + 1));
+                }
+                oauth::Event::Request(p) => {
+                    let _ = p.approval.send(Err(
+                        "Another approval is open in FS Whats. Finish it first and retry.",
+                    ));
                 }
                 oauth::Event::Exchange(v, tx) if !tx.is_closed() => {
                     let result = self.register(app, &v);
@@ -348,7 +488,15 @@ impl State {
             let mut status = "";
             match field(&v, "op") {
                 "close" => {
-                    self.connection = None;
+                    if self.connection.as_ref().is_some_and(|p| p.id != id) {
+                        continue;
+                    }
+                    if let Some(p) = self.connection.take() {
+                        let _ = p.approval.send(Err(
+                            "Approval window closed. Retry and select Connect in FS Whats.",
+                        ));
+                    }
+                    self.editing = None;
                     self.panel = false;
                     continue;
                 }
@@ -375,20 +523,51 @@ impl State {
                     if self.connection.as_ref().is_none_or(|p| p.id != id) {
                         continue;
                     }
-                    if let Some(p) = self.connection.take()
-                        && v["op"] == "connect"
-                    {
-                        let _ = p.approval.send(v);
-                        status = "Esperando al cliente…";
+                    if let Some(p) = self.connection.take() {
+                        if v["op"] == "connect" {
+                            if self.parse_grants(app, &self.owner(), &v).is_err() {
+                                self.connection = Some(p);
+                                self.present(
+                                    app,
+                                    None,
+                                    "Revisa los permisos y las cuentas antes de conectar.",
+                                );
+                                continue;
+                            }
+                            status = if p.approval.send(Ok(v)).is_ok() {
+                                "Autorizado. Esperando a que el agente complete la conexión…"
+                            } else {
+                                "El agente dejó de esperar. Vuelve a iniciar la conexión desde el agente."
+                            };
+                        } else {
+                            let _ = p.approval.send(Err("Declined in FS Whats."));
+                            status = "Conexión denegada.";
+                        }
                     }
                 }
-                "add" if self.connection.is_none() => match self.register(app, &v) {
-                    Ok(t) => token = Some(t),
-                    Err(_) => {
-                        status =
-                            "Revisa la selección de chats, los permisos y el acceso al Llavero."
+                "edit" if self.connection.is_none() => {
+                    if self.unlock_clients(app).is_ok() && self.editor(app, id).is_some() {
+                        self.editing = Some(id.to_owned());
+                    } else {
+                        status = "No se pudieron cargar los permisos. Comprueba el Llavero y las cuentas vinculadas.";
                     }
-                },
+                }
+                "cancel_edit" if self.editing.as_deref() == Some(id) => self.editing = None,
+                "save" if self.connection.is_none() => {
+                    status = match self.update_grants(app, id, &v) {
+                        Ok(()) => "Permisos guardados. La conexión sigue activa.",
+                        Err(_) => "No se guardaron los cambios. Revisa las cuentas y los permisos.",
+                    };
+                }
+                "add" if self.connection.is_none() && self.editing.is_none() => {
+                    match self.register(app, &v) {
+                        Ok(t) => token = Some(t),
+                        Err(_) => {
+                            status =
+                                "Revisa la selección de chats, los permisos y el acceso al Llavero."
+                        }
+                    }
+                }
                 "revoke" => {
                     if self.revoke(app, id).is_err() {
                         status = "Check Keychain and disk permissions."
@@ -430,6 +609,31 @@ impl State {
                 mentions: vec![],
                 preview: None,
             });
+        } else {
+            let cl = client(&self.settings, &p.client).unwrap();
+            let a = account(app, cl, &p.account).unwrap();
+            let c = target(a, cl, &p.account, &p.chat, "contacts.block").unwrap();
+            let blocked = p.tool == "propose_block_contact";
+            if !a.blocklist.editable() || a.blocklist.failed {
+                a.backend.send(Command::FetchBlocklist);
+                if self.panel {
+                    self.present(
+                        app,
+                        None,
+                        "Actualizando los contactos bloqueados. Vuelve a revisar la solicitud.",
+                    );
+                }
+                return;
+            }
+            if a.blocklist.contains(&c.id) == blocked {
+                p.status = "unchanged";
+            } else {
+                p.status = "queued";
+                a.backend.send(Command::SetBlocked {
+                    chat: c.id.clone(),
+                    blocked,
+                });
+            }
         }
         p.args = Value::Null;
     }
@@ -457,7 +661,7 @@ impl State {
             Some(json!({"id":p.id,"agent":cl.name,"account":a.me_name,"number":a.me.as_deref().and_then(crate::model::phone_of),"target":c.name,"phone":c.phone(),"args":p.args,"tool":p.tool}))
         }).collect();
         send(
-            json!({"clients":clients,"accounts":accounts,"capabilities":tools::CAPS,
+            json!({"editor":self.editing.as_deref().and_then(|id|self.editor(app,id)),"clients":clients,"accounts":accounts,"capabilities":tools::CAPS,
             "port":self.server.as_ref().map(|s|s.port),"token":token,"model":self.settings.model.as_ref().and_then(|m|m.file_name()?.to_str()),
             "error":if self.failed{"Could not open Keychain or bind the MCP port."}else{status},
             "connection":self.connection.as_ref().map(|p|json!({"id":p.id,"name":p.name,"redirect":p.redirect})),
@@ -483,4 +687,9 @@ impl State {
         job.run(&self.demo_db[&key], true);
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn owner_event(value: Value) {
+    EVENTS.with_borrow_mut(|q| q.push(value));
 }

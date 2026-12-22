@@ -48,6 +48,7 @@ pub(crate) struct State {
     failed: bool,
     save_failed: Arc<AtomicBool>,
     panel: bool,
+    editing: Option<String>,
     ui_key: String,
     #[cfg(any(test, feature = "demo"))]
     demo_runtime: Option<tokio::runtime::Runtime>,
@@ -175,6 +176,7 @@ impl State {
     fn reset(&mut self) {
         self.server = None;
         self.connection = None;
+        self.editing = None;
         self.pending.clear();
         self.streams.clear();
         self.handles.clear();
@@ -260,6 +262,11 @@ impl State {
         let a = account(app, cl, acct).ok_or(DENIED)?;
         let ch = field(args, "chat");
         let limit = count(args);
+        let cap = if tool == "preview_message" && cl.allows(acct, ch, "messages.send") {
+            "messages.send"
+        } else {
+            cap
+        };
         let selected = if ch.is_empty() {
             None
         } else {
@@ -279,6 +286,18 @@ impl State {
         {
             return Err(DENIED);
         }
+        let labels = &a.labels;
+        #[cfg(any(test, feature = "demo"))]
+        let local_labels;
+        #[cfg(any(test, feature = "demo"))]
+        let labels = if matches!(tool, "list_labels" | "assign_label")
+            && let Some(db) = self.demo_db.get(a.id.as_str())
+        {
+            local_labels = db.labels().map_err(|_| DENIED)?;
+            &local_labels
+        } else {
+            labels
+        };
         let result = match tool {
             "get_chat_info" => describe(selected.ok_or(DENIED)?, a, cl, acct),
             "list_chats" | "get_unread" | "list_contacts" | "get_priorities" => {
@@ -331,7 +350,7 @@ impl State {
                         Ok::<_, &'static str>(c.labels.clone())
                     })
                     .transpose()?;
-                json!(a.labels.iter().map(|l|json!({"label":cl.handle(&["label",acct,&l.id]),"name":mask(&l.name),"assigned":assigned.as_ref().map(|ids|ids.contains(&l.id))})).collect::<Vec<_>>())
+                json!(labels.iter().map(|l|json!({"color":l.color_hex,"label":cl.handle(&["label",acct,&l.id]),"name":mask(&l.name),"assigned":assigned.as_ref().map(|ids|ids.contains(&l.id))})).collect::<Vec<_>>())
             }
             "wait_for_messages" => {
                 let s = self
@@ -357,12 +376,46 @@ impl State {
                 }
                 json!({"cursor":events.last().map_or(cursor,|v|field(v,"cursor")),"events":events,"gap":lost})
             }
-            "get_proposal_status" | "propose_reply" => {
+            "preview_message" => {
+                let c = selected.filter(|c| c.can_send()).ok_or(DENIED)?;
+                json!({"status":"preview","account":acct,"account_name":a.me_name.as_deref().map(mask),
+                    "destination":describe(c,a,cl,acct), "text":field(args,"text")})
+            }
+            "send_message" => {
+                let c = selected.ok_or(DENIED)?;
+                if !self.settings.enabled
+                    || app.app_lock.is_locked()
+                    || !a.link.is_connected()
+                    || !c.can_send()
+                    || a.blocklist.contains(&c.id)
+                {
+                    return Err(DENIED);
+                }
+                let request = cl.handle(&["send", acct, field(args, "request_id")]);
+                Self::remember(&mut self.settings, app, &self.save_failed, request)?;
+                a.backend.send(Command::SendText {
+                    chat: c.id.clone(),
+                    text: field(args, "text").into(),
+                    quoting: None,
+                    mentions: vec![],
+                    preview: None,
+                });
+                json!({"status":if a.backend.is_offline() { "simulated" } else { "queued" }})
+            }
+            "get_proposal_status"
+            | "propose_reply"
+            | "propose_block_contact"
+            | "propose_unblock_contact" => {
                 let c = selected.ok_or(DENIED)?;
                 let request = cl.handle(&["request", acct, ch, field(args, "request_id")]);
                 if let Some(old) = self.proposals.iter().find(|p| p.request == request) {
-                    if tool == "propose_reply" && old.status == "pending" && old.args != *args {
-                        return Err("Changed text requires a new request_id");
+                    if !cl.eligible(acct, c, tools::cap(&old.tool).ok_or(DENIED)?) {
+                        return Err(DENIED);
+                    }
+                    if tool != "get_proposal_status"
+                        && (old.tool != tool || (old.status == "pending" && old.args != *args))
+                    {
+                        return Err("Changed request requires a new request_id");
                     }
                     return Ok(Some(json!({"status":old.status,"proposal":old.id})));
                 }
@@ -376,8 +429,17 @@ impl State {
                 {
                     return Err(DENIED);
                 }
-                if !c.can_send() {
-                    return Err(DENIED);
+                if tool == "propose_reply" {
+                    if !c.can_send() {
+                        return Err(DENIED);
+                    }
+                } else {
+                    if !block_target(a, c) {
+                        return Err(DENIED);
+                    }
+                    if a.blocklist.ids.is_none() && !a.blocklist.loading {
+                        a.backend.send(Command::FetchBlocklist);
+                    }
                 }
                 let id = random();
                 let p = Proposal {
@@ -402,7 +464,7 @@ impl State {
                 json!({"proposal":id,"status":self.proposals.back().map(|p|p.status)})
             }
             _ => {
-                if selected.is_none() && tool != "search_messages" {
+                if selected.is_none() && !matches!(tool, "search_messages" | "create_label") {
                     return Err(DENIED);
                 }
                 if let Some(ref rx) = p.file {
@@ -449,6 +511,9 @@ impl State {
                             })).collect();
                             Ok(Some(Value::Array(rows)))
                         }
+                        Output::CreatedLabel(id) => Ok(Some(
+                            json!({"label":cl.handle(&["label",acct,&id]), "assigned":selected.is_some()}),
+                        )),
                         Output::Saved => Ok(Some(json!({"saved":true}))),
                         Output::File(path, audio) => {
                             let transcribe = tool == "transcribe_audio";
@@ -504,12 +569,23 @@ impl State {
                         limit,
                     },
                     "search_notes" => Query::Notes(q, offset(args)),
-                    "create_note" | "assign_label" => {
-                        let op = if tool == "create_note" {
+                    "create_note" | "assign_label" | "create_label" => {
+                        let op = if tool == "create_label" {
+                            if selected.is_some() && !cl.eligible(acct, c, "labels.write") {
+                                return Err(DENIED);
+                            }
+                            Query::CreateLabel {
+                                name: field(args, "name").trim().to_owned(),
+                                color: args["color"]
+                                    .as_str()
+                                    .unwrap_or(crate::archive::DEFAULT_COLOR)
+                                    .to_owned(),
+                                assign: selected.is_some(),
+                            }
+                        } else if tool == "create_note" {
                             Query::Save(message()?, field(args, "text").to_owned())
                         } else {
-                            let label = a
-                                .labels
+                            let label = labels
                                 .iter()
                                 .find(|l| cl.handle(&["label", acct, &l.id]) == args["label"])
                                 .ok_or(DENIED)?;
@@ -543,6 +619,12 @@ impl State {
         };
         Ok(Some(result))
     }
+}
+
+fn block_target(a: &Account, c: &Chat) -> bool {
+    c.kind == ChatKind::Direct
+        && a.link.is_connected()
+        && crate::blocking::eligible(&c.id, a.me.as_deref(), a.me_lid.as_deref())
 }
 
 fn priority(c: &Chat) -> Vec<&'static str> {

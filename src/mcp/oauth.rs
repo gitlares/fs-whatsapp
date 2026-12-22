@@ -20,11 +20,13 @@ use tokio::{
 };
 use url::Url;
 
+pub(super) const APPROVAL_SECONDS: u64 = 300;
+
 pub(super) struct Prompt {
     pub id: String,
     pub name: String,
     pub redirect: String,
-    pub approval: oneshot::Sender<Value>,
+    pub approval: oneshot::Sender<Result<Value, &'static str>>,
 }
 pub(super) enum Event {
     Request(Prompt),
@@ -183,7 +185,25 @@ impl Flow {
         if let Some(state) = q["state"].as_str() {
             url.query_pairs_mut().append_pair("state", state);
         }
-        if let Ok(Ok(mut grants)) = timeout(Duration::from_secs(120), rx).await {
+        let decision = timeout(Duration::from_secs(APPROVAL_SECONDS), rx).await;
+        wake.wake();
+        let mut grants = match decision {
+            Ok(Ok(Ok(grants))) => grants,
+            result => {
+                let reason = match result {
+                    Err(_) => {
+                        "Approval timed out. Retry and approve in FS Whats within five minutes."
+                    }
+                    Ok(Ok(Err(reason))) => reason,
+                    _ => "FS Whats closed the approval. Retry from your MCP client.",
+                };
+                url.query_pairs_mut()
+                    .append_pair("error", "access_denied")
+                    .append_pair("error_description", reason);
+                return redirect(url);
+            }
+        };
+        {
             let mut store = self.store.lock().unwrap();
             store.codes.retain(|_, c| c.expires > Instant::now());
             if store.codes.len() >= 8 {
@@ -202,8 +222,6 @@ impl Flow {
                 },
             );
             url.query_pairs_mut().append_pair("code", &code);
-        } else {
-            url.query_pairs_mut().append_pair("error", "access_denied");
         }
         redirect(url)
     }
