@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "fs-whats"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "fs-whats-core"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "aes 0.9.3",
  "anyhow",

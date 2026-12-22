@@ -2,8 +2,8 @@
 
 FS Whats targets Apple Silicon Macs. The Rust core uses
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) for the protocol.
-The window currently combines egui and AppKit while the interface moves to
-Swift. These notes are for coding agents and new contributors.
+Swift and AppKit own the window and event loop. The Rust core lives in
+`core/`. Keep the app, demo and tests free of egui, eframe and winit. These notes are for coding agents and new contributors.
 
 **Before any local work**, read and follow [LIMPIEZA.md](LIMPIEZA.md) and [Disk use](#disk-use).
 Use `scripts/check` or `scripts/with-build COMMAND ...`. Leave no generated
@@ -24,8 +24,7 @@ files behind except explicitly requested deliverables.
   messaging out of scope.
 - Do not copy dependency source into this repository. For a dependency fix,
   use a fork under `github.com/crmne/` pinned to a commit and contribute the
-  fix upstream; egui, winit and rodio already come from such
-  forks. Only the maintainer creates those forks; in a contributor's pull
+  fix upstream; rodio already comes from such a fork. Only the maintainer creates those forks; in a contributor's pull
   request, send the fix upstream and ask for it to be carried. Use the fork
   until a release includes the fix. The maintainer has explicitly approved
   pinned commits from `github.com/oxidezap/whatsapp-rust` once our carried

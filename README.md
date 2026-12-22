@@ -2,9 +2,9 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 7 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.7/FS-Whats-0.1.0-alpha.7-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 8 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.8/FS-Whats-0.1.0-alpha.8-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
-The development branch uses a Rust core with a native macOS interface.
+FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
 your phone as a companion device through
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and ships no browser
@@ -14,12 +14,15 @@ engine: chats, media, calls, notifications and settings are drawn natively.
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. If you already have FS Whats, choose **FS Whats → Check for Updates…**.
 
-## [Alpha 7](packaging/release-notes/v0.1.0-alpha.7.md)
+## [Alpha 8](packaging/release-notes/v0.1.0-alpha.8.md)
 
-- **Native chat list, icon rail and header.** AppKit draws and scrolls the chat list and the icon column, and the header buttons use system Liquid Glass on macOS 26. The narrow window mode is gone and the window keeps a 720 point minimum.
-- **Native labels.** Label chips, the right-click menu and the colour choice follow macOS, and chats show their label dots. Labels stay local to this Mac.
-- **Emoji shortcodes.** Closing a name such as `:joy:` inserts the emoji.
-- **Less image and video memory.** Retained images, JPEG decoding, inactive chat history and video prefetch are bounded.
+- **A native window from start to finish.** Swift and AppKit run the window, message history, composer, search, settings and media viewer. The app and offline demo no longer include egui, eframe, winit or wgpu.
+- **A history that stays in place.** Browse and select messages, jump from a quote or a search result, open a poll, or play a clip in the same transcript. AppKit keeps a limited set of rows around the visible messages.
+- **Labels in the chat menu.** Right-click a chat, open **Labels** and select a label to add or remove it. Manage names and colours in a native sheet. Labels stay on this Mac.
+- **Photos, video and stickers.** Browse the gallery with the arrow keys or the thumbnail strip. Chat controls stay behind the viewer. The picker clears the composer, even after a resize.
+- **Fieltro sounds.** The Brisa set covers messages, reactions, typing, send errors and call events. Notification preferences and Focus still apply.
+
+In a [controlled development comparison](PLAN-SWIFT.md#memoria-tras-retirar-el-bucle-de-egui), the foreground sample chat with attachments used 110.9 MiB, down from 144.9 MiB in the last hybrid build. Real accounts, media and calls can change memory use. CPU results varied by scene.
 
 ## Chats, notes and media
 

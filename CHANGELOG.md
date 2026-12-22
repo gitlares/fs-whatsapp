@@ -1,5 +1,27 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.8](packaging/release-notes/v0.1.0-alpha.8.md) · Sparkle build 8
+
+### Native macOS interface
+
+- Run the app and demo in the same Swift AppKit window. Handle window dragging, resizing, closing, reopening and background events through macOS. Keep the chat list visible and resizable, with an opaque background in full screen.
+- Move the composer, search results, emoji and sticker picker, settings, account controls, dialogs, contact details, calls, updates and communities to AppKit. Use system glass on supported Macs.
+- Keep the picker above the whole composer. Prevent the chat list and conversation controls from drawing or accepting clicks over the media viewer.
+- Assign local labels directly from the chat menu. Bind label edits to their original account and chat. Calculate unread counts in one pass per filter row.
+
+### Messages, media and audio
+
+- Render formatted text, lists, links, mentions, quoted replies, reactions, forwards, call records and disappearing-message notices in the Swift history. Keep the transcript mounted through selection, search and side panels.
+- Handle shared contacts, locations, polls, interactive replies and carousel cards in the same transcript. Preserve each card’s own actions and attachments.
+- Support albums, documents, voice notes, inline video, motion photos, round video notes, GIFs and stickers with audio in the native history. Open pictures and videos in the Swift gallery with zoom, keyboard navigation and thumbnails.
+- Add the eight Brisa Fieltro sounds for chat and call events. Share audio output and include the notification sound in the signed app.
+
+### Architecture and verification
+
+- Separate accounts, the WhatsApp worker, encrypted storage, calls and decoding into the Rust library `fs-whats-core`. Keep AppKit views in Swift with macOS adapters and generated UniFFI bindings.
+- Remove egui, eframe, winit and wgpu from the app, demo and test dependency trees. Check those trees, generated bindings and AppKit entry points. Exercise eight offline window scenes.
+- Keep history rows bounded and reuse aligned image buffers. In the foreground attachment demo, physical footprint fell from 144.91 to 110.86 MiB compared with the last hybrid revision. A linked account can use more memory. [Method and results](PLAN-SWIFT.md#memoria-tras-retirar-el-bucle-de-egui).
+
 ## [0.1.0-alpha.7](packaging/release-notes/v0.1.0-alpha.7.md) · Sparkle build 7
 
 - Host the chat list, the navigation rail, the conversation header buttons and the label chips in AppKit, with system Liquid Glass on macOS 26. Remove the narrow window mode and the sidebar collapse, and keep a 720 point minimum width.
