@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 12 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.12/FS-Whats-0.1.0-alpha.12-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 13 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.13/FS-Whats-0.1.0-alpha.13-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -16,13 +16,14 @@ Connect a personal agent using [local MCP access](docs/_guide/agents.md). The se
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 12](packaging/release-notes/v0.1.0-alpha.12.md)
+## [Alpha 13](packaging/release-notes/v0.1.0-alpha.13.md)
 
-- **Send from the conversation.** A trusted agent with direct sending permission can send a message to an authorized chat without opening a confirmation window in FS Whats. Ask for a preview to review the recipient and text in the agent conversation first. Existing permissions stay unchanged.
-- **Check incoming alerts.** In **Agents & MCP → Clientes**, click **Actualizar** to see active inbox subscriptions or the most recent poll. Your client must stay active in the background and notify you. It can subscribe to inbox updates or repeat `wait_for_messages`.
-- **After updating**, refresh the agent’s tool list. Only requests to block or unblock a contact still use the native review panel.
+- **Stay in the conversation.** Click a PDF or another document to read it on a card inside FS Whats. Copy a photo from the viewer with ⌘C or its right-click menu.
+- **Download when you decide.** With automatic downloads off, photos, files and status pictures wait for your click. Stickers still download on their own.
+- **Write and move around.** Paste text from other apps, click an emoji to insert it and type `:)` or `:(` to get the face. A button at the bottom right returns to the newest message.
+- **Connect a local agent by command.** A signed MCP client can start FS Whats over stdio. You approve it once in the app and no token is copied.
 
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.11.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.12.md)
 
 ## Chats, notes and media
 

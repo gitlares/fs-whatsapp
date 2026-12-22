@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.13](packaging/release-notes/v0.1.0-alpha.13.md) · Sparkle build 13
+
+- Read PDFs and other documents inside FS Whats, copy photos from the viewer, return to the newest message with one button and reply privately to a group message. Chats glide to their new place in the list.
+- Photos and files wait for a click when automatic downloads are off, status pictures included. Pasting text from other apps, inserting from the emoji panel and typed faces such as `:(` now work.
+- Connect a signed local MCP client over stdio without copying a token.
+
 ## [0.1.0-alpha.12](packaging/release-notes/v0.1.0-alpha.12.md) · Sparkle build 12
 
 - Direct message requests use `send_message`. Preview drafts inside the agent conversation on request. Only block and unblock requests still open an approval in FS Whats. Existing grants remain unchanged.

@@ -17,12 +17,12 @@ Unzip the download and drag **FS Whats** to Applications. This unofficial alpha 
 
 Already installed? Choose **FS Whats → Check for Updates…** to update through Sparkle.
 
-## Updating from alpha 11
+## Updating from alpha 12
 
 Use the existing app’s **Check for Updates…** command. Sparkle replaces the application bundle. Keep the account data and Keychain entries in place. After the restart, check **About FS Whats** for the new version.
 
-Refresh the [agent’s tool list](/agents/) after the restart. The old reply approval tool has been removed. Existing permissions are preserved. For direct sending, grant **Enviar mensajes directamente** only to a trusted client. For alerts, check **Clientes → Actualizar** while your agent is running.
+Connected agents keep their permissions. A local client that supports stdio can now [start FS Whats’s MCP command directly](/agents/). Documents open inside FS Whats. The button at the top right of the card opens them in another app.
 
 When background mode is enabled, open FS Whats from its menu bar icon. The menu also lets you change startup at login and check for updates.
 
-[Release notes and known limitations](https://github.com/gitlares/fs-whatsapp/releases/tag/fs-whats-v0.1.0-alpha.12)
+[Release notes and known limitations](https://github.com/gitlares/fs-whatsapp/releases/tag/fs-whats-v0.1.0-alpha.13)

@@ -10,7 +10,7 @@ The server starts disabled. To rehearse, use the offline demo with
 `--demo --demo-page agents`. It uses a temporary port, synthetic chats,
 in-memory grants and simulated sends.
 
-### Local command (stdio, next release)
+### Local command (stdio, alpha 13 and later)
 
 Open and unlock FS Whats and turn on **Servidor local** in **Agentes y MCP**.
 In a local MCP client that supports stdio, configure the executable directly.
