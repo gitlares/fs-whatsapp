@@ -30,7 +30,8 @@ pub(super) struct Prompt {
 }
 pub(super) enum Event {
     Request(Prompt),
-    Exchange(Value, oneshot::Sender<String>),
+    Local(String, oneshot::Sender<Option<String>>),
+    Exchange(Value, oneshot::Sender<String>, Option<String>),
 }
 struct Registration {
     name: String,
@@ -249,7 +250,7 @@ impl Flow {
         let (tx, rx) = oneshot::channel();
         if self
             .events
-            .try_send(Event::Exchange(code.grants, tx))
+            .try_send(Event::Exchange(code.grants, tx, None))
             .is_err()
         {
             return reply(429, Value::Null);

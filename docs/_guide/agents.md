@@ -10,7 +10,36 @@ The server starts disabled. To rehearse, use the offline demo with
 `--demo --demo-page agents`. It uses a temporary port, synthetic chats,
 in-memory grants and simulated sends.
 
-### Alpha 12
+### Local command (stdio, next release)
+
+Open and unlock FS Whats and turn on **Servidor local** in **Agentes y MCP**.
+In a local MCP client that supports stdio, configure the executable directly.
+For example, in a client using JSON configuration:
+
+```json
+{
+  "mcpServers": {
+    "fs-whats": {
+      "command": "/Applications/FS Whats.app/Contents/MacOS/fs-whats",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
+On first connection, verify the signed launcher in FS Whats, choose accounts
+and permissions, review remote processing and click **Conectar**. Allow up
+to five minutes for startup in the client during setup. No token is copied.
+The app remembers the direct launcher's signing team and identifier. Profiles
+using the same launcher share this grant. Use a separate HTTP client grant
+when profiles need isolation. Avoid shells and shared interpreters.
+
+Keep FS Whats running. If the app locks or restarts, reconnect from the
+client. The same signed launcher can reuse its grant until you revoke it.
+The installed app and command must be the same build. For clients without
+a verifiable developer signature, use HTTP.
+
+### Streamable HTTP (alpha 12 and later)
 
 1. In **Agents & MCP**, enable the server and select **Copiar URL**.
 2. Add the URL to a local Streamable HTTP client with OAuth dynamic registration,
@@ -94,8 +123,9 @@ a subscribed stream or how recently the client polled. This shows activity
 on the Mac. Only the client can confirm it notified you.
 
 1. Call `resources/list` and select the `fswhats://inbox/<account>` resource
-   for each authorized account. Keep one authenticated GET to `/mcp` open
-   with `Accept: text/event-stream`. Call `resources/subscribe` with its URI.
+   for each authorized account. Keep the stdio process running or, for HTTP,
+   keep one authenticated GET to `/mcp` open with `Accept: text/event-stream`.
+   Call `resources/subscribe` with the resource URI.
    A `notifications/resources/updated` event contains only that URI.
 2. Call `resources/read` after subscribing, on updates and after reconnecting.
    The JSON contains up to 128 authorized chat references and opaque cursors.

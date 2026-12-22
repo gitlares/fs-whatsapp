@@ -5,6 +5,7 @@ mod http;
 mod native;
 mod oauth;
 mod push;
+pub(crate) mod stdio;
 #[cfg(test)]
 mod tests;
 mod tools;

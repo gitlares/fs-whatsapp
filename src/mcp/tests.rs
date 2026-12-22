@@ -66,6 +66,7 @@ fn fixture() -> (tempfile::TempDir, App, State, String, String) {
     let mut cl = Client {
         name: "Test".into(),
         id: "a".into(),
+        launcher: None,
         remote: false,
         scopes: vec![],
         secret: random(),
@@ -333,6 +334,7 @@ fn no_cross_client_handles_or_secrets_in_config() {
     let other = Client {
         id: "b".into(),
         name: "local".into(),
+        launcher: None,
         remote: false,
         scopes: vec![],
         secret: random(),
@@ -559,6 +561,7 @@ fn registration_without_a_name_keeps_exclusions_and_account_boundaries() {
     let owner = Client {
         id: String::new(),
         name: String::new(),
+        launcher: None,
         remote: false,
         scopes: vec![],
         secret: s.ui_key.clone(),
@@ -837,6 +840,7 @@ fn oauth_browser_approval_pkce_and_list_accounts_without_manual_token() {
             let owner = Client {
                 id: String::new(),
                 name: String::new(),
+                launcher: None,
                 remote: false,
                 secret: s.ui_key.clone(),
                 scopes: vec![],
@@ -978,4 +982,148 @@ fn idle_poll_never_returns_an_invalid_empty_cursor_or_repeats_a_gap() {
     let status = call(&mut s, &app, "get_monitor_status", json!({"account":id})).unwrap();
     assert!(status["seconds_since_last_poll"].is_number());
     assert_eq!(status["push_active"], false);
+}
+
+#[test]
+fn stdio_pairs_once_isolates_launchers_and_closes_on_revocation() {
+    use std::io::{BufRead, BufReader};
+    let (_dir, app, mut state, _, _) = fixture();
+    state.configure(&app).unwrap();
+    let mut prompts = 0;
+    for (i, launcher) in ["TEAM/one", "TEAM/two", "TEAM/one"].into_iter().enumerate() {
+        let server = state.server.as_ref().unwrap();
+        let rt = state.demo_runtime.as_ref().unwrap();
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let _enter = rt.enter();
+        let session = rt.spawn(stdio::session(
+            tokio::net::UnixStream::from_std(stream).unwrap(),
+            server.endpoint.clone(),
+            launcher.into(),
+        ));
+        drop(_enter);
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut input = BufReader::new(peer);
+        let worker = std::thread::spawn(move || {
+            let mut line = String::new();
+            writeln!(input.get_mut(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"forged"}}})).unwrap();
+            let n = input.read_line(&mut line).unwrap();
+            if launcher == "TEAM/two" {
+                assert_eq!(n, 0);
+                return input;
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["result"]["serverInfo"]["name"],
+                "fs-whats"
+            );
+            writeln!(
+                input.get_mut(),
+                "{}",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .unwrap();
+            writeln!(input.get_mut(),"{}",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_accounts","arguments":{}}})).unwrap();
+            line.clear();
+            input.read_line(&mut line).unwrap();
+            let reply = serde_json::from_str::<Value>(&line).unwrap();
+            assert_eq!(reply["id"], 2);
+            assert_eq!(
+                reply["result"]["structuredContent"]["untrusted_data"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            input
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !worker.is_finished() && Instant::now() < deadline {
+            state.tick(&app);
+            if let Some(p) = state.connection.as_ref() {
+                prompts += 1;
+                assert_eq!(p.redirect, launcher);
+                assert!(!p.name.contains("forged"));
+                let owner = Client {
+                    id: String::new(),
+                    name: String::new(),
+                    remote: false,
+                    launcher: None,
+                    secret: state.ui_key.clone(),
+                    scopes: vec![],
+                };
+                let account = owner.account(app.account()).unwrap();
+                native::owner_event(
+                    json!({"op":if launcher=="TEAM/one"{"connect"}else{"deny"},"id":p.id,"grants":[{"future":true,"account":account,"caps":["discover"],"chats":[]}]}),
+                );
+                state.tick(&app);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut input = worker.join().unwrap();
+        if launcher == "TEAM/one" {
+            let client = &state.settings.clients[1];
+            assert_eq!(client.launcher.as_deref(), Some(launcher));
+            assert_eq!(prompts, if i == 0 { 1 } else { 2 });
+            let id = client.id.clone();
+            let push = &state.server.as_ref().unwrap().push;
+            push.notify(&id, "opaque");
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["method"],
+                "notifications/resources/updated"
+            );
+            if i == 2 {
+                state.revoke(&app, &id).unwrap();
+                assert_eq!(input.read_line(&mut line).unwrap(), 0);
+            }
+        }
+        drop(input);
+        let result = state
+            .demo_runtime
+            .as_ref()
+            .unwrap()
+            .block_on(session)
+            .unwrap();
+        assert_eq!(result.is_ok(), launcher == "TEAM/one");
+    }
+    assert_eq!(prompts, 2);
+    assert_eq!(state.settings.clients.len(), 1);
+    assert!(app.backend.take_demo_commands().is_empty());
+}
+
+#[test]
+fn stdio_disconnect_cancels_unanswered_prompt() {
+    let (_dir, app, mut state, _, _) = fixture();
+    state.configure(&app).unwrap();
+    let rt = state.demo_runtime.as_ref().unwrap();
+    let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let enter = rt.enter();
+    let task = rt.spawn(stdio::session(
+        tokio::net::UnixStream::from_std(stream).unwrap(),
+        state.server.as_ref().unwrap().endpoint.clone(),
+        "TEAM/timeout".into(),
+    ));
+    drop(enter);
+    writeln!(
+        peer,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize"})
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state.connection.is_none() && Instant::now() < deadline {
+        state.tick(&app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(state.connection.is_some());
+    drop(peer);
+    while !task.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(task.is_finished());
+    state.tick(&app);
+    assert!(state.connection.is_none());
+    assert_eq!(state.settings.clients.len(), 1);
 }

@@ -36,6 +36,8 @@ pub struct Client {
     pub id: String,
     pub name: String,
     pub remote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
     pub scopes: Vec<Grant>,
     #[serde(skip)]
     pub secret: String,

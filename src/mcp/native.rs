@@ -94,6 +94,7 @@ impl State {
             &self.settings.clients,
             app.process_waker(),
             if demo(app) { 0 } else { PORT },
+            (!demo(app)).then_some(app.dirs.runtime.as_path()),
         )?);
         Ok(())
     }
@@ -135,12 +136,21 @@ impl State {
         Client {
             id: String::new(),
             name: String::new(),
+            launcher: None,
             remote: false,
             secret: self.ui_key.clone(),
             scopes: vec![],
         }
     }
     pub(super) fn register(&mut self, app: &App, v: &Value) -> anyhow::Result<String> {
+        self.register_client(app, v, None)
+    }
+    fn register_client(
+        &mut self,
+        app: &App,
+        v: &Value,
+        launcher: Option<String>,
+    ) -> anyhow::Result<String> {
         let base = field(v, "name").trim();
         let base = if base.is_empty() { "Agente" } else { base };
         let unique = (1..=33)
@@ -165,6 +175,7 @@ impl State {
             id: random(),
             secret: random(),
             name: name.into(),
+            launcher,
             remote: v["remote"] == true,
             scopes: vec![],
         };
@@ -172,7 +183,11 @@ impl State {
         if !demo(app) {
             cl.entry()?.set_secret(cl.secret.as_bytes())?;
         }
-        let token = cl.token();
+        let token = if cl.launcher.is_some() {
+            cl.id.clone()
+        } else {
+            cl.token()
+        };
         self.settings.clients.push(cl);
         if let Err(e) = self.save(app) {
             if let Some(cl) = self.settings.clients.pop()
@@ -464,8 +479,25 @@ impl State {
                         "Another approval is open in FS Whats. Finish it first and retry.",
                     ));
                 }
-                oauth::Event::Exchange(v, tx) if !tx.is_closed() => {
-                    let result = self.register(app, &v);
+                oauth::Event::Local(launcher, tx) if !tx.is_closed() => {
+                    let existing = self
+                        .settings
+                        .clients
+                        .iter()
+                        .find(|cl| cl.launcher.as_ref() == Some(&launcher));
+                    let _ = tx.send(existing.map(|cl| cl.id.clone()));
+                }
+                oauth::Event::Exchange(v, tx, launcher) if !tx.is_closed() => {
+                    if launcher.is_some()
+                        && self
+                            .settings
+                            .clients
+                            .iter()
+                            .any(|cl| cl.launcher == launcher)
+                    {
+                        continue;
+                    }
+                    let result = self.register_client(app, &v, launcher);
                     let status = match result {
                         Ok(token) => {
                             if tx.send(token).is_ok() {

@@ -22,8 +22,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos/sheet.m");
     println!("cargo:rerun-if-changed=src/macos/info_column.m");
     println!("cargo:rerun-if-changed=src/macos/emoji_panel.m");
+    println!("cargo:rerun-if-changed=src/mcp/peer.m");
+    println!("cargo:rustc-link-lib=framework=Security");
     let mut native = cc::Build::new();
     native
+        .file("src/mcp/peer.m")
         .file("src/macos/chat_list.m")
         .file("src/macos/rail.m")
         .file("src/macos/header.m")

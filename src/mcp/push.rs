@@ -13,11 +13,18 @@ use std::{
 use tokio::{sync::mpsc, time::Interval};
 
 #[derive(Default, Clone)]
-pub(super) struct Push(Arc<Mutex<HashMap<String, mpsc::Sender<Bytes>>>>);
+pub(super) struct Push(Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>);
 
 pub(super) struct Events {
-    rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<String>,
     heartbeat: Interval,
+}
+
+impl Events {
+    pub async fn next_notification(&mut self) -> Option<String> {
+        let message = self.rx.recv().await?;
+        (!self.rx.is_closed()).then_some(message)
+    }
 }
 
 impl Body for Events {
@@ -34,7 +41,9 @@ impl Body for Events {
         }
         let data = match self.rx.poll_recv(cx) {
             Poll::Ready(None) => return Poll::Ready(None),
-            Poll::Ready(Some(bytes)) => bytes,
+            Poll::Ready(Some(message)) => {
+                Bytes::from(format!("event: message\ndata: {message}\n\n"))
+            }
             Poll::Pending if self.heartbeat.poll_tick(cx).is_ready() => {
                 Bytes::from_static(b": connected\n\n")
             }
@@ -79,12 +88,7 @@ impl Push {
         };
         let notification = json!({"jsonrpc":"2.0","method":"notifications/resources/updated",
             "params":{"uri":uri(account)}});
-        if tx
-            .try_send(Bytes::from(format!(
-                "event: message\ndata: {notification}\n\n"
-            )))
-            .is_err()
-        {
+        if tx.try_send(notification.to_string()).is_err() {
             // A slow peer must reconnect and catch up via its account cursor.
             streams.remove(client);
         }

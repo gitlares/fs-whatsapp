@@ -13,6 +13,9 @@ mod resident;
 struct Cli {
     #[command(subcommand)]
     command: Option<Control>,
+    /// Serve MCP over stdin/stdout through the running FS Whats app.
+    #[arg(long, exclusive = true)]
+    mcp_stdio: bool,
     /// Log more from the WhatsApp library.
     #[arg(short, long)]
     verbose: bool,
@@ -176,6 +179,9 @@ fn main() -> anyhow::Result<()> {
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let discovered = paths::AppDirs::discover();
+    if cli.mcp_stdio {
+        return fs_whats::mcp_stdio(&discovered.runtime);
+    }
     // A control command only talks to the running copy: whatever the answer,
     // it never starts FS Whats and never stops a process itself.
     if let Some(command) = &cli.command {
@@ -1006,6 +1012,14 @@ mod target_cli_tests {
         assert!(!start_hidden(false, false, false));
         assert!(!start_hidden(true, false, true), "a demo is its own run");
     }
+}
+
+#[test]
+fn mcp_stdio_is_a_standalone_command() {
+    let cli = Cli::try_parse_from(["fs-whats", "--mcp-stdio"]).unwrap();
+    assert!(cli.mcp_stdio);
+    assert!(Cli::try_parse_from(["fs-whats", "--mcp-stdio", "--start-hidden"]).is_err());
+    assert!(Cli::try_parse_from(["fs-whats", "--mcp-stdio", "123456789"]).is_err());
 }
 
 #[cfg(all(test, feature = "demo"))]
