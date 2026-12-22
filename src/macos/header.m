@@ -1,6 +1,14 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 
+// The macOS 26 SDK has the glass view but lacks the optional macOS 27
+// setter. Keep the same runtime availability check on both SDKs.
+#if __MAC_OS_X_VERSION_MAX_ALLOWED < 270000
+@interface NSGlassEffectView (FSInteractiveGlass)
+@property BOOL effectIsInteractive;
+@end
+#endif
+
 // The open chat's header buttons (call, video, search, more, ...). On macOS 26
 // each button is the system's own Liquid Glass: an NSGlassEffectView in one
 // NSGlassEffectContainerView, so the system decides blur, tint, transparency
