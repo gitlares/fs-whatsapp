@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 18 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.18/FS-Whats-0.1.0-alpha.18-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 19 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.19/FS-Whats-0.1.0-alpha.19-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -16,11 +16,13 @@ Connect a personal agent using [local MCP access](docs/_guide/agents.md). The se
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 18](packaging/release-notes/v0.1.0-alpha.18.md)
+## [Alpha 19](packaging/release-notes/v0.1.0-alpha.19.md)
 
-- **Photos and videos are easier to find.** Choose **Photos, videos and files** in the plus menu, write a caption and send.
+- **The Agents & MCP window stays closed.** It no longer opens by itself when your Mac wakes up or changes network.
+- **Cleaner ticks.** Sent, delivered and read marks now match the chat list.
+- **Downloads show they are working.** The hourglass turns over until the file arrives.
 
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.17.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.18.md)
 
 ## Chats, notes and media
 

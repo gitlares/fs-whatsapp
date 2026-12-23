@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.19](packaging/release-notes/v0.1.0-alpha.19.md) · Sparkle build 19
+
+- Keep the **Agents & MCP** window closed when the Mac wakes up or changes network. It still opens when an agent asks for permission.
+- Draw the sent, delivered and read ticks in a chat like the ones in the chat list.
+- Turn the hourglass over while an attachment downloads. It stays still with Reduce Motion.
+
 ## [0.1.0-alpha.18](packaging/release-notes/v0.1.0-alpha.18.md) · Sparkle build 18
 
 - Rename **Send files** in the plus menu to **Photos, videos and files**, so it is clear where to attach a photo or video and write a caption.
