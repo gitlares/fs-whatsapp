@@ -4,6 +4,14 @@
     <title>FS Whats</title>
     <link>https://github.com/gitlares/fs-whatsapp</link>
     <item>
+      <title>FS Whats 0.1.0-alpha.16</title>
+      <pubDate>Wed, 23 Dec 2026 03:04:37 GMT</pubDate>
+      <sparkle:version>16</sparkle:version>
+      <sparkle:shortVersionString>0.1.0-alpha.16</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure sparkle:edSignature="p3quJQ5ffiZlKWJ5vdu01P4Uq5nFodf/n9PmziFDpl9KQlTWUxsui8SpQQXcKKPdRf2Pfy4krVEx2DHORZ+0Cg==" url="https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.16/FS-Whats-0.1.0-alpha.16-arm64.zip" length="21757666" type="application/octet-stream" />
+    </item>
+    <item>
       <title>FS Whats 0.1.0-alpha.15</title>
       <pubDate>Tue, 22 Dec 2026 23:41:13 GMT</pubDate>
       <sparkle:version>15</sparkle:version>
