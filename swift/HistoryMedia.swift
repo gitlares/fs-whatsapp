@@ -25,6 +25,10 @@ final class HistoryMedia: NSTextAttachmentCell {
     private var previewImage: NSImage?
     private var motion: HistoryMotion?
     private weak var movie: HistoryMovie?
+    // A download can wait beside a clip's own, so each place has its glass.
+    private(set) var waits: [HistoryWait] = []
+    private var waiting = 0
+    private weak var host: NSView?
     var moving: Bool { motion != nil }
 
     func hover(_ inside: Bool, in view: HistoryText) {
@@ -109,6 +113,7 @@ final class HistoryMedia: NSTextAttachmentCell {
     func releasePreview() {
         motion = nil
         movie = nil
+        waits = []
         soundPlaying = false
         hovered = false
         work?.cancel()
@@ -179,11 +184,35 @@ final class HistoryMedia: NSTextAttachmentCell {
             .font: fonts.font(ofSize: size, weight: bold ? .semibold : .regular)])
     }
 
-    private func symbol(_ name: String, at center: NSPoint, color: NSColor) {
+    /// Something is arriving: an hourglass that turns over now and then.
+    private func hourglass(at center: NSPoint, color: NSColor) {
+        guard let layer = host?.layer, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            return symbol("hourglass", at: center, color: color)
+        }
+        if waiting == waits.count { waits.append(HistoryWait()) }
+        waits[waiting].place(center, color: color, in: layer, scale: host?.window?.backingScaleFactor ?? 2)
+        waiting += 1
+    }
+
+    static func icon(_ name: String, color: NSColor) -> NSImage? {
+        if name == "hourglass" {
+            // A palette fills the glass. The plain symbol keeps it hollow.
+            guard let glass = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 17, weight: .medium)) else { return nil }
+            return NSImage(size: glass.size, flipped: false) { box in
+                glass.draw(in: box)
+                color.setFill()
+                box.fill(using: .sourceIn)
+                return true
+            }
+        }
         let config = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
             .applying(.init(paletteColors: [color]))
-        guard let icon = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config) else { return }
+        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+    }
+
+    private func symbol(_ name: String, at center: NSPoint, color: NSColor) {
+        guard let icon = Self.icon(name, color: color) else { return }
         icon.draw(in: NSRect(x: center.x - icon.size.width/2, y: center.y - icon.size.height/2,
                              width: icon.size.width, height: icon.size.height),
                   from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -239,11 +268,12 @@ final class HistoryMedia: NSTextAttachmentCell {
                 motion?.place(rect)
             } else { motion = nil }
         }
-        let icon = auxiliary == 2 ? "hourglass" : auxiliary == 3 ? "exclamationmark.circle" :
+        let icon = auxiliary == 3 ? "exclamationmark.circle" :
             sound ? (active ? "speaker.wave.2" : "speaker.slash") : (active ? "pause.fill" : "play.fill")
         NSColor.black.withAlphaComponent(0.55).setFill()
         NSBezierPath(ovalIn: NSRect(x: rect.minX+4, y: rect.minY+4, width: 28, height: 28)).fill()
-        symbol(icon, at: NSPoint(x: rect.minX+18, y: rect.minY+18), color: .white)
+        let mid = NSPoint(x: rect.minX+18, y: rect.minY+18)
+        if auxiliary == 2 { hourglass(at: mid, color: .white) } else { symbol(icon, at: mid, color: .white) }
     }
 
     private func note(_ view: HistoryText) {
@@ -263,9 +293,12 @@ final class HistoryMedia: NSTextAttachmentCell {
         NSColor.black.withAlphaComponent(0.55).setFill()
         if !playing || hovered {
             NSBezierPath(ovalIn: NSRect(x: mid.x-24, y: mid.y-24, width: 48, height: 48)).fill()
-            let name = downloadState == 2 || (active && view.movie.image == nil) ? "hourglass" :
-                downloadState == 3 ? "exclamationmark.circle" : playing ? "pause.fill" : "play.fill"
-            symbol(name, at: mid, color: .white)
+            if downloadState == 2 || (active && view.movie.image == nil) {
+                hourglass(at: mid, color: .white)
+            } else {
+                symbol(downloadState == 3 ? "exclamationmark.circle" : playing ? "pause.fill" : "play.fill",
+                       at: mid, color: .white)
+            }
         }
         let time = active ? String(format: "%d:%02d", view.elapsed/60, view.elapsed%60) : detail
         let w = ceil((time as NSString).size(withAttributes: [.font: fonts.font(ofSize: 11.5)]).width) + 14
@@ -296,6 +329,9 @@ final class HistoryMedia: NSTextAttachmentCell {
         let target: NSView = slide ?? view
         guard frame.intersects(target.visibleRect) else { return }
         rect = frame
+        host = target
+        waiting = 0
+        defer { waits.removeLast(waits.count - waiting) }
         if kind == .video || kind == .note { movie = view.movie }
         if slide == nil { view.visibleCards.insert(self) }
         if view.autoDownload && downloadState == 1 && !requested {
@@ -316,7 +352,7 @@ final class HistoryMedia: NSTextAttachmentCell {
         }
         dim.withAlphaComponent(0.045).setFill()
         frame.fill()
-        let status = downloadState == 2 ? "hourglass" : downloadState == 3 ? "arrow.clockwise" : "arrow.down.circle"
+        let status = downloadState == 3 ? "arrow.clockwise" : "arrow.down.circle"
         if kind == .photo || kind == .video || kind == .gif || kind == .sticker {
             photo(frame)
             if kind == .video && downloadState == 0 {
@@ -345,8 +381,10 @@ final class HistoryMedia: NSTextAttachmentCell {
             if downloadState != 0 || kind == .video || previewImage == nil {
                 NSColor.black.withAlphaComponent(0.45).setFill()
                 NSBezierPath(ovalIn: NSRect(x: frame.midX-20, y: frame.midY-20, width: 40, height: 40)).fill()
-                symbol(downloadState != 0 ? status : kind == .video ? "play.fill" : "photo",
-                       at: NSPoint(x: frame.midX, y: frame.midY), color: .white)
+                let mid = NSPoint(x: frame.midX, y: frame.midY)
+                if downloadState == 2 { hourglass(at: mid, color: .white) } else {
+                    symbol(downloadState != 0 ? status : kind == .video ? "play.fill" : "photo", at: mid, color: .white)
+                }
             }
             if (kind == .video && movie?.key != key) || kind == .gif || downloadState != 0 {
                 let badge = NSRect(x: frame.minX+7, y: frame.maxY-26, width: 65, height: 19)
@@ -360,8 +398,10 @@ final class HistoryMedia: NSTextAttachmentCell {
             else {
                 accent.withAlphaComponent(0.20).setFill()
                 NSBezierPath(ovalIn: NSRect(x: frame.minX+5, y: frame.midY-18, width: 36, height: 36)).fill()
-                symbol(downloadState != 0 ? status : kind == .link ? "link" : "doc.text",
-                    at: NSPoint(x: frame.minX+22, y: frame.midY), color: accent)
+                let mid = NSPoint(x: frame.minX+22, y: frame.midY)
+                if downloadState == 2 { hourglass(at: mid, color: accent) } else {
+                    symbol(downloadState != 0 ? status : kind == .link ? "link" : "doc.text", at: mid, color: accent)
+                }
             }
             let inset = hasImage ? frame.height+10 : 49
             let file = kind == .file && downloadState == 0

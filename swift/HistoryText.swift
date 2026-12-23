@@ -684,10 +684,12 @@ final class HistoryText: NSTextView {
                 let footerStart = p.length
                 let time = item.footer.string.replacingOccurrences(of: " ", with: "\u{a0}")
                 add((item.flags & 2 == 0 ? "  " : "  ★ ") + time, timeFont, dim)
-                let ticks = ["", "◷", "✓", "✓✓", "✓✓", "!"]
-                if item.own != 0, item.tick > 0, Int(item.tick) < ticks.count {
-                    add("\u{a0}" + ticks[Int(item.tick)], timeFont,
-                        item.tick == 4 ? .systemBlue : item.tick == 5 ? .systemRed : dim)
+                if item.own != 0, let mark = HistoryTick.mark(item.tick, font: timeFont,
+                    color: item.tick == 4 ? .systemBlue : item.tick == 5 ? .systemRed : dim) {
+                    add("\u{a0}", timeFont, dim)
+                    let at = p.length
+                    p.append(NSAttributedString(attachment: mark))
+                    p.addAttribute(.font, value: timeFont, range: NSRange(location: at, length: 1))
                 }
                 if let card {
                     let range = NSRange(location: footerStart, length: p.length - footerStart)
@@ -1105,5 +1107,86 @@ final class HistoryText: NSTextView {
         forwardControl?.isHidden = !forward
         hover?.setFrameOrigin(NSPoint(x: kind == 0 ? bubble.maxX + 8 : bubble.minX - (forward ? 104 : 70), y: bubble.midY - 14))
         hover?.isHidden = false
+    }
+}
+
+/// The delivery mark after a message's time, with the shapes of the chat list
+/// (`strokeTicks` in chat_list.m). Text glyphs leave the two ticks apart.
+final class HistoryTick: NSTextAttachmentCell {
+    let tick: UInt8
+    private let color: NSColor
+    private let unit: CGFloat
+    private let left: CGFloat
+    private let size: NSSize
+
+    private struct Key: Hashable { let tick: UInt8, font: NSFont, color: NSColor }
+    private static var marks = [Key: NSTextAttachment]()
+
+    /// Messages share one attachment per look, so equal rows stay equal.
+    static func mark(_ tick: UInt8, font: NSFont, color: NSColor) -> NSTextAttachment? {
+        let key = Key(tick: tick, font: font, color: color)
+        if let mark = marks[key] { return mark }
+        guard let cell = HistoryTick(tick, font: font, color: color) else { return nil }
+        if marks.count >= 32 { marks.removeAll() } // Themes and zoom levels tried.
+        let mark = NSTextAttachment(data: nil, ofType: nil)
+        mark.attachmentCell = cell
+        marks[key] = mark
+        return mark
+    }
+
+    /// 1 pending, 2 sent, 3 delivered, 4 read, 5 failed.
+    private init?(_ tick: UInt8, font: NSFont, color: NSColor) {
+        guard (1...5).contains(tick) else { return nil }
+        self.tick = tick
+        self.color = color
+        // Both shapes sit on the time's baseline and reach its capitals.
+        let round = tick == 1 || tick == 5
+        unit = (font.capHeight + 0.5) / (round ? 20 : 11)
+        left = tick == 2 ? 4.75 : round ? 2 : 1.5
+        let right: CGFloat = tick == 2 ? 19.25 : round ? 22 : 22.5
+        size = NSSize(width: ceil((right - left) * unit + 2), height: ceil(font.capHeight + 2))
+        super.init(textCell: "")
+    }
+    @available(*, unavailable) required init(coder: NSCoder) { fatalError() }
+
+    override func cellSize() -> NSSize { size }
+    override func cellBaselineOffset() -> NSPoint { NSPoint(x: 0, y: -1) }
+    override func wantsToTrackMouse() -> Bool { false }
+
+    override func draw(withFrame frame: NSRect, in view: NSView?) {
+        guard let context = NSGraphicsContext.current else { return }
+        let round = tick == 1 || tick == 5
+        let bottom: CGFloat = round ? 22 : 17.5
+        // The grid grows downwards from 1 point above the frame's foot.
+        func at(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+            let up = 1 + (bottom - y) * unit
+            return NSPoint(x: frame.minX + 1 + (x - left) * unit,
+                           y: context.isFlipped ? frame.maxY - up : frame.minY + up)
+        }
+        let path = NSBezierPath()
+        func line(_ points: [(CGFloat, CGFloat)]) {
+            path.move(to: at(points[0].0, points[0].1))
+            for point in points.dropFirst() { path.line(to: at(point.0, point.1)) }
+        }
+        path.lineWidth = round ? 1 : 1.3
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        if round {
+            let a = at(2, 2), b = at(22, 22)
+            path.appendOval(in: NSRect(x: a.x, y: min(a.y, b.y), width: b.x - a.x, height: abs(b.y - a.y)))
+        }
+        switch tick {
+        case 1: line([(12, 6), (12, 12), (16, 14)])
+        case 2: line([(4.75, 13), (9.25, 17.5), (19.25, 6.5)])
+        case 5: line([(12, 7), (12, 12.5)]); line([(12, 16.5), (12, 16.6)])
+        default:
+            line([(1.5, 13), (6, 17.5), (16, 6.5)])
+            line([(11.2, 16.2), (12.5, 17.5), (22.5, 6.5)])
+        }
+        color.setStroke()
+        path.stroke()
+    }
+    override func draw(withFrame frame: NSRect, in view: NSView?, characterIndex: Int, layoutManager: NSLayoutManager) {
+        draw(withFrame: frame, in: view)
     }
 }

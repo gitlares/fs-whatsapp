@@ -157,6 +157,26 @@ struct HistoryTests {
         previewSurface.unlockFocus()
         text.autoDownload = false
         text.visibleCards.remove(pending)
+        // The hourglass turns in a layer that goes away with the card and
+        // never starts over.
+        sample.state = 2
+        let arriving = HistoryMedia(sample, key: 83, ink: .black, dim: .gray, accent: .green)
+        previewSurface.lockFocusFlipped(true)
+        arriving.paint(area, in: text)
+        previewSurface.unlockFocus()
+        check(arriving.waits.count == (text.layer == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 1))
+        arriving.releasePreview()
+        check(arriving.waits.isEmpty)
+        text.visibleCards.remove(arriving)
+        let parent = CALayer()
+        var glass: HistoryWait? = HistoryWait()
+        glass!.place(NSPoint(x: 20, y: 30), color: .white, in: parent, scale: 2)
+        let turning = glass!.layer.animation(forKey: "turn")
+        glass!.place(NSPoint(x: 40, y: 30), color: .white, in: parent, scale: 2)
+        check(turning != nil && glass!.layer.animation(forKey: "turn") === turning)
+        check(parent.sublayers?.count == 1 && glass!.layer.position.x == 40 && glass!.layer.contents != nil)
+        glass = nil
+        check(parent.sublayers?.isEmpty != false)
         let photo = card(10)
         let audio = card(20)
         check(photo.kind == .photo && audio.kind == .audio && card(30).kind == .file)
@@ -752,6 +772,13 @@ struct HistoryTests {
         // Recenter in both directions. The retained text and its row keys
         // must match a fresh rebuild, including emoji and inline line breaks.
         let original = NSAttributedString(attributedString: text.document)
+        // Read ticks are drawn as one mark, on our own messages only.
+        var marks = [HistoryTick]()
+        original.enumerateAttribute(.attachment, in: NSRange(location: 0, length: original.length)) { value, _, _ in
+            if let mark = (value as? NSTextAttachment)?.attachmentCell as? HistoryTick { marks.append(mark) }
+        }
+        check(marks.count == 40 && marks.allSatisfy { $0.tick == 4 && $0.cellSize().width < 20 })
+        check(!original.string.contains("✓"))
         frame.same_chat = 1
         frame.reuse_start = 30
         frame.reuse_count = 50

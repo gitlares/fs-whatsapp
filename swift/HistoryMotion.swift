@@ -148,3 +148,39 @@ final class HistoryMotion {
         layer?.removeFromSuperlayer()
     }
 }
+
+/// The hourglass of a download. Core Animation turns it over, rests and turns
+/// it again without drawing the message for each frame.
+final class HistoryWait {
+    private static let period = 3.6
+    let layer = CALayer()
+    private var color: NSColor?
+
+    func place(_ center: NSPoint, color: NSColor, in parent: CALayer, scale: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if self.color != color || layer.contentsScale != scale {
+            guard let icon = HistoryMedia.icon("hourglass", color: color) else { return }
+            self.color = color
+            layer.contentsScale = scale
+            layer.contents = icon.layerContents(forContentsScale: scale)
+            layer.bounds.size = icon.size
+        }
+        layer.position = center
+        if layer.superlayer !== parent { parent.addSublayer(layer) }
+        guard layer.animation(forKey: "turn") == nil else { return }
+        let turn = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        turn.values = [0, 0, Double.pi, Double.pi, 2 * Double.pi]
+        turn.keyTimes = [0, 0.25, 0.5, 0.75, 1]
+        turn.timingFunctions = (0..<4).map { _ in CAMediaTimingFunction(name: .easeInEaseOut) }
+        turn.duration = Self.period
+        turn.repeatCount = .infinity
+        turn.isRemovedOnCompletion = false
+        // One clock for all: a row rebuilt halfway through does not start over.
+        turn.timeOffset = CACurrentMediaTime().truncatingRemainder(dividingBy: Self.period)
+        layer.add(turn, forKey: "turn")
+    }
+
+    deinit { layer.removeFromSuperlayer() }
+}
