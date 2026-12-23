@@ -17,12 +17,12 @@ Unzip the download and drag **FS Whats** to Applications. This unofficial alpha 
 
 Already installed? Choose **FS Whats → Check for Updates…** to update through Sparkle.
 
-## Updating from alpha 15
+## Updating from alpha 16
 
 Use the existing app’s **Check for Updates…** command. Sparkle replaces the application bundle. Keep the account data and Keychain entries in place. After the restart, check **About FS Whats** for the new version.
 
 Connected agents keep their permissions. Agents connect only by [starting FS Whats’s MCP command](/agents/). Replace any earlier connection by URL. Documents open inside FS Whats. The button at the top right of the card opens them in another app.
 
-When background mode is enabled, open FS Whats from its menu bar icon. The menu also lets you change startup at login and check for updates.
+While its window is open, FS Whats has its Dock icon and application menu. With **Show in the menu bar** on, closing the window leaves only the menu bar icon: open FS Whats from there. The menu also lets you change startup at login and check for updates.
 
-[Release notes and known limitations](https://github.com/gitlares/fs-whatsapp/releases/tag/fs-whats-v0.1.0-alpha.16)
+[Release notes and known limitations](https://github.com/gitlares/fs-whatsapp/releases/tag/fs-whats-v0.1.0-alpha.17)

@@ -1,5 +1,10 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.17](packaging/release-notes/v0.1.0-alpha.17.md) · Sparkle build 17
+
+- Show the application menu and the Dock icon whenever the window is open. With **Show in the menu bar** on, FS Whats leaves the Dock only once its window is closed.
+- Fix the missing ampersand of **Agents & MCP…** in the application menu.
+
 ## [0.1.0-alpha.16](packaging/release-notes/v0.1.0-alpha.16.md) · Sparkle build 16
 
 - Send one or more contacts, yours included, with **Send contact** in the plus menu. Reply to a message with a contact too.

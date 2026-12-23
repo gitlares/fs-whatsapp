@@ -1097,9 +1097,12 @@ coding agent access to anyone's chats or enable a live integration.
   toggles the window, and clicking the Dock icon shows it. Closing always
   keeps FS Whats running, as other Mac apps do: `App::dock` (a
   `fastframe_tray::Dock`) hears Dock clicks with or without a menu-bar item,
-  and the setting, shown there as **Show in the menu bar**, decides only the
-  item. A hidden start makes the item with `Tray::create_item`, which does
-  not bring FS Whats forward; a window's `attach` makes it otherwise.
+  and the setting, shown there as **Show in the menu bar**, decides the
+  item and whether FS Whats leaves the Dock once its window is closed. An open
+  window always has the Dock icon and the application menu: macOS shows neither
+  for an accessory app (`macos::menu_bar_only`). A hidden start makes the
+  item with `Tray::create_item`, which does not bring FS Whats forward; a
+  window's `attach` makes it otherwise.
   `src/single_instance.rs` claims fastframe-instance's slot in the runtime
   directory (`Slot::at(runtime, "fastsapp")`, so requests and replies stay
   `fastsapp:show` and `fastsapp:ok` for older copies), and a second launch

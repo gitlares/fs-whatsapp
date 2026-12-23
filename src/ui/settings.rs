@@ -794,7 +794,7 @@ fn sections(app: &mut App) -> Vec<Section> {
         translated(locale, "Show in the menu bar"),
         keyed(translated(
             locale,
-            "Keep FS Whats in the menu bar instead of the Dock, even with the window closed. Quit with Ctrl+Q.",
+            "With the window closed, keep FS Whats in the menu bar instead of the Dock. Quit with Ctrl+Q.",
         )),
         |settings| &mut settings.keep_running_in_background,
     );

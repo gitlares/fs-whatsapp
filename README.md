@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 16 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.16/FS-Whats-0.1.0-alpha.16-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 17 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.17/FS-Whats-0.1.0-alpha.17-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -16,12 +16,12 @@ Connect a personal agent using [local MCP access](docs/_guide/agents.md). The se
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 16](packaging/release-notes/v0.1.0-alpha.16.md)
+## [Alpha 17](packaging/release-notes/v0.1.0-alpha.17.md)
 
-- **Send contacts.** Choose **Send contact** in the plus menu to send one or more people to a chat, yourself included.
-- **Share a person.** Open their contact info and choose **Share contact** to send them to up to five chats.
+- **The application menu is back.** FS Whats shows its menu and its Dock icon whenever its window is open.
+- **Out of the way when closed.** With **Show in the menu bar** on, closing the window leaves only the menu bar icon.
 
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.15.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.16.md)
 
 ## Chats, notes and media
 

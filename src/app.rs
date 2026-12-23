@@ -1016,6 +1016,8 @@ impl App {
             return Headless::Quit;
         }
         if self.wants_show {
+            // The menu is back before its window.
+            self.sync_dock();
             return Headless::Show;
         }
         let now = Instant::now();
@@ -2133,6 +2135,19 @@ impl App {
         self.tray_colour_checked = None;
     }
 
+    /// Leaves the Dock only while there is no window. Without a Dock icon
+    /// macOS shows no application menu either, so an open window has both.
+    fn sync_dock(&mut self) {
+        let accessory = self.window_hidden
+            && !self.wants_show
+            && self.tray_shown()
+            && self.settings.keep_running_in_background;
+        if self.tray_accessory != accessory {
+            self.tray_accessory = accessory;
+            crate::macos::menu_bar_only(accessory);
+        }
+    }
+
     /// Offers "Lock FS Whats" in the tray exactly while an app lock password
     /// is set, so setting or removing one changes the menu at once, says the
     /// menu again when the interface's language changes, and makes the item
@@ -2177,11 +2192,7 @@ impl App {
             tray.set_enabled(TRAY_LOGIN, login.is_some());
             self.tray_login = login;
         }
-        let accessory = self.tray_shown() && self.settings.keep_running_in_background;
-        if self.tray_accessory != accessory {
-            self.tray_accessory = accessory;
-            crate::macos::menu_bar_only(accessory);
-        }
+        self.sync_dock();
         self.tray_locale = locale;
         self.sync_tray_colour(Instant::now());
         // The same count as the taskbar's; a new icon only when it shows.
@@ -18100,9 +18111,28 @@ mod tests {
         assert!(!app.try_start_hidden());
     }
 
+    /// An open window has the Dock icon and the application menu, whatever the
+    /// menu bar setting. They are back before the window is.
+    #[test]
+    fn only_a_closed_window_leaves_the_dock() {
+        let mut app = app();
+        app.test_tray_shown = Some(true);
+        app.sync_dock();
+        assert!(!app.tray_accessory);
+        app.window_gone();
+        app.sync_dock();
+        assert!(app.tray_accessory);
+        app.actions.push(Action::ShowWindow);
+        assert_eq!(app.headless_frame(), Headless::Show);
+        assert!(!app.tray_accessory);
+        app.settings.keep_running_in_background = false;
+        app.window_gone();
+        app.sync_dock();
+        assert!(!app.tray_accessory, "nothing else brings the window back");
+    }
+
     /// On macOS the Dock brings a closed window back, so closing it keeps
-    /// FS Whats running with or without a menu-bar item, and the setting
-    /// decides only the item. A hidden start still needs the item: the
+    /// FS Whats running with or without a menu-bar item, whatever the setting. A hidden start still needs the item: the
     /// Dock's reopen handler needs a window made first.
     #[test]
     fn the_dock_keeps_a_closed_app_running_without_a_menu_bar_item() {
