@@ -10,6 +10,11 @@ thread_local! {static EVENTS:RefCell<Vec<Value>>=const{RefCell::new(Vec::new())}
 pub(crate) fn open() {
     EVENTS.with_borrow_mut(|q| q.push(json!({"op":"open"})));
 }
+/// An event as Swift or the system would report it.
+#[cfg(test)]
+pub(super) fn report(v: Value) {
+    EVENTS.with_borrow_mut(|q| q.push(v));
+}
 type Callback = extern "C" fn(*const c_char);
 unsafe extern "C" {
     fn fs_agents_panel(data: *const c_char, callback: Callback);
@@ -25,7 +30,15 @@ extern "C" fn event(data: *const c_char) {
         crate::macos::wake_process();
     }
 }
+#[cfg(test)]
+thread_local! {static SHOWN:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+#[cfg(test)]
+pub(super) fn shown() -> usize {
+    SHOWN.get()
+}
 fn send(v: Value) {
+    #[cfg(test)]
+    SHOWN.set(SHOWN.get() + 1);
     if cfg!(test) {
         return;
     }
@@ -486,6 +499,18 @@ impl State {
             }
             return;
         }
+        // The owner already closed the panel. A status update must not show it
+        // again before its close event has its turn below.
+        let closed = events.iter().rposition(|v| {
+            v["op"] == "close"
+                && self
+                    .connection
+                    .as_ref()
+                    .is_none_or(|p| p.id == field(v, "id"))
+        });
+        if closed.is_some() {
+            self.panel = false;
+        }
         if self.server.as_ref().is_some_and(|s| !s.alive()) {
             self.reset();
         }
@@ -577,7 +602,7 @@ impl State {
         if self.demo_pings.swap(0, Ordering::AcqRel) > 0 {
             self.ping(app);
         }
-        for v in events {
+        for (i, v) in events.into_iter().enumerate() {
             let id = field(&v, "id");
             let mut status = "";
             match field(&v, "op") {
@@ -682,11 +707,15 @@ impl State {
                     self.sync_tunnel(app);
                 }
                 "tunnel_forget" => status = self.forget_tunnel(app),
-                // The panel asks for the first two. The system reports the last.
                 "tunnel_check" | "reconnect" => {
                     self.tunnel_failed = false;
                     if let Some(t) = &self.tunnel {
                         t.retry();
+                    }
+                    // The system reports a reconnection, not the owner. It
+                    // never opens the panel.
+                    if v["op"] == "reconnect" && !self.panel {
+                        continue;
                     }
                 }
                 "tunnel_access" if self.connection.is_none() => {
@@ -721,7 +750,9 @@ impl State {
                 "approve" | "reject" => self.resolve(app, id, v["op"] == "approve"),
                 _ => continue,
             }
-            self.present(app, status)
+            if closed.is_none_or(|at| i > at) {
+                self.present(app, status)
+            }
         }
     }
     /// Runs the tunnel exactly while the owner has it on, configured and

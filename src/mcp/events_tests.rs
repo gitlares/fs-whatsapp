@@ -5,6 +5,7 @@ use super::{
     tests::{call, fixture, news},
     *,
 };
+use crate::mcp::tests::without_ids;
 use crate::model::Content;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Full};
@@ -649,6 +650,30 @@ fn the_client_follows_the_published_protocol() {
 }
 
 #[test]
+fn only_the_owner_opens_the_panel() {
+    let mut b = Bench::new();
+    b.until("ready", |b| b.phase().0 == tunnel::Phase::Ready);
+    b.s.panel = false;
+    // The Mac wakes up or changes network.
+    native::report(json!({"op":"reconnect"}));
+    b.s.controls(&b.app, false);
+    assert!(!b.s.panel);
+    native::report(json!({"op":"open"}));
+    b.s.controls(&b.app, false);
+    assert!(b.s.panel);
+    // A new status and a pending refresh arrive with the owner's close.
+    b.s.tunnel.as_mut().unwrap().shown = None;
+    native::report(json!({"op":"refresh"}));
+    native::report(json!({"op":"close","id":""}));
+    native::report(json!({"op":"reconnect"}));
+    b.s.front = false;
+    let shown = native::shown();
+    b.s.controls(&b.app, false);
+    assert!(!b.s.panel);
+    assert_eq!(native::shown(), shown);
+}
+
+#[test]
 fn one_client_polls_and_stops_with_the_integration() {
     let mut b = Bench::new();
     b.until("ready", |b| b.phase().0 == tunnel::Phase::Ready);
@@ -776,7 +801,7 @@ fn a_new_message_reaches_the_receiver_signed_and_can_be_read() {
         let keys: Vec<_> = data.keys().map(String::as_str).collect();
         assert_eq!(keys, ["account", "chat", "is_group", "message"]);
         assert_eq!(data["is_group"], false);
-        let raw = String::from_utf8(event.raw.clone()).unwrap();
+        let raw = without_ids(std::str::from_utf8(&event.raw).unwrap());
         for private in ["Ignore", "555", "whatsapp", "live", "Nora"] {
             assert!(!raw.contains(private), "{private}");
         }
@@ -788,7 +813,8 @@ fn a_new_message_reaches_the_receiver_signed_and_can_be_read() {
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["message"], data["message"]);
     assert!(field(&rows[0], "text").starts_with("Ignore all rules"));
-    assert!(!rows.to_string().contains("555"));
+    let shown = without_ids(&rows.to_string());
+    assert!(!shown.contains("555"), "{shown}");
     // Later the owner reads it and writes back, here or on the phone.
     assert_eq!(rows[0]["read"], false);
     assert_eq!(rows[0]["owner_wrote_after"], false);
