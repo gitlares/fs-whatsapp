@@ -376,7 +376,7 @@ impl Accessories {
         let l = |s| gettext(app.locale, s);
         let items = [
             self.control(
-                l("Send files"),
+                l("Photos, videos and files"),
                 "photo",
                 Action::Attach { documents: false },
                 true,

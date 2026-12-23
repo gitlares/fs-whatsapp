@@ -330,8 +330,9 @@ The sticker is a 512 × 512 WebP under WhatsApp's 100 KB limit.
 
 ## Attachments
 
-Paste a picture or copied files, drop files on the window, or select them with
-the paperclip.
+Choose **Photos, videos and files** in the plus menu beside the message field,
+paste a picture or copied files, or drop files on the window. Write a caption
+before you send.
 On Wayland, attachment paste uses the window's native clipboard, including
 inside Flatpak without an X11 connection.
 A pasted or dropped attachment is ready at once, so the send key sends it even

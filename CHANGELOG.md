@@ -1,5 +1,9 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.18](packaging/release-notes/v0.1.0-alpha.18.md) · Sparkle build 18
+
+- Rename **Send files** in the plus menu to **Photos, videos and files**, so it is clear where to attach a photo or video and write a caption.
+
 ## [0.1.0-alpha.17](packaging/release-notes/v0.1.0-alpha.17.md) · Sparkle build 17
 
 - Show the application menu and the Dock icon whenever the window is open. With **Show in the menu bar** on, FS Whats leaves the Dock only once its window is closed.
