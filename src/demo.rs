@@ -3433,6 +3433,12 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.dialog = app.open_chat.clone().map(Dialog::SendLocation);
                 app.location_draft = "-23.5505, -46.6333".into();
             }
+            // The contact sheets: people for this chat, and chats for a person.
+            "send-contact" => {
+                app.dialog = app.open_chat.clone().map(Dialog::SendContacts);
+                app.share_picked = app.contacts.keys().take(1).cloned().collect();
+            }
+            "share-contact" => app.dialog = app.open_chat.clone().map(Dialog::ShareContact),
             "shortcuts" => app.dialog = Some(Dialog::Shortcuts),
             "about" => app.dialog = Some(Dialog::About),
             "failed" => {

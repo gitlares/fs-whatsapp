@@ -241,6 +241,11 @@ pub enum Command {
         longitude: f64,
         quoting: Option<crate::model::ReplyTarget>,
     },
+    SendContacts {
+        chat: ChatId,
+        people: Vec<crate::model::SharedPerson>,
+        quoting: Option<crate::model::ReplyTarget>,
+    },
     ReplyInteractive {
         chat: ChatId,
         message: String,
@@ -1921,6 +1926,8 @@ pub enum Unsent {
         latitude: f64,
         longitude: f64,
     },
+    /// The people a contact message was to send.
+    Contacts(Vec<crate::model::SharedPerson>),
     Voice(Vec<f32>),
     Files {
         paths: Vec<PathBuf>,

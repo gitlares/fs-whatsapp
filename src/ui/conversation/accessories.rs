@@ -395,6 +395,12 @@ impl Accessories {
                 true,
             ),
             self.control(
+                l("Send contact"),
+                "person.crop.circle",
+                Action::ShowDialog(Dialog::SendContacts(chat.id.clone())),
+                true,
+            ),
+            self.control(
                 l("Create poll"),
                 "chart.bar",
                 Action::ShowDialog(Dialog::CreatePoll(chat.id.clone())),

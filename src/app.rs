@@ -2612,6 +2612,8 @@ impl App {
             Some(
                 Dialog::CreatePoll(chat)
                     | Dialog::SendLocation(chat)
+                    | Dialog::SendContacts(chat)
+                    | Dialog::ShareContact(chat)
                     | Dialog::ConfirmDeleteChat(chat)
                     | Dialog::ConfirmClearChat(chat)
             ) if chat == id
@@ -6090,6 +6092,17 @@ impl App {
                     self.restore_text(&chat, spot);
                 }
             }
+            // As with a location, the sheet only comes back over its own chat.
+            Unsent::Contacts(people) => {
+                if open && self.dialog.is_none() && reason != Refusal::Blocked {
+                    self.share_search.clear();
+                    self.share_picked = people
+                        .iter()
+                        .map(|person| format!("{}@s.whatsapp.net", person.phone))
+                        .collect();
+                    self.dialog = Some(Dialog::SendContacts(chat));
+                }
+            }
             Unsent::Voice(samples) => {
                 self.unsent_voice = Some((chat, samples));
                 self.focus_composer = open;
@@ -7035,6 +7048,19 @@ impl App {
         self.follow_outgoing();
     }
 
+    /// The names and numbers to send for these people. Someone known only by a
+    /// privacy id has no number to share.
+    fn shared_people(&self, ids: &[String]) -> Vec<crate::model::SharedPerson> {
+        ids.iter()
+            .filter_map(|id| {
+                Some(crate::model::SharedPerson {
+                    name: self.mention_name(id).trim_start_matches('~').to_owned(),
+                    phone: crate::model::phone_of(id)?.to_owned(),
+                })
+            })
+            .collect()
+    }
+
     /// Dispatches composed text with its explicit quote target and restores it on refusal.
     fn send_text(
         &mut self,
@@ -7738,6 +7764,9 @@ impl App {
             Action::SendText { chat, quoting, .. } | Action::SendLocation { chat, quoting, .. } => {
                 Some((chat.as_str(), quoting.as_ref()))
             }
+            Action::SendContacts { chats, quoting, .. } => {
+                chats.first().map(|chat| (chat.as_str(), quoting.as_ref()))
+            }
             Action::SendPending { chat, .. } => Some((chat.as_str(), self.reply_to.as_ref())),
             Action::SendGif(_) | Action::SendSticker(_) | Action::MakeSticker { send: true } => {
                 self.open_chat
@@ -7763,6 +7792,7 @@ impl App {
                     latitude: *latitude,
                     longitude: *longitude,
                 },
+                Action::SendContacts { people, .. } => Unsent::Contacts(self.shared_people(people)),
                 _ => Unsent::Text(String::new()),
             };
             self.send_refused(chat, Some(target), unsent, Refusal::QuoteUnavailable);
@@ -8134,6 +8164,53 @@ impl App {
                 self.send_location(chat, latitude, longitude, quoting);
                 self.reply_to = None;
                 self.location_draft.clear();
+                self.dialog = None;
+            }
+            Action::ToggleShare(id) => {
+                let limit = match self.dialog {
+                    Some(Dialog::ShareContact(_)) => crate::model::FORWARD_LIMIT,
+                    Some(Dialog::SendContacts(_)) => usize::MAX,
+                    _ => return,
+                };
+                if self.share_picked.contains(&id) {
+                    self.share_picked.retain(|picked| picked != &id);
+                } else if self.share_picked.len() < limit {
+                    self.share_picked.push(id);
+                }
+            }
+            Action::SendContacts {
+                mut chats,
+                people,
+                quoting,
+            } => {
+                let people = self.shared_people(&people);
+                if matches!(self.dialog, Some(Dialog::ShareContact(_))) {
+                    let count = chats.len();
+                    chats.retain(|chat| crate::ui::share_contact::takes_contacts(self, chat));
+                    if chats.len() != count {
+                        self.toast_error(
+                            crate::i18n::gettext(
+                                self.locale,
+                                "A selected chat is no longer writable",
+                            )
+                            .into_owned(),
+                        );
+                    }
+                } else {
+                    self.reply_to = None;
+                }
+                if !people.is_empty() {
+                    for chat in chats {
+                        self.backend.send(Command::SendContacts {
+                            chat,
+                            people: people.clone(),
+                            quoting: quoting.clone(),
+                        });
+                    }
+                    self.follow_outgoing();
+                }
+                self.share_search.clear();
+                self.share_picked.clear();
                 self.dialog = None;
             }
             Action::RefreshPoll { chat, message } => {
@@ -9738,6 +9815,10 @@ impl App {
                 }
                 if matches!(&dialog, Dialog::SendLocation(_)) {
                     self.location_draft.clear();
+                }
+                if matches!(&dialog, Dialog::SendContacts(_) | Dialog::ShareContact(_)) {
+                    self.share_search.clear();
+                    self.share_picked.clear();
                 }
                 if let Dialog::Forward { chat, messages } = &dialog {
                     self.forward_search.clear();

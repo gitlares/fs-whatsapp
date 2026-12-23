@@ -143,6 +143,11 @@ impl Worker {
                     longitude,
                 },
             ),
+            Command::SendContacts {
+                chat,
+                people,
+                quoting,
+            } => (chat, quoting, Unsent::Contacts(people)),
             Command::SendAttachment { chat, .. } => (chat, None, Unsent::Gif),
             Command::SendFiles {
                 chat,
@@ -374,6 +379,18 @@ mod tests {
                 latitude: 1.25,
                 longitude: 2.5,
             },
+        ));
+        let people = vec![crate::model::SharedPerson {
+            name: "Ana".into(),
+            phone: "15550100001".into(),
+        }];
+        sends.push((
+            Command::SendContacts {
+                chat: peer.into(),
+                people: people.clone(),
+                quoting: quoting.clone(),
+            },
+            Unsent::Contacts(people),
         ));
         for (command, expected) in sends {
             worker.handle_command(command).await;

@@ -22,6 +22,7 @@ pub mod list_nav;
 pub mod locations;
 pub mod lock;
 pub mod login;
+pub mod share_contact;
 
 pub mod message_info;
 pub mod native_dialogs;

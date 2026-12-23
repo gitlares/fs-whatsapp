@@ -18,6 +18,7 @@ src/ui/conversation/editor.rs
 src/ui/dialogs.rs
 src/ui/locations.rs
 src/ui/settings.rs
+src/ui/share_contact.rs
 src/ui/updates.rs
 src/ui/call.rs
 src/ui/calls.rs

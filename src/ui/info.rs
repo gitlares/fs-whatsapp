@@ -7,7 +7,7 @@ mod pages;
 
 use crate::app::{App, InfoFocus};
 use crate::i18n::gettext;
-use crate::model::{Action, ChatMedia, Content, InfoView, MediaTab};
+use crate::model::{Action, ChatMedia, Content, Dialog, InfoView, MediaTab};
 use serde_json::json;
 
 const MEMBERS_SHOWN: usize = 10;
@@ -232,6 +232,11 @@ fn action_buttons(
             "doc.on.doc",
             crate::i18n::gettext(locale, "Copy number").into_owned(),
             vec![Action::CopyText(format!("+{phone}"))],
+        ));
+        buttons.push((
+            "square.and.arrow.up",
+            crate::i18n::gettext(locale, "Share contact").into_owned(),
+            vec![Action::ShowDialog(Dialog::ShareContact(id.to_owned()))],
         ));
     }
     if shown.has_chat {

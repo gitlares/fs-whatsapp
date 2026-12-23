@@ -1,5 +1,10 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.16](packaging/release-notes/v0.1.0-alpha.16.md) · Sparkle build 16
+
+- Send one or more contacts, yours included, with **Send contact** in the plus menu. Reply to a message with a contact too.
+- Share a person with up to five chats with **Share contact** in their contact info.
+
 ## [0.1.0-alpha.15](packaging/release-notes/v0.1.0-alpha.15.md) · Sparkle build 15
 
 - Send photos, videos, GIFs and files from ChatGPT with `send_media`, under the new **Send photos, videos and files** permission. Existing clients do not gain it.

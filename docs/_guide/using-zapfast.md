@@ -473,6 +473,14 @@ it again. A live-location share shows the position this linked device received;
 WhatsApp sends later positions only to the phone. ZapFast marks when newer
 positions are available there, but cannot follow the moving location here.
 
+## Contacts in a chat
+
+**Send contact** in the plus menu beside the message field sends one or more
+people's names and numbers, yours included. To send one person to several chats,
+open their contact info and choose **Share contact**. It goes to up to five chats
+at a time. The name sent is the one you see in FS Whats. Someone whose number
+WhatsApp hides cannot be shared.
+
 ## Locations
 
 **Send location** in the plus menu beside the message field opens a dialog that

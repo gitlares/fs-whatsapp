@@ -44,6 +44,9 @@ pub struct Account {
     pub poll_draft: PollDraft,
     /// What the location dialog has to read, cleared when it opens.
     pub location_draft: String,
+    /// The contact sheets: the search, and the people or chats checked.
+    pub share_search: String,
+    pub share_picked: Vec<String>,
     pub contact_edit: Option<(String, String)>,
     pub new_contact_phone: String,
     pub new_contact_name: String,
@@ -154,6 +157,8 @@ impl Account {
             sticker_link: String::new(),
             poll_draft: Default::default(),
             location_draft: String::new(),
+            share_search: String::new(),
+            share_picked: Vec::new(),
             contact_edit: None,
             new_contact_phone: String::new(),
             new_contact_name: String::new(),

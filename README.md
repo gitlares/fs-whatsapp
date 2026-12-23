@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 15 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.15/FS-Whats-0.1.0-alpha.15-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 16 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.16/FS-Whats-0.1.0-alpha.16-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -16,14 +16,12 @@ Connect a personal agent using [local MCP access](docs/_guide/agents.md). The se
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 15](packaging/release-notes/v0.1.0-alpha.15.md)
+## [Alpha 16](packaging/release-notes/v0.1.0-alpha.16.md)
 
-- **Send photos, videos, GIFs and files from ChatGPT.** Add the file to your conversation and say who gets it. Off by default, with its own permission.
-- **Let agents see profile photos.** With its own permission, an agent can look at the picture of a contact or group you authorized.
-- **A simpler Agents & MCP window.** It is in English, groups permissions by task and no longer gets lost behind your chats.
-- **Paste from the right-click menu.** It now attaches copied pictures and files too.
+- **Send contacts.** Choose **Send contact** in the plus menu to send one or more people to a chat, yourself included.
+- **Share a person.** Open their contact info and choose **Share contact** to send them to up to five chats.
 
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.14.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.15.md)
 
 ## Chats, notes and media
 

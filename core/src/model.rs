@@ -747,6 +747,13 @@ pub fn phone_of(id: &str) -> Option<&str> {
     (server == "s.whatsapp.net" && user.chars().all(|c| c.is_ascii_digit())).then_some(user)
 }
 
+/// Someone whose contact is sent: the name shown and the number in digits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedPerson {
+    pub name: String,
+    pub phone: String,
+}
+
 /// Outgoing-message delivery state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2913,6 +2920,10 @@ pub enum Dialog {
     CreatePoll(ChatId),
     /// Picks the spot to send, from coordinates or a map link.
     SendLocation(ChatId),
+    /// Picks the contacts to send to this chat.
+    SendContacts(ChatId),
+    /// Picks the chats to send this person's contact to.
+    ShareContact(String),
     PollResults {
         chat: ChatId,
         message: String,
@@ -3274,6 +3285,14 @@ pub enum Action {
         latitude: f64,
         longitude: f64,
         /// Quoted message, in this chat or, for a private reply, in its group.
+        quoting: Option<ReplyTarget>,
+    },
+    /// Checks or unchecks a row of the contact sheets.
+    ToggleShare(String),
+    /// Sends these people's contacts, in one message, to each chat.
+    SendContacts {
+        chats: Vec<ChatId>,
+        people: Vec<String>,
         quoting: Option<ReplyTarget>,
     },
     ReplyInteractive {

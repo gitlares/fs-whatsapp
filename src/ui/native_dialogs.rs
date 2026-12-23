@@ -41,6 +41,8 @@ pub(crate) fn native(dialog: &Dialog) -> bool {
             | Dialog::CreatePoll(_)
             | Dialog::PollResults { .. }
             | Dialog::SendLocation(_)
+            | Dialog::SendContacts(_)
+            | Dialog::ShareContact(_)
             | Dialog::BlockedContacts
             | Dialog::MessageInfo { .. }
             | Dialog::ExportChat { .. }
@@ -193,6 +195,9 @@ fn spec(app: &mut App) -> Option<Spec> {
         Dialog::CreatePoll(_) => super::polls::create(app, key),
         Dialog::PollResults { chat, message } => super::polls::results(app, key, &chat, &message),
         Dialog::SendLocation(_) => super::locations::spec(app, key),
+        Dialog::SendContacts(_) | Dialog::ShareContact(_) => {
+            super::share_contact::spec(app, key, &dialog)
+        }
         Dialog::BlockedContacts => super::blocking::spec(app, key),
         Dialog::MessageInfo {chat, message} => super::message_info::spec(app, key, &chat, &message),
         Dialog::ExportChat {chat, include_media} => super::chat_export::spec(app, key, &chat, include_media),
@@ -882,6 +887,9 @@ fn mirror(app: &mut App, dialog: &Dialog, event: &Event) {
         }
         Dialog::NewChat => app.new_chat_search = event.search.clone(),
         Dialog::Forward { .. } => app.forward_search = event.search.clone(),
+        Dialog::SendContacts(_) | Dialog::ShareContact(_) => {
+            app.share_search = event.search.clone();
+        }
         _ => {}
     }
 }
@@ -971,6 +979,8 @@ pub(super) fn answer(app: &mut App, dialog: &Dialog, event: &Event) {
             } else if matches!(dialog, Dialog::Forward { .. }) {
                 app.actions
                     .push(Action::ToggleForwardRecipient(event.row.clone()));
+            } else if matches!(dialog, Dialog::SendContacts(_) | Dialog::ShareContact(_)) {
+                app.actions.push(Action::ToggleShare(event.row.clone()));
             }
         }
         "button" => press(app, dialog, event.index),
@@ -1027,6 +1037,9 @@ fn press(app: &mut App, dialog: &Dialog, index: usize) {
             _ => app.actions.push(Action::CloseDialog),
         },
         Dialog::SendLocation(chat) => super::locations::press(app, chat, index),
+        Dialog::SendContacts(_) | Dialog::ShareContact(_) => {
+            super::share_contact::press(app, dialog, index);
+        }
         Dialog::BlockedContacts if index == 1 => {
             if app.blocklist.failed && app.is_connected() {
                 app.actions.push(Action::FetchBlocklist);

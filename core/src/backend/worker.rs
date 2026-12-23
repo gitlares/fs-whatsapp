@@ -8103,6 +8103,7 @@ impl Worker {
             | Command::SendGif { chat, .. }
             | Command::SendAttachment { chat, .. }
             | Command::SendLocation { chat, .. }
+            | Command::SendContacts { chat, .. }
             | Command::CreatePoll { chat, .. } => Some(chat),
             // A batch goes to every recipient or to none of them.
             Command::Forward { to_chats, .. } => to_chats
@@ -8272,6 +8273,11 @@ impl Worker {
                 longitude,
                 quoting,
             } => self.send_location(chat, latitude, longitude, quoting),
+            Command::SendContacts {
+                chat,
+                people,
+                quoting,
+            } => self.send_contacts(chat, people, quoting),
             Command::ReplyInteractive {
                 chat,
                 message,
@@ -10907,6 +10913,63 @@ impl Worker {
                 name: None,
                 address: None,
             },
+            status: Delivery::Pending,
+            delivered_at: None,
+            read_at: None,
+            quoted: shown,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        self.store_message(row, Some(message.encode_to_vec()), None);
+        tokio::spawn(send_outgoing(
+            client,
+            self.commands.clone(),
+            chat,
+            jid,
+            id,
+            message,
+            expiration,
+            None,
+        ));
+    }
+
+    fn send_contacts(
+        &mut self,
+        chat: ChatId,
+        people: Vec<crate::model::SharedPerson>,
+        quoting: Option<crate::model::ReplyTarget>,
+    ) {
+        let unsent = || Unsent::Contacts(people.clone());
+        let (context, shown) = match self.quote_target(&chat, quoting.as_ref()) {
+            Ok(Some((context, shown))) => (Some(context), Some(shown)),
+            Ok(None) => (None, None),
+            Err(reason) => {
+                self.refuse(chat, quoting, unsent(), reason);
+                return;
+            }
+        };
+        let (Some(client), Some(jid)) = (self.connected_client(), Self::jid_of(&chat)) else {
+            self.refuse(chat, quoting, unsent(), Refusal::Offline);
+            return;
+        };
+        let mut message = outgoing_contacts(&people, context);
+        let Some(content) = classify(&message) else {
+            return;
+        };
+        let expiration = self.apply_ephemeral(&chat, &mut message);
+        let id = client.generate_message_id().into_string();
+        let row = Message {
+            id: id.clone(),
+            chat: chat.clone(),
+            sender: self.me(),
+            sender_name: None,
+            from_me: true,
+            timestamp: crate::util::now(),
+            content,
             status: Delivery::Pending,
             delivered_at: None,
             read_at: None,
@@ -14260,6 +14323,46 @@ fn outgoing_location(
     location.degrees_latitude = Some(latitude);
     location.degrees_longitude = Some(longitude);
     message.location_message = MessageField::some(location);
+    if let Some(context) = context {
+        let _ = message.set_context_info(context);
+    }
+    message
+}
+
+/// One card as the phone writes it: `waid` is what makes the number open a
+/// chat on the other side.
+fn contact_card(person: &crate::model::SharedPerson) -> wa::message::ContactMessage {
+    let mut name = String::with_capacity(person.name.len());
+    for c in person.name.trim().chars() {
+        match c {
+            '\\' | ',' | ';' => name.extend(['\\', c]),
+            c if c.is_control() => name.push(' '),
+            c => name.push(c),
+        }
+    }
+    let mut card = wa::message::ContactMessage::default();
+    card.display_name = Some(person.name.trim().to_owned());
+    card.vcard = Some(format!(
+        "BEGIN:VCARD\nVERSION:3.0\nN:;{name};;;\nFN:{name}\nTEL;type=CELL;waid={}:{}\nEND:VCARD",
+        person.phone,
+        crate::util::phone(&person.phone)
+    ));
+    card
+}
+
+fn outgoing_contacts(
+    people: &[crate::model::SharedPerson],
+    context: Option<wa::ContextInfo>,
+) -> wa::Message {
+    let mut message = wa::Message::default();
+    if let [person] = people {
+        message.contact_message = MessageField::some(contact_card(person));
+    } else {
+        let mut list = wa::message::ContactsArrayMessage::default();
+        list.display_name = Some(format!("{} contacts", people.len()));
+        list.contacts = people.iter().map(contact_card).collect();
+        message.contacts_array_message = MessageField::some(list);
+    }
     if let Some(context) = context {
         let _ = message.set_context_info(context);
     }
@@ -20704,6 +20807,33 @@ mod tests {
         );
         let context = context_of(&message).expect("location context");
         assert_eq!(context.stanza_id.as_deref(), Some("quoted"));
+    }
+
+    #[test]
+    fn sent_contacts_are_cards_the_other_side_can_open() {
+        let person = |name: &str, phone: &str| crate::model::SharedPerson {
+            name: name.into(),
+            phone: phone.into(),
+        };
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some("quoted".to_owned());
+        let one = outgoing_contacts(&[person("Ana; López\nX", "15550100001")], Some(context));
+        assert_eq!(
+            context_of(&one).unwrap().stanza_id.as_deref(),
+            Some("quoted")
+        );
+        let card = one.contact_message.as_option().unwrap();
+        let vcard = card.vcard.as_deref().unwrap();
+        assert!(vcard.contains("\nFN:Ana\\; López X\n"), "{vcard}");
+        assert!(vcard.contains("waid=15550100001:+1"), "{vcard}");
+        let two = outgoing_contacts(
+            &[person("Ana", "15550100001"), person("Ben", "15550100002")],
+            None,
+        );
+        assert!(
+            matches!(classify(&two), Some(Content::Contact { display_name, vcard })
+            if display_name == "2 contacts" && vcard.matches("BEGIN:VCARD").count() == 2)
+        );
     }
 
     #[tokio::test]

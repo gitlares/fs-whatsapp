@@ -52,7 +52,8 @@ int main(void) {
         [text paste:nil];
         expect(pictures == 3 && [text.string isEqualToString:@"celda\ndos"], "a file is attached");
         [board clearContents];
-        expect(![text validateMenuItem:item], "an empty clipboard offers nothing");
+        // Not through the menu: AppKit would look at the real clipboard.
+        expect(!FSBoardAttaches(board), "an empty clipboard attaches nothing");
         text.editable = NO;
         copy(nil, nil, YES);
         expect(![text validateMenuItem:item], "a read-only field offers nothing");
