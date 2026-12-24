@@ -14,11 +14,33 @@ private final class MessageMenuTarget: NSObject {
 // NSTextView handles it, then open the native menu after layout returns.
 final class SwiftHistoryMenu: HistoryMenuHost, @unchecked Sendable {
     private var point: NSPoint?
+    private var press: NSEvent?
+
+    // Near an edge of the screen AppKit slides the menu under the pointer, and
+    // the release that ends this click would choose whatever row lies there.
+    // Take that release first. A button still held opens the menu anyway.
+    private func finishPress() -> NSEvent? {
+        guard let press else { return nil }
+        let right = press.type == .rightMouseDown
+        let release: NSEvent.EventTypeMask = right ? .rightMouseUp : .leftMouseUp
+        let button = right ? 2 : 1
+        let deadline = Date(timeIntervalSinceNow: 0.2)
+        while NSApp.nextEvent(matching: release, until: .distantPast, inMode: .eventTracking,
+                              dequeue: true) == nil {
+            guard NSEvent.pressedMouseButtons & button != 0 else { return nil }
+            if NSApp.nextEvent(matching: release, until: min(deadline, Date(timeIntervalSinceNow: 0.02)),
+                               inMode: .eventTracking, dequeue: true) != nil { return nil }
+            if deadline.timeIntervalSinceNow <= 0 { return press }
+        }
+        return nil
+    }
 
     func rememberClick() {
+        press = nil
         if let event = NSApp.currentEvent, let window = event.window,
            event.type == .rightMouseDown || event.type == .leftMouseDown {
             point = window.convertPoint(toScreen: event.locationInWindow)
+            press = event
         } else {
             point = NSEvent.mouseLocation
         }
@@ -40,7 +62,7 @@ final class SwiftHistoryMenu: HistoryMenuHost, @unchecked Sendable {
     }
 
     func choose(items: [HistoryMenuItem], probe: Bool) -> UInt32? {
-        defer { point = nil }
+        defer { point = nil; press = nil }
         guard let point = point ?? NSApp.keyWindow?.contentView.flatMap(keyboardPoint(in:)),
               !items.isEmpty else { return nil }
         let target = MessageMenuTarget()
@@ -63,7 +85,11 @@ final class SwiftHistoryMenu: HistoryMenuHost, @unchecked Sendable {
                 menu?.cancelTracking()
             }
         }
-        menu.popUp(positioning: nil, at: point, in: nil)
+        if let held = finishPress(), let view = held.window?.contentView {
+            NSMenu.popUpContextMenu(menu, with: held, for: view)
+        } else {
+            menu.popUp(positioning: nil, at: point, in: nil)
+        }
         return target.choice
     }
 }

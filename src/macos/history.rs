@@ -1736,7 +1736,7 @@ mod native {
     /// and an entry without an action is shown unavailable.
     fn message_menu(app: &App, chat: &str, id: &str) -> Option<MenuEntries> {
         use crate::i18n::gettext;
-        use crate::model::{Action, Content};
+        use crate::model::{Action, Content, Delivery};
         let message = app
             .conversations
             .get(chat)?
@@ -1812,8 +1812,26 @@ mod native {
                 entries.push((label("Select"), Some(Action::SelectMessage(id.to_owned()))));
             }
         }
+        if app.can_edit(message) {
+            entries.push((label("Edit"), Some(Action::Edit(id.to_owned()))));
+        }
+        if message.from_me
+            && !revoked
+            && !matches!(
+                message.status,
+                Delivery::None | Delivery::Pending | Delivery::Failed
+            )
+        {
+            entries.push((
+                label("Message info"),
+                Some(Action::ShowDialog(crate::model::Dialog::MessageInfo {
+                    chat: chat.to_owned(),
+                    message: id.to_owned(),
+                })),
+            ));
+        }
         entries.push((String::new(), None));
-        if message.from_me && !revoked {
+        if app.can_revoke(message) {
             entries.push((
                 label("Delete for everyone"),
                 Some(Action::ShowDialog(
@@ -1923,6 +1941,70 @@ mod native {
                 .iter()
                 .all(|(name, _)| name != &title)
         );
+    }
+
+    #[test]
+    fn our_own_message_menu_edits_and_shows_info_only_while_it_can() {
+        use crate::model::{Action, Content, Delivery, Dialog};
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat = "15550100001@s.whatsapp.net".to_owned();
+        app.chats
+            .push(crate::model::Chat::new(chat.clone(), "Ana".into()));
+        app.conversations.entry(chat.clone()).or_default();
+        let mut message = crate::model::Message {
+            id: "mine".into(),
+            chat: chat.clone(),
+            sender: chat.clone(),
+            sender_name: None,
+            from_me: true,
+            timestamp: 0,
+            content: Content::text(""),
+            status: Delivery::Read,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        message.id = "mine".into();
+        message.from_me = true;
+        message.status = Delivery::Read;
+        message.content = Content::text("On my way");
+        message.timestamp = crate::util::now();
+        let titles = |app: &mut crate::app::App, message: &crate::model::Message| {
+            let all = &mut app.conversations.get_mut(&chat).unwrap().messages;
+            all.retain(|m| m.id != "mine");
+            all.push(message.clone());
+            message_menu(app, &chat, "mine").unwrap()
+        };
+        let has = |menu: &MenuEntries, title: &str| menu.iter().any(|(t, _)| t == title);
+        let menu = titles(&mut app, &message);
+        assert!(
+            menu.iter()
+                .any(|(t, a)| t == "Edit" && matches!(a, Some(Action::Edit(id)) if id == "mine"))
+        );
+        assert!(menu.iter().any(|(_, a)| matches!(a,
+            Some(Action::ShowDialog(Dialog::MessageInfo { message, .. })) if message == "mine")));
+        assert!(has(&menu, "Delete for everyone"));
+        message.timestamp -= crate::app::EDIT_WINDOW.as_secs() as i64 + 5;
+        let menu = titles(&mut app, &message);
+        assert!(!has(&menu, "Edit") && has(&menu, "Delete for everyone"));
+        message.timestamp -= crate::app::REVOKE_WINDOW.as_secs() as i64;
+        message.status = Delivery::Pending;
+        let menu = titles(&mut app, &message);
+        assert!(!has(&menu, "Delete for everyone") && !has(&menu, "Message info"));
+        message.from_me = false;
+        message.timestamp = crate::util::now();
+        let menu = titles(&mut app, &message);
+        assert!(!has(&menu, "Edit") && !has(&menu, "Message info"));
     }
 
     #[test]
