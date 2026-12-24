@@ -1,7 +1,7 @@
-current: v0.1.0-alpha.19
+current: v0.1.0-alpha.20
 items:
-  - id: v0.1.0-alpha.19
-    title: v0.1.0-alpha.19
+  - id: v0.1.0-alpha.20
+    title: v0.1.0-alpha.20
     url: /download/
   - title: Changelog
     url: https://github.com/gitlares/fs-whatsapp/blob/main/CHANGELOG.md

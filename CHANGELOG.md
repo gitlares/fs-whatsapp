@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.20](packaging/release-notes/v0.1.0-alpha.20.md) · Sparkle build 20
+
+- Write a message now and send it later with **Schedule message…** in the plus menu. The calendar in the rail lists what is waiting and what was sent, delivered, read or missed, and lets you change, send or delete what has not gone out. Search it, or show only waiting, sent or missed messages.
+- Keep a message's right-click menu open when the mouse button is released near the edge of the screen.
+- Bring back **Edit** and **Message info** in the menu of your own messages, and offer **Delete for everyone** only while WhatsApp allows it.
+
 ## [0.1.0-alpha.19](packaging/release-notes/v0.1.0-alpha.19.md) · Sparkle build 19
 
 - Keep the **Agents & MCP** window closed when the Mac wakes up or changes network. It still opens when an agent asks for permission.
