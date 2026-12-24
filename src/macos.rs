@@ -265,6 +265,11 @@ fn build_menu(locale: crate::i18n::Locale) -> tray_icon::menu::Result<Menu> {
             gettext(locale, "New Chat…").as_ref(),
             Some("Super+KeyN"),
         ),
+        &item(
+            "scheduled",
+            gettext(locale, "Scheduled messages").as_ref(),
+            None,
+        ),
         &Native::separator(),
         &item(
             "close",
@@ -473,6 +478,7 @@ fn action(id: &str) -> Option<Action> {
         "about" => Action::ShowDialog(Dialog::About),
         "settings" => Action::Open(Page::Settings),
         "new" => Action::ShowDialog(Dialog::NewChat),
+        "scheduled" => Action::Open(Page::Scheduled),
         "close" => Action::CloseWindow,
         "quit" => Action::Quit,
         "zoom-in" => Action::ZoomBy(0.1),

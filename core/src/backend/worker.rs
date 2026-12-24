@@ -63,6 +63,7 @@ mod new_group;
 mod poll_history;
 mod polls;
 mod prefetch;
+mod scheduled;
 mod star_recovery;
 mod statuses;
 mod sticker_pace;
@@ -1573,6 +1574,7 @@ pub async fn run(
                 worker.pump_poll_votes();
                 worker.pump_poll_history();
                 worker.pump_prefetch();
+                worker.pump_scheduled();
                 worker.expire_timer_acks();
                 worker.prune_waiting_receipts();
                 worker.reconcile_call().await;
@@ -8265,7 +8267,9 @@ impl Worker {
                 quoting,
                 mentions,
                 preview,
-            } => self.send_text(chat, text, quoting, mentions, preview),
+            } => {
+                self.send_text(chat, text, quoting, mentions, preview);
+            }
             Command::FetchLinkPreview { url } => self.fetch_link_preview(url),
             Command::SendLocation {
                 chat,
@@ -8467,6 +8471,7 @@ impl Worker {
                     self.emit_chat(&chat);
                 }
             }
+            Command::Scheduled(op) => self.scheduled(op),
             Command::Notes { chat, request, op } => {
                 let result = if self.privacy_ready {
                     self.archive.notes(&chat, op).ok()
@@ -10765,18 +10770,18 @@ impl Worker {
         quoting: Option<crate::model::ReplyTarget>,
         mentions: Vec<String>,
         preview: Option<crate::model::ComposedPreview>,
-    ) {
+    ) -> Option<String> {
         let (context, shown) = match self.quote_target(&chat, quoting.as_ref()) {
             Ok(Some((context, shown))) => (Some(context), Some(shown)),
             Ok(None) => (None, None),
             Err(reason) => {
                 self.refuse(chat, quoting, Unsent::Text(text), reason);
-                return;
+                return None;
             }
         };
         let (Some(client), Some(jid)) = (self.connected_client(), Self::jid_of(&chat)) else {
             self.refuse(chat, quoting, Unsent::Text(text), Refusal::Offline);
-            return;
+            return None;
         };
         let mut mentions = mentions;
         if self.wants_mention_all(&chat, &text) {
@@ -10812,11 +10817,12 @@ impl Worker {
             self.commands.clone(),
             chat,
             jid,
-            id,
+            id.clone(),
             message,
             expiration,
             None,
         ));
+        Some(id)
     }
 
     /// Builds the outgoing body, its stored content and thumbnail. A preview

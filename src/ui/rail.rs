@@ -1,5 +1,5 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
-//! clients have it: Chats, Calls, Updates and Communities at the top;
+//! clients have it: Chats, Calls, Updates, Communities and Scheduled at the top;
 //! Starred, Archived and Locked chats (while there are any), Settings and our
 //! own avatar (the account switcher) at the bottom.
 
@@ -49,11 +49,18 @@ pub enum Destination {
     Archived,
     Locked,
     Settings,
+    Scheduled,
 }
 
 impl Destination {
     /// Every destination, top group first, in the order the rail draws them.
-    pub const TOP: [Self; 4] = [Self::Chats, Self::Calls, Self::Updates, Self::Communities];
+    pub const TOP: [Self; 5] = [
+        Self::Chats,
+        Self::Calls,
+        Self::Updates,
+        Self::Communities,
+        Self::Scheduled,
+    ];
     /// The bottom group, above our avatar; each only while it is offered.
     pub const BOTTOM: [Self; 5] = [
         Self::AllUnread,
@@ -85,6 +92,7 @@ impl Destination {
             Self::Calls => app.page == Page::Calls,
             Self::Updates => app.page == Page::Updates,
             Self::Communities => app.page == Page::Communities,
+            Self::Scheduled => app.page == Page::Scheduled,
             Self::AllUnread => every,
             Self::Starred => app.page == Page::Chats && app.show_starred && !every,
             Self::Archived => chats && app.show_archived,
@@ -144,6 +152,11 @@ impl Destination {
             Self::Communities => {
                 if app.page != Page::Communities {
                     actions.push(Action::Open(Page::Communities));
+                }
+            }
+            Self::Scheduled => {
+                if app.page != Page::Scheduled {
+                    actions.push(Action::Open(Page::Scheduled));
                 }
             }
             Self::AllUnread => {
@@ -332,6 +345,10 @@ fn destination_item(
                 ),
             )
         }
+        Destination::Scheduled => (
+            Icon::Calendar,
+            gettext(app.locale, "Scheduled messages").into_owned(),
+        ),
         Destination::AllUnread => {
             // As the app icon counts them: a muted number's chats stay out.
             badge = app.unread_chat_count_everywhere();
@@ -505,6 +522,7 @@ mod tests {
                 Destination::Calls,
                 Destination::Updates,
                 Destination::Communities,
+                Destination::Scheduled,
                 Destination::AllUnread,
                 Destination::Starred,
                 Destination::Archived,
@@ -523,6 +541,8 @@ mod tests {
         assert_eq!(lit(&app), [Destination::Starred]);
         app.page = Page::Calls;
         assert_eq!(lit(&app), [Destination::Calls]);
+        app.page = Page::Scheduled;
+        assert_eq!(lit(&app), [Destination::Scheduled]);
         app.page = Page::Wallpaper;
         assert_eq!(lit(&app), [Destination::Settings]);
     }
@@ -623,14 +643,14 @@ mod tests {
             .into_iter()
             .chain(Destination::BOTTOM)
             .collect();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 10);
         for destination in &all {
             assert_eq!(Destination::from_id(destination.id()), Some(*destination));
         }
         let mut ids: Vec<_> = all.iter().map(|d| d.id()).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 9, "every destination has its own id");
+        assert_eq!(ids.len(), 10, "every destination has its own id");
         assert_eq!(Destination::from_id(200), None);
     }
 

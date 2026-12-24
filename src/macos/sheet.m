@@ -311,6 +311,7 @@ static NSRect FSSFit(NSSize original, NSRect box) {
 @property (nonatomic, copy) NSString *last;
 @property (nonatomic, strong) NSArray<NSButton *> *buttons;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSTextField *> *fields;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDatePicker *> *dates;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSButton *> *checks;
 @property (nonatomic, strong) NSStackView *accessory;
 @property (nonatomic, strong) NSTextField *errorLabel;
@@ -345,6 +346,8 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     full[@"key"] = self.key ?: @"";
     NSMutableDictionary *values = [NSMutableDictionary new];
     for (NSString *k in self.fields) values[k] = self.fields[k].stringValue ?: @"";
+    for (NSString *k in self.dates)
+        values[k] = [NSString stringWithFormat:@"%lld", (long long)self.dates[k].dateValue.timeIntervalSince1970];
     full[@"fields"] = values;
     if (self.crop) {
         NSRect crop = self.crop.crop;
@@ -364,6 +367,10 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
 
 - (void)removeField:(NSButton *)button {
     [self send:@{@"kind": @"remove", @"row": button.identifier}];
+}
+
+- (void)dateChanged:(NSDatePicker *)picker {
+    [self send:@{@"kind": @"change"}];
 }
 
 - (void)checkChanged:(NSButton *)box {
@@ -413,6 +420,7 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     // accessory so that the wrapped lines match its width.
     if (!form) alert.informativeText = [paragraphs componentsJoinedByString:@"\n\n"];
     self.fields = [NSMutableDictionary new];
+    self.dates = [NSMutableDictionary new];
     self.generations = [NSMutableDictionary new];
     self.checks = [NSMutableDictionary new];
     self.search = nil;
@@ -562,6 +570,19 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             fieldWidth -= 18;
         }
         for (NSDictionary *f in fields) {
+            if ([f[@"date"] boolValue]) {
+                NSDatePicker *date = [[NSDatePicker alloc] initWithFrame:NSMakeRect(0, 0, width, 24)];
+                date.datePickerStyle = NSDatePickerStyleTextFieldAndStepper;
+                date.datePickerElements = NSDatePickerElementFlagYearMonthDay | NSDatePickerElementFlagHourMinute;
+                if (@available(macOS 10.15.4, *)) date.presentsCalendarOverlay = YES;
+                date.dateValue = [NSDate dateWithTimeIntervalSince1970:str(f[@"initial"]).doubleValue];
+                date.target = self;
+                date.action = @selector(dateChanged:);
+                date.accessibilityLabel = str(f[@"placeholder"]);
+                self.dates[str(f[@"id"])] = date;
+                [inputs addArrangedSubview:date];
+                continue;
+            }
             BOOL secure = [f[@"secure"] boolValue];
             NSTextField *field = secure ? [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, width, 24)]
                                         : [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, width, 24)];
@@ -570,6 +591,13 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             field.delegate = self;
             field.usesSingleLineMode = YES;
             field.lineBreakMode = NSLineBreakByTruncatingTail;
+            if ([f[@"multiline"] boolValue]) {
+                field.usesSingleLineMode = NO;
+                field.lineBreakMode = NSLineBreakByWordWrapping;
+                field.cell.wraps = YES;
+                field.cell.scrollable = NO;
+                [field.heightAnchor constraintEqualToConstant:96].active = YES;
+            }
             field.accessibilityLabel = str(f[@"placeholder"]);
             self.fields[str(f[@"id"])] = field;
             self.generations[str(f[@"id"])] = f[@"generation"] ?: @0;
@@ -811,6 +839,7 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     self.search = nil;
     self.buttons = @[];
     self.fields = nil;
+    self.dates = nil;
     self.checks = nil;
     self.last = nil;
     self.key = nil;

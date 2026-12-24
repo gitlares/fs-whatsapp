@@ -275,6 +275,7 @@ pub(crate) fn escape(app: &mut App, composer_focused: bool, search_focused: bool
         || app.page == Page::Calls
         || app.page == Page::Updates
         || app.page == Page::Communities
+        || app.page == Page::Scheduled
     {
         app.actions.push(Action::Open(Page::Chats));
     } else if search_focused || !app.search.is_empty() {
@@ -426,7 +427,9 @@ fn message_command(app: &mut App, key: &str) -> Vec<Action> {
 fn find_action(app: &App) -> Action {
     match app.page {
         Page::Settings => Action::FocusSettingsSearch,
-        Page::Chats | Page::Calls | Page::Communities if app.open_chat.is_some() => {
+        Page::Chats | Page::Calls | Page::Communities | Page::Scheduled
+            if app.open_chat.is_some() =>
+        {
             Action::OpenChatSearch
         }
         _ => Action::FocusSearch,

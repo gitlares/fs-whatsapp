@@ -3434,6 +3434,42 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.location_draft = "-23.5505, -46.6333".into();
             }
             // The contact sheets: people for this chat, and chats for a person.
+            "schedule" | "scheduled" => {
+                use crate::model::{Scheduled, ScheduledState};
+                let chat = app.open_chat.clone().unwrap_or_default();
+                let now = crate::util::now();
+                let row = |id, text: &str, due, state| Scheduled {
+                    id: Some(id),
+                    chat: chat.clone(),
+                    text: text.into(),
+                    mentions: Vec::new(),
+                    due,
+                    state,
+                    message: None,
+                };
+                app.schedules.items = vec![
+                    row(1, "Happy birthday! 🎂", now + 7200, ScheduledState::Waiting),
+                    row(
+                        2,
+                        "Remember the notes",
+                        now + 90_000,
+                        ScheduledState::Waiting,
+                    ),
+                    row(
+                        3,
+                        "The meeting starts in ten minutes",
+                        now - 3600,
+                        ScheduledState::Sent(Some(Delivery::Read)),
+                    ),
+                    row(4, "Good morning", now - 40_000, ScheduledState::Missed),
+                ];
+                if part == "schedule" {
+                    crate::ui::scheduled::open(app, &chat, Some(1));
+                    app.dialog = Some(Dialog::Schedule { chat, id: Some(1) });
+                } else {
+                    app.page = Page::Scheduled;
+                }
+            }
             "send-contact" => {
                 app.dialog = app.open_chat.clone().map(Dialog::SendContacts);
                 app.share_picked = app.contacts.keys().take(1).cloned().collect();

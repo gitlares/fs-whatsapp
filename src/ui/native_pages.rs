@@ -1,4 +1,5 @@
-//! Shared AppKit list snapshots for Calls, Updates and Communities.
+//! Shared AppKit list snapshots for Calls, Updates, Communities and
+//! Scheduled.
 //! The layout host supplies window points and focus. Rows and activation
 //! policy are independent of the layout engine, including in tests.
 use std::path::PathBuf;
@@ -13,6 +14,7 @@ pub(crate) const CALLS: u8 = 1;
 pub(crate) const NEW_CALL: u8 = 4;
 pub(crate) const UPDATES: u8 = 2;
 pub(crate) const COMMUNITIES: u8 = 3;
+pub(crate) const SCHEDULED: u8 = 5;
 
 /// Indexes into the icons the table is handed, as `FSIconCount` in `chat_list.h`.
 pub(crate) mod icon {

@@ -158,7 +158,11 @@ coding agent access to anyone's chats or enable a live integration.
   draft into a send or silently upgrade an existing grant. No native message
   approval queue. Keep native review for blocking and unblocking contacts,
   expire stale requests and prevent duplicate effects on retries.
-  No unattended or scheduled sends.
+  No unattended or scheduled sends by an agent.
+- The owner may schedule a text message to one chat from the app
+  (`archive/scheduled.rs`, `worker/scheduled.rs`, `ui/scheduled.rs`). Claim it
+  in the archive before sending so it can never go out twice, and never send it
+  more than ten minutes late. MCP has no access to schedules. No bulk sends.
 - Sending a file follows the same rule under its own `media.send` grant, held
   only by the tunnel client. `src/mcp/webhook.rs` downloads the file ChatGPT
   names, over HTTPS from OpenAI's file hosts only, without redirects or proxies,
@@ -256,8 +260,8 @@ coding agent access to anyone's chats or enable a live integration.
   Views draw the active account through `App`'s `Deref` to `Account`.
   A navigation rail (`src/ui/rail.rs`) runs down the left of the chat list,
   52 points wide and a shade darker than the list:
-  Chats, Calls, Updates and Communities at the top, the one on screen lit
-  (Calls, Updates, Communities and Starred are left through Chats or Escape,
+  Chats, Calls, Updates, Communities and Scheduled at the top, the one on screen lit
+  (Calls, Updates, Communities, Scheduled and Starred are left through Chats or Escape,
   never toggled); Starred, Archived and
   Locked (while there are such chats; they open in the list column),
   Settings and our own avatar at the bottom. On macOS the traffic lights reach

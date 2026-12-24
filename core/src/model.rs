@@ -2373,6 +2373,8 @@ pub enum Page {
     Updates,
     /// WhatsApp Communities and their linked subgroups.
     Communities,
+    /// The messages written for later, and what became of them.
+    Scheduled,
     Settings,
     Wallpaper,
 }
@@ -2918,6 +2920,11 @@ pub enum Dialog {
         messages: Vec<String>,
     },
     CreatePoll(ChatId),
+    /// Writes a message for later, or changes a waiting one.
+    Schedule {
+        chat: ChatId,
+        id: Option<i64>,
+    },
     /// Picks the spot to send, from coordinates or a map link.
     SendLocation(ChatId),
     /// Picks the contacts to send to this chat.
@@ -3140,6 +3147,38 @@ pub enum NoteOp {
     Delete(i64),
 }
 
+/// A message written now to go out later.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scheduled {
+    pub id: Option<i64>,
+    pub chat: ChatId,
+    pub text: String,
+    pub mentions: Vec<String>,
+    /// Unix seconds.
+    pub due: i64,
+    pub state: ScheduledState,
+    /// The message it became.
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScheduledState {
+    Waiting,
+    /// It went out; how far it got, when its message is still here.
+    Sent(Option<Delivery>),
+    /// Its time passed with the Mac asleep or offline.
+    Missed,
+    /// The chat no longer took messages.
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScheduledOp {
+    List,
+    Save(Scheduled),
+    Delete(i64),
+}
+
 /// Actions queued by views and applied after drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -3148,6 +3187,11 @@ pub enum Action {
         message: Option<String>,
     },
     Notes(NoteOp),
+    Scheduled(ScheduledOp),
+    /// Keeps the message in the schedule sheet, or sends it at once.
+    SaveSchedule {
+        now: bool,
+    },
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,

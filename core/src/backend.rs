@@ -172,6 +172,7 @@ pub enum Command {
         request: u64,
         op: crate::model::NoteOp,
     },
+    Scheduled(crate::model::ScheduledOp),
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,
@@ -1351,6 +1352,11 @@ pub enum Command {
 
 #[derive(Debug)]
 pub enum Event {
+    /// The scheduled messages, and the chats whose turn passed unsent.
+    Scheduled {
+        items: Vec<crate::model::Scheduled>,
+        unsent: Vec<ChatId>,
+    },
     Notes {
         chat: ChatId,
         request: u64,

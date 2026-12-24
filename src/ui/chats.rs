@@ -24,6 +24,7 @@ const UPDATES: u8 = 8;
 const ARCHIVE: u8 = 9;
 const LOCKED: u8 = 10;
 const CHATS: u8 = 11;
+const SCHEDULED: u8 = 12;
 
 fn view(app: &App) -> u8 {
     match app.page {
@@ -31,6 +32,7 @@ fn view(app: &App) -> u8 {
         Page::Calls => CALLS,
         Page::Communities => COMMUNITIES,
         Page::Updates => UPDATES,
+        Page::Scheduled => SCHEDULED,
         _ if app.show_all_unread => UNREAD,
         _ if app.locked_folder_open() => LOCKED,
         _ if app.secret_code_matched() => SECRET,
@@ -141,6 +143,10 @@ fn receive(app: &mut App, current: u8) -> Vec<ListEvent> {
             2 => {
                 if let Some(action) = list_header_buttons(app).first() {
                     app.actions.push(match action {
+                        HeaderButton::NewScheduled => Action::ShowDialog(Dialog::Schedule {
+                            chat: app.open_chat.clone().unwrap_or_default(),
+                            id: None,
+                        }),
                         HeaderButton::NewChat => Action::ShowDialog(Dialog::NewChat),
                         HeaderButton::NewCall => Action::ShowNewCall(true),
                         HeaderButton::NewStatus => Action::ComposeStatus,
@@ -150,6 +156,7 @@ fn receive(app: &mut App, current: u8) -> Vec<ListEvent> {
             }
             3 => match current {
                 CALLS => app.calls_search = text,
+                SCHEDULED => app.schedules.search = text,
                 NEW_CALL => app.new_call_search = text,
                 COMMUNITIES => app.communities_search = text,
                 _ if app.search != text => app.actions.push(Action::Search(text)),
@@ -163,6 +170,7 @@ fn receive(app: &mut App, current: u8) -> Vec<ListEvent> {
                 }
                 NEW_CALL => app.new_call_search.clear(),
                 CALLS => app.calls_search.clear(),
+                SCHEDULED => app.schedules.search.clear(),
                 COMMUNITIES => app.communities_search.clear(),
                 _ => app.actions.push(Action::Search(String::new())),
             },
@@ -227,6 +235,10 @@ pub fn show(app: &mut App, rect: [f32; 4]) {
             "arrow.clockwise",
             gettext(locale, "Refresh communities").into_owned(),
         ),
+        Some(HeaderButton::NewScheduled) => (
+            "calendar.badge.plus",
+            gettext(locale, "Schedule message…").into_owned(),
+        ),
         None => ("", String::new()),
     };
     let search = !matches!(current, UPDATES | UNREAD);
@@ -242,6 +254,10 @@ pub fn show(app: &mut App, rect: [f32; 4]) {
             gettext(locale, "Search communities or groups"),
         ),
         CALLS => (&app.calls_search, gettext(locale, "Search name or number")),
+        SCHEDULED => (
+            &app.schedules.search,
+            gettext(locale, "Search scheduled messages"),
+        ),
         NEW_CALL => (
             &app.new_call_search,
             gettext(locale, "Search name or number"),
@@ -266,7 +282,7 @@ pub fn show(app: &mut App, rect: [f32; 4]) {
         query
     };
     let mut top = if search { 106. } else { 60. };
-    if matches!(current, CALLS | CHATS | LOCKED | ARCHIVE) {
+    if matches!(current, CALLS | SCHEDULED | CHATS | LOCKED | ARCHIVE) {
         top = 120.;
         chip_row(
             app,
@@ -274,7 +290,7 @@ pub fn show(app: &mut App, rect: [f32; 4]) {
             false,
         );
         top += labels::CHIP_ROW_HEIGHT;
-        if current != CALLS && !app.labels.is_empty() {
+        if !matches!(current, CALLS | SCHEDULED) && !app.labels.is_empty() {
             top += 2.;
             chip_row(
                 app,
@@ -310,6 +326,7 @@ fn body_page(
     let mut page = match current {
         NEW_CALL | CALLS => super::calls::list(app)?,
         UPDATES => super::updates::list(app)?,
+        SCHEDULED => super::scheduled::list(app)?,
         COMMUNITIES => {
             let (mut page, actions) = super::communities::list(app)?;
             for event in events {
@@ -329,6 +346,8 @@ fn body_page(
     for event in events {
         if current == UPDATES {
             super::updates::activate(&page, event, &mut app.actions)
+        } else if current == SCHEDULED {
+            super::scheduled::activate(app, event)
         } else {
             super::calls::activate(&page, event, &mut app.actions)
         }
@@ -381,6 +400,7 @@ fn tab_title(app: &App, page: &Page) -> std::borrow::Cow<'static, str> {
         Page::Calls => crate::i18n::gettext(app.locale, "Calls"),
         Page::Updates => crate::i18n::gettext(app.locale, "Updates"),
         Page::Communities => crate::i18n::gettext(app.locale, "Communities"),
+        Page::Scheduled => crate::i18n::gettext(app.locale, "Scheduled"),
         _ => crate::i18n::gettext(app.locale, "Chats"),
     }
 }
@@ -391,6 +411,7 @@ enum HeaderButton {
     NewCall,
     NewStatus,
     RefreshCommunities,
+    NewScheduled,
 }
 
 /// The buttons the list header draws for what it shows: none over the
@@ -398,6 +419,14 @@ enum HeaderButton {
 fn list_header_buttons(app: &App) -> Vec<HeaderButton> {
     if app.page == Page::Communities {
         return vec![HeaderButton::RefreshCommunities];
+    }
+    if app.page == Page::Scheduled {
+        // It writes to the chat beside the list.
+        return if app.current_chat().is_some_and(|chat| chat.can_send()) {
+            vec![HeaderButton::NewScheduled]
+        } else {
+            Vec::new()
+        };
     }
     let calls = app.page == Page::Calls;
     if app.page == Page::Updates {
@@ -432,6 +461,12 @@ pub(super) fn apply_native_filter(app: &mut App, id: &str) {
             .filter(|c| c.is_channel())
             .all(|c| c.muted(now));
         app.actions.push(Action::MuteAllChannels(!muted));
+        return;
+    }
+    if let Some(key) = id.strip_prefix("scheduled:") {
+        if app.page == Page::Scheduled {
+            super::scheduled::choose(app, key);
+        }
         return;
     }
     if let Some(key) = id.strip_prefix("calls:") {
@@ -516,6 +551,17 @@ fn chip_row(app: &App, rect: [f32; 4], custom: bool) {
             access: manage,
             icon: Icon::Plus.bytes(),
         });
+    } else if app.page == Page::Scheduled {
+        for filter in super::scheduled::Filter::EVERY {
+            add(
+                format!("scheduled:{}", filter.key()),
+                &filter.label(app.locale),
+                0,
+                app.schedules.filter == filter,
+                None,
+                String::new(),
+            );
+        }
     } else if app.page == Page::Calls {
         for filter in CallFilter::EVERY {
             add(

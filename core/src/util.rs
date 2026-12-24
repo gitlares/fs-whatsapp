@@ -299,6 +299,27 @@ pub fn moment_stamp(locale: Locale, unix_seconds: i64) -> String {
     }
 }
 
+/// When something will happen: the time today, "Tomorrow at", a weekday within
+/// the week, else the date. A moment that passed reads as [`moment_stamp`].
+pub fn due_stamp(locale: Locale, unix_seconds: i64) -> String {
+    use crate::i18n::gettext;
+    let Some(when) = zoned(unix_seconds) else {
+        return String::new();
+    };
+    let days = when
+        .date()
+        .since(today())
+        .map_or(i32::MAX, |span| span.get_days());
+    let time = hour_minute(&when);
+    match days {
+        1 => gettext(locale, "Tomorrow at {time}").replace("{time}", &time),
+        2..=6 => gettext(locale, "{weekday} at {time}")
+            .replace("{weekday}", &weekday_name(locale, when.date().weekday()))
+            .replace("{time}", &time),
+        _ => moment_stamp(locale, unix_seconds),
+    }
+}
+
 /// The chat info line for a chat's disappearing-message timer, as WhatsApp
 /// words it: "Disappearing messages: 24 hours", "Disappearing messages: 7
 /// days", "Disappearing messages: 90 days", and "Disappearing messages: Off"

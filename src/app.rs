@@ -2623,6 +2623,7 @@ impl App {
             Some(
                 Dialog::CreatePoll(chat)
                     | Dialog::SendLocation(chat)
+                    | Dialog::Schedule { chat, .. }
                     | Dialog::SendContacts(chat)
                     | Dialog::ShareContact(chat)
                     | Dialog::ConfirmDeleteChat(chat)
@@ -2662,7 +2663,10 @@ impl App {
     /// Whether the main pane can show the open chat: on the chat list's
     /// page, and on the Calls tab beside its history.
     pub fn chat_view(&self) -> bool {
-        matches!(self.page, Page::Chats | Page::Calls | Page::Communities)
+        matches!(
+            self.page,
+            Page::Chats | Page::Calls | Page::Communities | Page::Scheduled
+        )
     }
 
     /// Whether the open chat is the one picked from the Calls tab's history.
@@ -4191,6 +4195,12 @@ impl App {
                     }
                 }
             }
+            Event::Scheduled { items, unsent } => {
+                self.schedules.items = items;
+                for chat in unsent {
+                    self.scheduled_unsent(chat);
+                }
+            }
             Event::Notes {
                 chat,
                 request,
@@ -4394,6 +4404,16 @@ impl App {
             }
             Event::ReactionReceived(chat) => self.chat_feedback(&chat, Cue::Reaction),
             Event::MessageUpdated(message) => {
+                // A scheduled message that went out follows its ticks.
+                if message.from_me
+                    && let Some(item) = self
+                        .schedules
+                        .items
+                        .iter_mut()
+                        .find(|item| item.message.as_deref() == Some(&message.id))
+                {
+                    item.state = crate::model::ScheduledState::Sent(Some(message.status));
+                }
                 let message = *message;
                 // The starred panel holds its own copy. An edit has to
                 // replace that row, or the open list keeps the old text.
@@ -6737,7 +6757,7 @@ impl App {
         self.revalidate_avatar(&id, false, Instant::now());
         // The Calls and Communities tabs keep their lists beside the chat;
         // every other page gives way to the chat list.
-        if !matches!(self.page, Page::Calls | Page::Communities) {
+        if !matches!(self.page, Page::Calls | Page::Communities | Page::Scheduled) {
             self.page = Page::Chats;
         }
         self.scroll_to_bottom = true;
@@ -7137,6 +7157,82 @@ impl App {
     /// Snapshots selected mentions before the view queues an attachment send.
     pub(crate) fn composer_mentions(&self) -> Vec<ComposerMention> {
         self.composer_mentions.clone()
+    }
+
+    /// Keeps the message of the schedule sheet, or sends it at once.
+    fn save_schedule(&mut self, now: bool) {
+        let Some(mut item) = self.schedules.draft.take() else {
+            return;
+        };
+        // The sheet shows names; a saved one's come from its own mentions.
+        let composing = std::mem::take(&mut self.composer_mentions);
+        self.composer_mentions = if item.id.is_some() {
+            item.mentions
+                .iter()
+                .map(|id| ComposerMention {
+                    id: id.clone(),
+                    name: self.mention_name(id),
+                })
+                .collect()
+        } else {
+            composing.clone()
+        };
+        let text = item.text.trim().to_owned();
+        (item.text, item.mentions) = self.encode_composer_mentions(&item.chat, text);
+        if item.id.is_some() {
+            self.composer_mentions = composing;
+        } else if self.open_chat.as_deref() == Some(&item.chat) {
+            // The words moved from the message field to the schedule.
+            self.composer.clear();
+            self.store_draft(&item.chat, "");
+        }
+        if now {
+            item.due = crate::util::now();
+        }
+        let when = crate::util::due_stamp(self.locale, item.due);
+        self.dialog = None;
+        self.backend
+            .send(Command::Scheduled(crate::model::ScheduledOp::Save(item)));
+        if !now {
+            let text = crate::i18n::gettext(self.locale, "Scheduled: {time}");
+            self.toast(text.replace("{time}", &when));
+        }
+    }
+
+    /// Says that a scheduled message did not go out, also with the window away.
+    fn scheduled_unsent(&mut self, chat: String) {
+        let hidden = self.app_lock.is_locked() || self.chat(&chat).is_some_and(|chat| chat.locked);
+        let title = crate::i18n::gettext(self.locale, "Scheduled message not sent").into_owned();
+        let name = if hidden {
+            String::new()
+        } else {
+            self.chat_title_of(&chat)
+        };
+        if !hidden {
+            self.toast_error(format!("{title}: {name}"));
+        }
+        if !self.account().settings.notifications {
+            return;
+        }
+        let picture = if hidden { None } else { self.avatar(&chat) };
+        let sound = notification_sound(&self.settings, None, false, false);
+        let account = self.account().id.clone();
+        let waker = self.waker.clone();
+        self.notifications.show(
+            self.locale,
+            title,
+            name,
+            picture,
+            sound,
+            crate::notify::NotificationTarget {
+                account,
+                chat,
+                message: None,
+            },
+            std::sync::Arc::clone(&self.notification_opens),
+            move || waker.wake(),
+            false,
+        );
     }
 
     /// Replaces selected display-name mentions with WhatsApp's `@user`
@@ -7883,6 +7979,11 @@ impl App {
                         self.communities_loading = true;
                         self.backend.send(Command::RefreshCommunities);
                     }
+                    self.show_starred = false;
+                }
+                if page == Page::Scheduled {
+                    self.backend
+                        .send(Command::Scheduled(crate::model::ScheduledOp::List));
                     self.show_starred = false;
                 }
                 // Typed passwords do not wait in a form nobody sees.
@@ -9824,6 +9925,9 @@ impl App {
                 if matches!(&dialog, Dialog::CreatePoll(_)) && !self.poll_creating {
                     self.poll_draft = Default::default();
                 }
+                if let Dialog::Schedule { chat, id } = &dialog {
+                    crate::ui::scheduled::open(self, chat, *id);
+                }
                 if matches!(&dialog, Dialog::SendLocation(_)) {
                     self.location_draft.clear();
                 }
@@ -10304,6 +10408,8 @@ impl App {
             Action::OpenChatSearch => self.open_chat_search(),
             Action::OpenNotes { chat, message } => self.open_notes(chat, message),
             Action::Notes(op) => self.request_notes(op),
+            Action::Scheduled(op) => self.backend.send(Command::Scheduled(op)),
+            Action::SaveSchedule { now } => self.save_schedule(now),
             Action::OpenInfo(chat) => self.open_info(chat),
             Action::CloseInfo => {
                 self.close_info();

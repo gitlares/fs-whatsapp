@@ -406,6 +406,21 @@ impl Accessories {
                 Action::ShowDialog(Dialog::CreatePoll(chat.id.clone())),
                 true,
             ),
+            self.control(
+                l("Schedule message…"),
+                "clock",
+                Action::ShowDialog(Dialog::Schedule {
+                    chat: chat.id.clone(),
+                    id: None,
+                }),
+                true,
+            ),
+            self.control(
+                l("Scheduled messages"),
+                "calendar",
+                Action::Open(crate::model::Page::Scheduled),
+                true,
+            ),
         ];
         self.data["menu"] = json!({"rect":anchor,"items":items,"above":true});
     }

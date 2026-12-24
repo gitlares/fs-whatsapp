@@ -33,7 +33,8 @@ No browser engine, hosted backend, telemetry, or FS Whats-operated account syste
 WhatsApp only: no other networks or protocols (Matrix, Signal, Telegram) and no bridges to them.
 The optional [local MCP server](docs/_guide/agents.md) supports personal
 agents with explicit grants. Every reply requires owner review.
-Scheduled, bulk and unattended replies remain out of scope.
+The owner can schedule their own messages in the app, one chat at a time.
+Bulk messages, and agent replies that are scheduled or unattended, remain out of scope.
 Several WhatsApp accounts may be linked locally. Current feature limitations
 are not permanent exclusions; see the product boundaries in [AGENTS.md](AGENTS.md#product-boundaries).
 Avoid decorative dashboards and extra nested cards inside message bubbles.

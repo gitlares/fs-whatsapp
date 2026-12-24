@@ -56,6 +56,10 @@ pub struct Field {
     pub prefix: String,
     /// Moving it sets the field back to `initial`, as after a refused code.
     pub generation: u32,
+    /// Several lines; Option+Return starts another.
+    pub multiline: bool,
+    /// A date and time, as Unix seconds in `initial` and in the answer.
+    pub date: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

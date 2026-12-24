@@ -41,6 +41,7 @@ pub(crate) fn native(dialog: &Dialog) -> bool {
             | Dialog::CreatePoll(_)
             | Dialog::PollResults { .. }
             | Dialog::SendLocation(_)
+            | Dialog::Schedule { .. }
             | Dialog::SendContacts(_)
             | Dialog::ShareContact(_)
             | Dialog::BlockedContacts
@@ -195,6 +196,7 @@ fn spec(app: &mut App) -> Option<Spec> {
         Dialog::CreatePoll(_) => super::polls::create(app, key),
         Dialog::PollResults { chat, message } => super::polls::results(app, key, &chat, &message),
         Dialog::SendLocation(_) => super::locations::spec(app, key),
+        Dialog::Schedule { chat, .. } => super::scheduled::edit(app, key, &chat),
         Dialog::SendContacts(_) | Dialog::ShareContact(_) => {
             super::share_contact::spec(app, key, &dialog)
         }
@@ -832,6 +834,10 @@ pub fn apply(app: &mut App) {
 fn mirror(app: &mut App, dialog: &Dialog, event: &Event) {
     let field = |id: &str| event.fields.get(id).cloned();
     match dialog {
+        Dialog::Schedule { .. } => {
+            let (text, due) = (field("text"), field("due"));
+            super::scheduled::mirror(app, text, due);
+        }
         Dialog::SendLocation(_) => {
             if let Some(location) = field("location") {
                 app.location_draft = location.chars().take(2048).collect();
@@ -1037,6 +1043,7 @@ fn press(app: &mut App, dialog: &Dialog, index: usize) {
             _ => app.actions.push(Action::CloseDialog),
         },
         Dialog::SendLocation(chat) => super::locations::press(app, chat, index),
+        Dialog::Schedule { .. } => super::scheduled::press_edit(app, index),
         Dialog::SendContacts(_) | Dialog::ShareContact(_) => {
             super::share_contact::press(app, dialog, index);
         }

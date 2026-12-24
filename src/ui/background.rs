@@ -39,7 +39,10 @@ extern "C" fn release(owner: *const c_void) {
 
 fn detail(app: &App, workspace: bool) -> wallpaper::Look {
     if workspace
-        && matches!(app.page, Page::Chats | Page::Calls | Page::Communities)
+        && matches!(
+            app.page,
+            Page::Chats | Page::Calls | Page::Communities | Page::Scheduled
+        )
         && app.current_chat().is_some()
     {
         return app.wallpaper();

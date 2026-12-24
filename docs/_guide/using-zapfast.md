@@ -212,6 +212,21 @@ Availability depends on what the phone sends; messages deleted for you stay
 deleted. This action does not require unlinking your account or clearing the
 archive.
 
+## Scheduled messages
+
+Write a message, then choose **Schedule message…** in the plus menu and pick a
+date and time. The calendar in the rail lists what is
+waiting, with a clock, and what was sent, with the same ticks as a chat. Click
+a waiting one to change its words or time, send it now, or delete it. Click one
+that was sent to see it in its chat. Search by name or text, or choose
+**Waiting**, **Sent** or **Missed** above the list.
+
+FS Whats sends it from this Mac, so it must be running, connected and awake at
+that time; its window may be closed. If the message would go out more than ten
+minutes late, it is not sent. The list marks it **Missed**, you get a
+notification, and you can give it another time. Only text can be scheduled, for
+one chat at a time. Schedules are not shared with your phone or with agents.
+
 ## Selecting messages
 
 Choose **Select messages** in the chat's menu (the three dots at the top),
@@ -1210,7 +1225,7 @@ label chip again, or **All**, to see every chat.
 
 A thin rail runs down the left of the chat list: **Chats**, **Calls**,
 **Updates** and **Communities** (`Ctrl+Shift+1` to `Ctrl+Shift+4`, Command on
-macOS) at the top; **Unread in every account** (while two or more numbers are
+macOS) and [**Scheduled messages**](#scheduled-messages) at the top; **Unread in every account** (while two or more numbers are
 linked), **Starred**, **Archived** and **Locked** (while you have archived or
 locked chats), **Settings**, and your own picture (the account switcher) at the
 bottom. The one on screen is lit. The chat list stays beside the conversation. Drag its right
