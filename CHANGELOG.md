@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.21](packaging/release-notes/v0.1.0-alpha.21.md) · Sparkle build 21
+
+- Fix choosing the wrong chat when forwarding or sharing a contact. The list no longer moves or reorders while it is open, and a click takes the person you pressed.
+- See everyone you chose under the list and remove them with a click, also in **Review**.
+- Copy a photo, video, PDF or any other attachment from its right-click menu, and paste it in another chat, Finder or another app. One that is not on the Mac yet downloads first.
+
 ## [0.1.0-alpha.20](packaging/release-notes/v0.1.0-alpha.20.md) · Sparkle build 20
 
 - Write a message now and send it later with **Schedule message…** in the plus menu. The calendar in the rail lists what is waiting and what was sent, delivered, read or missed, and lets you change, send or delete what has not gone out. Search it, or show only waiting, sent or missed messages.
