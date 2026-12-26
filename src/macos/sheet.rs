@@ -85,8 +85,27 @@ pub struct Row {
     pub enabled: bool,
 }
 
+/// Who a picker has so far, shown under its list whatever the search hides.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Chosen {
+    /// What the empty strip says.
+    pub hint: String,
+    pub items: Vec<Chip>,
+}
+
+/// One of them. A click answers as a toggle of its row.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Chip {
+    pub id: String,
+    pub title: String,
+    /// "Remove Ada", its tooltip and spoken name.
+    pub remove: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Picker {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<Chosen>,
     pub clear_on_pick: bool,
     /// A row action like Unblock. A list without search or an action is read only.
     #[serde(skip_serializing_if = "String::is_empty")]

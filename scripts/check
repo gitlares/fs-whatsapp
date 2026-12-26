@@ -32,6 +32,10 @@ HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/preview
 clang -fobjc-arc -target arm64-apple-macos14.0 tests/EmojiPanelTests.m \
     -framework AppKit -framework CoreText -framework QuartzCore -o "$FS_WHATS_WORK/emoji-tests"
 HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/emoji-tests"
+# A click in a sheet's list takes the person pressed, whatever the list does.
+clang -fobjc-arc -target arm64-apple-macos14.0 tests/SheetTests.m \
+    -framework AppKit -framework ImageIO -framework QuartzCore -o "$FS_WHATS_WORK/sheet-tests"
+HOME="$FS_WHATS_WORK" CFFIXED_USER_HOME="$FS_WHATS_WORK" "$FS_WHATS_WORK/sheet-tests"
 # Rows glide when one chat changes place, and only then.
 clang -fobjc-arc -target arm64-apple-macos14.0 tests/ChatListTests.m \
     -framework AppKit -framework CoreText -framework QuartzCore -o "$FS_WHATS_WORK/list-tests"

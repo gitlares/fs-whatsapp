@@ -288,11 +288,88 @@ static NSRect FSSFit(NSSize original, NSRect box) {
 }
 @end
 
-// A table that toggles the highlighted row with the space bar.
+@interface FSSChip : NSButton
+@end
+@implementation FSSChip
+- (void)drawRect:(NSRect)dirty {
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:NSHeight(self.bounds) / 2
+                                                         yRadius:NSHeight(self.bounds) / 2];
+    [[NSColor.controlAccentColor colorWithAlphaComponent:self.highlighted ? 0.32 : 0.18] setFill];
+    [pill fill];
+    [super drawRect:dirty];
+}
+@end
+
+// The people chosen so far, one removable chip each, wrapped over two lines
+// kept free from the start so that choosing never moves the list.
+@interface FSSChips : NSView
+@property (nonatomic, copy) NSArray *items;
+@property (nonatomic, copy) void (^remove)(NSString *id);
+@end
+static CGFloat const kChipHeight = 24;
+static CGFloat const kChipGap = 6;
+static CGFloat const kChipsHeight = 2 * kChipHeight + kChipGap;
+@implementation FSSChips
+- (BOOL)isFlipped { return YES; }
+- (void)pressed:(NSButton *)chip { if (self.remove) self.remove(chip.identifier); }
+- (void)show:(NSArray *)items hint:(NSString *)hint {
+    if (self.items && [self.items isEqual:items]) return;
+    BOOL added = items.count > self.items.count;
+    self.items = items;
+    for (NSView *old in self.subviews.copy) [old removeFromSuperview];
+    CGFloat width = self.bounds.size.width, x = 0, y = 0;
+    if (!items.count) {
+        NSTextField *label = [NSTextField labelWithString:hint];
+        label.font = [NSFont systemFontOfSize:12];
+        label.textColor = NSColor.secondaryLabelColor;
+        label.frame = NSMakeRect(2, 4, width - 4, 16);
+        [self addSubview:label];
+    }
+    // Three to a line at the longest, so five always fit.
+    CGFloat most = floor((width - 2 * kChipGap) / 3);
+    for (NSDictionary *item in items) {
+        FSSChip *chip = [FSSChip buttonWithTitle:item[@"title"] target:self action:@selector(pressed:)];
+        chip.bordered = NO;
+        chip.contentTintColor = NSColor.labelColor;
+        chip.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        chip.image = [NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:nil];
+        chip.imagePosition = NSImageTrailing;
+        chip.lineBreakMode = NSLineBreakByTruncatingTail;
+        chip.identifier = item[@"id"];
+        chip.toolTip = item[@"remove"];
+        chip.accessibilityLabel = item[@"remove"];
+        CGFloat w = MIN(most, ceil(chip.fittingSize.width) + 16);
+        if (x > 0 && x + w > width) { x = 0; y += kChipHeight + kChipGap; }
+        chip.frame = NSMakeRect(x, y, w, kChipHeight);
+        [self addSubview:chip];
+        x += w + kChipGap;
+    }
+    [self setFrameSize:NSMakeSize(width, MAX(kChipsHeight, y + kChipHeight))];
+    if (added) [self scrollRectToVisible:NSMakeRect(0, y, width, kChipHeight)];
+}
+@end
+
+// A table that toggles the highlighted row with the space bar. In a list to
+// choose from, a click belongs to the person under the press, even if the list
+// changes before the release.
 @interface FSSTable : NSTableView
 @property (nonatomic, copy) void (^toggle)(NSInteger row);
+@property (nonatomic, copy) NSString *(^person)(NSInteger row);
+@property (nonatomic, copy) void (^picked)(NSString *id);
 @end
 @implementation FSSTable
+- (void)mouseDown:(NSEvent *)event {
+    if (!self.person) { [super mouseDown:event]; return; }
+    NSInteger row = [self rowAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
+    if (row < 0) return;
+    NSString *pressed = self.person(row);
+    NSRect place = [self convertRect:[self rectOfRow:row] toView:nil];
+    [self.window makeFirstResponder:self];
+    [self selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+    NSEvent *up = [self.window nextEventMatchingMask:NSEventMaskLeftMouseUp untilDate:NSDate.distantFuture
+                                              inMode:NSEventTrackingRunLoopMode dequeue:YES];
+    if (up && NSPointInRect(up.locationInWindow, place)) self.picked(pressed);
+}
 - (void)keyDown:(NSEvent *)event {
     if ([event.characters isEqualToString:@" "] && self.selectedRow >= 0) {
         if (self.toggle) self.toggle(self.selectedRow);
@@ -320,6 +397,7 @@ static NSRect FSSFit(NSSize original, NSRect box) {
 @property (nonatomic, strong) NSTextField *noteLabel;
 @property (nonatomic, strong) NSSearchField *search;
 @property (nonatomic, strong) FSSTable *table;
+@property (nonatomic, strong) FSSChips *chips;
 @property (nonatomic, strong) NSScrollView *scroll;
 @property (nonatomic, strong) NSTextField *emptyLabel;
 @property (nonatomic, strong) NSArray<NSDictionary *> *rows;
@@ -536,11 +614,14 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             table.dataSource = self;
             table.delegate = self;
             table.target = self;
-            if (self.search) table.action = @selector(rowClicked:);
             table.allowsEmptySelection = YES;
             table.style = NSTableViewStyleInset;
             __weak FSSController *weak = self;
             table.toggle = ^(NSInteger row) { [weak toggleRow:row]; };
+            if (self.search) {
+                table.person = ^NSString *(NSInteger row) { return str(weak.rows[row][@"id"]); };
+                table.picked = ^(NSString *id) { [weak toggleRow:[weak rowOf:id]]; };
+            }
             self.table = table;
             NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, width, 300)];
             scroll.documentView = table;
@@ -555,8 +636,30 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             self.listHeight.active = YES;
             self.emptyLabel = [self wrapping:@"" font:[NSFont systemFontOfSize:13] colour:NSColor.secondaryLabelColor];
             self.emptyLabel.alignment = NSTextAlignmentCenter;
-            [stack addArrangedSubview:self.emptyLabel];
+            if (self.search) {
+                // Over the list, which keeps its height with nobody in it.
+                self.emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
+                [scroll addSubview:self.emptyLabel];
+                [self.emptyLabel.centerYAnchor constraintEqualToAnchor:scroll.centerYAnchor].active = YES;
+                [self.emptyLabel.centerXAnchor constraintEqualToAnchor:scroll.centerXAnchor].active = YES;
+            } else {
+                [stack addArrangedSubview:self.emptyLabel];
+            }
             [self.emptyLabel.widthAnchor constraintEqualToConstant:width].active = YES;
+            if ([picker[@"chosen"] isKindOfClass:NSDictionary.class]) {
+                self.chips = [[FSSChips alloc] initWithFrame:NSMakeRect(0, 0, width, kChipsHeight)];
+                self.chips.remove = ^(NSString *id) { [weak send:@{@"kind": @"toggle", @"row": id}]; };
+                NSScrollView *chosen = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, width, kChipsHeight)];
+                chosen.documentView = self.chips;
+                chosen.hasVerticalScroller = YES;
+                chosen.autohidesScrollers = YES;
+                chosen.scrollerStyle = NSScrollerStyleOverlay;
+                chosen.drawsBackground = NO;
+                chosen.translatesAutoresizingMaskIntoConstraints = NO;
+                [stack addArrangedSubview:chosen];
+                [chosen.widthAnchor constraintEqualToConstant:width].active = YES;
+                [chosen.heightAnchor constraintEqualToConstant:kChipsHeight].active = YES;
+            }
         }
         // Keep a twelve-option poll usable on a short display. Scroll only
         // the editable fields, leaving validation, Cancel and Send visible.
@@ -666,6 +769,8 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
         self.noteLabel.hidden = YES;
         [stack addArrangedSubview:self.noteLabel];
         [self.noteLabel.widthAnchor constraintEqualToConstant:width].active = YES;
+        // A limit adds a second line: leave it room, so the rows stay put.
+        if (self.chips) [self.noteLabel.heightAnchor constraintEqualToConstant:32].active = YES;
         self.accessory = stack;
         alert.accessoryView = stack;
     }
@@ -737,11 +842,15 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     if (busy.length) [self.spinner startAnimation:nil]; else [self.spinner stopAnimation:nil];
     NSString *note = str(spec[@"note"]);
     self.noteLabel.stringValue = note;
-    self.noteLabel.hidden = note.length == 0;
+    self.noteLabel.hidden = note.length == 0 && !self.chips;
     NSDictionary *picker = [spec[@"picker"] isKindOfClass:NSDictionary.class] ? spec[@"picker"] : nil;
     if (picker) {
-        NSArray *rows = picker[@"rows"];
+        NSArray *rows = picker[@"rows"], *old = self.rows;
+        // The highlight and a keyboard's place belong to a person.
+        NSInteger selected = self.table.selectedRow;
+        NSString *person = selected >= 0 && selected < (NSInteger)old.count ? str(old[selected][@"id"]) : nil;
         self.rows = rows;
+        if (self.chips) [self.chips show:picker[@"chosen"][@"items"] hint:str(picker[@"chosen"][@"hint"])];
         NSString *empty = str(picker[@"empty"]);
         self.emptyLabel.stringValue = rows.count ? @"" : empty;
         self.emptyLabel.hidden = rows.count > 0 || !empty.length;
@@ -750,13 +859,21 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
             self.listHeight.constant = MIN(limit, rows.count * kRowHeight + 12);
             self.scroll.hidden = !rows.count;
         }
-        [self.table reloadData];
+        if (![rows isEqual:old]) {
+            [self.table reloadData];
+            NSInteger row = person ? [self rowOf:person] : -1;
+            if (row < 0) [self.table deselectAll:nil];
+            else if (row != self.table.selectedRow)
+                [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+        }
     }
     if (self.accessory && self.alert.window.isVisible) {
         [self.accessory layoutSubtreeIfNeeded];
         NSSize fit = self.accessory.fittingSize;
-        self.accessory.frame = NSMakeRect(0, 0, fit.width, fit.height);
-        [self.alert layout];
+        if (!NSEqualSizes(fit, self.accessory.frame.size)) {
+            self.accessory.frame = NSMakeRect(0, 0, fit.width, fit.height);
+            [self.alert layout];
+        }
     }
 }
 
@@ -815,7 +932,11 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
 
 - (void)activateRow:(NSButton *)button { [self toggleRow:[self.table rowForView:button]]; }
 
-- (void)rowClicked:(NSTableView *)table { [self toggleRow:table.clickedRow]; }
+- (NSInteger)rowOf:(NSString *)id {
+    for (NSUInteger i = 0; i < self.rows.count; i++)
+        if ([str(self.rows[i][@"id"]) isEqual:id]) return (NSInteger)i;
+    return -1;
+}
 
 - (void)dismiss {
     if (self.monitor) { [NSEvent removeMonitor:self.monitor]; self.monitor = nil; }
@@ -836,6 +957,7 @@ static NSString *str(id value) { return [value isKindOfClass:NSString.class] ? v
     self.crop = nil;
     self.accessory = nil;
     self.table = nil;
+    self.chips = nil;
     self.search = nil;
     self.buttons = @[];
     self.fields = nil;

@@ -32,7 +32,7 @@ fn chats(app: &App, needle: &str) -> Vec<(String, String)> {
         .filter(|chat| takes_contacts(app, &chat.id))
         .filter(|chat| dialogs::forward_matches(&app.chat_title(chat), chat.phone(), needle))
         .collect();
-    chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
+    dialogs::in_opening_order(app, &mut chats);
     chats
         .into_iter()
         .map(|chat| (chat.id.clone(), app.chat_title(chat)))
@@ -102,6 +102,7 @@ pub(super) fn spec(app: &App, key: String, dialog: &Dialog) -> Spec {
             search: app.share_search.clone(),
             empty: empty.into_owned(),
             rows,
+            chosen: Some(dialogs::chosen(app, picked)),
             ..Picker::default()
         }),
         buttons: vec![

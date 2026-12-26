@@ -567,6 +567,8 @@ pub struct App {
     /// Recipients chosen in the forwarding dialog, all chats of the account
     /// on screen, in the order they were picked.
     pub forward_recipients: Vec<ChatId>,
+    /// The chats as an open picker first listed them.
+    pub picker_order: Vec<ChatId>,
     /// Whether the forwarding dialog shows its recipients for confirmation.
     pub forward_reviewing: bool,
     /// How many recipients the forwarding dialog's messages may have.
@@ -1488,6 +1490,7 @@ impl App {
             nav_history: History::default(),
             forward_search: String::new(),
             forward_recipients: Vec::new(),
+            picker_order: Vec::new(),
             forward_reviewing: false,
             forward_limit: crate::model::FORWARD_LIMIT,
             group_name_edit: None,
@@ -8933,6 +8936,14 @@ impl App {
                     starred,
                 });
             }
+            // The confirmation only takes people out.
+            Action::ToggleForwardRecipient(id)
+                if self.forward_reviewing
+                    && matches!(self.dialog, Some(Dialog::Forward { .. })) =>
+            {
+                self.forward_recipients.retain(|recipient| recipient != &id);
+                self.forward_reviewing = !self.forward_recipients.is_empty();
+            }
             Action::ToggleForwardRecipient(id) => {
                 if !matches!(self.dialog, Some(Dialog::Forward { .. }))
                     || self.forward_reviewing
@@ -9934,6 +9945,11 @@ impl App {
                 if matches!(&dialog, Dialog::SendContacts(_) | Dialog::ShareContact(_)) {
                     self.share_search.clear();
                     self.share_picked.clear();
+                }
+                if matches!(&dialog, Dialog::Forward { .. } | Dialog::ShareContact(_)) {
+                    let mut chats: Vec<_> = self.chats.iter().collect();
+                    chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
+                    self.picker_order = chats.into_iter().map(|chat| chat.id.clone()).collect();
                 }
                 if let Dialog::Forward { chat, messages } = &dialog {
                     self.forward_search.clear();

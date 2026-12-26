@@ -693,16 +693,30 @@ fn forward_spec(app: &mut App, key: String, messages: &[String]) -> Spec {
         .replace("{count}", &messages.len().to_string())
     };
     if app.forward_reviewing {
-        let mut paragraphs = vec![gettext(locale, "Forward to these chats?").into_owned()];
-        for id in &app.forward_recipients {
-            if let Some(chat) = app.chat(id) {
-                paragraphs.push(app.chat_title(chat));
-            }
-        }
+        let recipients = app.forward_recipients.clone();
+        let rows = recipients
+            .into_iter()
+            .map(|id| Row {
+                title: app.chat_title_of(&id),
+                avatar: app
+                    .avatar(&id)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                seed: id.clone(),
+                enabled: true,
+                id,
+                ..Row::default()
+            })
+            .collect();
         return Spec {
             key: format!("{key}review"),
             title,
-            paragraphs,
+            paragraphs: vec![gettext(locale, "Forward to these chats?").into_owned()],
+            picker: Some(Picker {
+                action: gettext(locale, "Remove").into_owned(),
+                rows,
+                ..Picker::default()
+            }),
             buttons: vec![
                 Button::new(gettext(locale, "Forward"), Role::Primary),
                 Button::new(gettext(locale, "Back"), Role::Normal),
@@ -717,9 +731,9 @@ fn forward_spec(app: &mut App, key: String, messages: &[String]) -> Spec {
         .iter()
         .filter(|chat| dialogs::forwardable(chat) && !app.blocklist.contains(&chat.id))
         .filter(|chat| dialogs::forward_matches(&app.chat_title(chat), chat.phone(), &needle))
-        .cloned()
         .collect();
-    chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
+    dialogs::in_opening_order(app, &mut chats);
+    let chats: Vec<_> = chats.into_iter().cloned().collect();
     let full = app.forward_limit > 1 && app.forward_recipients.len() >= app.forward_limit;
     let rows: Vec<Row> = chats
         .iter()
@@ -781,6 +795,7 @@ fn forward_spec(app: &mut App, key: String, messages: &[String]) -> Spec {
             clear_on_pick: false,
             placeholder: gettext(locale, "Search chats").into_owned(),
             search: app.forward_search.clone(),
+            chosen: Some(dialogs::chosen(app, &app.forward_recipients)),
             rows,
             empty: gettext(locale, "No writable chats found").into_owned(),
         }),
@@ -792,12 +807,12 @@ fn forward_spec(app: &mut App, key: String, messages: &[String]) -> Spec {
     }
 }
 
-/// The picker's main button: Review recipients for two or more, otherwise
+/// The picker's main button: Review for two or more, otherwise
 /// Forward, with what it does.
 fn forward_label(app: &App) -> (String, Action) {
     if app.forward_recipients.len() > 1 {
         (
-            gettext(app.locale, "Review recipients").into_owned(),
+            gettext(app.locale, "Review").into_owned(),
             Action::ReviewForward,
         )
     } else {
@@ -1420,6 +1435,69 @@ mod tests {
         sheet::inject(back);
         apply(&mut app);
         assert_eq!(app.actions, vec![Action::BackToForwardSelection]);
+    }
+
+    #[test]
+    fn the_forward_list_keeps_its_order_and_shows_who_was_chosen() {
+        let (mut app, _dir) = app();
+        app.chats = ["a", "b", "c"]
+            .into_iter()
+            .enumerate()
+            .map(|(at, name)| {
+                let mut chat =
+                    crate::model::Chat::new(format!("{name}@s.whatsapp.net"), name.to_uppercase());
+                chat.last_activity = 10 - at as i64;
+                chat
+            })
+            .collect();
+        let host = crate::app::NativeHost::default();
+        app.actions.push(Action::ShowDialog(Dialog::Forward {
+            chat: "a@s.whatsapp.net".into(),
+            messages: vec!["m1".into()],
+        }));
+        app.apply_actions(&host);
+        let titles = |app: &mut App| -> Vec<String> {
+            let rows = spec(app).unwrap().picker.unwrap().rows;
+            rows.into_iter().map(|row| row.title).collect()
+        };
+        assert_eq!(titles(&mut app), ["A", "B", "C"]);
+        app.chats[2].last_activity = 99;
+        assert_eq!(
+            titles(&mut app),
+            ["A", "B", "C"],
+            "a new message moves nobody"
+        );
+
+        for id in ["c@s.whatsapp.net", "a@s.whatsapp.net"] {
+            app.actions.push(Action::ToggleForwardRecipient(id.into()));
+        }
+        app.apply_actions(&host);
+        // A search that hides them leaves them in the strip.
+        app.forward_search = "b".into();
+        let picker = spec(&mut app).unwrap().picker.unwrap();
+        assert_eq!(picker.rows.len(), 1);
+        let chips = picker.chosen.unwrap().items;
+        assert_eq!(
+            chips
+                .iter()
+                .map(|chip| chip.title.as_str())
+                .collect::<Vec<_>>(),
+            ["C", "A"]
+        );
+
+        // The confirmation takes people out, down to nobody, and adds none.
+        app.actions.push(Action::ReviewForward);
+        app.actions
+            .push(Action::ToggleForwardRecipient("b@s.whatsapp.net".into()));
+        app.actions
+            .push(Action::ToggleForwardRecipient("c@s.whatsapp.net".into()));
+        app.apply_actions(&host);
+        assert!(app.forward_reviewing);
+        assert_eq!(titles(&mut app), ["A"]);
+        app.actions
+            .push(Action::ToggleForwardRecipient("a@s.whatsapp.net".into()));
+        app.apply_actions(&host);
+        assert!(!app.forward_reviewing && app.forward_recipients.is_empty());
     }
 
     #[test]

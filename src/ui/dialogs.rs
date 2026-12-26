@@ -48,6 +48,46 @@ pub(super) fn contact_choices(app: &App, needle: &str) -> Vec<crate::model::Cont
     contacts
 }
 
+/// The chats of an open picker in the order it opened with: a message that
+/// arrives meanwhile must not move the rows under the pointer.
+pub(super) fn in_opening_order(app: &App, chats: &mut [&crate::model::Chat]) {
+    let place: std::collections::HashMap<_, _> = app
+        .picker_order
+        .iter()
+        .enumerate()
+        .map(|(place, id)| (id.as_str(), place))
+        .collect();
+    chats.sort_by_key(|chat| {
+        (
+            place.get(chat.id.as_str()).copied().unwrap_or(usize::MAX),
+            std::cmp::Reverse(chat.last_activity),
+        )
+    });
+}
+
+/// The strip of people or chats a picker has so far, each removable.
+pub(super) fn chosen(app: &App, ids: &[String]) -> crate::macos::sheet::Chosen {
+    crate::macos::sheet::Chosen {
+        hint: crate::i18n::gettext(app.locale, "Your selection appears here").into_owned(),
+        items: ids
+            .iter()
+            .map(|id| {
+                let title = if app.me.as_ref() == Some(id) {
+                    app.self_title()
+                } else {
+                    app.chat_title_of(id)
+                };
+                crate::macos::sheet::Chip {
+                    id: id.clone(),
+                    remove: crate::i18n::gettext(app.locale, "Remove {name}")
+                        .replace("{name}", &title),
+                    title,
+                }
+            })
+            .collect(),
+    }
+}
+
 /// Whether the forward search `needle` (a `search_key`) finds a chat by
 /// its title, ignoring case and accents, or by its number.
 pub(super) fn forward_matches(title: &str, phone: Option<&str>, needle: &str) -> bool {
