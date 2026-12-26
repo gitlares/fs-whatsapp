@@ -1777,7 +1777,8 @@ mod native {
                 ));
             }
         }
-        if let Some(copy) =
+        // A picture without a caption has its own Copy image below.
+        if let Some(copy @ Action::CopyText(_)) =
             crate::ui::conversation::copy_key_action(message, &|id| app.mention_name(id))
         {
             entries.push((label("Copy text"), Some(copy)));
@@ -2621,8 +2622,15 @@ mod native {
         let menu = message_menu(&app, &chat, "media-photo").unwrap();
         assert!(
             menu.iter()
-                .any(|(_, entry)| matches!(entry, Some(Action::CopyImage(_))))
+                .any(|(title, entry)| title == "Copy image"
+                    && matches!(entry, Some(Action::CopyAttachment { message, .. }) if message == "media-photo"))
         );
+        for (id, title) in [("media-video", "Copy video"), ("media-file", "Copy file")] {
+            let menu = message_menu(&app, &chat, id).unwrap();
+            assert!(menu.iter().any(|(entry, _)| entry == title), "{id}");
+            assert!(menu.iter().all(|(entry, action)| entry != "Copy text"
+                || matches!(action, Some(Action::CopyText(_)))));
+        }
         assert!(
             menu.iter()
                 .any(|(_, entry)| matches!(entry, Some(Action::SaveAttachmentAs { .. })))

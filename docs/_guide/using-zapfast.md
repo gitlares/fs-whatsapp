@@ -90,6 +90,10 @@ a preview. If your phone has **Privacy > Advanced > Disable link previews** on,
 ZapFast makes no previews either, and it makes none until it has read that
 setting from your phone.
 
+Right-click an attachment and choose **Copy image**, **Copy video** or **Copy
+file** to paste it in another chat, Finder or another app. One that is not on
+your Mac yet downloads first.
+
 Right-click a message to reply, react with any emoji, edit, forward, delete, or
 check when it was sent, delivered, and read. Right-click a web or email link
 inside a message, or its link preview card, and choose **Copy link** to copy
@@ -154,8 +158,9 @@ you click its time or ticks, as on WhatsApp.
 Forwarding opens a recipient picker. Its search finds chats by name or number,
 ignoring case and accents. Select up to five writable chats, as on
 WhatsApp; a message labelled as forwarded many times goes to one chat at a
-time. With one chat selected, **Forward** sends it straight away. With
-several, **Review recipients** lists them for you to confirm, and **Back**
+time. The chats you selected stay under the list, whatever you search: click one
+there to take it out. With one chat selected, **Forward** sends it straight away. With
+several, **Review** lists them for you to confirm or remove, and **Back**
 returns to the picker without losing the selection. If a destination becomes
 locked or read-only, ZapFast returns to selection instead of sending a partial
 batch. Switching accounts discards the open forwarding selection.

@@ -1423,7 +1423,12 @@ fn starred_menu(app: &mut App, chat: &str, id: &str) {
     )];
     if let Some(action) = super::conversation::copy_key_action(message, &|id| app.mention_name(id))
     {
-        options.push(("Copy text", action));
+        let label = if matches!(action, Action::CopyImage(_)) {
+            "Copy image"
+        } else {
+            "Copy text"
+        };
+        options.push((label, action));
     }
     options.push((
         "Unstar",

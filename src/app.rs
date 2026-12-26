@@ -459,6 +459,8 @@ pub struct App {
     video_wanted: Option<(ChatId, String)>,
     /// The document a click asked to see once it is downloaded, and when.
     file_wanted: Option<(ChatId, String, Instant)>,
+    /// The attachment to copy once it is downloaded, and since when.
+    copy_wanted: Option<(ChatId, String, Instant)>,
     /// The replied message the keys asked to go to while it was not loaded:
     /// the list moves to it once history brings it, and stays put until then.
     pending_follow: Option<PendingFollow>,
@@ -1444,6 +1446,7 @@ impl App {
             video_status: None,
             video_wanted: None,
             file_wanted: None,
+            copy_wanted: None,
             pending_follow: None,
             voice_chat: None,
             voice_clip_chat: None,
@@ -1832,6 +1835,7 @@ impl App {
         self.video_status = None;
         self.video_wanted = None;
         self.file_wanted = None;
+        self.copy_wanted = None;
         self.motion_playing = None;
         self.voice_chat = None;
         self.voice_clip_chat = None;
@@ -6399,6 +6403,13 @@ impl App {
             && !self.window_hidden
             && self.dialog.is_none()
             && !self.media_overlay_up();
+        // A copy asked for long ago must not replace what was copied since.
+        let want_copy = card.is_none()
+            && self
+                .copy_wanted
+                .take_if(|(wanted_chat, wanted, _)| wanted_chat == chat && wanted == id)
+                .is_some_and(|(_, _, since)| since.elapsed() < FILE_WAIT)
+            && !self.events_hidden;
         let applied = {
             let Some(message) = self
                 .conversations
@@ -6425,6 +6436,12 @@ impl App {
         };
         match applied {
             Ok(path) => {
+                if want_copy {
+                    self.actions.push(Action::CopyAttachment {
+                        chat: chat.to_owned(),
+                        message: id.to_owned(),
+                    });
+                }
                 if want_file {
                     self.actions.push(Action::PreviewFile {
                         chat: chat.to_owned(),
@@ -8838,6 +8855,48 @@ impl App {
             Action::CopyText(text) => {
                 host.copy(text);
                 self.toast(crate::i18n::gettext(self.locale, "Copied"));
+            }
+            Action::CopyAttachment { chat, message } => {
+                self.copy_wanted = None;
+                let Some(content) = self
+                    .conversations
+                    .get(&chat)
+                    .and_then(|conversation| conversation.message(&message))
+                    .map(|message| &message.content)
+                else {
+                    return;
+                };
+                let Some(media) = content.media() else {
+                    return;
+                };
+                match &media.path {
+                    Some(path) if matches!(content, Content::Image { .. }) => {
+                        self.backend
+                            .send(Command::PrepareClipboardImage(path.clone()));
+                    }
+                    Some(path) => match write_clipboard_file(path) {
+                        Ok(()) => self.toast(crate::i18n::gettext(self.locale, "Copied")),
+                        Err(error) => {
+                            log::warn!("failed to copy an attachment: {error}");
+                            self.toast_error(crate::i18n::gettext(
+                                self.locale,
+                                "Could not copy the file",
+                            ));
+                        }
+                    },
+                    None => {
+                        let downloading = matches!(media.state, MediaState::Downloading);
+                        self.copy_wanted = Some((chat.clone(), message.clone(), Instant::now()));
+                        if !downloading {
+                            self.actions.push(Action::Download {
+                                manual: true,
+                                card: None,
+                                chat,
+                                message,
+                            });
+                        }
+                    }
+                }
             }
             Action::CopyImage(path) => {
                 self.backend.send(Command::PrepareClipboardImage(path));
@@ -12837,6 +12896,17 @@ fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), Strin
             height: image.height,
             bytes: std::borrow::Cow::Borrowed(&image.bytes),
         })
+        .map_err(|error| error.to_string())
+}
+
+/// Writes a file to the system clipboard as Finder does. Tests leave the
+/// real clipboard alone.
+fn write_clipboard_file(path: &std::path::Path) -> Result<(), String> {
+    if cfg!(test) {
+        return path.is_file().then_some(()).ok_or("no file".to_owned());
+    }
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set().file_list(&[path]))
         .map_err(|error| error.to_string())
 }
 
@@ -18100,6 +18170,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn copying_an_attachment_waits_for_its_download() {
+        let ctx = NativeHost::default();
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "1@s.whatsapp.net".to_owned();
+        let id = "doc".to_owned();
+        app.conversations
+            .entry(chat.clone())
+            .or_default()
+            .messages
+            .push(message(&chat, &id, 1));
+        let copy = Action::CopyAttachment {
+            chat: chat.clone(),
+            message: id.clone(),
+        };
+        let file = tempfile::NamedTempFile::with_suffix(".pdf").unwrap();
+        let reset = |app: &mut App, content: Content| {
+            let message = app
+                .conversations
+                .get_mut(&chat)
+                .unwrap()
+                .message_mut(&id)
+                .unwrap();
+            message.content = content;
+            app.toasts.clear();
+        };
+        let document = |path: Option<PathBuf>| Content::Document {
+            media: Media {
+                mime: "application/pdf".into(),
+                size: 10,
+                width: None,
+                height: None,
+                album: None,
+                path,
+                state: MediaState::Idle,
+            },
+            file_name: "notes.pdf".into(),
+            caption: None,
+            pages: None,
+        };
+        reset(&mut app, document(None));
+        app.apply(copy.clone(), &ctx);
+        app.apply_actions(&ctx);
+        assert!(app.toasts.is_empty(), "nothing is here to copy yet");
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|command| matches!(command, Command::Download { .. }))
+        );
+        app.handle_media(&chat, &id, None, Ok(file.path().to_owned()));
+        app.apply_actions(&ctx);
+        assert_eq!(app.toasts.last().unwrap().message, "Copied");
+
+        // Another arrival copies nothing.
+        app.toasts.clear();
+        app.handle_media(&chat, &id, None, Ok(file.path().to_owned()));
+        app.apply_actions(&ctx);
+        assert!(app.toasts.is_empty());
+
+        // A file that has gone says so.
+        reset(&mut app, document(Some("/nowhere/notes.pdf".into())));
+        app.apply(copy, &ctx);
+        assert_eq!(app.toasts.last().unwrap().kind, ToastKind::Error);
     }
 
     #[test]

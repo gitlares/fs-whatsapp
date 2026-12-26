@@ -215,6 +215,19 @@ pub(super) fn menu(
             Some(action),
         ))
     };
+    if !matches!(message.content, Content::Interactive { .. }) {
+        add(
+            match message.content {
+                Content::Image { .. } => "Copy image",
+                Content::Video { .. } => "Copy video",
+                _ => "Copy file",
+            },
+            Action::CopyAttachment {
+                chat: chat.into(),
+                message: message.id.clone(),
+            },
+        );
+    }
     let Some(path) = &media.path else {
         if !matches!(media.state, MediaState::Downloading) {
             add(
@@ -246,10 +259,7 @@ pub(super) fn menu(
         "Open file"
     };
     add(open, Action::OpenFile(path.clone()));
-    if matches!(
-        message.content,
-        Content::Image { .. } | Content::Interactive { .. }
-    ) {
+    if matches!(message.content, Content::Interactive { .. }) {
         add("Copy image", Action::CopyImage(path.clone()));
     }
     add(

@@ -3533,6 +3533,12 @@ pub enum Action {
     },
     CopyText(String),
     CopyImage(PathBuf),
+    /// Copies a message's attachment, a picture as pixels and anything else as
+    /// a file, downloading it first when it is not here.
+    CopyAttachment {
+        chat: ChatId,
+        message: String,
+    },
     /// Closes the toast at this index. Only errors wait to be dismissed.
     DismissToast(usize),
     /// Starts a reply to a message in the open chat.
