@@ -25,4 +25,4 @@ Connected agents keep their permissions. Agents connect only by [starting FS Wha
 
 While its window is open, FS Whats has its Dock icon and application menu. With **Show in the menu bar** on, closing the window leaves only the menu bar icon: open FS Whats from there. The menu also lets you change startup at login and check for updates.
 
-[Release notes and known limitations](https://github.com/gitlares/fs-whatsapp/releases/tag/fs-whats-v0.1.0-alpha.21)
+[Release notes and known limitations](https://github.com/gitlares/fs-whatsapp/releases/tag/fs-whats-v0.1.0-alpha.22)

@@ -4436,6 +4436,10 @@ impl Worker {
         if id == self.me() {
             return "You".to_owned();
         }
+        if ChatKind::from_id(id) == ChatKind::Group {
+            // A message's push name identifies its author, never the group.
+            return fallback_name(id);
+        }
         if let Some(name) = self
             .contacts
             .get(id)
@@ -4549,6 +4553,40 @@ impl Worker {
         if ChatKind::from_id(id) == ChatKind::Group {
             self.request_group_info(id, false);
         }
+    }
+
+    /// Recover quiet groups too. A single overview request can supply the
+    /// subject even when a detailed participant query failed last session.
+    fn recover_group_titles(&self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Ok(missing) = self.archive.unnamed_groups() else {
+            return;
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let commands = self.commands.clone();
+        let session = self.account_session;
+        tokio::spawn(async move {
+            let mut names = HashMap::new();
+            if let Ok(groups) = client.groups().list_participating().await {
+                for group in groups {
+                    if let Some(name) = group.subject.filter(|s| !s.trim().is_empty()) {
+                        names.insert(group.id.to_string(), name);
+                    }
+                }
+            }
+            let titles = missing
+                .into_iter()
+                .map(|id| {
+                    let name = names.remove(&id).unwrap_or_default();
+                    (id, name)
+                })
+                .collect();
+            let _ = commands.send(Command::GroupTitles { session, titles });
+        });
     }
 
     /// Queues a group metadata request, at the front when `force` is true.
@@ -4861,6 +4899,7 @@ impl Worker {
                 self.set_status(LinkStatus::Connected);
                 self.fetch_blocklist();
                 self.retry_message_removals();
+                self.recover_group_titles();
                 self.refresh_communities();
                 // A new connection may reach a phone that was away before.
                 self.older_warned.clear();
@@ -6814,6 +6853,12 @@ impl Worker {
         }
         let existing = self.archive.message(&chat, &message.id).ok().flatten();
         let is_new = existing.is_none();
+        if existing
+            .as_ref()
+            .is_some_and(|old| keep_before_replay(&old.content, &message.content))
+        {
+            return;
+        }
         let mut message = message;
         // A duplicate delivery or a history replay reclassifies the same
         // message. Carry what the row already knew about its files over, or
@@ -7298,6 +7343,12 @@ impl Worker {
                 if let Some(locked) = chat.locked {
                     let _ = self.archive.set_locked_snapshot(&id, locked);
                 }
+            } else if existing.as_ref().is_some_and(group_needs_title)
+                && let Some(subject) = chat.name.as_deref().filter(|s| !s.trim().is_empty())
+                && self.archive.rename_chat(&id, subject).is_ok()
+            {
+                // An older page can fill a gap, but cannot rename an existing group.
+                self.emit_chat(&id);
             }
             if let Some(expiration) = chat.ephemeral_expiration {
                 let _ = self.archive.set_ephemeral(
@@ -7480,6 +7531,7 @@ impl Worker {
                     // A repeated original must not undo a later edit or revoke.
                     if (existing.edited && !row.edited)
                         || matches!(existing.content, Content::Revoked)
+                        || keep_before_replay(&existing.content, &row.content)
                     {
                         row.content = existing.content.clone();
                         row.edited = existing.edited;
@@ -7500,7 +7552,11 @@ impl Worker {
                     failed += 1;
                     log::warn!("could not store a history message: {error}");
                 } else {
-                    if live_location_changed || status_advanced {
+                    let placeholder_changed = before.as_ref().is_some_and(|old| {
+                        (old.is_placeholder() || row.content.is_placeholder())
+                            && old != &row.content
+                    });
+                    if live_location_changed || status_advanced || placeholder_changed {
                         self.emit_message(&id, &row.id);
                     }
                     self.retire_local_call_twins(&row);
@@ -10005,6 +10061,25 @@ impl Worker {
                 serial,
                 error,
             } => self.older_failed(chat, serial, error),
+            Command::GroupTitles { session, titles } => {
+                if session != self.account_session {
+                    return;
+                }
+                for (id, name) in titles {
+                    // A rename, leave or deletion may have landed during the request.
+                    let Ok(Some(chat)) = self.archive.chat(&id) else {
+                        continue;
+                    };
+                    if !group_needs_title(&chat) {
+                        continue;
+                    }
+                    if name.trim().is_empty() {
+                        self.request_group_info(&id, false);
+                    } else if self.archive.rename_chat(&id, &name).is_ok() {
+                        self.emit_chat(&id);
+                    }
+                }
+            }
             Command::GroupInfoFailed {
                 chat,
                 permanent,
@@ -13987,6 +14062,12 @@ fn fallback_name(id: &str) -> String {
     }
 }
 
+fn group_needs_title(chat: &Chat) -> bool {
+    chat.is_group()
+        && !chat.left
+        && (chat.name.trim().is_empty() || (chat.name == "Group" && !chat.group_subject_known))
+}
+
 /// Whether a chat's stored name outranks one rebuilt from contacts: a group's
 /// subject, or a channel's name from the server. A channel still showing its
 /// bare id may be renamed.
@@ -14523,6 +14604,35 @@ fn live_location_content(live: &wa::message::LiveLocationMessage, ended: bool) -
         updated: 0,
         newer_on_phone: false,
     }
+}
+
+/// A masked duplicate is not a replacement for a readable message. An
+/// explicit view-once restriction always wins over a replay of ordinary media.
+fn keep_before_replay(stored: &Content, incoming: &Content) -> bool {
+    if matches!(
+        incoming,
+        Content::Revoked
+            | Content::PhoneOnly {
+                view_once: true,
+                ..
+            }
+    ) {
+        return false;
+    }
+    matches!(
+        stored,
+        Content::PhoneOnly {
+            view_once: true,
+            ..
+        }
+    ) || (matches!(
+        incoming,
+        Content::PhoneOnly {
+            view_once: false,
+            live_location: false,
+            ..
+        }
+    ) && !stored.is_placeholder())
 }
 
 /// Carries a stored live location's notice about the positions the phone
@@ -21511,6 +21621,85 @@ mod receipt_tests {
     pub(super) const PEER: &str = "4917663430455@s.whatsapp.net";
     const PEER_LID: &str = "167650256810092@lid";
 
+    #[test]
+    fn older_history_can_fill_a_group_title_but_not_undo_a_rename() {
+        let (mut worker, _, _, _) = worker();
+        let id = "1@g.us";
+        worker.ensure_chat(id, Some("Author"));
+        assert_eq!(worker.archive.chat(id).unwrap().unwrap().name, "");
+        for title in ["Real title", "Stale title"] {
+            let mut conversation = wa::Conversation::default();
+            conversation.id = id.into();
+            conversation.name = Some(title.into());
+            worker.apply_history(
+                ParsedHistory {
+                    chats: vec![parse_conversation(conversation)],
+                    push_names: vec![],
+                    lids: vec![],
+                    stickers: vec![],
+                },
+                false,
+            );
+            assert_eq!(worker.archive.chat(id).unwrap().unwrap().name, "Real title");
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_fills_only_missing_group_titles_in_the_current_session() {
+        let (mut worker, events, _, _) = worker();
+        let names = [
+            ("1@g.us", ""),
+            ("2@g.us", "Group"),
+            ("3@g.us", "Group"),
+            ("4@g.us", ""),
+            ("5@g.us", ""),
+            ("6@g.us", ""),
+        ];
+        for (id, name) in names {
+            worker.archive.ensure_chat(id, name).unwrap();
+        }
+        worker.archive.rename_chat("3@g.us", "Group").unwrap();
+        worker.archive.set_left("4@g.us", true).unwrap();
+        let mut missing = worker.archive.unnamed_groups().unwrap();
+        missing.sort();
+        assert_eq!(missing, ["1@g.us", "2@g.us", "5@g.us", "6@g.us"]);
+        worker.archive.rename_chat("5@g.us", "Newer title").unwrap();
+        let reply = |session| Command::GroupTitles {
+            session,
+            titles: vec![
+                ("1@g.us".into(), "First".into()),
+                ("2@g.us".into(), "Second".into()),
+                ("3@g.us".into(), "Wrong".into()),
+                ("4@g.us".into(), "Left".into()),
+                ("5@g.us".into(), "Old".into()),
+                ("6@g.us".into(), " ".into()),
+                ("deleted@g.us".into(), "Missing".into()),
+            ],
+        };
+        let session = worker.account_session;
+        worker.handle_command(reply(session + 1)).await;
+        assert_eq!(worker.archive.chat("1@g.us").unwrap().unwrap().name, "");
+        worker.handle_command(reply(session)).await;
+        for (id, name) in [
+            ("1@g.us", "First"),
+            ("2@g.us", "Second"),
+            ("3@g.us", "Group"),
+            ("4@g.us", ""),
+            ("5@g.us", "Newer title"),
+        ] {
+            assert_eq!(worker.archive.chat(id).unwrap().unwrap().name, name);
+        }
+        assert!(worker.archive.chat("deleted@g.us").unwrap().is_none());
+        assert_eq!(
+            worker.group_info_queue.front().map(String::as_str),
+            Some("6@g.us")
+        );
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event,Event::ChatUpdated(row) if row.name=="First"))
+        );
+    }
+
     #[tokio::test]
     async fn empty_group_metadata_preserves_titles_and_retries_with_backoff() {
         let (mut worker, _events, _inbox, _wa) = worker();
@@ -25433,6 +25622,60 @@ mod receipt_tests {
         assert_eq!(parsed(Status::PLAYED), Delivery::Played);
         assert_eq!(parsed(Status::READ), Delivery::None);
         assert_eq!(parsed(Status::DELIVERY_ACK), Delivery::None);
+    }
+
+    #[test]
+    fn masked_replays_preserve_media_and_recovery_updates_the_transcript() {
+        for video in [false, true] {
+            let (mut worker, events, _, _) = worker();
+            let entry = |body| history_entry(PEER, "media", false, None, body, vec![], None);
+            let mut body = wa::Message::default();
+            if video {
+                body.video_message = MessageField::some(Default::default());
+            } else {
+                body.audio_message = MessageField::some(Default::default());
+            }
+            let mut mask = wa::Message::default();
+            mask.placeholder_message = MessageField::some(Default::default());
+            file_history_entries(&mut worker, vec![entry(mask.clone())]);
+            let masked = worker.archive.message(PEER, "media").unwrap().unwrap();
+            assert!(matches!(
+                masked.content,
+                Content::PhoneOnly {
+                    view_once: false,
+                    ..
+                }
+            ));
+            while events.try_recv().is_ok() {}
+            file_history_entries(&mut worker, vec![entry(body.clone())]);
+            assert!(std::iter::from_fn(||events.try_recv().ok()).any(|event|matches!(event,Event::MessageUpdated(row) if row.id=="media" && row.content.media().is_some())));
+            let raw = worker.archive.raw(PEER, "media").unwrap().unwrap();
+            file_history_entries(&mut worker, vec![entry(mask)]);
+            worker.store_message(masked, Some(vec![0]), None);
+            assert_eq!(worker.archive.raw(PEER, "media").unwrap().unwrap(), raw);
+            let stored = worker.archive.message(PEER, "media").unwrap().unwrap();
+            assert_eq!(stored.content, classify(&body).unwrap());
+            let mut once = stored;
+            once.content = Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: None,
+            };
+            worker.store_message(once, None, None);
+            file_history_entries(&mut worker, vec![entry(body)]);
+            assert!(matches!(
+                worker
+                    .archive
+                    .message(PEER, "media")
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                Content::PhoneOnly {
+                    view_once: true,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

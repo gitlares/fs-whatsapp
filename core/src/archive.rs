@@ -1445,6 +1445,16 @@ impl Archive {
         Ok(())
     }
 
+    /// Names only. Reconnecting need not decode the latest message in every chat.
+    pub(crate) fn unnamed_groups(&self) -> Result<Vec<String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM chats WHERE kind = 'group' AND chats.left = 0
+             AND (trim(name) = '' OR (name = 'Group' AND group_subject_known = 0))
+             ORDER BY last_activity DESC",
+        )?;
+        statement.query_map([], |row| row.get(0))?.collect()
+    }
+
     /// Returns all chats with their latest message, newest first.
     pub fn chats(&self) -> Result<Vec<Chat>> {
         let mut statement = self.connection.prepare(&format!(

@@ -61,6 +61,32 @@ fn picture(bytes: &[u8]) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Only bytes supplied by the local client. No filesystem or network lookup.
+pub(super) fn inline_image(encoded: &str) -> Result<crate::outgoing::Attachment, String> {
+    const INVALID: &str = "Provide a valid JPEG, PNG or WebP image up to 2 MiB";
+    if encoded.len() > tools::ENCODED_LIMIT {
+        return Err(INVALID.into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| INVALID)?;
+    if bytes.len() > tools::IMAGE_LIMIT || picture(&bytes).is_none() {
+        return Err(INVALID.into());
+    }
+    // Serialize even highly compressed pictures that fit in a small RPC frame.
+    static DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = DECODE.lock().map_err(|_| INVALID)?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| INVALID)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(|_| INVALID)?;
+    crate::outgoing::prepare(bytes, "image", "", false).map_err(str::to_owned)
+}
 /// Brings one file at a time, so that several never pile up in memory.
 pub(super) async fn fetch(
     http: &reqwest::Client,

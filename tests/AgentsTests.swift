@@ -14,7 +14,7 @@ struct AgentsTests {
     defer { closeAgents() }
     let caps = ["discover", "contacts.read", "read", "search", "monitor", "attachments",
                 "transcribe", "notes.read", "notes.write", "labels.read", "labels.write",
-                "draft", "labels.create", "contacts.block", "messages.send", "groups.create", "photos.read", "media.send", "events.remote"]
+                "draft", "labels.create", "contacts.block", "messages.send", "groups.create", "photos.read", "images.send", "media.send", "events.remote"]
     let account: Fixture = ["id": "one", "name": "Demo", "chats": [
       ["id": "a", "name": "First", "phone": "15550101001"], ["id": "b", "name": "Second"]]]
     var snapshot: Fixture = [
@@ -37,7 +37,10 @@ struct AgentsTests {
     precondition(chat(0).state == .off)
     precondition(button("Read and search messages").state == .on)
     precondition(button("Send messages").state == .off)
-    // Files and alerts go through ChatGPT's own connection.
+    precondition(button("Send images").state == .off)
+    button("Send images").performClick(nil)
+    precondition(button("Send images").state == .on && button("Send messages").state == .off)
+    // Remote files and alerts go through ChatGPT's own connection.
     precondition(!root.subviews.contains { ["Send photos, videos and files", "Alert ChatGPT to new messages"].contains(($0 as? NSButton)?.title ?? "") })
     // Each permission stays separate and a partial choice shows as such.
     button("Show Every Permission").performClick(nil)
@@ -108,6 +111,7 @@ struct AgentsTests {
     try present()
     precondition(button("Alert ChatGPT to new messages").state == .off)
     precondition(button("Send photos, videos and files").state == .off)
+    precondition(!root.subviews.contains { ($0 as? NSButton)?.title == "Send images" })
     // Nothing connects before the owner accepts where the messages go.
     let consent = root.subviews.compactMap { $0 as? NSButton }.first { $0.title.hasPrefix("I understand") }!
     precondition(consent.state == .off)

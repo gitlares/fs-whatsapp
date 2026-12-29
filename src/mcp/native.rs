@@ -352,7 +352,12 @@ impl State {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                if tools::CAPS.contains(&cap) && (!tools::REMOTE.contains(&cap) || cl.tunnel()) {
+                let supported = if cl.tunnel() {
+                    cap != tools::IMAGES
+                } else {
+                    !tools::REMOTE.contains(&cap)
+                };
+                if supported && tools::CAPS.contains(&cap) {
                     grant.caps.insert(cap.to_owned());
                 }
             }
@@ -440,6 +445,7 @@ impl State {
         self.pending.retain(|p| p.call.client != id);
         self.streams.retain(|(key, _), _| key != id);
         if let Some(s) = &self.server {
+            s.update(&self.settings.clients);
             s.push.close(id);
         }
         self.proposals.retain(|p| p.client != id);

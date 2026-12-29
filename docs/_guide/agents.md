@@ -69,6 +69,20 @@ load its saved accounts, permissions and exceptions. **Save**
 cancels outstanding work for that client. Closing the approval window cancels
 a request. Finish any other open approval before starting a new one.
 
+## Send an image from Claude or another local agent
+
+In **Agents & MCP**, select the signed client under **Agents on This Mac**,
+edit its permissions, check **Send images** for the intended account and
+chats, and save. Refresh the MCP connection in the client. Existing grants
+stay unchanged until you edit them.
+
+For an explicit send, announce the destination, image and caption first.
+Call `send_media` with `account`, `chat`, `request_id`, `image_base64` and
+an optional `caption`. Use the same request ID on retries. The client must
+supply the actual JPEG, PNG or WebP bytes as standard base64, up to 2 MiB
+before encoding. A local path, URL or reference to a chat attachment
+does not supply those bytes. The tool cannot schedule a send.
+
 ## Tasks and permissions
 
 Use `list_accounts` first. Each operation specifies the account explicitly.
@@ -89,7 +103,7 @@ another conversation in the app has no effect on the agent's target.
 | Labels | `list_labels`, `create_label`, `assign_label` | Read, create and assign local labels separately. Supply a chat when creating to also assign in one transaction. |
 | Preview | `preview_message` | Show account, destination and draft in the agent conversation without writing anything. Requires drafting or direct sending. |
 | Direct send | `send_message` | Send one explicitly requested message to a writable contact or group with `messages.send`. |
-| Send files | `send_media` | Send one picture, video, GIF or other file, with an optional caption. ChatGPT only, with `media.send`. |
+| Send files | `send_media` | Send one picture, video, GIF or other file, with an optional caption. ChatGPT uses `media.send`. Local agents can send pictures only with `images.send`. |
 | Groups | `create_group` | Create a group with up to 32 authorized direct contacts. Returns the new chat and who WhatsApp did not add. |
 | Blocking | `propose_block_contact`, `propose_unblock_contact`, `get_proposal_status` | Request a WhatsApp block or unblock for an eligible direct chat. Confirm in FS Whats. MCP exclusions are independent. |
 

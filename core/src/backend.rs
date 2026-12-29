@@ -443,6 +443,11 @@ pub enum Command {
         serial: u64,
         error: String,
     },
+    /// Lightweight group titles requested on reconnect.
+    GroupTitles {
+        session: u64,
+        titles: Vec<(ChatId, String)>,
+    },
     /// Internal group-metadata failure.
     GroupInfoFailed {
         chat: ChatId,

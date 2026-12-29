@@ -1205,3 +1205,114 @@ fn a_created_group_goes_back_to_its_agent_without_widening_the_grant() {
         "pending"
     );
 }
+
+#[test]
+fn stdio_image_send_checks_grants_on_completion_and_never_fetches_paths() {
+    use base64::Engine;
+    let (_dir, app, mut s, id, ch) = fixture();
+    s.configure(&app).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let args = json!({"account":id,"chat":ch,"image_base64":encode(png.get_ref()),"request_id":"send-once"});
+    assert!(tools::valid_for("send_media", &args, false));
+    assert!(!tools::valid_for("send_media", &args, true));
+    for key in ["file", "url", "path", "gif"] {
+        let mut extra = args.clone();
+        extra[key] = json!("/private/file");
+        assert!(!tools::valid_for("send_media", &extra, false));
+    }
+    assert!(media::inline_image(&encode(b"GIF89a")).is_err());
+    assert!(media::inline_image(&encode(b"\x89PNG\r\n\x1a\n")).is_err());
+    assert!(media::inline_image(&encode(&vec![0; tools::IMAGE_LIMIT + 1])).is_err());
+    let grant = &mut s.settings.clients[0].scopes[0];
+    grant.caps.remove(tools::IMAGES);
+    assert!(call(&mut s, &app, "send_media", args.clone()).is_err());
+    s.settings.clients[0].scopes[0]
+        .caps
+        .insert(tools::IMAGES.into());
+    let (mut p, _rx) = pending("send_media", args);
+    assert!(s.process(&app, &mut p).unwrap().is_none());
+    s.settings.clients[0].scopes[0].caps.remove(tools::IMAGES);
+    assert!(s.process(&app, &mut p).is_err());
+    assert!(s.settings.seen.is_empty());
+    assert!(app.backend.take_demo_commands().is_empty());
+}
+
+#[test]
+fn stdio_sends_one_large_image_with_caption_and_deduplicates_retries() {
+    use base64::Engine;
+    use std::io::{BufRead, BufReader};
+    let (_dir, app, mut s, id, ch) = fixture();
+    s.ui_key = random();
+    s.settings.clients[0].scopes[0].caps.remove(tools::IMAGES);
+    s.configure(&app).unwrap();
+    let endpoint = s.server.as_ref().unwrap().endpoint.clone();
+    assert!(!endpoint.accepts_images("a"));
+    let mut form = s.editor(&app, "a").unwrap();
+    form["grants"][0]["caps"] = json!(["images.send", "media.send", "events.remote"]);
+    s.editing = Some("a".into());
+    s.update_grants(&app, "a", &form).unwrap();
+    assert_eq!(
+        s.settings.clients[0].scopes[0].caps,
+        std::collections::HashSet::from([tools::IMAGES.to_owned()])
+    );
+    assert!(endpoint.accepts_images("a"));
+    let rt = s.demo_runtime.as_ref().unwrap();
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let enter = rt.enter();
+    let session = rt.spawn(stdio::session(
+        tokio::net::UnixStream::from_std(stream).unwrap(),
+        s.server.as_ref().unwrap().endpoint.clone(),
+        "TEAM/test".into(),
+    ));
+    drop(enter);
+    peer.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    peer.set_write_timeout(Some(Duration::from_secs(6)))
+        .unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    let picture = image::RgbImage::from_fn(256, 256, |x, y| {
+        image::Rgb([(x * y) as u8, (x * x + y * y) as u8, (x ^ y) as u8])
+    });
+    picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let bytes = png.into_inner();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    assert!(encoded.len() > 32768);
+    let worker = std::thread::spawn(move || {
+        let mut peer = BufReader::new(peer);
+        let mut rpc = |n, method: &str, params: Value| {
+            let msg = json!({"jsonrpc":"2.0","id":n,"method":method,"params":params});
+            writeln!(peer.get_mut(), "{msg}").unwrap();
+            let mut line = String::new();
+            peer.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        assert!(rpc(1, "initialize", json!({}))["result"].is_object());
+        let request = json!({"name":"send_media","arguments":{"account":id,"chat":ch,"image_base64":encoded,"caption":"Fixture","request_id":"image-once"}});
+        let first = rpc(2, "tools/call", request.clone());
+        assert_eq!(
+            first["result"]["structuredContent"]["untrusted_data"]["status"], "simulated",
+            "{first}"
+        );
+        assert_eq!(rpc(3, "tools/call", request)["result"]["isError"], true);
+    });
+    let until = Instant::now() + Duration::from_secs(10);
+    while !worker.is_finished() && Instant::now() < until {
+        s.tick(&app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.join().unwrap();
+    s.demo_runtime
+        .as_ref()
+        .unwrap()
+        .block_on(session)
+        .unwrap()
+        .unwrap();
+    let sent = app.backend.take_demo_commands();
+    assert!(
+        matches!(sent.as_slice(),[Command::SendAttachment{chat,file,caption:Some(text)}] if *chat==app.chats[0].id && file.bytes==bytes && file.mime=="image/png" && text=="Fixture")
+    );
+}

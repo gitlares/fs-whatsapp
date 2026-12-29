@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.22](packaging/release-notes/v0.1.0-alpha.22.md) · Sparkle build 22
+
+- Let Claude and other local MCP clients send one JPEG, PNG or WebP up to 2 MiB with the new **Send images** permission. Existing permissions stay unchanged.
+- Retry missing group names on reconnect and preserve newer names when older history arrives.
+- Keep playable messages when a duplicate says to open them on the phone. Show the playable copy when it arrives later.
+
 ## [0.1.0-alpha.21](packaging/release-notes/v0.1.0-alpha.21.md) · Sparkle build 21
 
 - Fix choosing the wrong chat when forwarding or sharing a contact. The list no longer moves or reorders while it is open, and a click takes the person you pressed.

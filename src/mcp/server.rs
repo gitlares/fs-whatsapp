@@ -17,7 +17,7 @@ pub struct Call {
     pub args: Value,
     pub answer: oneshot::Sender<Result<Value, &'static str>>,
 }
-type Active = Arc<RwLock<Vec<String>>>;
+type Active = Arc<RwLock<Vec<(String, bool)>>>;
 pub(super) struct Endpoint {
     pub(super) events: mpsc::Sender<stdio::Event>,
     active: Active,
@@ -47,7 +47,12 @@ impl Server {
         *self.active.write().unwrap() = clients
             .iter()
             .filter(|c| !c.secret.is_empty() && c.launcher.is_some())
-            .map(|c| c.id.clone())
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    !c.tunnel() && c.scopes.iter().any(|g| g.caps.contains(tools::IMAGES)),
+                )
+            })
             .collect();
     }
     pub fn alive(&self) -> bool {
@@ -96,7 +101,18 @@ const EVENT_ALERTS: &str = " For alerts call events/list and subscribe to messag
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 impl Endpoint {
     pub(super) fn active(&self, client: &str) -> bool {
-        self.active.read().unwrap().iter().any(|id| id == client)
+        self.active
+            .read()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == client)
+    }
+    pub(super) fn accepts_images(&self, client: &str) -> bool {
+        self.active
+            .read()
+            .unwrap()
+            .iter()
+            .any(|(id, images)| id == client && *images)
     }
     /// Notifications and revoked clients have no reply. Only the tunnel offers
     /// events, because they leave this Mac as webhooks.
@@ -159,7 +175,7 @@ impl Endpoint {
                         "Retired tool. Nothing sent. Refresh tools/list. Preview only when asked. Never turn a draft into a send.",
                     );
                 }
-                if !resource && !tools::valid(name, &args) {
+                if !resource && !tools::valid_for(name, &args, tunnel) {
                     return error(id, -32602, "Unknown tool or invalid arguments");
                 }
                 let (answer, rx) = oneshot::channel();

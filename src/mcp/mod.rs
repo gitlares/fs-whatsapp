@@ -95,7 +95,7 @@ struct Pending {
     waiting_on: Option<u64>,
     current: Option<(String, mpsc::Receiver<Option<Output>>)>,
     file: Option<mpsc::Receiver<ResultValue>>,
-    /// A file on its way from ChatGPT, and the task that brings it.
+    /// A remote file or local image being prepared for sending.
     upload: Option<mpsc::Receiver<Result<crate::outgoing::Attachment, String>>>,
     task: Option<tokio::task::AbortHandle>,
     /// Whether WhatsApp was asked for a picture.
@@ -365,7 +365,11 @@ impl State {
             return Ok(self.event_call(app, p));
         }
         let cl = client(&self.settings, &call.client).ok_or(DENIED)?;
-        let cap = tools::cap(tool).ok_or(DENIED)?;
+        let cap = if tool == "send_media" && !cl.tunnel() {
+            tools::IMAGES
+        } else {
+            tools::cap(tool).ok_or(DENIED)?
+        };
         if tool == "list_accounts" {
             let rows:Vec<_>=app.accounts.iter().filter_map(|a|{
                 let id=cl.account(a)?;
@@ -384,6 +388,11 @@ impl State {
             cap
         };
         if tool == "send_media" && !cl.allows(acct, ch, cap) {
+            if !cl.tunnel() {
+                return Err(
+                    "Image not sent. Enable Send images for this client and destination in FS Whats.",
+                );
+            }
             return Err(
                 "Sending files is not allowed for this destination. Nothing sent. The owner can turn on Send photos, videos and files in FS Whats.",
             );
@@ -615,23 +624,31 @@ impl State {
                     if self.settings.seen.contains(&request) {
                         return Err("Already handled");
                     }
-                    if self.events.http.is_none() {
-                        self.events.http = webhook::client();
-                    }
-                    let http = self.events.http.clone().ok_or(DENIED)?;
                     let server = self.server.as_ref().ok_or(DENIED)?;
                     let (tx, rx) = mpsc::sync_channel(1);
                     let wake = app.process_waker();
-                    let (file, gif) = (args["file"].clone(), args["gif"] == true);
-                    p.task = Some(
-                        server
-                            .runtime
+                    let runtime = &server.runtime;
+                    p.task = Some(if cl.tunnel() {
+                        if self.events.http.is_none() {
+                            self.events.http = webhook::client();
+                        }
+                        let http = self.events.http.clone().ok_or(DENIED)?;
+                        let (file, gif) = (args["file"].clone(), args["gif"] == true);
+                        runtime
                             .spawn(async move {
                                 let _ = tx.send(media::fetch(&http, &file, gif).await);
                                 wake.wake();
                             })
-                            .abort_handle(),
-                    );
+                            .abort_handle()
+                    } else {
+                        let image = args["image_base64"].as_str().ok_or(DENIED)?.to_owned();
+                        runtime
+                            .spawn_blocking(move || {
+                                let _ = tx.send(media::inline_image(&image));
+                                wake.wake();
+                            })
+                            .abort_handle()
+                    });
                     p.upload = Some(rx);
                     return Ok(None);
                 };

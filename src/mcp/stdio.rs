@@ -134,14 +134,31 @@ fn verified_launcher(stream: &UnixStream) -> Option<String> {
 async fn read_frame(
     reader: &mut (impl AsyncBufReadExt + Unpin),
     line: &mut Vec<u8>,
+    images: bool,
+    slot: &mut Option<tokio::sync::SemaphorePermit<'static>>,
 ) -> anyhow::Result<bool> {
     // read_until keeps partial data when a notification wins the select.
-    let left = LIMIT + 1 - line.len() as u64;
-    if reader.take(left).read_until(10, line).await? == 0 {
-        return Ok(false);
+    static LARGE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    loop {
+        let max = if slot.is_some() {
+            LIMIT + super::tools::ENCODED_LIMIT as u64
+        } else {
+            LIMIT
+        };
+        let left = max + 1 - line.len() as u64;
+        if reader.take(left).read_until(10, line).await? == 0 {
+            return Ok(false);
+        }
+        if line.last() == Some(&10) {
+            return Ok(true);
+        }
+        ensure!(
+            images && slot.is_none() && line.len() as u64 > LIMIT,
+            "Invalid frame"
+        );
+        // At most one large frame across all local clients, including pending calls.
+        *slot = Some(LARGE.try_acquire()?);
     }
-    ensure!(line.last() == Some(&10), "Invalid frame");
-    Ok(true)
 }
 
 async fn pair(ep: &Endpoint, launcher: String) -> anyhow::Result<String> {
@@ -191,17 +208,23 @@ pub(super) async fn session(
     let mut read = BufReader::new(read);
     let mut line = Vec::new();
     let mut calls = JoinSet::new();
+    let mut slot = None;
     let mut link: Option<(String, super::push::Events)> = None;
     loop {
         tokio::select! {
-            result=read_frame(&mut read,&mut line),if calls.len()<8=>{
+            result=read_frame(&mut read,&mut line,link.as_ref().is_some_and(|(id,_)|ep.accepts_images(id)),&mut slot),if calls.len()<8=>{
                 if !result? {return Ok(())}
                 let parsed=serde_json::from_slice::<Value>(&line);
-                line.clear();
+                let large=slot.take();
+                if large.is_some(){line=Vec::new()}else{line.clear()}
                 let Ok(req)=parsed else{
                     write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Invalid JSON\"}}\n").await?;
                     continue;
                 };
+                if large.is_some(){
+                    let data=&req["params"]["arguments"]["image_base64"];
+                    ensure!(req["method"]=="tools/call" && req["params"]["name"]=="send_media" && data.is_string(),"Invalid large frame");
+                }
                 if link.is_none(){
                     // Newer clients probe with other methods first. They learn nothing
                     // here, and only initialize asks the owner.
@@ -231,7 +254,7 @@ pub(super) async fn session(
                 let client=link.as_ref().unwrap().0.clone();
                 ensure!(ep.active(&client),"Revoked");
                 let ep=ep.clone();
-                calls.spawn(async move{ep.dispatch(client,req,false).await});
+                calls.spawn(async move{let _guard=large;ep.dispatch(client,req,false).await});
             }
             Some(reply)=calls.join_next(),if !calls.is_empty()=>{
                 ensure!(ep.active(&link.as_ref().unwrap().0),"Revoked");
