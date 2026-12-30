@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.23](packaging/release-notes/v0.1.0-alpha.23.md) · Sparkle build 23
+
+- Send photos, videos, audio, GIFs and documents from local MCP clients using a filename. Choose up to 32 files per client and account. Select a file again if it changes.
+- Send local files over 64 MiB as documents up to 2 GB. Encryption and upload work in chunks and use a temporary encrypted copy on disk.
+- Existing image permissions stay unchanged. Local clients can still supply inline images up to 2 MiB. The OpenAI tunnel keeps its 64 MiB limit.
+
 ## [0.1.0-alpha.22](packaging/release-notes/v0.1.0-alpha.22.md) · Sparkle build 22
 
 - Let Claude and other local MCP clients send one JPEG, PNG or WebP up to 2 MiB with the new **Send images** permission. Existing permissions stay unchanged.

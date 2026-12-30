@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 22 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.22/FS-Whats-0.1.0-alpha.22-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 23 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.23/FS-Whats-0.1.0-alpha.23-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -16,13 +16,12 @@ Connect a personal agent using [local MCP access](docs/_guide/agents.md). The se
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 22](packaging/release-notes/v0.1.0-alpha.22.md)
+## [Alpha 23](packaging/release-notes/v0.1.0-alpha.23.md)
 
-- **Send images from a local agent.** In **Agents & MCP**, edit the client's permissions and enable **Send images** for the chats you choose. Reconnect the client. It must supply a JPEG, PNG or WebP of up to 2 MiB.
-- **Find groups by name.** FS Whats asks WhatsApp again for missing group names when it reconnects.
-- **Keep playable attachments.** A duplicate phone-only notice no longer replaces the audio or video you already received.
+- **Send files from Claude or another local MCP client.** In **Agents & MCP**, edit the client's permissions, turn on **Send photos, videos and files** and click **Choose Files…**. Save and reconnect. The agent can use the selected filename without typing out the image as text.
+- **Send large ZIPs and other documents.** Local files over 64 MiB and up to 2 GB are encrypted and uploaded in chunks. Keep enough free disk space for one encrypted copy.
 
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.21.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.22.md)
 
 ## Chats, notes and media
 
