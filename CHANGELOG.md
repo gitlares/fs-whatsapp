@@ -1,5 +1,11 @@
 # FS Whats changelog
 
+## [0.1.0-alpha.24](packaging/release-notes/v0.1.0-alpha.24.md) · Sparkle build 24
+
+- Let a local agent send a file it can read on this Mac without selecting it again in FS Whats. Enable **Send files from this agent** once per client and account. Local command access is required. Documents can be up to 2 GB.
+- Keep the previous selected-file permission and the 2 MiB image permission. Updating leaves existing grants unchanged.
+- Allow multiple sessions of the same authorized MCP client to connect at once. Closing one session leaves the others connected.
+
 ## [0.1.0-alpha.23](packaging/release-notes/v0.1.0-alpha.23.md) · Sparkle build 23
 
 - Send photos, videos, audio, GIFs and documents from local MCP clients using a filename. Choose up to 32 files per client and account. Select a file again if it changes.

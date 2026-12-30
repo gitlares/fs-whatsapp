@@ -2,7 +2,7 @@
 
 **Fuking Simple WhatsApp** · Unofficial private-use client for Apple Silicon Macs running macOS 14 or later. Liquid Glass requires macOS 26 or later.
 
-[Download alpha 23 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.23/FS-Whats-0.1.0-alpha.23-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
+[Download alpha 24 for Apple Silicon](https://github.com/gitlares/fs-whatsapp/releases/download/fs-whats-v0.1.0-alpha.24/FS-Whats-0.1.0-alpha.24-arm64.zip) · [Changelog](CHANGELOG.md) · [GitHub Releases](https://github.com/gitlares/fs-whatsapp/releases) · [Build from source](#build-from-source)
 
 FS Whats uses a Rust core with a native macOS interface.
 Swift and AppKit own the window and event loop. The client links to
@@ -16,12 +16,12 @@ Connect a personal agent using [local MCP access](docs/_guide/agents.md). The se
 
 Unzip the download and drag **FS Whats** to Applications. The alpha is signed with Developer ID and has not been notarized. macOS may warn you on first launch. To update through Sparkle, choose **Check for Updates…** from the FS Whats menu bar icon or the application menu.
 
-## [Alpha 23](packaging/release-notes/v0.1.0-alpha.23.md)
+## [Alpha 24](packaging/release-notes/v0.1.0-alpha.24.md)
 
-- **Send files from Claude or another local MCP client.** In **Agents & MCP**, edit the client's permissions, turn on **Send photos, videos and files** and click **Choose Files…**. Save and reconnect. The agent can use the selected filename without typing out the image as text.
-- **Send large ZIPs and other documents.** Local files over 64 MiB and up to 2 GB are encrypted and uploaded in chunks. Keep enough free disk space for one encrypted copy.
+- **Ask a local agent to send a file it can read.** In **Agents & MCP → Agents on This Mac**, enable **Send files from this agent** for the client, account and chats you trust. Save and reconnect. Claude Code and other clients that can run commands on this Mac can now send files up to 2 GB without a file picker in FS Whats. Existing permissions stay unchanged.
+- **Keep several sessions connected.** Opening another session of the same authorized client leaves the others connected. Each session has its own subscriptions and file transfers.
 
-[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.22.md)
+[Connection guide and tool list](docs/_guide/agents.md) · [Previous release](packaging/release-notes/v0.1.0-alpha.23.md)
 
 ## Chats, notes and media
 
