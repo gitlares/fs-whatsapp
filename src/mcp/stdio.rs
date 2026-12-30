@@ -44,14 +44,15 @@ unsafe extern "C" {
     fn fs_mcp_peer(fd: i32, out: *mut std::ffi::c_char, capacity: usize) -> bool;
 }
 
+pub(super) fn same_build(fd: i32) -> bool {
+    // SAFETY: the caller owns a live socket and requests verification only.
+    unsafe { fs_mcp_peer(fd, std::ptr::null_mut(), 0) }
+}
+
 pub fn run(runtime: &Path) -> anyhow::Result<()> {
     let mut stream = Socket::connect(runtime.join(SOCKET))
         .context("Open and unlock FS Whats and enable Agents and MCP")?;
-    // SAFETY: the descriptor remains open and null requests verification only.
-    ensure!(
-        unsafe { fs_mcp_peer(stream.as_raw_fd(), std::ptr::null_mut(), 0) },
-        "Different FS Whats build"
-    );
+    ensure!(same_build(stream.as_raw_fd()), "Different FS Whats build");
     let mut input = stream.try_clone()?;
     std::thread::spawn(move || {
         let _ = io::copy(&mut io::stdin().lock(), &mut input);
@@ -60,7 +61,7 @@ pub fn run(runtime: &Path) -> anyhow::Result<()> {
     let bytes = io::copy(&mut stream, &mut io::stdout().lock())?;
     ensure!(
         bytes > 0,
-        "MCP disconnected. Launch directly from a signed client and approve in FS Whats."
+        "MCP disconnected before initialization. Check that FS Whats is unlocked, the launcher is signed, and the connection was approved."
     );
     Ok(())
 }
@@ -98,7 +99,7 @@ impl Listener {
             loop {
                 tokio::select! {
                     Some(_)=sessions.join_next(),if !sessions.is_empty()=>{},
-                    accepted=listener.accept(),if sessions.len()<8=>{
+                    accepted=listener.accept(),if sessions.len()<super::push::MAX_SESSIONS=>{
                         let Ok((stream,_))=accepted else{break};
                         let endpoint=endpoint.clone();
                         sessions.spawn(async move{
@@ -106,7 +107,9 @@ impl Listener {
                                 let launcher = verified_launcher(&stream);
                                 (stream,launcher)
                             }).await else{return};
-                            let _=session(stream,endpoint,launcher).await;
+                            let _=session(stream,endpoint.clone(),launcher).await;
+                            // Release any pending upload even if the window is idle.
+                            endpoint.wake.wake();
                         });
                     }
                 }
@@ -161,13 +164,23 @@ async fn read_frame(
     }
 }
 
-async fn pair(ep: &Endpoint, launcher: String) -> anyhow::Result<String> {
+async fn known(ep: &Endpoint, launcher: &str) -> anyhow::Result<Option<String>> {
     let (tx, rx) = oneshot::channel();
     ep.events
-        .try_send(Event::Known(launcher.clone(), tx))
+        .try_send(Event::Known(launcher.to_owned(), tx))
         .map_err(|_| anyhow::anyhow!("Busy"))?;
     ep.wake.wake();
-    if let Some(id) = rx.await? {
+    Ok(rx.await?)
+}
+
+async fn pair(ep: &Endpoint, launcher: String) -> anyhow::Result<String> {
+    if let Some(id) = known(ep, &launcher).await? {
+        return Ok(id);
+    }
+    // Clients often start multiple sessions at once. Once the first has
+    // paired, a second socket for the same verified launcher reuses its grant.
+    let _pairing = ep.pairing.lock().await;
+    if let Some(id) = known(ep, &launcher).await? {
         return Ok(id);
     }
     let name = format!(
@@ -248,13 +261,14 @@ pub(super) async fn session(
                         }
                     };
                     ensure!(ep.active(&id),"Revoked");
-                    let events=ep.push.open(id.clone()).context("Already connected")?;
+                    let events=ep.push.open(id.clone()).context("Too many open sessions")?;
                     link=Some((id,events));
                 }
                 let client=link.as_ref().unwrap().0.clone();
+                let session=link.as_ref().unwrap().1.id;
                 ensure!(ep.active(&client),"Revoked");
                 let ep=ep.clone();
-                calls.spawn(async move{let _guard=large;ep.dispatch(client,req,false).await});
+                calls.spawn(async move{let _guard=large;ep.dispatch(client,req,false,Some(session)).await});
             }
             Some(reply)=calls.join_next(),if !calls.is_empty()=>{
                 ensure!(ep.active(&link.as_ref().unwrap().0),"Revoked");

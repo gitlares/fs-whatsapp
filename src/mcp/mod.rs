@@ -15,6 +15,7 @@ mod tunnel;
 mod webhook;
 pub(crate) use native::open;
 mod media;
+pub mod upload;
 
 use crate::{
     account::Account,
@@ -46,6 +47,7 @@ pub(crate) struct State {
     server: Option<server::Server>,
     connection: Option<stdio::Prompt>,
     pending: Vec<Pending>,
+    transfers: HashMap<u64, upload::Transfer>,
     streams: HashMap<(String, String), Stream>,
     handles: VecDeque<(String, String)>,
     proposals: VecDeque<Proposal>,
@@ -74,7 +76,6 @@ pub(crate) struct State {
 }
 #[derive(Default)]
 struct Stream {
-    subscribed: bool,
     last_poll: Option<Instant>,
     revision: u64,
     events: VecDeque<(String, String)>,
@@ -228,9 +229,7 @@ impl State {
             }
             s.revision = s.revision.wrapping_add(1);
             s.events.push_back((random(), handle));
-            if s.subscribed {
-                server.push.notify(&cl.id, &acct);
-            }
+            server.push.notify(&cl.id, &acct);
         }
         if new {
             self.announce(a, c, message);
@@ -244,6 +243,7 @@ impl State {
         self.connection = None;
         self.editing = None;
         self.pending.clear();
+        self.transfers.clear();
         self.streams.clear();
         self.handles.clear();
         self.proposals.clear();
@@ -256,6 +256,10 @@ impl State {
         }
         if self.server.is_none() {
             return;
+        }
+        if !self.transfers.is_empty() {
+            self.transfers
+                .retain(|_, t| self.server.as_ref().is_some_and(|s| t.live(&s.push)));
         }
         let mut changes = false;
         for p in &mut self.proposals {
@@ -336,7 +340,13 @@ impl State {
             .or_default();
         match method {
             "resources/subscribe" | "resources/unsubscribe" => {
-                stream.subscribed = method == "resources/subscribe";
+                let session = call.session.ok_or(DENIED)?;
+                if !self.server.as_ref().is_some_and(|s| {
+                    s.push
+                        .subscribe(&cl.id, session, acct, method == "resources/subscribe")
+                }) {
+                    return Err(DENIED);
+                }
                 Ok(json!({}))
             }
             "resources/read" => {
@@ -368,11 +378,24 @@ impl State {
             return Ok(self.event_call(app, p));
         }
         let cl = client(&self.settings, &call.client).ok_or(DENIED)?;
+        let acct = field(args, "account");
+        let ch = field(args, "chat");
         let cap = if tool == "send_media" && !cl.tunnel() {
-            if args.get("file").is_some() {
-                tools::LOCAL_FILES
-            } else {
+            if args.get("file").is_none() {
                 tools::IMAGES
+            } else if cl.allows(acct, ch, tools::UPLOADS) {
+                tools::UPLOADS
+            } else if cl.allows(acct, ch, tools::LOCAL_FILES)
+                && cl.scopes.iter().any(|g| {
+                    g.account == acct
+                        && media::SelectedFile::resolve(&g.files, field(args, "file")).is_ok()
+                })
+            {
+                tools::LOCAL_FILES
+            } else if cl.allows(acct, ch, tools::IMAGES) {
+                tools::IMAGES
+            } else {
+                tools::LOCAL_FILES
             }
         } else {
             tools::cap(tool).ok_or(DENIED)?
@@ -385,9 +408,7 @@ impl State {
             }).collect();
             return Ok(Some(json!(rows)));
         }
-        let acct = field(args, "account");
         let a = account(app, cl, acct).ok_or(DENIED)?;
-        let ch = field(args, "chat");
         let limit = count(args);
         let cap = if tool == "preview_message" && cl.allows(acct, ch, "messages.send") {
             "messages.send"
@@ -398,6 +419,11 @@ impl State {
             if cap == tools::IMAGES {
                 return Err(
                     "Image not sent. Enable Send images for this client and destination in FS Whats.",
+                );
+            }
+            if !cl.tunnel() {
+                return Err(
+                    "Nothing sent. Enable Send files from this agent for this client and destination in FS Whats.",
                 );
             }
             return Err(
@@ -549,7 +575,10 @@ impl State {
                     .server
                     .as_ref()
                     .is_some_and(|server| server.push.connected(&cl.id));
-                let subscribed = stream.is_some_and(|s| s.subscribed);
+                let subscribed = self
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.push.subscribed(&cl.id, call.session, acct));
                 json!({"resource":push::uri(acct),"subscribed":subscribed,"stream_open":connected,
                     "push_active":subscribed && connected,
                     "event_subscriptions":self.events.count(&cl.id),
@@ -627,66 +656,84 @@ impl State {
                     return Err(DENIED);
                 }
                 let request = cl.handle(&["send", acct, field(args, "request_id")]);
-                let Some(rx) = &p.upload else {
-                    if self.settings.seen.contains(&request) {
-                        return Err("Already handled");
-                    }
-                    let server = self.server.as_ref().ok_or(DENIED)?;
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    let wake = app.process_waker();
-                    let runtime = &server.runtime;
-                    p.task = Some(if cl.tunnel() {
-                        if self.events.http.is_none() {
-                            self.events.http = webhook::client();
+                if self.settings.seen.contains(&request) {
+                    return Err("Already handled");
+                }
+                let server = self.server.as_ref().ok_or(DENIED)?;
+                let file =
+                    if !cl.tunnel() && args.get("file").is_some() && cap != tools::LOCAL_FILES {
+                        match upload::step(
+                            &mut self.transfers,
+                            server,
+                            app,
+                            call,
+                            cl,
+                            cap == tools::IMAGES,
+                        )? {
+                            upload::Step::Waiting(prompt) => return Ok(Some(prompt)),
+                            upload::Step::Ready(file, slot) => {
+                                p.slot = Some(slot);
+                                *file
+                            }
                         }
-                        let http = self.events.http.clone().ok_or(DENIED)?;
-                        let (file, gif) = (args["file"].clone(), args["gif"] == true);
-                        runtime
-                            .spawn(async move {
-                                let _ = tx.send(media::fetch(&http, &file, gif).await);
-                                wake.wake();
-                            })
-                            .abort_handle()
-                    } else if cap == tools::LOCAL_FILES {
-                        let grant = cl
-                            .scopes
-                            .iter()
-                            .find(|g| g.account == acct && g.caps.contains(cap))
-                            .ok_or(DENIED)?;
-                        let file = media::SelectedFile::resolve(&grant.files, field(args, "file"))?;
-                        p.slot = Some(
-                            media::LOCAL_UPLOAD
-                                .try_acquire()
-                                .map_err(|_| media::BUSY_NOW)?,
-                        );
-                        let cancel = p.cancelled.clone();
-                        let gif = args["gif"] == true;
-                        runtime
-                            .spawn_blocking(move || {
-                                let _ = tx.send(file.prepare(gif, &cancel));
-                                wake.wake();
-                            })
-                            .abort_handle()
+                    } else if let Some(rx) = &p.upload {
+                        match rx.try_recv() {
+                            Ok(Ok(file)) => file,
+                            Ok(Err(reason)) => {
+                                return Ok(Some(json!({"status":"not_sent","reason":reason})));
+                            }
+                            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                            Err(mpsc::TryRecvError::Disconnected) => return Err(DENIED),
+                        }
                     } else {
-                        let image = args["image_base64"].as_str().ok_or(DENIED)?.to_owned();
-                        runtime
-                            .spawn_blocking(move || {
-                                let _ = tx.send(media::inline_image(&image));
-                                wake.wake();
-                            })
-                            .abort_handle()
-                    });
-                    p.upload = Some(rx);
-                    return Ok(None);
-                };
-                let file = match rx.try_recv() {
-                    Ok(Ok(file)) => file,
-                    Ok(Err(reason)) => {
-                        return Ok(Some(json!({"status":"not_sent","reason":reason})));
-                    }
-                    Err(mpsc::TryRecvError::Empty) => return Ok(None),
-                    Err(mpsc::TryRecvError::Disconnected) => return Err(DENIED),
-                };
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        let wake = app.process_waker();
+                        let runtime = &server.runtime;
+                        p.task = Some(if cl.tunnel() {
+                            if self.events.http.is_none() {
+                                self.events.http = webhook::client();
+                            }
+                            let http = self.events.http.clone().ok_or(DENIED)?;
+                            let (file, gif) = (args["file"].clone(), args["gif"] == true);
+                            runtime
+                                .spawn(async move {
+                                    let _ = tx.send(media::fetch(&http, &file, gif).await);
+                                    wake.wake();
+                                })
+                                .abort_handle()
+                        } else if cap == tools::LOCAL_FILES {
+                            let grant = cl
+                                .scopes
+                                .iter()
+                                .find(|g| g.account == acct && g.caps.contains(cap))
+                                .ok_or(DENIED)?;
+                            let file =
+                                media::SelectedFile::resolve(&grant.files, field(args, "file"))?;
+                            p.slot = Some(
+                                media::LOCAL_UPLOAD
+                                    .try_acquire()
+                                    .map_err(|_| media::BUSY_NOW)?,
+                            );
+                            let cancel = p.cancelled.clone();
+                            let gif = args["gif"] == true;
+                            runtime
+                                .spawn_blocking(move || {
+                                    let _ = tx.send(file.prepare(gif, &cancel));
+                                    wake.wake();
+                                })
+                                .abort_handle()
+                        } else {
+                            let image = args["image_base64"].as_str().ok_or(DENIED)?.to_owned();
+                            runtime
+                                .spawn_blocking(move || {
+                                    let _ = tx.send(media::inline_image(&image));
+                                    wake.wake();
+                                })
+                                .abort_handle()
+                        });
+                        p.upload = Some(rx);
+                        return Ok(None);
+                    };
                 // Counted only now, so that a failed download can be retried.
                 Self::remember(&mut self.settings, app, &self.save_failed, request)?;
                 let kind = file.mime.clone();

@@ -354,7 +354,7 @@ impl State {
                 .filter_map(Value::as_str)
             {
                 let supported = if cl.tunnel() {
-                    !matches!(cap, tools::IMAGES | tools::LOCAL_FILES)
+                    !matches!(cap, tools::IMAGES | tools::LOCAL_FILES | tools::UPLOADS)
                 } else {
                     !tools::REMOTE.contains(&cap)
                 };
@@ -463,6 +463,7 @@ impl State {
         }
         self.editing = None;
         self.pending.retain(|p| p.call.client != id);
+        self.transfers.retain(|_, t| t.client != id);
         self.streams.retain(|(key, _), _| key != id);
         if let Some(s) = &self.server {
             s.update(&self.settings.clients);
@@ -478,6 +479,7 @@ impl State {
         };
         let old = self.settings.clients.remove(i);
         self.pending.retain(|p| p.call.client != id);
+        self.transfers.retain(|_, t| t.client != id);
         self.streams.retain(|(key, _), _| key != id);
         if let Some(s) = &self.server {
             s.push.close(id);
@@ -953,10 +955,6 @@ impl State {
             .clients
             .iter()
             .map(|c| {
-                let push = self
-                    .server
-                    .as_ref()
-                    .is_some_and(|s| s.push.connected(&c.id));
                 let mut listening = 0;
                 let mut last_poll = None;
                 let mut monitored = 0;
@@ -966,7 +964,7 @@ impl State {
                     else {
                         continue;
                     };
-                    if push && stream.subscribed {
+                    if self.server.as_ref().is_some_and(|s|s.push.subscribed(&c.id,None,&grant.account)) {
                         listening += 1;
                     }
                     last_poll = last_poll.max(stream.last_poll);

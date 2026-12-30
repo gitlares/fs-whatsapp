@@ -16,6 +16,9 @@ struct Cli {
     /// Serve MCP over stdin/stdout through the running FS Whats app.
     #[arg(long, exclusive = true)]
     mcp_stdio: bool,
+    /// Supply a local agent's pending attachment via redirected stdin.
+    #[arg(long, exclusive = true, value_name = "ID")]
+    mcp_upload: Option<String>,
     /// Log more from the WhatsApp library.
     #[arg(short, long)]
     verbose: bool,
@@ -179,6 +182,9 @@ fn main() -> anyhow::Result<()> {
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let discovered = paths::AppDirs::discover();
+    if let Some(id) = cli.mcp_upload {
+        return fs_whats::mcp_upload(&discovered.runtime, &id);
+    }
     if cli.mcp_stdio {
         return fs_whats::mcp_stdio(&discovered.runtime);
     }
@@ -1018,6 +1024,10 @@ mod target_cli_tests {
 fn mcp_stdio_is_a_standalone_command() {
     let cli = Cli::try_parse_from(["fs-whats", "--mcp-stdio"]).unwrap();
     assert!(cli.mcp_stdio);
+    let upload = Cli::try_parse_from(["fs-whats", "--mcp-upload", "id"]).unwrap();
+    assert_eq!(upload.mcp_upload.as_deref(), Some("id"));
+    assert!(Cli::try_parse_from(["fs-whats", "--mcp-upload", "id", "--mcp-stdio"]).is_err());
+    assert!(Cli::try_parse_from(["fs-whats", "--mcp-upload", "id", "/private/file"]).is_err());
     assert!(Cli::try_parse_from(["fs-whats", "--mcp-stdio", "--start-hidden"]).is_err());
     assert!(Cli::try_parse_from(["fs-whats", "--mcp-stdio", "123456789"]).is_err());
 }

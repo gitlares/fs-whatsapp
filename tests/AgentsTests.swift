@@ -14,7 +14,7 @@ struct AgentsTests {
     defer { closeAgents() }
     let caps = ["discover", "contacts.read", "read", "search", "monitor", "attachments",
                 "transcribe", "notes.read", "notes.write", "labels.read", "labels.write",
-                "draft", "labels.create", "contacts.block", "messages.send", "groups.create", "photos.read", "images.send", "files.send", "media.send", "events.remote"]
+                "draft", "labels.create", "contacts.block", "messages.send", "groups.create", "photos.read", "images.send", "uploads.send", "files.send", "media.send", "events.remote"]
     let account: Fixture = ["id": "one", "name": "Demo", "chats": [
       ["id": "a", "name": "First", "phone": "15550101001"], ["id": "b", "name": "Second"]]]
     var snapshot: Fixture = [
@@ -37,11 +37,15 @@ struct AgentsTests {
     precondition(chat(0).state == .off)
     precondition(button("Read and search messages").state == .on)
     precondition(button("Send messages").state == .off)
-    precondition(button("Send images").state == .off)
-    button("Send images").performClick(nil)
-    precondition(button("Send images").state == .on && button("Send messages").state == .off)
-    precondition(button("Send photos, videos and files").state == .off)
-    button("Send photos, videos and files").performClick(nil)
+    precondition(button("Send files from this agent").state == .off)
+    button("Send files from this agent").performClick(nil)
+    precondition(button("Send files from this agent").state == .on)
+    precondition(!root.subviews.contains { ($0 as? NSButton)?.title == "Choose Files…" })
+    precondition(button("Send images up to 2 MiB").state == .off)
+    button("Send images up to 2 MiB").performClick(nil)
+    precondition(button("Send images up to 2 MiB").state == .on && button("Send messages").state == .off)
+    precondition(button("Send files selected in FS Whats").state == .off)
+    button("Send files selected in FS Whats").performClick(nil)
     precondition(button("Choose Files…").isEnabled)
     // Remote alerts go through ChatGPT's own connection.
     precondition(!root.subviews.contains { ["Alert ChatGPT to new messages"].contains(($0 as? NSButton)?.title ?? "") })
@@ -114,7 +118,8 @@ struct AgentsTests {
     try present()
     precondition(button("Alert ChatGPT to new messages").state == .off)
     precondition(button("Send photos, videos and files").state == .off)
-    precondition(!root.subviews.contains { ($0 as? NSButton)?.title == "Send images" })
+    precondition(!root.subviews.contains { ($0 as? NSButton)?.title == "Send files from this agent" })
+    precondition(!root.subviews.contains { ($0 as? NSButton)?.title == "Send images up to 2 MiB" })
     // Nothing connects before the owner accepts where the messages go.
     let consent = root.subviews.compactMap { $0 as? NSButton }.first { $0.title.hasPrefix("I understand") }!
     precondition(consent.state == .off)

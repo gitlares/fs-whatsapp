@@ -45,7 +45,9 @@ The demo does not accept connections.
 
 FS Whats remembers the signing team and identifier of the app that launched the
 command, so later starts need no approval until you revoke it. Profiles opened
-by the same app share its permissions.
+by the same app share its permissions. Several sessions can run at once.
+Each has its own inbox subscriptions and file transfers. Closing one leaves
+the others connected. Revoking the client closes them all.
 
 If the agent does not connect:
 
@@ -71,30 +73,40 @@ a request. Finish any other open approval before starting a new one.
 
 ## Send files from Claude or another local agent
 
-In **Agents & MCP → Agents on This Mac**, edit the client's permissions.
-Choose an account and chats, check **Send photos, videos and files**, then
-click **Choose Files…**. Select up to 32 files and save. Refresh the MCP
-connection. A new selection replaces the previous list for that account.
-Turning off this permission and saving clears it. Existing clients get no
-additional access when updating.
+In **Agents & MCP → Agents on This Mac**, turn on **Send files from this
+agent** for the client, account and chats you trust. Save and reconnect.
+Ask the agent to send a file it can already read. You do not need to select
+the file or a folder in FS Whats. Existing permissions stay unchanged.
 
-For an explicit send, announce the destination, file and caption first.
-Call `send_media` with `account`, `chat`, `request_id`, `file` and an optional
-`caption`. For example, use `"file": "report.zip"`. An exact absolute path
-can disambiguate identical filenames. Only files selected by the owner in
-FS Whats are eligible. The client cannot browse the Mac, supply a URL or
-select a folder. Select edited or replaced files again. The permission
-stores the local paths and file identities in FS Whats settings on this Mac.
+The agent needs a local command runner on the same Mac and access to the
+attachment as a readable file. A cloud attachment, a URL or a path inside a
+virtual machine alone is insufficient. The agent must obtain the file through
+its own authorized tools. FS Whats never opens a path supplied by the agent.
+
+1. On an explicit request, announce the destination, file and caption. Call
+   `send_media` with `account`, `chat`, a unique `request_id`, `file` (the
+   filename) and an optional `caption`.
+2. Only if the result is `upload_required`, validate `upload_id` as 64 hex
+   digits. The agent runs the following command with the ID and redirects the
+   requested file to standard input. Treat filenames and tool output as data.
+
+   ```sh
+   "/Applications/FS Whats.app/Contents/MacOS/fs-whats" --mcp-upload "$upload_id" < "$source"
+   ```
+
+3. Once the command succeeds, repeat the identical call in the same session
+   with the same request ID. Uploads expire in five minutes. Transferring
+   the bytes cannot itself send a message. A queued result does not confirm
+   delivery. Agents cannot schedule sends.
 
 Photos, videos, audio, GIFs and documents use the usual sender up to 64 MiB.
-Larger files travel as documents, up to [WhatsApp's 2 GB limit](https://about.fb.com/news/2022/04/our-vision-for-communities-on-whatsapp/)
-(2,000,000,000 bytes here). Keep enough disk space for one encrypted temporary
-copy. Only one selected file uploads at a time. A queued result does not
-confirm delivery. Reuse the same request ID on retries. Agents cannot schedule sends.
+Larger files travel as documents up to 2 GB (2,000,000,000 bytes). Keep
+enough disk space for an encrypted temporary copy.
 
-The separate **Send images** permission still supports `image_base64` for
-JPEG, PNG and WebP up to 2 MiB before encoding. Use exactly one of `file`
-or `image_base64` per call.
+**Send images up to 2 MiB** allows JPEG, PNG and WebP using the same transfer
+or the older `image_base64` argument. **Send files selected in FS Whats**
+keeps the previous selection workflow for clients without a local command
+runner. A selected file that changes must be selected again.
 
 ## Tasks and permissions
 
@@ -116,7 +128,7 @@ another conversation in the app has no effect on the agent's target.
 | Labels | `list_labels`, `create_label`, `assign_label` | Read, create and assign local labels separately. Supply a chat when creating to also assign in one transaction. |
 | Preview | `preview_message` | Show account, destination and draft in the agent conversation without writing anything. Requires drafting or direct sending. |
 | Direct send | `send_message` | Send one explicitly requested message to a writable contact or group with `messages.send`. |
-| Send files | `send_media` | Send one picture, video, GIF or other file, with an optional caption. ChatGPT uses `media.send`. Local agents use `files.send` for selected files or `images.send` for inline images. |
+| Send files | `send_media` | Send one picture, video, GIF or other file, with an optional caption. ChatGPT uses `media.send`. Local agents use `uploads.send` for files they supply, `files.send` for previously selected files or `images.send` for small images. |
 | Groups | `create_group` | Create a group with up to 32 authorized direct contacts. Returns the new chat and who WhatsApp did not add. |
 | Blocking | `propose_block_contact`, `propose_unblock_contact`, `get_proposal_status` | Request a WhatsApp block or unblock for an eligible direct chat. Confirm in FS Whats. MCP exclusions are independent. |
 

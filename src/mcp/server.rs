@@ -12,6 +12,7 @@ use tokio::{
 };
 
 pub struct Call {
+    pub session: Option<u64>,
     pub client: String,
     pub tool: String,
     pub args: Value,
@@ -19,6 +20,7 @@ pub struct Call {
 }
 type Active = Arc<RwLock<Vec<(String, bool)>>>;
 pub(super) struct Endpoint {
+    pub(super) pairing: tokio::sync::Mutex<()>,
     pub(super) events: mpsc::Sender<stdio::Event>,
     active: Active,
     pub(super) push: Push,
@@ -66,10 +68,11 @@ impl Server {
     ) -> std::io::Result<Self> {
         let _enter = handle.enter();
         let (tx, rx) = mpsc::channel(24);
-        let (events, connections) = mpsc::channel(4);
+        let (events, connections) = mpsc::channel(super::push::MAX_SESSIONS);
         let active = Active::default();
         let push = Push::default();
         let endpoint = Arc::new(Endpoint {
+            pairing: Default::default(),
             push: push.clone(),
             events,
             active: active.clone(),
@@ -116,7 +119,13 @@ impl Endpoint {
     }
     /// Notifications and revoked clients have no reply. Only the tunnel offers
     /// events, because they leave this Mac as webhooks.
-    pub(super) async fn dispatch(&self, client: String, req: Value, tunnel: bool) -> Option<Value> {
+    pub(super) async fn dispatch(
+        &self,
+        client: String,
+        req: Value,
+        tunnel: bool,
+        session: Option<u64>,
+    ) -> Option<Value> {
         let id = req["id"].clone();
         let Some(method) = req["method"].as_str().filter(|_| req["jsonrpc"] == "2.0") else {
             return error(Value::Null, -32600, "Invalid request");
@@ -187,6 +196,7 @@ impl Endpoint {
                 if self
                     .tx
                     .try_send(Call {
+                        session,
                         client: client.clone(),
                         tool: name.into(),
                         args,

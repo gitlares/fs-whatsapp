@@ -53,7 +53,7 @@ impl fs_mcp_tunnel::Handler for Handler {
             visits.used.store(now, Ordering::Relaxed);
         }
         let client = visits.client.clone();
-        visits.endpoint.dispatch(client, request, true).await
+        visits.endpoint.dispatch(client, request, true, None).await
     }
 }
 impl Visits {

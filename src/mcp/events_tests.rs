@@ -443,7 +443,7 @@ fn the_tunnel_announces_events_and_other_clients_keep_what_they_had() {
     let local = |method: &str| {
         let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":{}});
         b.runtime
-            .block_on(endpoint.dispatch("a".into(), request, false))
+            .block_on(endpoint.dispatch("a".into(), request, false, None))
             .unwrap()
     };
     let hello = local("initialize");
@@ -536,6 +536,7 @@ fn a_grant_withdrawn_during_a_download_sends_nothing() {
     let link = format!("https://lab.test:{}/file", b.receiver.port);
     let (answer, _rx) = tokio::sync::oneshot::channel();
     let mut p = Pending::new(Call {
+        session: None,
         answer,
         client: b.s.settings.clients[0].id.clone(),
         tool: "send_media".into(),
@@ -1023,6 +1024,7 @@ fn clients_have_their_own_identifiers_and_cannot_stop_each_other() {
     let ask = |b: &mut Bench, tool: &str| {
         let (answer, _rx) = tokio::sync::oneshot::channel();
         let mut p = Pending::new(Call {
+            session: None,
             client: "b".into(),
             tool: tool.into(),
             args: b.request(json!({})),

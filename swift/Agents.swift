@@ -113,7 +113,7 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
   // Only ChatGPT can supply download links.
   var caps: [String] {
     let all = data["capabilities"] as? [String] ?? []
-    return forTunnel ? all.filter { !["images.send", "files.send"].contains($0) } : all.filter { !["events.remote", "media.send"].contains($0) }
+    return forTunnel ? all.filter { !["images.send", "files.send", "uploads.send"].contains($0) } : all.filter { !["events.remote", "media.send"].contains($0) }
   }
   var accountID: String { (chooser.selectedItem?.representedObject as? String) ?? "" }
   var selected: Record? { rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : nil }
@@ -135,7 +135,8 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     "labels.write": "Assign labels", "draft": "Preview a message", "labels.create": "Create labels",
     "contacts.block": "Ask to block contacts", "messages.send": "Send messages",
     "groups.create": "Create groups", "photos.read": "See profile photos",
-    "images.send": "Send images", "files.send": "Send photos, videos and files",
+    "images.send": "Send images up to 2 MiB", "files.send": "Send files selected in FS Whats",
+    "uploads.send": "Send files from this agent",
     "media.send": "Send photos, videos and files", "events.remote": "Alert ChatGPT to new messages",
   ]
   /// What an owner decides on. Each permission stays separate underneath.
@@ -146,8 +147,10 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     ("See names and phone numbers", ["contacts.read"]),
     ("Use labels and notes", ["labels.read", "labels.write", "labels.create", "notes.read", "notes.write"]),
     ("Send messages", ["messages.send", "draft"]),
-    ("Send images", ["images.send"]),
-    ("Send photos, videos and files", ["media.send", "files.send"]),
+    ("Send files from this agent", ["uploads.send"]),
+    ("Send images up to 2 MiB", ["images.send"]),
+    ("Send files selected in FS Whats", ["files.send"]),
+    ("Send photos, videos and files", ["media.send"]),
     ("Create groups", ["groups.create"]),
     ("Ask to block contacts", ["contacts.block"]),
   ]
@@ -411,7 +414,7 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     allRights.state = !caps.isEmpty && Set(caps).isSubset(of: rights[accountID] ?? []) ? .on : .off
     allRights.isEnabled = enabled
     place(allRights, 598, 114, 104, 20)
-    let step: CGFloat = detailed ? 18.5 : 29
+    let step: CGFloat = detailed ? 17.8 : 29
     for (i, choice) in choicesShown.enumerated() {
       let b = NSButton(checkboxWithTitle: choice.0, target: self, action: #selector(right(_:)))
       b.tag = i
@@ -432,7 +435,7 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     remote.title = forTunnel ? "I understand that OpenAI processes what ChatGPT reads here."
       : "This agent may send what it reads to an online model."
     place(remote, 22, 548, 680, 22)
-    let writes = ["files.send", "messages.send", "images.send", "media.send", "groups.create"]
+    let writes = ["uploads.send", "files.send", "messages.send", "images.send", "media.send", "groups.create"]
     if authorized.contains(where: { id in writes.contains { rights[id]?.contains($0) == true } }) {
       label("It can write to people as you, without asking in FS Whats.", 22, 586, 380)
     }

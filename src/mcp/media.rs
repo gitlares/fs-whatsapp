@@ -1,4 +1,4 @@
-//! Local uploads use only owner-selected files. The tunnel uses verified OpenAI links.
+//! Local attachments use agent-supplied bytes or owner-selected files.
 use super::*;
 use base64::Engine;
 use std::{
@@ -18,10 +18,9 @@ pub(super) struct SelectedFile {
 }
 
 // WhatsApp publishes 2 GB for documents. Use decimal GB as Finder does.
-const DOCUMENT_MAX: u64 = 2_000_000_000;
+pub(super) const DOCUMENT_MAX: u64 = 2_000_000_000;
 const TOO_LARGE: &str = "The file exceeds WhatsApp’s 2 GB document limit.";
-const UNAVAILABLE: &str =
-    "File unavailable. Select the file in this client's FS Whats permissions.";
+const UNAVAILABLE: &str = "No matching selection. To supply your own bytes, enable Send files from this agent for this client and chat.";
 pub(super) static LOCAL_UPLOAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 impl SelectedFile {
@@ -77,12 +76,15 @@ impl SelectedFile {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.path)
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| "Cannot open the selected file. Check Mac access or supply it through Send files from this agent.")?;
         let check = || {
-            if cancel.load(Ordering::Acquire)
-                || Self::identity(&self.path, file.metadata().map_err(|_| UNAVAILABLE)?)? != *self
-            {
-                return Err(UNAVAILABLE);
+            if cancel.load(Ordering::Acquire) {
+                return Err("Cancelled");
+            }
+            if Self::identity(&self.path, file.metadata().map_err(|_| UNAVAILABLE)?)? != *self {
+                return Err(
+                    "The selected file changed. Supply it through Send files from this agent or select it again.",
+                );
             }
             Ok(())
         };
@@ -173,6 +175,11 @@ pub(super) fn inline_image(encoded: &str) -> Result<crate::outgoing::Attachment,
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| INVALID)?;
+    image_bytes(bytes)
+}
+
+pub(super) fn image_bytes(bytes: Vec<u8>) -> Result<crate::outgoing::Attachment, String> {
+    const INVALID: &str = "Provide a valid JPEG, PNG or WebP image up to 2 MiB";
     if bytes.len() > tools::IMAGE_LIMIT || picture(&bytes).is_none() {
         return Err(INVALID.into());
     }
