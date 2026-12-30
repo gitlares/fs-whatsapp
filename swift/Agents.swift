@@ -87,6 +87,8 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     authorized.removeAll()
     choices.removeAll()
     rights.removeAll()
+    selectedNames.removeAll()
+    replacements.removeAll()
     numbers.removeAll()
     removed.removeAll()
     originalExclusions.removeAll()
@@ -106,10 +108,12 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
   var rows: [Record] = []
   var choices: [String: Set<String>] = [:]
   var rights: [String: Set<String>] = [:]
-  // Local clients send image bytes. Only ChatGPT can supply download links.
+  var selectedNames: [String: [String]] = [:]
+  var replacements: [String: [String]] = [:]
+  // Only ChatGPT can supply download links.
   var caps: [String] {
     let all = data["capabilities"] as? [String] ?? []
-    return forTunnel ? all.filter { $0 != "images.send" } : all.filter { !["events.remote", "media.send"].contains($0) }
+    return forTunnel ? all.filter { !["images.send", "files.send"].contains($0) } : all.filter { !["events.remote", "media.send"].contains($0) }
   }
   var accountID: String { (chooser.selectedItem?.representedObject as? String) ?? "" }
   var selected: Record? { rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : nil }
@@ -131,7 +135,7 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     "labels.write": "Assign labels", "draft": "Preview a message", "labels.create": "Create labels",
     "contacts.block": "Ask to block contacts", "messages.send": "Send messages",
     "groups.create": "Create groups", "photos.read": "See profile photos",
-    "images.send": "Send images",
+    "images.send": "Send images", "files.send": "Send photos, videos and files",
     "media.send": "Send photos, videos and files", "events.remote": "Alert ChatGPT to new messages",
   ]
   /// What an owner decides on. Each permission stays separate underneath.
@@ -143,7 +147,7 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     ("Use labels and notes", ["labels.read", "labels.write", "labels.create", "notes.read", "notes.write"]),
     ("Send messages", ["messages.send", "draft"]),
     ("Send images", ["images.send"]),
-    ("Send photos, videos and files", ["media.send"]),
+    ("Send photos, videos and files", ["media.send", "files.send"]),
     ("Create groups", ["groups.create"]),
     ("Ask to block contacts", ["contacts.block"]),
   ]
@@ -243,6 +247,7 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
           authorized.insert(id)
           if grant["future"] as? Bool != true { fixed.insert(id) }
           choices[id] = Set(grant["chats"] as? [String] ?? [])
+          selectedNames[id] = grant["selectedFiles"] as? [String] ?? []
           rights[id] = Set(grant["caps"] as? [String] ?? [])
           if !fixed.contains(id) { originalExclusions[id] = choices[id] }
           previousNumbers[id] = grant["numbers"] as? [Record] ?? []
@@ -417,10 +422,17 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
       place(b, 390, 142 + CGFloat(i) * step, 312, detailed ? 18 : 22)
     }
     button(detailed ? "Show Fewer" : "Show Every Permission", #selector(toggleDetail), 386, 505, 190)
+    if enabled && !forTunnel && rights[accountID]?.contains("files.send") == true {
+      let names = selectedNames[accountID] ?? []
+      let select = NSButton(title: names.isEmpty ? "Choose Files…" : "Files (\(names.count))…",
+                            target: self, action: #selector(selectFiles))
+      select.toolTip = names.joined(separator: "\n")
+      place(select, 578, 505, 124, 30)
+    }
     remote.title = forTunnel ? "I understand that OpenAI processes what ChatGPT reads here."
       : "This agent may send what it reads to an online model."
     place(remote, 22, 548, 680, 22)
-    let writes = ["messages.send", "images.send", "media.send", "groups.create"]
+    let writes = ["files.send", "messages.send", "images.send", "media.send", "groups.create"]
     if authorized.contains(where: { id in writes.contains { rights[id]?.contains($0) == true } }) {
       label("It can write to people as you, without asking in FS Whats.", 22, 586, 380)
     }
@@ -592,6 +604,27 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
       self.redraw()
     }
   }
+  @objc func selectFiles() {
+    let id = accountID, request = requestID, edit = editingID
+    let picker = NSOpenPanel()
+    picker.allowsMultipleSelection = true
+    picker.canChooseDirectories = false
+    picker.message = "Choose up to 32 files, each up to 2 GB. Files over 64 MiB go as documents. This replaces the previous selection for this account."
+    picker.beginSheetModal(for: panel) { [weak self] result in
+      guard let self, result == .OK, self.requestID == request, self.editingID == edit,
+            self.accountID == id else { return }
+      guard picker.urls.count <= 32 else { self.warn("Choose up to 32 files at once."); return }
+      for url in picker.urls {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0, size <= 2_000_000_000 else {
+          self.warn("Choose readable, nonempty files up to 2 GB each.")
+          return
+        }
+      }
+      self.replacements[id] = picker.urls.map(\.path)
+      self.selectedNames[id] = picker.urls.map(\.lastPathComponent)
+      self.redraw()
+    }
+  }
   @objc func toggleRights() {
     rights[accountID] = allRights.state == .on ? Set(caps) : []
     redraw()
@@ -624,10 +657,12 @@ private final class Agents: NSObject, NSWindowDelegate, NSTableViewDataSource, N
   }
   @objc func add() {
     let grants: [Record] = authorized.map { id in
-      ["account": id, "future": !fixed.contains(id), "chats": Array(choices[id] ?? []),
+      var grant: Record = ["account": id, "future": !fixed.contains(id), "chats": Array(choices[id] ?? []),
        "restored":Array((originalExclusions[id] ?? []).subtracting(choices[id] ?? [])),
        "numbers":Array(numbers[id] ?? []), "removed":Array(removed[id] ?? []),
        "caps": Array(rights[id] ?? [])]
+      if rights[id]?.contains("files.send") == true, let paths = replacements[id] { grant["files"] = paths }
+      return grant
     }
     guard !authorized.isEmpty, authorized.allSatisfy({ id in
       rights[id]?.isEmpty == false && (!fixed.contains(id) || choices[id]?.isEmpty == false)

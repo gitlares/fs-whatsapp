@@ -1,4 +1,4 @@
-//! No shell, URLs or client-supplied paths. Only the worker can resolve a file.
+//! Local uploads use only owner-selected files. The tunnel uses verified OpenAI links.
 use super::*;
 use base64::Engine;
 use std::{
@@ -6,6 +6,109 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+/// Only the native picker supplies paths. A tool argument is a lookup key,
+/// never a path to open. Reject replaced or edited files, even after restart.
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct SelectedFile {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    changed: (i64, i64),
+}
+
+// WhatsApp publishes 2 GB for documents. Use decimal GB as Finder does.
+const DOCUMENT_MAX: u64 = 2_000_000_000;
+const TOO_LARGE: &str = "The file exceeds WhatsApp’s 2 GB document limit.";
+const UNAVAILABLE: &str =
+    "File unavailable. Select the file in this client's FS Whats permissions.";
+pub(super) static LOCAL_UPLOAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+impl SelectedFile {
+    fn identity(path: &Path, meta: std::fs::Metadata) -> Result<Self, &'static str> {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() == 0 {
+            return Err(UNAVAILABLE);
+        }
+        if meta.len() > DOCUMENT_MAX {
+            return Err(TOO_LARGE);
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+    pub(super) fn select(raw: &str) -> Result<Self, &'static str> {
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            return Err(UNAVAILABLE);
+        }
+        Self::identity(path, path.symlink_metadata().map_err(|_| UNAVAILABLE)?)
+    }
+    pub(super) fn name(&self) -> &str {
+        self.path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+    }
+    pub(super) fn resolve(files: &[Self], key: &str) -> Result<Self, &'static str> {
+        if key.is_empty() {
+            return Err(UNAVAILABLE);
+        }
+        let mut found = files
+            .iter()
+            .filter(|f| f.name() == key || f.path.to_str() == Some(key));
+        let file = found.next().ok_or(UNAVAILABLE)?;
+        if found.next().is_some() {
+            return Err("Ambiguous filename. Provide the full approved path.");
+        }
+        Ok(file.clone())
+    }
+    pub(super) fn prepare(
+        &self,
+        gif: bool,
+        cancel: &AtomicBool,
+    ) -> Result<crate::outgoing::Attachment, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+            .map_err(|_| UNAVAILABLE)?;
+        let check = || {
+            if cancel.load(Ordering::Acquire)
+                || Self::identity(&self.path, file.metadata().map_err(|_| UNAVAILABLE)?)? != *self
+            {
+                return Err(UNAVAILABLE);
+            }
+            Ok(())
+        };
+        check()?;
+        if self.len > crate::outgoing::LIMIT as u64 {
+            struct Cancellable<'a>(std::io::Take<&'a std::fs::File>, &'a AtomicBool);
+            impl Read for Cancellable<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if self.1.load(Ordering::Acquire) {
+                        return Err(std::io::Error::other("Cancelled"));
+                    }
+                    self.0.read(buf)
+                }
+            }
+            let source = Cancellable((&file).take(self.len), cancel);
+            let staged = crate::outgoing::stream_document(source, self.name())?;
+            check()?;
+            return Ok(staged);
+        }
+        let mut bytes = vec![0; self.len as usize];
+        (&file).read_exact(&mut bytes).map_err(|_| UNAVAILABLE)?;
+        check()?;
+        crate::outgoing::prepare(bytes, self.name(), "", gif).map_err(str::to_owned)
+    }
+}
+
 pub(super) const BUSY_NOW: &str = "Media busy";
 static BUSY: AtomicBool = AtomicBool::new(false);
 struct Slot;
@@ -199,6 +302,32 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_files_reject_substitution_and_stream_large_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.zip");
+        let raw = path.to_str().unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(DOCUMENT_MAX + 1).unwrap();
+        assert_eq!(SelectedFile::select(raw).err(), Some(TOO_LARGE));
+        file.set_len(DOCUMENT_MAX).unwrap();
+        assert!(SelectedFile::select(raw).is_ok());
+        file.set_len(crate::outgoing::LIMIT as u64 + 1).unwrap();
+        drop(file);
+        let chosen = SelectedFile::select(raw).unwrap();
+        assert!(SelectedFile::resolve(std::slice::from_ref(&chosen), raw).is_ok());
+        assert!(SelectedFile::resolve(&[chosen.clone(), chosen.clone()], "large.zip").is_err());
+        let stop = AtomicBool::new(false);
+        let staged = chosen.prepare(false, &stop).unwrap();
+        assert!(staged.bytes.is_empty());
+        assert_eq!(staged.mime, "application/zip");
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(chosen.prepare(false, &stop).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(SelectedFile::select(link.to_str().unwrap()).is_err());
+    }
+
     #[test]
     fn cached_media_stays_in_scope() {
         let root = tempfile::tempdir().unwrap();

@@ -55,6 +55,8 @@ pub struct Grant {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub phone_hints: HashMap<String, String>,
     pub caps: HashSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<media::SelectedFile>,
 }
 
 pub(super) fn keychain(name: &str) -> keyring_core::Result<keyring_core::Entry> {

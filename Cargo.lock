@@ -1949,6 +1949,7 @@ dependencies = [
  "image",
  "jiff 1.0.3",
  "keyring-core",
+ "libc",
  "log",
  "mime_guess2",
  "mp4",

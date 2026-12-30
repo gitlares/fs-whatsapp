@@ -95,7 +95,9 @@ struct Pending {
     waiting_on: Option<u64>,
     current: Option<(String, mpsc::Receiver<Option<Output>>)>,
     file: Option<mpsc::Receiver<ResultValue>>,
-    /// A remote file or local image being prepared for sending.
+    /// Held until the worker finishes uploading, including time in the queue.
+    slot: Option<tokio::sync::SemaphorePermit<'static>>,
+    /// A remote file or local attachment being prepared for sending.
     upload: Option<mpsc::Receiver<Result<crate::outgoing::Attachment, String>>>,
     task: Option<tokio::task::AbortHandle>,
     /// Whether WhatsApp was asked for a picture.
@@ -122,6 +124,7 @@ impl Pending {
             deadline: Instant::now() + Duration::from_secs(25),
             waiting_on: None,
             current: None,
+            slot: None,
             upload: None,
             task: None,
             asked: false,
@@ -366,7 +369,11 @@ impl State {
         }
         let cl = client(&self.settings, &call.client).ok_or(DENIED)?;
         let cap = if tool == "send_media" && !cl.tunnel() {
-            tools::IMAGES
+            if args.get("file").is_some() {
+                tools::LOCAL_FILES
+            } else {
+                tools::IMAGES
+            }
         } else {
             tools::cap(tool).ok_or(DENIED)?
         };
@@ -388,7 +395,7 @@ impl State {
             cap
         };
         if tool == "send_media" && !cl.allows(acct, ch, cap) {
-            if !cl.tunnel() {
+            if cap == tools::IMAGES {
                 return Err(
                     "Image not sent. Enable Send images for this client and destination in FS Whats.",
                 );
@@ -640,6 +647,26 @@ impl State {
                                 wake.wake();
                             })
                             .abort_handle()
+                    } else if cap == tools::LOCAL_FILES {
+                        let grant = cl
+                            .scopes
+                            .iter()
+                            .find(|g| g.account == acct && g.caps.contains(cap))
+                            .ok_or(DENIED)?;
+                        let file = media::SelectedFile::resolve(&grant.files, field(args, "file"))?;
+                        p.slot = Some(
+                            media::LOCAL_UPLOAD
+                                .try_acquire()
+                                .map_err(|_| media::BUSY_NOW)?,
+                        );
+                        let cancel = p.cancelled.clone();
+                        let gif = args["gif"] == true;
+                        runtime
+                            .spawn_blocking(move || {
+                                let _ = tx.send(file.prepare(gif, &cancel));
+                                wake.wake();
+                            })
+                            .abort_handle()
                     } else {
                         let image = args["image_base64"].as_str().ok_or(DENIED)?.to_owned();
                         runtime
@@ -666,6 +693,7 @@ impl State {
                 a.backend.send(Command::SendAttachment {
                     chat: c.id.clone(),
                     file,
+                    slot: p.slot.take(),
                     caption: args["caption"].as_str().map(str::to_owned),
                 });
                 json!({"status":if a.backend.is_offline() { "simulated" } else { "queued" },"type":kind})

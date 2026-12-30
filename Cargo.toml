@@ -24,6 +24,7 @@ path = "src/main.rs"
 fs-mcp-tunnel = { path = "tunnel" }
 base64 = "0.23"
 keyring-core = "1"
+libc = "0.2"
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 fs-whats-core = { path = "core" }
 bytemuck.workspace = true

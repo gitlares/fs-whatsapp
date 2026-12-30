@@ -178,6 +178,11 @@ impl Endpoint {
                 if !resource && !tools::valid_for(name, &args, tunnel) {
                     return error(id, -32602, "Unknown tool or invalid arguments");
                 }
+                let wait = if !tunnel && name == "send_media" && args.get("file").is_some() {
+                    300
+                } else {
+                    55
+                };
                 let (answer, rx) = oneshot::channel();
                 if self
                     .tx
@@ -192,7 +197,7 @@ impl Endpoint {
                     return error(id, -32603, "Busy");
                 }
                 self.wake.wake();
-                let output = timeout(Duration::from_secs(55), rx)
+                let output = timeout(Duration::from_secs(wait), rx)
                     .await
                     .ok()
                     .and_then(Result::ok)

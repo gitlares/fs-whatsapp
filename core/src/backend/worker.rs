@@ -9446,7 +9446,8 @@ impl Worker {
                 chat,
                 file,
                 caption,
-            } => self.send_attachment(chat, file, caption),
+                slot,
+            } => self.send_attachment(chat, file, caption, slot),
             Command::SendGif { chat, gif, quoting } => self.send_gif(chat, gif, quoting),
             Command::SearchGifs {
                 query,
@@ -13465,6 +13466,7 @@ impl Worker {
         chat: ChatId,
         file: crate::outgoing::Attachment,
         caption: Option<String>,
+        slot: Option<tokio::sync::SemaphorePermit<'static>>,
     ) {
         let Some(client) = self.connected_client() else {
             // Nothing in the composer to put back.
@@ -13484,16 +13486,31 @@ impl Worker {
             file.name.clone(),
         );
         tokio::spawn(async move {
+            let _slot = slot;
             let outcome = async {
-                let prepared = prepare_media(
-                    &client,
-                    file.bytes,
-                    &file.mime,
-                    Some(&file.name),
-                    file.gif,
-                    Some(&uploading),
-                )
-                .await?;
+                let prepared = if let Some(stream) = file.stream {
+                    let size = stream.info.file_length;
+                    let source = Counted {
+                        data: Arc::new(stream.file),
+                        progress: Arc::clone(&uploading.progress),
+                        gate: uploading.gate.clone(),
+                    };
+                    let upload = client
+                        .upload_stream(source, stream.info, MediaType::Document)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    uploaded_document(upload, size, file.mime, file.name, Vec::new())
+                } else {
+                    prepare_media(
+                        &client,
+                        file.bytes,
+                        &file.mime,
+                        Some(&file.name),
+                        file.gif,
+                        Some(&uploading),
+                    )
+                    .await?
+                };
                 if uploading.cancelled() {
                     return Err(UPLOAD_CANCELLED.to_owned());
                 }
@@ -15334,48 +15351,67 @@ impl Drop for Uploading {
 
 /// Encrypted media for `upload_stream` whose reads report how much has gone
 /// out.
-struct Counted {
-    data: Arc<Vec<u8>>,
+trait UploadData: Send + Sync + 'static {
+    fn size(&self) -> u64;
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize>;
+}
+impl UploadData for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        io::Read::read(&mut &self[offset as usize..], buffer)
+    }
+}
+impl UploadData for std::fs::File {
+    fn size(&self) -> u64 {
+        self.metadata().map_or(0, |m| m.len())
+    }
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        std::os::unix::fs::FileExt::read_at(self, buffer, offset)
+    }
+}
+struct Counted<T> {
+    data: Arc<T>,
     progress: Arc<std::sync::Mutex<Progress>>,
     gate: UploadGate,
 }
 
-impl whatsapp_rust::wacore::upload::UploadSource for Counted {
+impl<T: UploadData> whatsapp_rust::wacore::upload::UploadSource for Counted<T> {
     fn len(&self) -> u64 {
-        self.data.len() as u64
+        self.data.size()
     }
 
     fn reader_from(&self, offset: u64) -> io::Result<Box<dyn io::Read + Send>> {
         Ok(Box::new(CountedReader {
             data: Arc::clone(&self.data),
-            position: usize::try_from(offset)
-                .map_or(self.data.len(), |offset| offset.min(self.data.len())),
+            position: offset.min(self.data.size()),
+            total: self.data.size(),
             progress: Arc::clone(&self.progress),
             gate: self.gate.clone(),
         }))
     }
 }
 
-struct CountedReader {
-    data: Arc<Vec<u8>>,
-    position: usize,
+struct CountedReader<T> {
+    data: Arc<T>,
+    position: u64,
+    total: u64,
     progress: Arc<std::sync::Mutex<Progress>>,
     gate: UploadGate,
 }
 
-impl io::Read for CountedReader {
+impl<T: UploadData> io::Read for CountedReader<T> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.gate.is_cancelled() {
             return Err(io::Error::other(UPLOAD_CANCELLED));
         }
-        let rest = &self.data[self.position..];
-        let count = rest.len().min(buffer.len());
-        buffer[..count].copy_from_slice(&rest[..count]);
-        self.position += count;
+        let count = self.data.read_at(buffer, self.position)?;
+        self.position += count as u64;
         self.progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .report(self.position as u64, self.data.len() as u64);
+            .report(self.position, self.total);
         Ok(count)
     }
 }
@@ -15635,6 +15671,16 @@ async fn prepare_document(
     let mime_owned = mime.to_owned();
     let upload = upload_media(client, bytes.clone(), MediaType::Document, uploading).await?;
     let name = file_name.unwrap_or("file").to_owned();
+    Ok(uploaded_document(upload, size, mime_owned, name, bytes))
+}
+
+fn uploaded_document(
+    upload: whatsapp_rust::upload::UploadResponse,
+    size: u64,
+    mime_owned: String,
+    name: String,
+    bytes: Vec<u8>,
+) -> Prepared {
     let message = document_message(
         upload,
         DocumentOptions::default()
@@ -15642,7 +15688,7 @@ async fn prepare_document(
             .with_file_name(name.clone())
             .with_title(name.clone()),
     );
-    Ok(Prepared {
+    Prepared {
         message,
         content: Content::Document {
             media: media(Some(&mime_owned), Some(size), None, None),
@@ -15654,7 +15700,7 @@ async fn prepare_document(
         bytes,
         mime: mime_owned,
         file_name: Some(name),
-    })
+    }
 }
 
 /// Uploads a WebP sticker and builds its message without a library builder.
@@ -16088,6 +16134,10 @@ pub(super) async fn file_outbound(
             live_location: false,
             once: Some(once),
         };
+        None
+    } else if prepared.bytes.is_empty() && matches!(content, Content::Document { .. }) {
+        // A streamed document has no plaintext cache. Keep the download
+        // reference in the archived message rather than writing an empty file.
         None
     } else {
         let path = media_path(
@@ -17798,6 +17848,59 @@ mod tests {
 
     /// An upload attempt that resumes at an offset sends the rest of the
     /// ciphertext and counts what went before it.
+    #[test]
+    fn streamed_document_resumes_from_encrypted_disk_without_plaintext_copy() {
+        check_streamed_document(256 * 1024 + 1);
+    }
+
+    #[test]
+    #[ignore = "Writes 2 GB of temporary ciphertext."]
+    fn multi_gigabyte_document() {
+        check_streamed_document(2_000_000_000);
+    }
+
+    fn check_streamed_document(size: u64) {
+        use std::io::Read;
+        use whatsapp_rust::wacore::upload::UploadSource;
+        let staged =
+            crate::outgoing::stream_document(std::io::repeat(42).take(size), "fixture.zip")
+                .unwrap();
+        assert!(staged.bytes.is_empty());
+        let stream = staged.stream.unwrap();
+        assert_eq!(stream.info.file_length, size);
+        let (sender, _events) = std::sync::mpsc::channel();
+        let source = Counted {
+            data: Arc::new(stream.file),
+            progress: Arc::new(std::sync::Mutex::new(progress(sender))),
+            gate: UploadGate::default(),
+        };
+        assert_eq!(
+            source.len(),
+            whatsapp_rust::wacore::upload::encrypted_len(size as usize) as u64
+        );
+        let mut tail = Vec::new();
+        source
+            .reader_from(source.len() - 64)
+            .unwrap()
+            .read_to_end(&mut tail)
+            .unwrap();
+        let mut full = source.reader_from(0).unwrap();
+        let mut first = [0; 64];
+        full.read_exact(&mut first).unwrap();
+        assert_ne!(first, [42; 64]);
+        assert_eq!(
+            std::io::copy(&mut full, &mut std::io::sink()).unwrap(),
+            source.len() - 64
+        );
+        let mut retry = vec![0; 64];
+        source
+            .reader_from(source.len() - 64)
+            .unwrap()
+            .read_exact(&mut retry)
+            .unwrap();
+        assert_eq!(tail, retry);
+    }
+
     #[test]
     fn counted_upload_resumes_at_its_offset() {
         use std::io::Read;

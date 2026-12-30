@@ -1031,6 +1031,7 @@ pub enum Command {
     SendAttachment {
         chat: ChatId,
         file: crate::outgoing::Attachment,
+        slot: Option<tokio::sync::SemaphorePermit<'static>>,
         caption: Option<String>,
     },
     /// Downloads and sends a GIF as a short looping video.

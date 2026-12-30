@@ -2,20 +2,55 @@
 //! contents first, since the name and type that arrive with it may be missing
 //! or wrong. A GIF becomes the short silent MP4 that WhatsApp plays in a loop.
 
-/// The most a file may weigh.
+/// Larger local files travel as streamed documents, never in a Vec.
 pub const LIMIT: usize = 64 * 1024 * 1024;
 /// The longest side, frames and length of a converted GIF.
 const SIDE: u32 = 640;
 const FRAMES: usize = 1200;
 const NAME: usize = 120;
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct Attachment {
+    pub(crate) stream: Option<Stream>,
     pub name: String,
     pub mime: String,
     pub bytes: Vec<u8>,
     /// Plays silently and in a loop.
     pub gif: bool,
+}
+
+pub(crate) struct Stream {
+    pub file: std::fs::File,
+    pub info: whatsapp_rust::wacore::upload::EncryptedMediaInfo,
+}
+
+impl std::fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attachment").finish_non_exhaustive()
+    }
+}
+
+/// Stage only ciphertext in an unnamed temporary file. Retries read the same
+/// encrypted bytes even if the original is subsequently moved or edited.
+pub fn stream_document(reader: impl std::io::Read, name: &str) -> Result<Attachment, &'static str> {
+    use whatsapp_rust::{download::MediaType, wacore::upload::encrypt_media_streaming};
+    let file = tempfile::tempfile().map_err(|_| "Cannot create temporary upload")?;
+    let output = std::io::BufWriter::with_capacity(256 * 1024, &file);
+    let info = encrypt_media_streaming(reader, output, MediaType::Document)
+        .map_err(|_| "Cannot prepare document. Check free space on this Mac.")?;
+    if info.file_length == 0 {
+        return Err("The file is empty");
+    }
+    let name = plain(name);
+    let mime = mime_guess2::from_path(&name)
+        .first_or_octet_stream()
+        .to_string();
+    Ok(Attachment {
+        name,
+        mime,
+        gif: false,
+        bytes: Vec::new(),
+        stream: Some(Stream { file, info }),
+    })
 }
 
 /// `name` and `mime` are only hints from whoever supplied the file.
@@ -49,6 +84,7 @@ pub fn prepare(
             .unwrap_or_else(|| "application/octet-stream".to_owned()),
     };
     Ok(Attachment {
+        stream: None,
         name: named(&name, &mime),
         gif: looped && mime == "video/mp4",
         mime,
@@ -234,6 +270,7 @@ fn convert(gif: &[u8], name: &str) -> Option<Attachment> {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .ok()?;
         return Some(Attachment {
+            stream: None,
             name: format!("{stem}.png"),
             mime: "image/png".into(),
             bytes: bytes.into_inner(),
@@ -243,6 +280,7 @@ fn convert(gif: &[u8], name: &str) -> Option<Attachment> {
     writer.write_end().ok()?;
     let bytes = writer.into_writer().into_inner();
     (count > 0 && bytes.len() <= LIMIT).then(|| Attachment {
+        stream: None,
         name: format!("{stem}.mp4"),
         mime: "video/mp4".into(),
         bytes,

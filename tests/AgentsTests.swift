@@ -14,7 +14,7 @@ struct AgentsTests {
     defer { closeAgents() }
     let caps = ["discover", "contacts.read", "read", "search", "monitor", "attachments",
                 "transcribe", "notes.read", "notes.write", "labels.read", "labels.write",
-                "draft", "labels.create", "contacts.block", "messages.send", "groups.create", "photos.read", "images.send", "media.send", "events.remote"]
+                "draft", "labels.create", "contacts.block", "messages.send", "groups.create", "photos.read", "images.send", "files.send", "media.send", "events.remote"]
     let account: Fixture = ["id": "one", "name": "Demo", "chats": [
       ["id": "a", "name": "First", "phone": "15550101001"], ["id": "b", "name": "Second"]]]
     var snapshot: Fixture = [
@@ -40,8 +40,11 @@ struct AgentsTests {
     precondition(button("Send images").state == .off)
     button("Send images").performClick(nil)
     precondition(button("Send images").state == .on && button("Send messages").state == .off)
-    // Remote files and alerts go through ChatGPT's own connection.
-    precondition(!root.subviews.contains { ["Send photos, videos and files", "Alert ChatGPT to new messages"].contains(($0 as? NSButton)?.title ?? "") })
+    precondition(button("Send photos, videos and files").state == .off)
+    button("Send photos, videos and files").performClick(nil)
+    precondition(button("Choose Files…").isEnabled)
+    // Remote alerts go through ChatGPT's own connection.
+    precondition(!root.subviews.contains { ["Alert ChatGPT to new messages"].contains(($0 as? NSButton)?.title ?? "") })
     // Each permission stays separate and a partial choice shows as such.
     button("Show Every Permission").performClick(nil)
     button("See labels").performClick(nil)

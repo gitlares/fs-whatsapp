@@ -270,6 +270,7 @@ impl State {
                 chats: Default::default(),
                 caps: Default::default(),
                 phone_hints: HashMap::new(),
+                files: vec![],
             };
             let raw = value["chats"]
                 .as_array()
@@ -353,7 +354,7 @@ impl State {
                 .filter_map(Value::as_str)
             {
                 let supported = if cl.tunnel() {
-                    cap != tools::IMAGES
+                    !matches!(cap, tools::IMAGES | tools::LOCAL_FILES)
                 } else {
                     !tools::REMOTE.contains(&cap)
                 };
@@ -368,6 +369,25 @@ impl State {
                         || (!grant.chats.is_empty() && grant.chats.len() == ids.len())),
                 "changed scope"
             );
+            if grant.caps.contains(tools::LOCAL_FILES) {
+                if let Some(files) = value["files"].as_array() {
+                    anyhow::ensure!(files.len() <= 32, "Choose at most 32 files");
+                    for path in files {
+                        let path = path
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("Invalid selection"))?;
+                        grant
+                            .files
+                            .push(media::SelectedFile::select(path).map_err(anyhow::Error::msg)?);
+                    }
+                } else if let Some(old) = cl
+                    .scopes
+                    .iter()
+                    .find(|g| g.account == acct && g.caps.contains(tools::LOCAL_FILES))
+                {
+                    grant.files.clone_from(&old.files);
+                }
+            }
             scopes.push(grant);
         }
         anyhow::ensure!(!scopes.is_empty(), "empty");
@@ -399,7 +419,7 @@ impl State {
                 .into_iter()
                 .map(|(key, hint)| json!({"id":owner.handle(&["exception",&key]), "hint":hint}))
                 .collect();
-            grants.push(json!({"account":acct,"future":grant.excluded.is_some(),"caps":grant.caps,"chats":chats,"numbers":numbers}));
+            grants.push(json!({"account":acct,"future":grant.excluded.is_some(),"caps":grant.caps,"selectedFiles":grant.files.iter().map(|f| f.name()).collect::<Vec<_>>(),"chats":chats,"numbers":numbers}));
         }
         Some(
             json!({"id":id, "name":cl.name,"remote":cl.remote,"tunnel":cl.tunnel(),"grants":grants}),
@@ -1041,6 +1061,7 @@ impl State {
                 chats: Default::default(),
                 excluded: Some(Default::default()),
                 phone_hints: HashMap::new(),
+                files: vec![],
                 caps: ["discover", "read", "search", "monitor", tools::EVENTS]
                     .map(str::to_owned)
                     .into(),

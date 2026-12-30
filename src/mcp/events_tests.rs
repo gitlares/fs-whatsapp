@@ -477,7 +477,7 @@ fn chatgpt_sends_a_file_once_with_its_own_grant() {
         .unwrap();
     assert!(local.get("_meta").is_none());
     assert!(local["inputSchema"]["properties"]["image_base64"].is_object());
-    assert!(local["inputSchema"]["properties"].get("file").is_none());
+    assert_eq!(local["inputSchema"]["properties"]["file"]["type"], "string");
 
     let picture = image::RgbImage::new(4, 4);
     let mut png = std::io::Cursor::new(Vec::new());
@@ -520,7 +520,7 @@ fn chatgpt_sends_a_file_once_with_its_own_grant() {
     assert_eq!(answer["type"], "image/png");
     let sent = b.app.backend.take_demo_commands();
     assert!(
-        matches!(sent.as_slice(), [Command::SendAttachment { chat, file, caption: Some(caption) }]
+        matches!(sent.as_slice(), [Command::SendAttachment { chat, file, caption: Some(caption), .. }]
             if *chat == b.app.chats[0].id && file.name == "cat.png" && caption == "Hola"),
     );
     // ChatGPT may deliver the same request twice.
@@ -1016,6 +1016,7 @@ fn clients_have_their_own_identifiers_and_cannot_stop_each_other() {
         chats: [chat].into(),
         excluded: None,
         phone_hints: HashMap::new(),
+        files: vec![],
         caps: tools::CAPS.iter().map(|c| c.to_string()).collect(),
     });
     b.s.settings.clients.push(other);

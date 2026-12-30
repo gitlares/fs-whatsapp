@@ -69,19 +69,32 @@ load its saved accounts, permissions and exceptions. **Save**
 cancels outstanding work for that client. Closing the approval window cancels
 a request. Finish any other open approval before starting a new one.
 
-## Send an image from Claude or another local agent
+## Send files from Claude or another local agent
 
-In **Agents & MCP**, select the signed client under **Agents on This Mac**,
-edit its permissions, check **Send images** for the intended account and
-chats, and save. Refresh the MCP connection in the client. Existing grants
-stay unchanged until you edit them.
+In **Agents & MCP → Agents on This Mac**, edit the client's permissions.
+Choose an account and chats, check **Send photos, videos and files**, then
+click **Choose Files…**. Select up to 32 files and save. Refresh the MCP
+connection. A new selection replaces the previous list for that account.
+Turning off this permission and saving clears it. Existing clients get no
+additional access when updating.
 
-For an explicit send, announce the destination, image and caption first.
-Call `send_media` with `account`, `chat`, `request_id`, `image_base64` and
-an optional `caption`. Use the same request ID on retries. The client must
-supply the actual JPEG, PNG or WebP bytes as standard base64, up to 2 MiB
-before encoding. A local path, URL or reference to a chat attachment
-does not supply those bytes. The tool cannot schedule a send.
+For an explicit send, announce the destination, file and caption first.
+Call `send_media` with `account`, `chat`, `request_id`, `file` and an optional
+`caption`. For example, use `"file": "report.zip"`. An exact absolute path
+can disambiguate identical filenames. Only files selected by the owner in
+FS Whats are eligible. The client cannot browse the Mac, supply a URL or
+select a folder. Select edited or replaced files again. The permission
+stores the local paths and file identities in FS Whats settings on this Mac.
+
+Photos, videos, audio, GIFs and documents use the usual sender up to 64 MiB.
+Larger files travel as documents, up to [WhatsApp's 2 GB limit](https://about.fb.com/news/2022/04/our-vision-for-communities-on-whatsapp/)
+(2,000,000,000 bytes here). Keep enough disk space for one encrypted temporary
+copy. Only one selected file uploads at a time. A queued result does not
+confirm delivery. Reuse the same request ID on retries. Agents cannot schedule sends.
+
+The separate **Send images** permission still supports `image_base64` for
+JPEG, PNG and WebP up to 2 MiB before encoding. Use exactly one of `file`
+or `image_base64` per call.
 
 ## Tasks and permissions
 
@@ -103,7 +116,7 @@ another conversation in the app has no effect on the agent's target.
 | Labels | `list_labels`, `create_label`, `assign_label` | Read, create and assign local labels separately. Supply a chat when creating to also assign in one transaction. |
 | Preview | `preview_message` | Show account, destination and draft in the agent conversation without writing anything. Requires drafting or direct sending. |
 | Direct send | `send_message` | Send one explicitly requested message to a writable contact or group with `messages.send`. |
-| Send files | `send_media` | Send one picture, video, GIF or other file, with an optional caption. ChatGPT uses `media.send`. Local agents can send pictures only with `images.send`. |
+| Send files | `send_media` | Send one picture, video, GIF or other file, with an optional caption. ChatGPT uses `media.send`. Local agents use `files.send` for selected files or `images.send` for inline images. |
 | Groups | `create_group` | Create a group with up to 32 authorized direct contacts. Returns the new chat and who WhatsApp did not add. |
 | Blocking | `propose_block_contact`, `propose_unblock_contact`, `get_proposal_status` | Request a WhatsApp block or unblock for an eligible direct chat. Confirm in FS Whats. MCP exclusions are independent. |
 
